@@ -1,0 +1,200 @@
+<?php
+/**
+ * Middleware API Client
+ *
+ * Handles communication with the middleware server for subscription management.
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Middleware API Client Class
+ */
+class ERP7Sync_Middleware_API {
+
+	/**
+	 * Logger instance.
+	 *
+	 * @var ERP7Sync_Logger
+	 */
+	private $logger;
+
+	/**
+	 * Constructor.
+	 */
+	public function __construct() {
+		$this->logger = new ERP7Sync_Logger();
+	}
+
+	/**
+	 * Get middleware base URL.
+	 *
+	 * @return string
+	 */
+	public function get_middleware_url() {
+		if ( function_exists( 'erp7sync_get_connector_api_url' ) ) {
+			$url = erp7sync_get_connector_api_url();
+			return '' !== $url ? untrailingslashit( $url ) : '';
+		}
+
+		if ( ! defined( 'ERP7SYNC_MIDDLEWARE_URL' ) || ! ERP7SYNC_MIDDLEWARE_URL ) {
+			return '';
+		}
+
+		$url = is_string( ERP7SYNC_MIDDLEWARE_URL ) ? trim( ERP7SYNC_MIDDLEWARE_URL ) : '';
+		return untrailingslashit( $url );
+	}
+
+
+	/**
+	 * Get middleware webhook URL.
+	 *
+	 * @return string
+	 */
+	public function get_webhook_url() {
+		$base_url = $this->get_middleware_url();
+		if ( empty( $base_url ) ) {
+			return '';
+		}
+
+		return $base_url . '/api/webhooks/billing';
+	}
+
+	/**
+	 * Get middleware return URL for WooCommerce checkout redirects.
+	 *
+	 * @param string $admin_url WordPress admin URL to return to.
+	 * @return string
+	 */
+	public function get_return_url( $admin_url = '' ) {
+		$base_url = $this->get_middleware_url();
+		if ( empty( $base_url ) ) {
+			return '';
+		}
+
+		$admin_url = is_string( $admin_url ) ? trim( $admin_url ) : '';
+		$admin_url = $admin_url ? esc_url_raw( $admin_url ) : '';
+
+		$return_url = $base_url . '/pricing/return';
+		if ( ! empty( $admin_url ) ) {
+			$return_url = add_query_arg( array( 'admin_url' => $admin_url ), $return_url );
+		}
+
+		return $return_url;
+	}
+
+	/**
+	 * Get subscription status from middleware.
+	 *
+	 * @param string $domain Site domain or URL.
+	 * @return array|WP_Error
+	 */
+	public function get_subscription_status( $domain ) {
+		$params = array(
+			'action' => 'subscription_exist',
+			'domain' => $domain,
+		);
+
+		return $this->get( '/pricing/subscription', $params, 5 );
+	}
+
+	/**
+	 * List checkout-ready pricing plans from the connector.
+	 *
+	 * @return array|WP_Error Decoded middleware response.
+	 */
+	public function get_pricing_plans() {
+		return $this->get( '/pricing/plans', array() );
+	}
+
+	/**
+	 * Create or update a subscription via middleware.
+	 *
+	 * @param array $params Query params for middleware.
+	 * @return array|WP_Error
+	 */
+	public function create_or_update_subscription( $params ) {
+		return $this->get( '/pricing/checkout', $params );
+	}
+
+	/**
+	 * Cancel a subscription via middleware.
+	 *
+	 * @param string $contract_id Contract ID.
+	 * @param string $domain Site domain or URL.
+	 * @param string $admin_url Admin URL.
+	 * @param string $redirect_url Redirect URL.
+	 * @return array|WP_Error
+	 */
+	public function cancel_subscription( $contract_id, $domain, $admin_url = '', $redirect_url = '' ) {
+		$params = array(
+			'contract_id' => $contract_id,
+			'is_cancel' => 'yes',
+			'domain' => $domain,
+			'admin_url' => $admin_url,
+			'redirect_url' => $redirect_url,
+		);
+
+		return $this->create_or_update_subscription( $params );
+	}
+
+	/**
+	 * Perform a GET request to the middleware.
+	 *
+	 * @param string $path    Endpoint path.
+	 * @param array  $params  Query params.
+	 * @param int    $timeout Request timeout in seconds.
+	 * @return array|WP_Error
+	 */
+	private function get( $path, $params, $timeout = 20 ) {
+		$base_url = $this->get_middleware_url();
+		if ( empty( $base_url ) ) {
+			return new WP_Error( 'missing_middleware_url', __( 'Middleware URL is not configured.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$url = $base_url . $path;
+		$url = add_query_arg( $params, $url );
+
+		$response = wp_remote_get(
+			$url,
+			array(
+				'timeout' => max( 1, (int) $timeout ),
+				'sslverify' => true,
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			$this->logger->error( 'Middleware API request failed: ' . $response->get_error_message(), 'billing' );
+			return $response;
+		}
+
+		$status_code = wp_remote_retrieve_response_code( $response );
+		$body = wp_remote_retrieve_body( $response );
+		$data = json_decode( $body, true );
+
+		if ( $status_code >= 400 ) {
+			$message = is_array( $data ) && isset( $data['message'] ) ? $data['message'] : __( 'Middleware API request failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			$this->logger->error( 'Middleware API error: ' . $message, 'billing' );
+			return new WP_Error( 'middleware_error', $message, array( 'status' => $status_code ) );
+		}
+
+		if ( null === $data ) {
+			$this->logger->error( 'Middleware API returned invalid JSON.', 'billing' );
+			return new WP_Error( 'invalid_response', __( 'Invalid response from middleware.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		if ( isset( $data['status'] ) ) {
+			$status = $data['status'];
+			if ( false === $status || '400' === (string) $status || '500' === (string) $status ) {
+				$message = isset( $data['message'] ) ? $data['message'] : __( 'Middleware API request failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				return new WP_Error( 'middleware_error', $message );
+			}
+		}
+
+		return $data;
+	}
+}

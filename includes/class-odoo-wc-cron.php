@@ -1,0 +1,1213 @@
+<?php
+/**
+ * Cron Handler Class
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Cron Handler Class
+ *
+ * Handles scheduled synchronization tasks.
+ */
+class ERP7Sync_Cron {
+
+	/**
+	 * Logger instance.
+	 *
+	 * @var ERP7Sync_Logger
+	 */
+	private $logger;
+
+	/**
+	 * Constructor.
+	 */
+	public function __construct() {
+		$this->logger = new ERP7Sync_Logger();
+
+		add_action( 'erp7sync_sync_orders', array( $this, 'sync_orders' ) );
+		add_action( 'erp7sync_import_orders', array( $this, 'sync_orders_import' ) );
+
+		// Queue worker cron
+		add_action( 'erp7sync_process_queue', array( $this, 'process_queue' ) );
+
+		// API request queue (order export, etc.)
+		add_action( 'erp7sync_process_api_queue', array( $this, 'process_api_queue' ) );
+		// API request queue (order import)
+		add_action( 'erp7sync_process_api_queue_order_import', array( $this, 'process_api_queue_order_import' ) );
+		// Unified API queue dispatcher (preferred single entry point).
+		add_action( 'erp7sync_process_api_queue_all', array( $this, 'process_api_queue_all' ) );
+
+		// Queue cleanup cron
+		add_action( 'erp7sync_cleanup_queue', array( $this, 'cleanup_old_queue_records' ) );
+		// API queue cleanup cron (wp_odoo_api_queue)
+		add_action( 'erp7sync_cleanup_api_queue', array( $this, 'cleanup_old_api_queue_records' ) );
+
+		// Add custom cron intervals.
+		add_filter( 'cron_schedules', array( $this, 'add_cron_intervals' ) );
+
+		// After WooCommerce + Action Scheduler init, register dispatcher via AS if wp_loaded was too early.
+		add_action( 'woocommerce_init', array( $this, 'schedule_api_queue_dispatcher_if_missing' ), 20 );
+
+		// When WP-Cron / Action Scheduler runners do not fire (common on localhost), drain queue on normal page loads.
+		add_action( 'shutdown', array( $this, 'maybe_run_api_queue_on_shutdown' ), 999 );
+	}
+
+	/**
+	 * Process queue jobs
+	 *
+	 * @return void
+	 */
+	public function process_queue() {
+		if ( ! class_exists( 'ERP7Sync_Worker' ) ) {
+			return;
+		}
+
+		$this->logger->info( 'Queue worker started', 'queue' );
+
+		$worker = new ERP7Sync_Worker();
+		
+		// Process orders queue first (higher priority)
+		// Process more jobs per run to handle large imports faster
+		$processed_orders = $worker->work( 'orders', 50 );
+		
+		// Then process default queue (where product imports go)
+		// Process more jobs per run to handle large imports faster
+		$processed_default = $worker->work( 'default', 50 );
+
+		// Update last successful worker run timestamp
+		update_option( 'erp7sync_queue_last_run', time() );
+
+		// Check if there are more jobs to process
+		$orders_queue_size = ERP7Sync_Queue::size( 'orders' );
+		$default_queue_size = ERP7Sync_Queue::size( 'default' );
+
+		if ( $processed_orders > 0 || $processed_default > 0 ) {
+			$this->logger->info( 
+				sprintf( 'Queue worker processed %d order jobs and %d default jobs (remaining: %d orders, %d default)', 
+					$processed_orders, 
+					$processed_default,
+					$orders_queue_size,
+					$default_queue_size
+				), 
+				'queue' 
+			);
+			
+			// If there are more jobs, trigger another run immediately (non-blocking)
+			if ( $orders_queue_size > 0 || $default_queue_size > 0 ) {
+				// Check if there's already a scheduled run soon
+				$next_scheduled = wp_next_scheduled( 'erp7sync_process_queue' );
+				$time_until_next = $next_scheduled ? ( $next_scheduled - time() ) : 999;
+				
+				// If next scheduled run is more than 30 seconds away, schedule one sooner
+				if ( $time_until_next > 30 ) {
+					// Schedule another run in 10 seconds to continue processing
+					wp_schedule_single_event( time() + 10, 'erp7sync_process_queue' );
+					if ( ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
+						spawn_cron();
+					}
+					$this->logger->debug( 'Queue worker: More jobs remaining, scheduled immediate follow-up run', 'queue' );
+				}
+			}
+		} else {
+			$this->logger->debug( 'Queue worker: No jobs to process', 'queue' );
+		}
+	}
+
+	/**
+	 * Action Scheduler group for the API queue dispatcher (WooCommerce → Status → Scheduled Actions).
+	 *
+	 * @return string
+	 */
+	private function get_api_queue_dispatcher_as_group() {
+		return (string) apply_filters( 'erp7sync_api_queue_dispatcher_as_group', 'odoo-connector-api-queue' );
+	}
+
+	/**
+	 * Whether the dispatcher already has a next run (WP-Cron and/or Action Scheduler).
+	 *
+	 * @return bool
+	 */
+	public function is_api_queue_dispatcher_scheduled() {
+		if ( wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+			return true;
+		}
+		if ( function_exists( 'as_next_scheduled_action' ) ) {
+			$next = as_next_scheduled_action( 'erp7sync_process_api_queue_all', array(), $this->get_api_queue_dispatcher_as_group() );
+			if ( $next ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Register recurring API queue dispatcher: prefer Action Scheduler (same runner as WooCommerce) so it
+	 * actually runs when WP-Cron is disabled or no traffic; fallback to WP-Cron.
+	 *
+	 * Uses a 60s interval (not 5s) so admin page loads are not kept busy by Action Scheduler.
+	 *
+	 * @return void
+	 */
+	public function schedule_api_queue_dispatcher_if_missing() {
+		$this->maybe_cleanup_legacy_api_queue_scheduler();
+
+		if ( $this->is_api_queue_dispatcher_scheduled() ) {
+			return;
+		}
+
+		$group   = $this->get_api_queue_dispatcher_as_group();
+		$used_as = false;
+		$interval = (int) apply_filters( 'erp7sync_api_queue_dispatcher_interval', MINUTE_IN_SECONDS );
+		if ( $interval < 30 ) {
+			$interval = 30;
+		}
+
+		if ( function_exists( 'as_schedule_recurring_action' ) ) {
+			$action_id = (int) as_schedule_recurring_action(
+				time() + $interval,
+				$interval,
+				'erp7sync_process_api_queue_all',
+				array(),
+				$group,
+				true
+			);
+			if ( $action_id > 0 ) {
+				$used_as = true;
+				wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
+				$this->logger->info(
+					'API queue dispatcher: recurring via Action Scheduler (every ' . $interval . 's, group ' . $group . ')',
+					'queue'
+				);
+			}
+		}
+
+		if ( ! $used_as ) {
+			wp_schedule_event( time() + $interval, 'every_minute', 'erp7sync_process_api_queue_all' );
+			$this->logger->info( 'API queue dispatcher: recurring via WP-Cron (every_minute)', 'queue' );
+		}
+		// Do not spawn_cron() here — Local loopback / admin UI stalls when AS/cron is kicked mid-request.
+	}
+
+	/**
+	 * Remove orphaned legacy AS hooks and migrate off the old every-5-seconds schedule.
+	 *
+	 * @return void
+	 */
+	private function maybe_cleanup_legacy_api_queue_scheduler() {
+		if ( get_option( 'erp7sync_cleaned_legacy_as_queue_v3' ) ) {
+			return;
+		}
+
+		if ( function_exists( 'as_unschedule_all_actions' ) ) {
+			as_unschedule_all_actions( 'wc_odoo_process_api_queue_all' );
+			as_unschedule_all_actions( 'erp7sync_process_api_queue_all', array(), $this->get_api_queue_dispatcher_as_group() );
+			as_unschedule_all_actions( 'erp7sync_process_api_queue_all' );
+		}
+
+		wp_clear_scheduled_hook( 'wc_odoo_process_api_queue_all' );
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
+
+		update_option( 'erp7sync_cleaned_legacy_as_queue_v3', 1, false );
+	}
+
+	/**
+	 * Register recurring API queue dispatcher if missing (once per HTTP request).
+	 *
+	 * @return void
+	 */
+	public function ensure_api_queue_dispatcher_cron() {
+		static $checked = false;
+		if ( $checked ) {
+			return;
+		}
+		$checked = true;
+		$this->schedule_api_queue_dispatcher_if_missing();
+	}
+
+	/**
+	 * Process API queue once at end of request when rows are pending (fallback when cron never runs).
+	 *
+	 * Throttled so normal traffic is not hammered. Disable: `add_filter( 'erp7sync_api_queue_shutdown_runner', '__return_false' );`
+	 *
+	 * @return void
+	 */
+	public function maybe_run_api_queue_on_shutdown() {
+		if ( defined( 'DOING_CRON' ) && DOING_CRON ) {
+			return;
+		}
+		if ( defined( 'WP_INSTALLING' ) && WP_INSTALLING ) {
+			return;
+		}
+		// Never touch the queue during admin UI — plugins.php must stay responsive.
+		if ( is_admin() && ! ( defined( 'DOING_AJAX' ) && DOING_AJAX ) ) {
+			return;
+		}
+		if ( ! apply_filters( 'erp7sync_api_queue_shutdown_runner', true ) ) {
+			return;
+		}
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return;
+		}
+		$throttle = max( 5, (int) apply_filters( 'erp7sync_api_queue_shutdown_runner_throttle_seconds', 12 ) );
+		if ( get_transient( 'erp7sync_api_queue_shutdown_throttle' ) ) {
+			return;
+		}
+		$api_queue = new ERP7Sync_Api_Queue();
+		$pending   = $api_queue->count_pending();
+		if ( $pending < 1 ) {
+			set_transient( 'erp7sync_api_queue_shutdown_throttle', 1, $throttle );
+			return;
+		}
+		set_transient( 'erp7sync_api_queue_shutdown_throttle', 1, $throttle );
+		$this->logger->debug( sprintf( 'API queue: running dispatcher on shutdown (%d pending, no-cron fallback)', $pending ), 'queue' );
+		$this->process_api_queue_all();
+	}
+
+	private function schedule_api_queue_all( $delay_seconds = 5 ) {
+		$delay_seconds = max( 1, absint( $delay_seconds ) );
+		// If dispatcher is already on a recurring schedule, don't add single events.
+		if ( wp_get_schedule( 'erp7sync_process_api_queue_all' ) ) {
+			return;
+		}
+		if ( function_exists( 'as_next_scheduled_action' ) ) {
+			$next = as_next_scheduled_action( 'erp7sync_process_api_queue_all', array(), $this->get_api_queue_dispatcher_as_group() );
+			if ( $next ) {
+				return;
+			}
+		}
+		if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+			wp_schedule_single_event( time() + $delay_seconds, 'erp7sync_process_api_queue_all' );
+			// Avoid spawn_cron() on admin UI — it can stall Local loopback; cron will pick this up.
+			if ( ! is_admin() && ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
+				spawn_cron();
+			}
+		}
+	}
+
+	/**
+	 * Unified dispatcher: process all API queue types in one cron event.
+	 *
+	 * This avoids scheduling multiple per-type events. It runs each worker once (batch),
+	 * then re-schedules itself if any pending rows remain.
+	 *
+	 * @return void
+	 */
+	public function process_api_queue_all() {
+		// Ensure legacy per-type events don't keep firing alongside the dispatcher.
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue' );
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_products' );
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_product_import' );
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_inventory_sync' );
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_customers' );
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_order_import' );
+
+		$has_more = false;
+
+		// Process in priority order.
+		$has_more = $this->process_api_queue( false ) || $has_more; // order export
+		// Pro catalog queues (products/customers/inventory) — only when Pro is loaded.
+		$has_more = (bool) apply_filters( 'erp7sync_process_api_queue_all_pro', $has_more );
+		$has_more = $this->process_api_queue_order_import( false ) || $has_more; // order import
+
+		// If the dispatcher isn't on a recurring schedule (WP or Action Scheduler), self-reschedule when work remains.
+		if ( $has_more && ! wp_get_schedule( 'erp7sync_process_api_queue_all' ) ) {
+			if ( ! function_exists( 'as_next_scheduled_action' )
+				|| ! as_next_scheduled_action( 'erp7sync_process_api_queue_all', array(), $this->get_api_queue_dispatcher_as_group() ) ) {
+				$this->schedule_api_queue_all( 30 );
+			}
+		}
+	}
+
+	/**
+	 * Process API request queue (order export, etc.)
+	 */
+	public function process_api_queue( $reschedule = true ) {
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return false;
+		}
+		$api_queue = new ERP7Sync_Api_Queue();
+		$batch_size = 10;
+		$stop = (bool) get_option( 'erp7sync_order_export_stop', false );
+		if ( $stop ) {
+			$api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
+			update_option( 'erp7sync_order_export_running', false );
+			delete_option( 'erp7sync_order_export_stop' );
+			return false;
+		}
+		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, $batch_size );
+		if ( empty( $rows ) ) {
+			$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
+			$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
+			if ( 0 === $pending && 0 === $awaiting && get_option( 'erp7sync_order_export_running', false ) ) {
+				$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
+				if ( 0 === $remaining ) {
+					update_option( 'erp7sync_order_export_running', false );
+					update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
+					$success = (int) get_option( 'erp7sync_order_export_successful', 0 );
+					$this->logger->info( sprintf( '[Order Export] API queue empty. Completed: %d successful', $success ), 'order-export' );
+				}
+			}
+			return false;
+		}
+
+		// Unified middleware API (same path for all Odoo versions).
+		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
+			$this->logger->error( 'Order export API queue: ERP7Sync_API_JSON2 not loaded', 'order-export' );
+			return false;
+		}
+		$middleware_api = erp7sync_make_api_json2();
+
+		foreach ( $rows as $row ) {
+			if ( get_option( 'erp7sync_order_export_stop', false ) ) {
+				$api_queue->mark_failed( $row['id'], __( 'Stopped by user', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$this->decrement_order_export_remaining();
+				continue;
+			}
+			$order_id = isset( $row['payload']['order_id'] ) ? absint( $row['payload']['order_id'] ) : 0;
+			if ( ! $order_id ) {
+				$api_queue->mark_failed( $row['id'], __( 'Invalid order_id in payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$this->decrement_order_export_remaining();
+				continue;
+			}
+
+			$order = wc_get_order( $order_id );
+			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+				$api_queue->mark_failed( $row['id'], __( 'Order not found', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$this->decrement_order_export_remaining();
+				continue;
+			}
+
+			// Send order to middleware: POST /orders/sync with X-Queue: 1 (job_id + webhook), not JSON-RPC sync_order_json2.
+			$this->logger->info( sprintf( 'Order export queue: sending order %d to middleware (connector, queued)', $order_id ), 'order-export' );
+			$result = $middleware_api->sync_order_middleware_queued( $order );
+
+			if ( is_wp_error( $result ) ) {
+				$err_msg = $result->get_error_message();
+				$this->logger->error( sprintf( 'Order export API queue: order %d - %s', $order_id, $err_msg ), 'order-export' );
+				$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
+				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
+				// If max attempts is reached here, no webhook will arrive, so the UI progress must move forward too.
+				if ( $final_attempt ) {
+					$this->decrement_order_export_remaining();
+				}
+				continue;
+			}
+
+			// Middleware queued the job: save job_id and wait for webhook to update order and decrement remaining.
+			$job_id = $this->get_queued_job_id( $result );
+			if ( $job_id ) {
+				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
+					$this->logger->info( sprintf( 'Order export queue: order %d queued on middleware (job_id: %s). Waiting for webhook.', $order_id, $job_id ), 'order-export' );
+				} else {
+					$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
+					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
+					// If we couldn't mark awaiting_webhook and max attempts is reached, treat it as finalized.
+					if ( $final_attempt ) {
+						$this->decrement_order_export_remaining();
+					}
+				}
+				continue;
+			}
+
+			// Synchronous success: update order, mark completed, decrement remaining.
+			if ( isset( $result['success'] ) && $result['success'] ) {
+				$api_queue->mark_completed( $row['id'] );
+				$success = (int) get_option( 'erp7sync_order_export_successful', 0 );
+				update_option( 'erp7sync_order_export_successful', $success + 1 );
+				update_option( 'erp7sync_order_export_last_sync', current_time( 'mysql' ) );
+				$order->update_meta_data( '_erp7sync_synced', 'yes' );
+				$order->update_meta_data( '_erp7sync_synced_date', current_time( 'mysql' ) );
+				if ( isset( $result['data']['odoo_order_id'] ) ) {
+					$order->update_meta_data( '_erp7sync_order_id', sanitize_text_field( $result['data']['odoo_order_id'] ) );
+				}
+				$order->save();
+				$customer_id = $order->get_customer_id();
+				if ( $customer_id && isset( $result['data']['odoo_customer_id'] ) ) {
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_customer_id', absint( $result['data']['odoo_customer_id'] ) );
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_synced', 'yes' );
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_synced_date', current_time( 'mysql' ) );
+				}
+				$this->decrement_order_export_remaining();
+			} else {
+				$err_msg = isset( $result['message'] ) ? $result['message'] : __( 'Middleware returned error', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				$this->logger->error( sprintf( 'Order export API queue: order %d - %s', $order_id, $err_msg ), 'order-export' );
+				$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
+				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
+				// No webhook will arrive on final failure.
+				if ( $final_attempt ) {
+					$this->decrement_order_export_remaining();
+				}
+			}
+		}
+		$pending = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
+		if ( $reschedule && $pending > 0 ) {
+			$this->schedule_api_queue_all( 5 );
+		}
+		return $pending > 0;
+	}
+
+	/**
+	 * Process API request queue for order import (Odoo -> WooCommerce).
+	 *
+	 * Queue rows: type=order_import, payload={odoo_order_id: <sale.order id>}
+	 * Worker fetches order via Legacy API; if middleware returns queued job_id we wait for webhook with order data.
+	 */
+	public function process_api_queue_order_import( $reschedule = true ) {
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return false;
+		}
+		$api_queue  = new ERP7Sync_Api_Queue();
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$batch_size       = isset( $unified_settings['order_import_batch_size'] ) ? absint( $unified_settings['order_import_batch_size'] ) : 10;
+		// Keep a sane cap for a single cron tick.
+		$batch_size = max( 1, min( 100, $batch_size ) );
+
+		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, $batch_size );
+		if ( empty( $rows ) ) {
+			$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+			$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
+			// If the queue table is empty (nothing pending/awaiting), the run must be finished.
+			// Sometimes `erp7sync_order_import_remaining` can get out of sync (e.g. cleanup ran or rows were deleted),
+			// which would otherwise keep the UI in "Running" forever.
+			if ( 0 === $pending && 0 === $awaiting && get_option( 'erp7sync_order_import_running', false ) ) {
+				update_option( 'erp7sync_order_import_remaining', 0 );
+				update_option( 'erp7sync_order_import_running', false );
+				update_option( 'erp7sync_order_import_completed_at', current_time( 'mysql' ) );
+				$this->logger->info( '[Order Import] API queue empty. Marking completed (forced remaining=0).', 'order-import' );
+			}
+			return false;
+		}
+
+		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
+			$this->logger->error( 'Order import API queue: ERP7Sync_API_JSON2 not loaded', 'order-import' );
+			return false;
+		}
+		$middleware_api = erp7sync_make_api_json2();
+
+		foreach ( $rows as $row ) {
+			$odoo_order_id = isset( $row['payload']['odoo_order_id'] ) ? absint( $row['payload']['odoo_order_id'] ) : 0;
+			if ( ! $odoo_order_id ) {
+				$api_queue->mark_failed( $row['id'], __( 'Invalid odoo_order_id in payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$this->decrement_order_import_remaining();
+				continue;
+			}
+
+			$this->logger->info( sprintf( 'Order import queue: queueing sale.order.read for %d (X-Queue:1)', $odoo_order_id ), 'order-import' );
+			// We only queue the initial sale.order.read.
+			// The webhook will then apply the full order using the existing import_order() method.
+			$result = $middleware_api->import_order_sale_order_read_queued( $odoo_order_id );
+
+			if ( is_wp_error( $result ) ) {
+				$err_msg = $result->get_error_message();
+				$this->logger->error( sprintf( 'Order import API queue: order %d - %s', $odoo_order_id, $err_msg ), 'order-import' );
+				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
+				continue;
+			}
+
+			// Middleware queued the job: save job_id and wait for webhook.
+			$job_id = $this->get_queued_job_id( $result );
+			if ( $job_id ) {
+				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
+					$this->logger->info( sprintf( 'Order import queue: order %d queued on middleware (job_id: %s). Waiting for webhook.', $odoo_order_id, $job_id ), 'order-import' );
+				} else {
+					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
+				}
+				continue;
+			}
+
+			// Fallback: apply order data to WooCommerce synchronously (if middleware didn't queue).
+			$sync_result = $middleware_api->import_order( $odoo_order_id );
+			if ( isset( $sync_result['success'] ) && $sync_result['success'] && ! empty( $sync_result['data'] ) && is_array( $sync_result['data'] ) ) {
+				$apply_error = $this->apply_order_import_data( $odoo_order_id, $sync_result['data'] );
+				if ( is_wp_error( $apply_error ) ) {
+					$api_queue->mark_failed( $row['id'], $apply_error->get_error_message() );
+					$this->logger->error(
+						sprintf(
+							'Order import API queue: order %d apply failed - %s',
+							$odoo_order_id,
+							$apply_error->get_error_message()
+						),
+						'order-import'
+					);
+				} else {
+					$api_queue->mark_completed( $row['id'] );
+					update_option( 'erp7sync_order_import_last_sync_date', current_time( 'mysql' ) );
+					update_option( 'erp7sync_order_import_last_sync_order_id', $odoo_order_id );
+					$this->logger->info( sprintf( 'Order import queue: order %d imported', $odoo_order_id ), 'order-import' );
+				}
+				$this->decrement_order_import_remaining();
+			} else {
+				$err_msg = isset( $sync_result['message'] ) ? (string) $sync_result['message'] : __( 'Failed to fetch order from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				$api_queue->mark_failed( $row['id'], sanitize_text_field( $err_msg ) );
+				$this->logger->error( sprintf( 'Order import API queue: order %d - %s', $odoo_order_id, $err_msg ), 'order-import' );
+				$this->decrement_order_import_remaining();
+			}
+		}
+
+		$pending = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+		if ( $reschedule && $pending > 0 ) {
+			$this->schedule_api_queue_all( 5 );
+		}
+		return $pending > 0;
+	}
+
+	/**
+	 * Apply Odoo order data to WooCommerce (create or update order).
+	 *
+	 * @param int   $odoo_order_id Odoo sale order ID.
+	 * @param array $data          Order data from Odoo (format returned by Legacy API import_order).
+	 * @return true|WP_Error True on success, WP_Error on failure.
+	 */
+	private function apply_order_import_data( $odoo_order_id, array $data ) {
+		if ( ! class_exists( 'ERP7Sync_Settings' ) ) {
+			return new WP_Error( 'settings_missing', __( 'Settings class not loaded', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		$settings = new ERP7Sync_Settings();
+		$result   = $settings->import_single_order_data( $odoo_order_id, $data, erp7sync_make_api_json2(), $this->logger );
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+		return true;
+	}
+
+	/**
+	 * Extract middleware job ID from API result (queued response).
+	 * Accepts: result['job']['id'], result['jobId'], result['job_id'].
+	 *
+	 * @param array $result Decoded JSON response from middleware.
+	 * @return string|null Job ID or null if not queued / no job id.
+	 */
+	private function get_queued_job_id( $result ) {
+		if ( ! empty( $result['job']['id'] ) ) {
+			return is_numeric( $result['job']['id'] ) ? (string) $result['job']['id'] : sanitize_text_field( (string) $result['job']['id'] );
+		}
+		if ( isset( $result['jobId'] ) && $result['jobId'] !== '' ) {
+			return is_numeric( $result['jobId'] ) ? (string) $result['jobId'] : sanitize_text_field( (string) $result['jobId'] );
+		}
+		if ( isset( $result['job_id'] ) && $result['job_id'] !== '' ) {
+			return is_numeric( $result['job_id'] ) ? (string) $result['job_id'] : sanitize_text_field( (string) $result['job_id'] );
+		}
+		// Some middleware versions only send queued=true without a job id.
+		if ( ! empty( $result['queued'] ) ) {
+			return null;
+		}
+		return null;
+	}
+
+	private function decrement_order_import_remaining() {
+		$remaining = (int) get_option( 'erp7sync_order_import_remaining', 0 );
+		if ( $remaining > 0 ) {
+			update_option( 'erp7sync_order_import_remaining', max( 0, $remaining - 1 ) );
+		}
+	}
+
+	/**
+	 * Decrement order export remaining count.
+	 */
+	private function decrement_order_export_remaining() {
+		$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
+		if ( $remaining > 0 ) {
+			update_option( 'erp7sync_order_export_remaining', max( 0, $remaining - 1 ) );
+		}
+	}
+
+	/**
+	 * Add custom cron intervals
+	 *
+	 * @param array $schedules Existing cron schedules.
+	 * @return array Modified schedules.
+	 */
+	public function add_cron_intervals( $schedules ) {
+		// Add 5-second interval for fast API queue processing.
+		if ( ! isset( $schedules['every_5_seconds'] ) ) {
+			$schedules['every_5_seconds'] = array(
+				'interval' => 5,
+				'display'  => __( 'Every 5 Seconds', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			);
+		}
+
+		// Add 5-minute interval.
+		if ( ! isset( $schedules['every_5_minutes'] ) ) {
+			$schedules['every_5_minutes'] = array(
+				'interval' => 300, // 5 minutes in seconds.
+				'display' => __( 'Every 5 Minutes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			);
+		}
+
+		// Add 15-minute interval.
+		if ( ! isset( $schedules['every_15_minutes'] ) ) {
+			$schedules['every_15_minutes'] = array(
+				'interval' => 900, // 15 minutes in seconds.
+				'display' => __( 'Every 15 Minutes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			);
+		}
+
+		// Add 1-minute interval for queue worker.
+		if ( ! isset( $schedules['every_minute'] ) ) {
+			$schedules['every_minute'] = array(
+				'interval' => 60, // 1 minute in seconds.
+				'display' => __( 'Every Minute', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			);
+		}
+
+		// Add 2-hour interval for queue cleanup.
+		if ( ! isset( $schedules['every_2_hours'] ) ) {
+			$schedules['every_2_hours'] = array(
+				'interval' => 7200, // 2 hours in seconds.
+				'display' => __( 'Every 2 Hours', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			);
+		}
+
+		return $schedules;
+	}
+
+	/**
+	 * Schedule cron events.
+	 */
+	public function schedule_events() {
+		if ( ! ERP7Sync_Connection_Validator::is_connection_valid() ) {
+			return;
+		}
+
+		$interval = erp7sync_get_setting( 'sync_interval', 'hourly' );
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		do_action( 'erp7sync_schedule_pro_cron_events', $interval, $unified_settings );
+
+		if ( ! wp_next_scheduled( 'erp7sync_sync_orders' ) ) {
+			wp_schedule_event( time(), $interval, 'erp7sync_sync_orders' );
+		}
+
+		// Schedule order import from Odoo if master (Odoo → WC) and order import are enabled.
+		$order_odoo_to_wc_enabled = ( $unified_settings['order_odoo_to_wc_enabled'] ?? 'yes' ) === 'yes';
+		$order_import_enabled = ( $unified_settings['order_import_enabled'] ?? 'no' ) === 'yes';
+		if ( $order_odoo_to_wc_enabled && $order_import_enabled ) {
+			$order_import_frequency = $unified_settings['order_import_frequency'] ?? 'hourly';
+			$next_scheduled = wp_next_scheduled( 'erp7sync_import_orders' );
+			
+			// Get current schedule to check if frequency changed
+			$current_schedule = false;
+			if ( $next_scheduled ) {
+				$crons = _get_cron_array();
+				if ( $crons ) {
+					foreach ( $crons as $timestamp => $cron ) {
+						if ( isset( $cron['erp7sync_import_orders'] ) ) {
+							$hook_data = reset( $cron['erp7sync_import_orders'] );
+							if ( isset( $hook_data['schedule'] ) ) {
+								$current_schedule = $hook_data['schedule'];
+							}
+							break;
+						}
+					}
+				}
+			}
+			
+			// Reschedule if not scheduled or frequency changed
+			if ( ! $next_scheduled || $current_schedule !== $order_import_frequency ) {
+				wp_clear_scheduled_hook( 'erp7sync_import_orders' );
+				wp_schedule_event( time(), $order_import_frequency, 'erp7sync_import_orders' );
+				$this->logger->info( sprintf( 'Scheduled order import cron with frequency: %s', $order_import_frequency ), 'cron' );
+			}
+		} else {
+			// Unschedule if disabled
+			wp_clear_scheduled_hook( 'erp7sync_import_orders' );
+		}
+
+		// Schedule queue worker (every minute)
+		if ( ! wp_next_scheduled( 'erp7sync_process_queue' ) ) {
+			wp_schedule_event( time(), 'every_minute', 'erp7sync_process_queue' );
+			$this->logger->info( 'Queue worker cron scheduled (every minute)', 'queue' );
+		}
+
+		// Schedule unified API queue dispatcher (every 5 seconds) — Action Scheduler when WooCommerce is present.
+		$this->schedule_api_queue_dispatcher_if_missing();
+
+		// Schedule queue cleanup (every 2 hours) - always on; deletes records older than 2 hours
+		if ( ! wp_next_scheduled( 'erp7sync_cleanup_queue' ) ) {
+			wp_schedule_event( time(), 'every_2_hours', 'erp7sync_cleanup_queue' );
+			$this->logger->info( 'Queue cleanup cron scheduled (every 2 hours)', 'queue' );
+		}
+
+		// Schedule API queue cleanup (every 2 hours) - deletes completed/failed API queue rows older than 2 hours
+		if ( ! wp_next_scheduled( 'erp7sync_cleanup_api_queue' ) ) {
+			wp_schedule_event( time(), 'every_2_hours', 'erp7sync_cleanup_api_queue' );
+			$this->logger->info( 'API queue cleanup cron scheduled (every 2 hours)', 'queue' );
+		}
+
+		// Auto-recovery: Check if cron has failed (only if queue classes exist)
+		if ( class_exists( 'ERP7Sync_Queue' ) ) {
+			$this->check_cron_health();
+		}
+	}
+
+	/**
+	 * Unschedule all cron events.
+	 */
+	public static function unschedule_events() {
+		wp_clear_scheduled_hook( 'erp7sync_sync_products' );
+		wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
+		wp_clear_scheduled_hook( 'erp7sync_sync_customers' );
+		wp_clear_scheduled_hook( 'erp7sync_sync_stock' );
+		wp_clear_scheduled_hook( 'erp7sync_sync_price' );
+		wp_clear_scheduled_hook( 'erp7sync_import_orders' );
+		wp_clear_scheduled_hook( 'erp7sync_process_queue' );
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
+		if ( function_exists( 'as_unschedule_all_actions' ) ) {
+			$g = (string) apply_filters( 'erp7sync_api_queue_dispatcher_as_group', 'odoo-connector-api-queue' );
+			as_unschedule_all_actions( 'erp7sync_process_api_queue_all', array(), $g );
+		}
+		wp_clear_scheduled_hook( 'erp7sync_cleanup_queue' );
+		wp_clear_scheduled_hook( 'erp7sync_cleanup_api_queue' );
+		
+		// Log unscheduling (create logger instance since this is static)
+		$logger = new ERP7Sync_Logger();
+		$logger->info( 'Queue worker cron unscheduled', 'queue' );
+	}
+
+	/**
+	 * Check cron health and auto-recover if needed
+	 *
+	 * Monitors the last successful worker run and ensures cron is scheduled
+	 * if it has been too long since the last run.
+	 *
+	 * @return void
+	 */
+	private function check_cron_health() {
+		$last_run = get_option( 'erp7sync_queue_last_run', 0 );
+		$recovery_threshold = apply_filters( 'erp7sync_queue_recovery_threshold', 10 * MINUTE_IN_SECONDS ); // Default 10 minutes
+
+		// If no last run recorded, initialize it
+		if ( $last_run === 0 ) {
+			update_option( 'erp7sync_queue_last_run', time() );
+			return;
+		}
+
+		$time_since_last_run = time() - $last_run;
+
+		// Check if cron is scheduled
+		$cron_scheduled = wp_next_scheduled( 'erp7sync_process_queue' );
+
+		// If cron hasn't run for too long and there are pending jobs
+		if ( $time_since_last_run > $recovery_threshold ) {
+			$orders_queue_size = ERP7Sync_Queue::size( 'orders' );
+			$default_queue_size = ERP7Sync_Queue::size( 'default' );
+
+			if ( $orders_queue_size > 0 || $default_queue_size > 0 ) {
+				// Log warning
+				$this->logger->warning(
+					sprintf(
+						'Queue worker has not run for %d minutes. Last run: %s. Auto-recovering...',
+						round( $time_since_last_run / 60 ),
+						gmdate( 'Y-m-d H:i:s', $last_run )
+					),
+					'queue'
+				);
+
+				// Re-schedule cron if not scheduled
+				if ( ! $cron_scheduled ) {
+					wp_schedule_event( time() + 10, 'every_minute', 'erp7sync_process_queue' );
+					$this->logger->info( 'Queue worker cron re-scheduled due to auto-recovery', 'queue' );
+				}
+
+				// Trigger cron immediately
+				if ( ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
+					spawn_cron();
+					$this->logger->info( 'Queue worker cron triggered immediately via auto-recovery', 'queue' );
+				}
+			}
+		}
+	}
+
+	/**
+	 * Sync orders to Odoo.
+	 */
+	public function sync_orders() {
+		// Order Export to Odoo - check new setting key with backward compatibility.
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
+		$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
+
+		if ( ! $order_sync_enabled || ! $order_auto_sync ) {
+			return;
+		}
+
+		// Check if process is already running.
+		if ( get_option( 'erp7sync_order_export_running', false ) ) {
+			$this->logger->info( 'Order export already running, skipping', 'cron' );
+			return;
+		}
+
+		$this->logger->info( 'Starting scheduled order export to Odoo', 'cron' );
+
+		// Get orders to export (not yet synced).
+		$args = array(
+			'limit' => 500,
+			'date_created' => '>' . strtotime( '-30 days' ),
+			'meta_query' => array(
+				array(
+					'key' => '_erp7sync_synced',
+					'compare' => 'NOT EXISTS',
+				),
+			),
+		);
+
+		$orders = wc_get_orders( $args );
+		$order_ids = array_map(
+			function ( $order ) {
+				return $order->get_id();
+			},
+			$orders
+		);
+
+		if ( empty( $order_ids ) ) {
+			$this->logger->info( 'No orders found to export to Odoo', 'cron' );
+			return;
+		}
+
+		// Queue orders for background export.
+		$processor = new ERP7Sync_Order_Export();
+
+		foreach ( $order_ids as $order_id ) {
+			$processor->push_to_queue( $order_id );
+		}
+
+		$processor->save()->dispatch();
+
+		// Update status.
+		update_option( 'erp7sync_order_export_running', true );
+		update_option( 'erp7sync_order_export_count', count( $order_ids ) );
+		update_option( 'erp7sync_order_export_remaining', count( $order_ids ) );
+
+		$this->logger->info(
+			sprintf( 'Queued %d orders for export to Odoo', count( $order_ids ) ),
+			'cron'
+		);
+	}
+
+	/**
+	 * Import orders from Odoo (cron job).
+	 * Fetches only new orders since last sync date.
+	 */
+	public function sync_orders_import() {
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$order_odoo_to_wc_enabled = ( $unified_settings['order_odoo_to_wc_enabled'] ?? 'yes' ) === 'yes';
+		if ( ! $order_odoo_to_wc_enabled ) {
+			$this->logger->info( 'Order import is disabled (Odoo → WooCommerce master setting is off)', 'cron' );
+			return;
+		}
+		$order_import_enabled = ( $unified_settings['order_import_enabled'] ?? 'no' ) === 'yes';
+		
+		if ( ! $order_import_enabled ) {
+			$this->logger->info( 'Order import is disabled, skipping cron', 'cron' );
+			return;
+		}
+
+		// Check if process is already running.
+		$lock_key = 'erp7sync_order_import_cron_running';
+		if ( get_transient( $lock_key ) ) {
+			$this->logger->info( 'Order import cron already running, skipping', 'cron' );
+			return;
+		}
+
+		// Set lock (expires in 30 minutes to prevent stuck locks)
+		set_transient( $lock_key, true, 30 * MINUTE_IN_SECONDS );
+
+		try {
+			$this->logger->info( 'Starting scheduled order import from Odoo', 'cron' );
+
+			// Check API URL is configured
+			$api_url = erp7sync_get_setting( 'api_url', '' );
+			if ( empty( $api_url ) ) {
+				$this->logger->error( 'Order import cron: API URL is not configured', 'cron' );
+				delete_transient( $lock_key );
+				return;
+			}
+
+			$api = new ERP7Sync_API();
+			$settings = new ERP7Sync_Settings();
+
+			// Get last sync date (stored as timestamp or datetime string)
+			$last_sync_date = get_option( 'erp7sync_order_import_last_sync_date', '' );
+			$last_sync_order_id = get_option( 'erp7sync_order_import_last_sync_order_id', 0 );
+
+			// Build conditions for fetching orders
+			// Fetch orders with multiple states: cancel, draft, sale, sent
+			$conditions = array(
+				array( 'state', 'in', array( 'cancel', 'draft', 'sale', 'sent' ) ),
+			);
+
+			// Add date filter if we have last sync date
+			if ( ! empty( $last_sync_date ) ) {
+				// Convert to Odoo datetime format (YYYY-MM-DD HH:MM:SS)
+				if ( is_numeric( $last_sync_date ) ) {
+					$last_sync_datetime = gmdate( 'Y-m-d H:i:s', $last_sync_date );
+				} else {
+					$last_sync_datetime = $last_sync_date;
+				}
+				
+				// Fetch orders created/updated after last sync date
+				// Using date_order (order date) or write_date (last modification date)
+				// Odoo domain format: ['|', ('date_order', '>=', date), ('write_date', '>=', date)]
+				$conditions[] = '|';
+				$conditions[] = array( 'date_order', '>=', $last_sync_datetime );
+				$conditions[] = array( 'write_date', '>=', $last_sync_datetime );
+				
+				$this->logger->info( sprintf( 'Order import cron: Fetching orders after %s', $last_sync_datetime ), 'cron' );
+			} else {
+				// First run: fetch orders from last 7 days to avoid importing too many at once
+				$seven_days_ago = gmdate( 'Y-m-d H:i:s', strtotime( '-7 days' ) );
+				$conditions[] = '|';
+				$conditions[] = array( 'date_order', '>=', $seven_days_ago );
+				$conditions[] = array( 'write_date', '>=', $seven_days_ago );
+				
+				$this->logger->info( sprintf( 'Order import cron: First run - fetching orders from last 7 days (after %s)', $seven_days_ago ), 'cron' );
+			}
+
+			// Get batch size from settings
+			$batch_size = isset( $unified_settings['order_import_batch_size'] ) ? absint( $unified_settings['order_import_batch_size'] ) : 50;
+			if ( $batch_size > 100 ) {
+				$batch_size = 100; // Limit to 100 for cron jobs
+			}
+			if ( $batch_size < 1 ) {
+				$batch_size = 50;
+			}
+
+			// Fetch order IDs from Odoo
+			$order_ids = array();
+			if ( method_exists( $api, 'get_sale_order_ids_for_import' ) ) {
+				$order_ids = $api->get_sale_order_ids_for_import( $conditions, $batch_size, 0 );
+			} else {
+				// Fallback: use search_records
+				$order_records = $api->search_records( 'sale.order', $conditions, $batch_size, 0 );
+				if ( ! is_wp_error( $order_records ) && is_array( $order_records ) ) {
+					foreach ( $order_records as $record ) {
+						if ( is_array( $record ) && isset( $record['id'] ) ) {
+							$order_ids[] = absint( $record['id'] );
+						} elseif ( is_numeric( $record ) ) {
+							$order_ids[] = absint( $record );
+						}
+					}
+				}
+			}
+
+			if ( is_wp_error( $order_ids ) ) {
+				$this->logger->error( 'Order import cron: Failed to fetch order IDs: ' . $order_ids->get_error_message(), 'cron' );
+				delete_transient( $lock_key );
+				return;
+			}
+
+			if ( empty( $order_ids ) || ! is_array( $order_ids ) ) {
+				$this->logger->info( 'Order import cron: No new orders found to import', 'cron' );
+				delete_transient( $lock_key );
+				return;
+			}
+
+			// Extract IDs if they're in array format
+			$extracted_order_ids = array();
+			foreach ( $order_ids as $order_id ) {
+				if ( is_array( $order_id ) ) {
+					$id = isset( $order_id[0] ) ? absint( $order_id[0] ) : ( isset( $order_id['id'] ) ? absint( $order_id['id'] ) : 0 );
+					if ( $id > 0 ) {
+						$extracted_order_ids[] = $id;
+					}
+				} elseif ( is_numeric( $order_id ) ) {
+					$extracted_order_ids[] = absint( $order_id );
+				}
+			}
+
+			if ( empty( $extracted_order_ids ) ) {
+				$this->logger->info( 'Order import cron: No valid order IDs found', 'cron' );
+				delete_transient( $lock_key );
+				return;
+			}
+
+			$this->logger->info( sprintf( 'Order import cron: Found %d orders to queue', count( $extracted_order_ids ) ), 'cron' );
+
+			// Current approach: enqueue into API queue (wp_odoo_api_queue) so middleware_job_id/webhook flow works.
+			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+				$this->logger->error( 'Order import cron: ERP7Sync_Api_Queue class not found', 'cron' );
+				delete_transient( $lock_key );
+				return;
+			}
+			$api_queue = new ERP7Sync_Api_Queue();
+			// Mirror product import approach: clear completed/failed rows before enqueuing new order import batch.
+			if ( method_exists( $api_queue, 'delete_completed_and_failed_for_type' ) ) {
+				$cleared = $api_queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+				if ( $cleared ) {
+					$this->logger->info(
+						sprintf(
+							'Order import cron: removed %d completed/failed queue row(s) before new batch.',
+							(int) $cleared
+						),
+						'cron'
+					);
+				}
+			}
+			$enqueued  = 0;
+			foreach ( $extracted_order_ids as $odoo_order_id ) {
+				$odoo_order_id = absint( $odoo_order_id );
+				if ( $odoo_order_id <= 0 ) {
+					continue;
+				}
+				if ( false !== $api_queue->enqueue( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, array( 'odoo_order_id' => $odoo_order_id ) ) ) {
+					$enqueued++;
+				}
+			}
+
+			// Kick the unified dispatcher so the first batch starts quickly.
+			if ( $enqueued > 0 && method_exists( $this, 'schedule_api_queue_all' ) ) {
+				$this->schedule_api_queue_all( 5 );
+			}
+
+			$this->logger->info( sprintf( 'Order import cron: Enqueued %d orders into API queue. Dispatcher will process them.', $enqueued ), 'cron' );
+
+		} catch ( Exception $e ) {
+			$this->logger->error( sprintf( 'Order import cron: Exception - %s (File: %s, Line: %d)', $e->getMessage(), $e->getFile(), $e->getLine() ), 'cron' );
+		} finally {
+			// Always remove lock
+			delete_transient( $lock_key );
+		}
+	}
+
+	/**
+	 * Clean up old queue records
+	 * Deletes completed jobs, failed jobs, and completed batches older than configured time
+	 *
+	 * @return void
+	 */
+	public function cleanup_old_queue_records() {
+		// Requeue API queue rows stuck in "processing" (WP fatal/timeout recovery).
+		if ( class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			$api_queue = new ERP7Sync_Api_Queue();
+			$requeued  = $api_queue->requeue_stale_processing( 15, null );
+			if ( ! empty( $requeued['requeued'] ) || ! empty( $requeued['failed'] ) ) {
+				$this->logger->warning(
+					sprintf(
+						'API queue recovery: requeued %d stale processing rows, marked %d as failed (cutoff: 15 minutes)',
+						(int) ( $requeued['requeued'] ?? 0 ),
+						(int) ( $requeued['failed'] ?? 0 )
+					),
+					'queue'
+				);
+				// Kick dispatcher so recovered rows get processed quickly.
+				if ( method_exists( $this, 'schedule_api_queue_all' ) ) {
+					$this->schedule_api_queue_all( 5 );
+				}
+			}
+		}
+
+		// Fixed: delete records older than 2 hours (no settings UI)
+		$cleanup_hours = 2;
+
+		$cutoff_time = time() - ( $cleanup_hours * HOUR_IN_SECONDS );
+		$cutoff_date = gmdate( 'Y-m-d H:i:s', $cutoff_time );
+
+		global $wpdb;
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Queue cleanup deletes stale rows from custom tables.
+
+		$deleted_count = 0;
+
+		// Delete old pending jobs (stuck jobs that were never processed)
+		// These are jobs that are old but never got reserved (stuck in queue)
+		$jobs_table = esc_sql( erp7sync_db_table( 'odoo_wc_jobs' ) );
+		$deleted_jobs = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM `{$jobs_table}` WHERE reserved_at IS NULL AND created_at < %s",
+				$cutoff_date
+			)
+		);
+		if ( $deleted_jobs !== false ) {
+			$deleted_count += $deleted_jobs;
+		}
+
+		// Delete stuck reserved jobs (jobs that were reserved but never completed - likely crashed)
+		// These are jobs reserved more than the cutoff time ago
+		$deleted_stuck = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM `{$jobs_table}` WHERE reserved_at IS NOT NULL AND reserved_at < %s",
+				$cutoff_date
+			)
+		);
+		if ( $deleted_stuck !== false ) {
+			$deleted_count += $deleted_stuck;
+			$deleted_jobs += $deleted_stuck;
+		}
+
+		// Delete failed jobs older than cutoff
+		$failed_table = esc_sql( erp7sync_db_table( 'odoo_wc_failed_jobs' ) );
+		$deleted_failed = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM `{$failed_table}` WHERE failed_at < %s",
+				$cutoff_date
+			)
+		);
+		if ( $deleted_failed !== false ) {
+			$deleted_count += $deleted_failed;
+		}
+
+		// Delete completed batches older than cutoff (only if all jobs are completed/failed)
+		$batches_table = esc_sql( erp7sync_db_table( 'odoo_wc_batches' ) );
+		$deleted_batches = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM `{$batches_table}` WHERE pending_jobs = 0 AND created_at < %s",
+				$cutoff_date
+			)
+		);
+		if ( $deleted_batches !== false ) {
+			$deleted_count += $deleted_batches;
+		}
+
+		if ( $deleted_count > 0 ) {
+			$this->logger->info(
+				sprintf(
+					'Queue cleanup: Deleted %d old records (pending/stuck jobs: %d, failed: %d, batches: %d) older than %d hours',
+					$deleted_count,
+					$deleted_jobs !== false ? $deleted_jobs : 0,
+					$deleted_failed !== false ? $deleted_failed : 0,
+					$deleted_batches !== false ? $deleted_batches : 0,
+					$cleanup_hours
+				),
+				'queue'
+			);
+		} else {
+			$this->logger->debug(
+				sprintf( 'Queue cleanup: No records found older than %d hours', $cleanup_hours ),
+				'queue'
+			);
+		}
+
+		// phpcs:enable
+	}
+
+	/**
+	 * Clean up old API queue records (wp_odoo_api_queue).
+	 *
+	 * Deletes completed/failed rows older than 2 hours.
+	 *
+	 * @return void
+	 */
+	public function cleanup_old_api_queue_records() {
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return;
+		}
+		$api_queue = new ERP7Sync_Api_Queue();
+		$deleted   = $api_queue->delete_old_processed( 2 );
+		if ( $deleted > 0 ) {
+			$this->logger->info( sprintf( 'API queue cleanup: deleted %d completed/failed rows older than 2 hours', $deleted ), 'queue' );
+		}
+	}
+
+	/**
+	 * Check and disable crons if connection is invalid.
+	 */
+	public function check_and_disable_crons_if_needed() {
+		if ( ! ERP7Sync_Connection_Validator::is_connection_valid() ) {
+			self::unschedule_events();
+		}
+	}
+}

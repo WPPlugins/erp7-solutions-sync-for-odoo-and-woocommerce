@@ -1,0 +1,471 @@
+<?php
+/**
+ * Logger Class
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Custom odoo_logs table from $wpdb->prefix.
+
+/**
+ * Logger Class
+ *
+ * Handles logging of Odoo integration activities.
+ */
+class ERP7Sync_Logger {
+
+	/**
+	 * Log table name
+	 *
+	 * @var string
+	 */
+	private $table_name;
+
+	/**
+	 * Constructor
+	 */
+	public function __construct() {
+		$this->table_name = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
+	}
+
+	/**
+	 * Log a message
+	 *
+	 * @param string $message Log message.
+	 * @param string $type Log type (info, error, warning, debug).
+	 * @param string $context Context (product, order, customer, etc.).
+	 */
+	public function log( $message, $type = 'info', $context = '' ) {
+		global $wpdb;
+
+		// Get log level setting (unified settings or legacy option).
+		$log_level = function_exists( 'erp7sync_get_setting' ) ? erp7sync_get_setting( 'log_level', 'info' ) : get_option( 'erp7sync_log_level', 'info' );
+		if ( ! in_array( $log_level, array( 'debug', 'info', 'warning', 'error' ), true ) ) {
+			$log_level = 'info';
+		}
+
+		// Define log level priorities.
+		$levels = array(
+			'debug' => 0,
+			'info' => 1,
+			'warning' => 2,
+			'error' => 3,
+		);
+
+		// Only log if type priority is >= setting priority.
+		if ( $levels[ $type ] < $levels[ $log_level ] ) {
+			return;
+		}
+
+		// Persist to DB: always warning and error; when log_level is 'debug', also persist info and debug so Logs tab shows activity.
+		$persist_to_db = in_array( $type, array( 'warning', 'error' ), true )
+			|| ( 'debug' === $log_level && in_array( $type, array( 'info', 'debug' ), true ) );
+		if ( ! $persist_to_db ) {
+			return;
+		}
+
+		// Rate limit: do not insert the same message more than once per 60 seconds to avoid flood.
+		$dedupe_key = 'erp7sync_log_' . md5( $type . '|' . $context . '|' . $message );
+		if ( get_transient( $dedupe_key ) ) {
+			return;
+		}
+
+		// Check if table exists.
+		$table_exists = $wpdb->get_var(
+			$wpdb->prepare(
+				'SHOW TABLES LIKE %s',
+				$this->table_name
+			)
+		);
+
+		if ( ! $table_exists ) {
+			// Table doesn't exist, try to create it.
+			if ( function_exists( 'erp7sync_create_tables' ) ) {
+				erp7sync_create_tables();
+			}
+
+			// Check again.
+			$table_exists = $wpdb->get_var(
+				$wpdb->prepare(
+					'SHOW TABLES LIKE %s',
+					$this->table_name
+				)
+			);
+
+			if ( ! $table_exists ) {
+				// Still doesn't exist, log to WooCommerce logger as fallback.
+				if ( class_exists( 'WC_Logger' ) ) {
+					$wc_logger = wc_get_logger();
+					$wc_logger->error( "Odoo logs table doesn't exist: {$this->table_name}. Message: {$message}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				}
+				return;
+			}
+		} elseif ( function_exists( 'erp7sync_migrate_logs_table' ) ) {
+			// Table exists, check if it needs migration.
+			erp7sync_migrate_logs_table();
+		}
+
+		$result = $wpdb->insert(
+			$this->table_name,
+			array(
+				'log_message' => $message,
+				'log_type' => $type,
+				'log_context' => $context,
+				'log_time' => current_time( 'mysql' ),
+			),
+			array( '%s', '%s', '%s', '%s' )
+		);
+
+		if ( false !== $result ) {
+			set_transient( $dedupe_key, 1, 60 );
+		}
+
+		// Check if insert failed.
+		if ( false === $result ) {
+			// Log to WooCommerce logger as fallback.
+			if ( class_exists( 'WC_Logger' ) ) {
+				$wc_logger = wc_get_logger();
+				$error_msg = $wpdb->last_error ? $wpdb->last_error : 'Unknown database error';
+				$wc_logger->error( "Failed to insert log into {$this->table_name}: {$error_msg}. Message: {$message}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+		}
+
+		// Also log to WooCommerce logger for errors.
+		if ( 'error' === $type && class_exists( 'WC_Logger' ) ) {
+			$wc_logger = wc_get_logger();
+			$wc_logger->error( $message, array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+	}
+
+	/**
+	 * Log info message
+	 *
+	 * @param string $message Log message.
+	 * @param string $context Log context.
+	 */
+	public function info( $message, $context = '' ) {
+		$this->log( $message, 'info', $context );
+	}
+
+	/**
+	 * Log error message
+	 *
+	 * @param string $message Log message.
+	 * @param string $context Log context.
+	 */
+	public function error( $message, $context = '' ) {
+		$this->log( $message, 'error', $context );
+	}
+
+	/**
+	 * Log warning message
+	 *
+	 * @param string $message Log message.
+	 * @param string $context Log context.
+	 */
+	public function warning( $message, $context = '' ) {
+		$this->log( $message, 'warning', $context );
+	}
+
+	/**
+	 * Log debug message
+	 *
+	 * @param string $message Log message.
+	 * @param string $context Log context.
+	 */
+	public function debug( $message, $context = '' ) {
+		$this->log( $message, 'debug', $context );
+	}
+
+	/**
+	 * Get logs with pagination
+	 *
+	 * @param int    $page Page number.
+	 * @param int    $per_page Items per page.
+	 * @param string $type Filter by type.
+	 * @param string $context Filter by context.
+	 * @return array
+	 */
+	public function get_logs( $page = 1, $per_page = 50, $type = '', $context = '' ) {
+		global $wpdb;
+
+		// Check if table exists first.
+		$table_exists = $wpdb->get_var(
+			$wpdb->prepare(
+				'SHOW TABLES LIKE %s',
+				$this->table_name
+			)
+		);
+
+		if ( ! $table_exists ) {
+			// Try to create it.
+			if ( function_exists( 'erp7sync_create_tables' ) ) {
+				erp7sync_create_tables();
+			}
+			// Return empty result if table still doesn't exist.
+			return array(
+				'logs' => array(),
+				'total' => 0,
+				'page' => $page,
+				'per_page' => $per_page,
+				'total_pages' => 0,
+			);
+		}
+
+		$offset = ( $page - 1 ) * $per_page;
+		$where = array( '1=1' );
+		$values = array();
+
+		if ( ! empty( $type ) ) {
+			$where[] = 'log_type = %s';
+			$values[] = $type;
+		}
+
+		if ( ! empty( $context ) ) {
+			$where[] = 'log_context = %s';
+			$values[] = $context;
+		}
+
+		$where_clause = implode( ' AND ', $where );
+
+		// Get total count.
+		$total_query = "SELECT COUNT(*) FROM `{$this->table_name}` WHERE {$where_clause}";
+		if ( ! empty( $values ) ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Query is prepared with placeholders
+			$total_query = $wpdb->prepare( $total_query, $values );
+		}
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared above; table name set via esc_sql in constructor.
+		$total = (int) $wpdb->get_var( $total_query );
+
+		// Get logs.
+		$logs_query = "SELECT * FROM `{$this->table_name}` WHERE {$where_clause} ORDER BY log_time DESC LIMIT %d OFFSET %d";
+		$query_values = $values;
+		$query_values[] = $per_page;
+		$query_values[] = $offset;
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Prepared with placeholders; table name set via esc_sql in constructor.
+		$logs = $wpdb->get_results( $wpdb->prepare( $logs_query, $query_values ) );
+
+		// Check for query errors.
+		if ( $wpdb->last_error ) {
+			// Log error to WooCommerce logger as fallback.
+			if ( class_exists( 'WC_Logger' ) ) {
+				$wc_logger = wc_get_logger();
+				$wc_logger->error( "Error fetching logs from {$this->table_name}: {$wpdb->last_error}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+		}
+
+		return array(
+			'logs' => $logs ? $logs : array(),
+			'total' => $total,
+			'page' => $page,
+			'per_page' => $per_page,
+			'total_pages' => $total > 0 ? ceil( $total / $per_page ) : 0,
+		);
+	}
+
+	/**
+	 * Clear logs older than X days
+	 *
+	 * @param int $days Days to keep.
+	 */
+	public function clear_old_logs( $days = 30 ) {
+		global $wpdb;
+
+		$date = gmdate( 'Y-m-d H:i:s', strtotime( "-{$days} days" ) );
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$this->table_name} WHERE log_time < %s",
+				$date
+			)
+		);
+	}
+
+	/**
+	 * Get all logs (no pagination)
+	 *
+	 * @return array
+	 */
+	public function get_all_logs() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
+		return $wpdb->get_results(
+			"SELECT * FROM {$this->table_name} ORDER BY log_time DESC"
+		);
+	}
+
+	/**
+	 * Clear logs (alias for clear_all_logs for compatibility)
+	 *
+	 * @return bool
+	 */
+	public function clear_logs() {
+		return $this->clear_all_logs();
+	}
+
+	/**
+	 * Clear all logs
+	 */
+	public function clear_all_logs() {
+		global $wpdb;
+
+		// Check if table exists.
+		$table_exists = $wpdb->get_var(
+			$wpdb->prepare(
+				'SHOW TABLES LIKE %s',
+				$this->table_name
+			)
+		);
+
+		if ( ! $table_exists ) {
+			// Table doesn't exist, nothing to clear.
+			return true;
+		}
+
+		// Use DELETE instead of TRUNCATE for better compatibility.
+		// TRUNCATE might fail if user doesn't have DROP privilege.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
+		$result = $wpdb->query( "DELETE FROM {$this->table_name}" );
+
+		// Check for errors.
+		if ( $wpdb->last_error ) {
+			// Log error to WooCommerce logger as fallback.
+			if ( class_exists( 'WC_Logger' ) ) {
+				$wc_logger = wc_get_logger();
+				$wc_logger->error( "Failed to clear logs from {$this->table_name}: {$wpdb->last_error}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+			return false;
+		}
+
+		return false !== $result;
+	}
+
+	/**
+	 * Test if logging is working
+	 *
+	 * @return array Test result with status and message
+	 */
+	public function test_logging() {
+		global $wpdb;
+
+		$result = array(
+			'table_exists' => false,
+			'insert_works' => false,
+			'read_works' => false,
+			'message' => '',
+			'errors' => array(),
+		);
+
+		// Check if table exists.
+		$table_exists = $wpdb->get_var(
+			$wpdb->prepare(
+				'SHOW TABLES LIKE %s',
+				$this->table_name
+			)
+		);
+
+		if ( ! $table_exists ) {
+			// Try to create it.
+			if ( function_exists( 'erp7sync_create_tables' ) ) {
+				erp7sync_create_tables();
+				$table_exists = $wpdb->get_var(
+					$wpdb->prepare(
+						'SHOW TABLES LIKE %s',
+						$this->table_name
+					)
+				);
+			}
+		} elseif ( function_exists( 'erp7sync_migrate_logs_table' ) ) {
+			// Table exists, check if it needs migration.
+			erp7sync_migrate_logs_table();
+		}
+
+		$result['table_exists'] = (bool) $table_exists;
+
+		if ( ! $table_exists ) {
+			$result['message'] = "Table {$this->table_name} does not exist and could not be created";
+			$result['errors'][] = "Table missing: {$this->table_name}";
+			return $result;
+		}
+
+		// Check if log_context column exists.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
+		$column_exists = $wpdb->get_results(
+			$wpdb->prepare(
+				"SHOW COLUMNS FROM {$this->table_name} LIKE %s",
+				'log_context'
+			)
+		);
+
+		if ( empty( $column_exists ) ) {
+			// Try to migrate.
+			if ( function_exists( 'erp7sync_migrate_logs_table' ) ) {
+				erp7sync_migrate_logs_table();
+				// Check again.
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
+				$column_exists = $wpdb->get_results(
+					$wpdb->prepare(
+						"SHOW COLUMNS FROM {$this->table_name} LIKE %s",
+						'log_context'
+					)
+				);
+			}
+
+			if ( empty( $column_exists ) ) {
+				$result['message'] = 'Table exists but log_context column is missing';
+				$result['errors'][] = 'Column missing: log_context. Migration may have failed. Error: ' . ( $wpdb->last_error ? $wpdb->last_error : 'Unknown error' );
+				return $result;
+			}
+		}
+
+		// Test insert.
+		$test_message = 'Logger test - ' . current_time( 'mysql' );
+		$insert_result = $wpdb->insert(
+			$this->table_name,
+			array(
+				'log_message' => $test_message,
+				'log_type' => 'info',
+				'log_context' => 'system',
+				'log_time' => current_time( 'mysql' ),
+			),
+			array( '%s', '%s', '%s', '%s' )
+		);
+
+		if ( false === $insert_result ) {
+			$result['errors'][] = $wpdb->last_error ? $wpdb->last_error : 'Insert failed with unknown error';
+			$result['message'] = 'Insert test failed';
+			return $result;
+		}
+
+		$result['insert_works'] = true;
+		$insert_id = $wpdb->insert_id;
+
+		// Test read.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
+		$read_result = $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT * FROM {$this->table_name} WHERE id = %d",
+				$insert_id
+			)
+		);
+
+		if ( $read_result && $read_result->log_message === $test_message ) {
+			$result['read_works'] = true;
+			$result['message'] = 'Logger is working correctly';
+		} else {
+			$result['errors'][] = 'Read test failed - inserted log not found';
+			$result['message'] = 'Insert works but read failed';
+		}
+
+		// Clean up test log.
+		$wpdb->delete( $this->table_name, array( 'id' => $insert_id ), array( '%d' ) );
+
+		return $result;
+	}
+}

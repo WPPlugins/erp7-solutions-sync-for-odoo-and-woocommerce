@@ -1,0 +1,716 @@
+<?php
+/**
+ * Helper functions
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Build a custom table name (prefix + sanitized suffix).
+ *
+ * Callers that interpolate into SQL must wrap with esc_sql() so Plugin Check
+ * can see the escaping at the assignment site.
+ *
+ * @param string $suffix Table suffix after $wpdb->prefix (e.g. 'odoo_logs').
+ * @return string
+ */
+function erp7sync_db_table( $suffix ) {
+	global $wpdb;
+	$suffix = preg_replace( '/[^a-zA-Z0-9_]/', '', (string) $suffix );
+	return $wpdb->prefix . $suffix;
+}
+
+/**
+ * Prefixed post/user/order meta keys (with legacy _odoo_* aliases for reads).
+ *
+ * @return array<string,string> New key => legacy key.
+ */
+function erp7sync_meta_key_map() {
+	return array(
+		'_erp7sync_product_id'            => '_odoo_product_id',
+		'_erp7sync_synced'                => '_odoo_synced',
+		'_erp7sync_synced_date'           => '_odoo_synced_date',
+		'_erp7sync_imported'              => '_odoo_imported',
+		'_erp7sync_import_source'         => '_odoo_import_source',
+		'_erp7sync_imported_from_order_id'=> '_odoo_imported_from_order_id',
+		'_erp7sync_order_id'              => '_odoo_order_id',
+		'_erp7sync_customer_id'           => '_odoo_customer_id',
+		'_erp7sync_variation_id'          => '_odoo_variation_id',
+		'_erp7sync_sale_line_id'          => '_odoo_sale_line_id',
+		'_erp7sync_sync_error'            => '_odoo_sync_error',
+		'_erp7sync_sync_error_date'       => '_odoo_sync_error_date',
+		'_erp7sync_invoice_id'            => '_odoo_invoice_id',
+		'_erp7sync_previous_status'       => '_odoo_previous_status',
+		'_erp7sync_status_before_save'    => '_odoo_status_before_save',
+		'_erp7sync_syncing'               => '_odoo_syncing',
+		'_erp7sync_refund_id'             => '_odoo_refund_id',
+		'_erp7sync_refund_sync_error'     => '_odoo_refund_sync_error',
+		'_erp7sync_refund_synced'         => '_odoo_refund_synced',
+		'_erp7sync_refund_synced_date'    => '_odoo_refund_synced_date',
+	);
+}
+
+/**
+ * Resolve a meta key to the current erp7sync-prefixed key.
+ *
+ * @param string $key Requested key (new or legacy).
+ * @return string
+ */
+function erp7sync_normalize_meta_key( $key ) {
+	$key = (string) $key;
+	$map = erp7sync_meta_key_map();
+	if ( isset( $map[ $key ] ) ) {
+		return $key;
+	}
+	$flip = array_flip( $map );
+	if ( isset( $flip[ $key ] ) ) {
+		return $flip[ $key ];
+	}
+	return $key;
+}
+
+/**
+ * Legacy alias for a normalized meta key, if any.
+ *
+ * @param string $key Normalized or raw key.
+ * @return string Empty if none.
+ */
+function erp7sync_legacy_meta_key( $key ) {
+	$key = erp7sync_normalize_meta_key( $key );
+	$map = erp7sync_meta_key_map();
+	return isset( $map[ $key ] ) ? $map[ $key ] : '';
+}
+
+/**
+ * Get post meta with erp7sync prefix + legacy _odoo_* fallback.
+ *
+ * @param int    $post_id Post ID.
+ * @param string $key     Meta key (new or legacy).
+ * @param bool   $single  Single value.
+ * @return mixed
+ */
+function erp7sync_get_post_meta( $post_id, $key, $single = true ) {
+	$new_key = erp7sync_normalize_meta_key( $key );
+	$value   = get_post_meta( $post_id, $new_key, $single );
+	if ( ( $single && '' !== $value && false !== $value && null !== $value ) || ( ! $single && ! empty( $value ) ) ) {
+		return $value;
+	}
+	$legacy = erp7sync_legacy_meta_key( $new_key );
+	if ( $legacy ) {
+		return get_post_meta( $post_id, $legacy, $single );
+	}
+	return $value;
+}
+
+/**
+ * Update post meta using erp7sync-prefixed key (writes new key only).
+ *
+ * @param int    $post_id Post ID.
+ * @param string $key     Meta key (new or legacy).
+ * @param mixed  $value   Value.
+ * @return int|bool
+ */
+function erp7sync_update_post_meta( $post_id, $key, $value ) {
+	return update_post_meta( $post_id, erp7sync_normalize_meta_key( $key ), $value );
+}
+
+/**
+ * Get user meta with erp7sync prefix + legacy fallback.
+ *
+ * @param int    $user_id User ID.
+ * @param string $key     Meta key.
+ * @param bool   $single  Single value.
+ * @return mixed
+ */
+function erp7sync_get_user_meta( $user_id, $key, $single = true ) {
+	$new_key = erp7sync_normalize_meta_key( $key );
+	$value   = get_user_meta( $user_id, $new_key, $single );
+	if ( ( $single && '' !== $value && false !== $value && null !== $value ) || ( ! $single && ! empty( $value ) ) ) {
+		return $value;
+	}
+	$legacy = erp7sync_legacy_meta_key( $new_key );
+	if ( $legacy ) {
+		return get_user_meta( $user_id, $legacy, $single );
+	}
+	return $value;
+}
+
+/**
+ * Update user meta using erp7sync-prefixed key.
+ *
+ * @param int    $user_id User ID.
+ * @param string $key     Meta key.
+ * @param mixed  $value   Value.
+ * @return int|bool
+ */
+function erp7sync_update_user_meta( $user_id, $key, $value ) {
+	return update_user_meta( $user_id, erp7sync_normalize_meta_key( $key ), $value );
+}
+
+/**
+ * Get product/post meta with erp7sync prefix + legacy fallback.
+ *
+ * @param int|WC_Product $product Product object or post ID.
+ * @param string         $key     Meta key.
+ * @param bool           $single  Single value.
+ * @return mixed
+ */
+function erp7sync_get_product_meta( $product, $key, $single = true ) {
+	$product_id = is_object( $product ) && method_exists( $product, 'get_id' ) ? (int) $product->get_id() : absint( $product );
+	if ( $product_id <= 0 ) {
+		return $single ? '' : array();
+	}
+	return erp7sync_get_post_meta( $product_id, $key, $single );
+}
+
+/**
+ * Update product/post meta using erp7sync-prefixed key.
+ *
+ * @param int|WC_Product $product Product object or post ID.
+ * @param string         $key     Meta key.
+ * @param mixed          $value   Meta value.
+ * @return int|bool
+ */
+function erp7sync_update_product_meta( $product, $key, $value ) {
+	$product_id = is_object( $product ) && method_exists( $product, 'get_id' ) ? (int) $product->get_id() : absint( $product );
+	if ( $product_id <= 0 ) {
+		return false;
+	}
+	return erp7sync_update_post_meta( $product_id, $key, $value );
+}
+
+/**
+ * Format price for Odoo
+ *
+ * @param float|string $price Price to format.
+ * @return float Formatted price.
+ */
+function erp7sync_format_price( $price ) {
+	return floatval( number_format( (float) $price, 2, '.', '' ) );
+}
+
+/**
+ * Check if a product is exportable (has required SKU).
+ *
+ * A product is considered exportable if:
+ * - Simple product: has a SKU
+ * - Variable product: parent doesn't need SKU, but ALL variations must have SKU
+ *
+ * @param int $product_id The ID of the product to check.
+ * @return bool Returns true if the product is exportable, false otherwise.
+ */
+function erp7sync_is_product_exportable( $product_id ) {
+	$product = wc_get_product( $product_id );
+	
+	if ( ! $product ) {
+		return false;
+	}
+
+	// Initialize logger for error logging.
+	$logger = class_exists( 'ERP7Sync_Logger' ) ? new ERP7Sync_Logger() : null;
+
+	// Handle variation products (check parent's variations).
+	if ( $product->is_type( 'variation' ) ) {
+		$parent_product = wc_get_product( $product->get_parent_id() );
+		
+		if ( ! $parent_product ) {
+			return false;
+		}
+
+		$variations = $parent_product->get_children();
+
+		// Check each variation has SKU.
+		foreach ( $variations as $variation_id ) {
+			$variation = wc_get_product( $variation_id );
+
+			if ( ! $variation || ! $variation->get_sku() ) {
+				$error_message = sprintf(
+					'Product variant "%s" (ID: %d) of variable product "%s" (ID: %d) has missing/invalid SKU. This product will not be exported.',
+					$variation ? $variation->get_name() : 'Unknown',
+					$variation_id,
+					$parent_product->get_name(),
+					$parent_product->get_id()
+				);
+
+				if ( $logger ) {
+					$logger->error( $error_message, 'product' );
+				}
+
+				// Store error in product meta.
+				update_post_meta( $parent_product->get_id(), '_odoo_sync_error', $error_message );
+				update_post_meta( $parent_product->get_id(), '_odoo_sync_error_date', current_time( 'mysql' ) );
+
+				return false;
+			}
+		}
+
+		// All variations have SKU.
+		return true;
+	}
+
+	// Handle variable products (check all variations).
+	if ( $product->is_type( 'variable' ) ) {
+		$variations = $product->get_children();
+
+		// Check each variation has SKU.
+		foreach ( $variations as $variation_id ) {
+			$variation = wc_get_product( $variation_id );
+			$variation_sku = $variation ? $variation->get_sku() : '';
+
+			// Variation must exist and have SKU (and SKU must be different from parent if parent has one).
+			if ( ! $variation || ! $variation_sku || $variation_sku === $product->get_sku() ) {
+				$error_message = sprintf(
+					'Product variant "%s" (ID: %d) of variable product "%s" (ID: %d) has missing/invalid SKU. This product will not be exported.',
+					$variation ? $variation->get_name() : 'Unknown',
+					$variation_id,
+					$product->get_name(),
+					$product->get_id()
+				);
+
+				if ( $logger ) {
+					$logger->error( $error_message, 'product' );
+				}
+
+				// Store error in product meta.
+				update_post_meta( $product->get_id(), '_odoo_sync_error', $error_message );
+				update_post_meta( $product->get_id(), '_odoo_sync_error_date', current_time( 'mysql' ) );
+
+				return false;
+			}
+		}
+
+		// All variations have SKU.
+		return true;
+	}
+
+	// Handle simple products (must have SKU).
+	if ( $product->get_sku() ) {
+		return true;
+	}
+
+	// Simple product without SKU.
+	$error_message = sprintf(
+		'Product "%s" (ID: %d) has missing/invalid SKU. This product will not be exported.',
+		$product->get_name(),
+		$product_id
+	);
+
+	if ( $logger ) {
+		$logger->error( $error_message, 'product' );
+	}
+
+	// Store error in product meta.
+	update_post_meta( $product_id, '_odoo_sync_error', $error_message );
+	update_post_meta( $product_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
+
+	return false;
+}
+
+/**
+ * Whether the current site has an active ERP7 Sync subscription.
+ *
+ * @return bool
+ */
+function erp7sync_has_active_subscription() {
+	if ( ! class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
+		return true;
+	}
+	$status = ERP7Sync_SaaS_Validator::get_instance()->get_subscription_status();
+	return ! empty( $status['has_active'] );
+}
+
+/**
+ * Relative path of the Pro plugin main file under wp-content/plugins.
+ *
+ * @return string
+ */
+function erp7sync_get_pro_plugin_basename() {
+	return apply_filters( 'erp7sync_pro_plugin_basename', 'erp7-solutions-sync-for-odoo-and-woocommerce-pro/erp7-solutions-sync-for-odoo-and-woocommerce-pro.php' );
+}
+
+/**
+ * Whether the Pro add-on plugin files are installed (active or not).
+ *
+ * @return bool
+ */
+function erp7sync_is_pro_installed() {
+	$basename = erp7sync_get_pro_plugin_basename();
+	$path     = WP_PLUGIN_DIR . '/' . $basename;
+	if ( file_exists( $path ) ) {
+		return true;
+	}
+	return (bool) apply_filters( 'erp7sync_is_pro_installed', false );
+}
+
+/**
+ * Whether the Pro add-on plugin is active.
+ *
+ * @return bool
+ */
+function erp7sync_is_pro_active() {
+	if ( defined( 'ERP7SYNC_PRO_ACTIVE' ) && ERP7SYNC_PRO_ACTIVE ) {
+		return true;
+	}
+	if ( ! function_exists( 'is_plugin_active' ) ) {
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+	}
+	if ( function_exists( 'is_plugin_active' ) && is_plugin_active( erp7sync_get_pro_plugin_basename() ) ) {
+		return true;
+	}
+	return (bool) apply_filters( 'erp7sync_is_pro_active', false );
+}
+
+/**
+ * Admin URL to open/activate Pro.
+ *
+ * @return string
+ */
+function erp7sync_get_pro_admin_url() {
+	if ( erp7sync_is_pro_active() ) {
+		return admin_url( 'admin.php?page=wc-odoo-settings&tab=products' );
+	}
+	if ( erp7sync_is_pro_installed() ) {
+		return admin_url( 'plugins.php?s=ERP7+Sync+for+Odoo+Pro' );
+	}
+	return erp7sync_get_pro_purchase_url();
+}
+
+/**
+ * All feature keys shipped in this plugin (WordPress.org Guideline 5: fully functional).
+ *
+ * @return string[]
+ */
+function erp7sync_get_plugin_features() {
+	$defaults = array(
+		'connection',
+		'products',
+		'product_import',
+		'product_export',
+		'product_sync',
+		'inventory',
+		'realtime_products',
+		'orders',
+		'customers',
+	);
+	return apply_filters( 'erp7sync_plugin_features', $defaults );
+}
+
+/**
+ * Backward-compatible alias.
+ *
+ * @return string[]
+ */
+function erp7sync_get_lite_features() {
+	return erp7sync_get_plugin_features();
+}
+
+/**
+ * Backward-compatible alias (no separate Pro feature list in .org plugin).
+ *
+ * @return string[]
+ */
+function erp7sync_get_pro_features() {
+	return array();
+}
+
+/**
+ * Backward-compatible alias.
+ *
+ * @return string[]
+ */
+function erp7sync_get_free_features() {
+	return erp7sync_get_plugin_features();
+}
+
+/**
+ * Human-readable labels for the Features tab.
+ *
+ * @return string[]
+ */
+function erp7sync_get_free_feature_labels() {
+	$labels = array(
+		__( 'API connection & connection test', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Product import & export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Inventory & price sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Order import & export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Customer sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Real-time product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Scheduled automation & logging', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	return apply_filters( 'erp7sync_free_feature_labels', $labels );
+}
+
+/**
+ * Backward-compatible alias (no premium-only plugin features).
+ *
+ * @return string[]
+ */
+function erp7sync_get_premium_feature_labels() {
+	return array();
+}
+
+/**
+ * Whether a feature requires a paid unlock in plugin code (always false on WordPress.org).
+ *
+ * @param string $feature Feature key.
+ * @return bool
+ */
+function erp7sync_feature_requires_subscription( $feature ) {
+	unset( $feature );
+	return false;
+}
+
+/**
+ * Lite monthly order sync allowance.
+ *
+ * @return int
+ */
+function erp7sync_get_lite_order_sync_monthly_limit() {
+	return (int) apply_filters( 'erp7sync_lite_order_sync_monthly_limit', 10 );
+}
+
+/**
+ * Current calendar month key (site timezone).
+ *
+ * @return string Y-m
+ */
+function erp7sync_get_order_sync_month_key() {
+	return gmdate( 'Y-m', current_time( 'timestamp' ) );
+}
+
+/**
+ * Ensure monthly order counter is for the current month; reset if needed.
+ *
+ * @return int Used count this month.
+ */
+function erp7sync_get_order_sync_count_this_month() {
+	$month = erp7sync_get_order_sync_month_key();
+	$stored_month = (string) get_option( 'erp7sync_order_sync_month', '' );
+	if ( $stored_month !== $month ) {
+		update_option( 'erp7sync_order_sync_month', $month, false );
+		update_option( 'erp7sync_order_sync_count', 0, false );
+		return 0;
+	}
+	return absint( get_option( 'erp7sync_order_sync_count', 0 ) );
+}
+
+/**
+ * Remaining Lite order syncs this month (from local usage hint; service enforces the real limit).
+ *
+ * Returns null when Pro is active or a paid middleware plan is confirmed (unlimited UI).
+ *
+ * @return int|null
+ */
+function erp7sync_get_order_sync_remaining_this_month() {
+	if ( erp7sync_is_pro_active() ) {
+		return null;
+	}
+	$limit = erp7sync_get_lite_order_sync_monthly_limit();
+	$used  = erp7sync_get_order_sync_count_this_month();
+	return max( 0, $limit - $used );
+}
+
+/**
+ * Order sync is never hard-blocked in the plugin (Guideline 5).
+ *
+ * Kept for backward-compatible callers; always returns true. OdooConnector enforces
+ * the free monthly allowance (Guideline 6).
+ *
+ * @return bool
+ */
+function erp7sync_can_sync_order_this_month() {
+	return true;
+}
+
+/**
+ * Increment successful order sync counter (Lite dashboard hint only).
+ *
+ * @return int New count.
+ */
+function erp7sync_increment_order_sync_count() {
+	$used = erp7sync_get_order_sync_count_this_month();
+	$next = $used + 1;
+	update_option( 'erp7sync_order_sync_count', $next, false );
+	update_option( 'erp7sync_order_sync_month', erp7sync_get_order_sync_month_key(), false );
+	return $next;
+}
+
+/**
+ * Whether the current site may use a feature (always true — Guideline 5).
+ *
+ * OdooConnector may enforce service plan limits; this plugin does not lock built-in code.
+ *
+ * @param string $feature Feature key.
+ * @return bool
+ */
+function erp7sync_can_use_feature( $feature ) {
+	unset( $feature );
+	return true;
+}
+
+/**
+ * External URL to get the Pro add-on.
+ *
+ * @return string
+ */
+function erp7sync_get_pro_purchase_url() {
+	$url = 'https://odooconnector.cloud/pricing';
+	return apply_filters( 'erp7sync_pro_purchase_url', $url );
+}
+
+/**
+ * Message when a sync action failed (not a plugin feature lock).
+ *
+ * @return string
+ */
+function erp7sync_premium_subscription_message() {
+	return sprintf(
+		/* translators: %s: Features tab link */
+		__( 'Sync could not complete. Check your connection and OdooConnector service plan on the %s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+	);
+}
+
+/**
+ * Info message about OdooConnector service allowance (not a plugin lock).
+ *
+ * @return string
+ */
+function erp7sync_free_tier_info_message() {
+	$remaining = erp7sync_get_order_sync_remaining_this_month();
+	$limit     = erp7sync_get_lite_order_sync_monthly_limit();
+	if ( null === $remaining ) {
+		return sprintf(
+			/* translators: %s: Features tab link */
+			__( 'All plugin features are available. Manage OdooConnector service billing on the %s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+		);
+	}
+	return sprintf(
+		/* translators: 1: estimated remaining, 2: monthly service limit, 3: Features tab link */
+		__( 'All plugin features are included. OdooConnector free plan allows about %1$d of %2$d order syncs this month (enforced by the service, not disabled in this plugin). See %3$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		(int) $remaining,
+		(int) $limit,
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+	);
+}
+
+/**
+ * Message when the OdooConnector service reports free order allowance exhausted.
+ *
+ * @return string
+ */
+function erp7sync_service_quota_exceeded_message() {
+	return sprintf(
+		/* translators: 1: monthly limit, 2: Features tab link */
+		__( 'OdooConnector reports you have used the free allowance of %1$d order syncs for this month. Subscribe on the %2$s tab for a paid service plan, or wait until next month.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		erp7sync_get_lite_order_sync_monthly_limit(),
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+	);
+}
+
+/**
+ * Whether the middleware API confirms an active paid subscription for this site.
+ *
+ * Unlike erp7sync_has_active_subscription(), this does not use local DB fallback so auth
+ * can still send plan_type "free" when WordPress has stale billing data.
+ *
+ * @return bool
+ */
+function erp7sync_has_middleware_confirmed_subscription() {
+	if ( ! class_exists( 'ERP7Sync_Middleware_API' ) || ! class_exists( 'ERP7Sync_Subscription_Manager' ) ) {
+		return false;
+	}
+	$middleware_api = new ERP7Sync_Middleware_API();
+	$manager = new ERP7Sync_Subscription_Manager();
+	$response = $middleware_api->get_subscription_status( site_url() );
+	$data = $manager->normalize_subscription_data( $response );
+	if ( empty( $data['contract_id'] ) ) {
+		return false;
+	}
+	return $manager->is_subscription_active( $data );
+}
+
+/**
+ * Plan type sent to the middleware on auth when no paid subscription is active.
+ *
+ * @return string Empty when paid/Pro; otherwise typically "free".
+ */
+function erp7sync_get_auth_plan_type() {
+	if ( erp7sync_is_pro_active() || erp7sync_has_middleware_confirmed_subscription() ) {
+		return '';
+	}
+	return apply_filters( 'erp7sync_auth_plan_type', 'free' );
+}
+
+/**
+ * User-facing message when middleware requires a subscription before connecting.
+ *
+ * @param string $middleware_url Connector server URL shown in the error.
+ * @return string
+ */
+function erp7sync_subscription_required_message( $middleware_url = '' ) {
+	$middleware_url = is_string( $middleware_url ) ? trim( $middleware_url ) : '';
+	if ( '' === $middleware_url && function_exists( 'erp7sync_get_connector_api_url' ) ) {
+		$middleware_url = erp7sync_get_connector_api_url();
+	}
+	if ( '' === $middleware_url && defined( 'ERP7SYNC_MIDDLEWARE_URL' ) ) {
+		$middleware_url = ERP7SYNC_MIDDLEWARE_URL;
+	}
+	return sprintf(
+		/* translators: 1: connector server URL, 2: Features tab link */
+		__( 'The connector server (%1$s) rejected authentication. Check your connection settings or manage billing on the %2$s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		$middleware_url ? $middleware_url : __( 'connector server', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+	);
+}
+
+/**
+ * Stop an AJAX handler when the requested feature is not available.
+ *
+ * @param string $feature Feature key.
+ * @return void
+ */
+function erp7sync_ajax_deny_unless_feature( $feature ) {
+	unset( $feature );
+	// Guideline 5: no plugin-side feature locks.
+	return;
+}
+
+/**
+ * Whether a WP_Error / message indicates order sync quota exhaustion.
+ *
+ * @param mixed $error WP_Error, array, or string.
+ * @return bool
+ */
+function erp7sync_is_service_quota_error( $error ) {
+	$code    = '';
+	$message = '';
+	if ( is_wp_error( $error ) ) {
+		$code    = (string) $error->get_error_code();
+		$message = (string) $error->get_error_message();
+		$data    = $error->get_error_data();
+		if ( is_array( $data ) ) {
+			if ( ! empty( $data['code'] ) ) {
+				$code = (string) $data['code'];
+			}
+			if ( ! empty( $data['error'] ) ) {
+				$code = (string) $data['error'];
+			}
+		}
+	} elseif ( is_array( $error ) ) {
+		$code    = isset( $error['code'] ) ? (string) $error['code'] : ( isset( $error['error'] ) ? (string) $error['error'] : '' );
+		$message = isset( $error['message'] ) ? (string) $error['message'] : '';
+	} elseif ( is_string( $error ) ) {
+		$message = $error;
+	}
+	$haystack = strtolower( $code . ' ' . $message );
+	return false !== strpos( $haystack, 'quota_exceeded' )
+		|| false !== strpos( $haystack, 'free order sync' )
+		|| false !== strpos( $haystack, 'order sync quota' )
+		|| false !== strpos( $haystack, 'lite order sync' );
+}

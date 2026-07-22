@@ -1,0 +1,7 @@
+= 1.0.0 =
+* Added - Initial public release as ERP7 Solutions Sync for Odoo and WooCommerce
+* Added - Product, order, customer, and inventory sync through OdooConnector
+* Fixed - WordPress.org Guideline 5: no trialware or feature locks in plugin code
+* Fixed - Mandatory webhook secret with hash_equals; guest orders on import
+* Fixed - Text domain aligned to plugin slug erp7-solutions-sync-for-odoo-and-woocommerce
+* Added - Dashboard, logging, HPOS-compatible order handling

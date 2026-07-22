@@ -1,0 +1,1271 @@
+/**
+ * ERP7 Sync Admin JavaScript
+ */
+
+(function($) {
+    'use strict';
+
+    const OdooAdmin = {
+        metadataCache: {},
+
+        /**
+         * Initialize all event handlers
+         */
+        init: function() {
+            this.metadataCache = {};
+            this.bindConnectionTest();
+            this.bindSyncButtons();
+            this.bindCacheManagement();
+            this.bindLogManagement();
+            this.loadCacheStatus();
+            this.bindConfigurationDropdowns();
+            this.bindOrderSyncSettings();
+            this.bindLogPagination();
+            this.initLastSyncTimer();
+        },
+
+        /**
+         * Show loading state
+         */
+        showLoading: function($element, message) {
+            $element.prop('disabled', true).addClass('wc-odoo-loading');
+            if (message) {
+                // Check if message contains HTML tags
+                if (/<[^>]+>/.test(message)) {
+                    $element.html(message);
+                } else {
+                    $element.text(message);
+                }
+            }
+        },
+
+        /**
+         * Hide loading state
+         */
+        hideLoading: function($element, originalText) {
+            $element.prop('disabled', false).removeClass('wc-odoo-loading');
+            if (originalText) {
+                $element.html(originalText);
+            }
+        },
+
+        /**
+         * Validate that API connection is configured
+         */
+        validateConnection: function() {
+            const apiUrl = $('#erp7sync_api_url').val() || '';
+            const odooUrl = $('#erp7sync_odoo_url').val() || '';
+            const database = $('#erp7sync_database').val() || '';
+            const username = $('#erp7sync_username').val() || '';
+            const password = $('#erp7sync_password').val() || '';
+
+            if (!apiUrl || !odooUrl || !database || !username || !password) {
+                alert('Please configure your API connection settings first. Go to the API Settings tab and fill in all required fields.');
+                // Redirect to API settings tab
+                if (typeof erp7sync_settings_tabs !== 'undefined') {
+                    erp7sync_settings_tabs.showTab('api');
+                }
+                return false;
+            }
+
+            return true;
+        },
+
+        /**
+         * Show message
+         */
+        showMessage: function($container, message, type) {
+            const icon = type === 'success' ? 'yes-alt' : (type === 'error' ? 'dismiss' : 'info');
+            const $wrapper = $('<div>').addClass('wc-odoo-message ' + type);
+            $('<span>').addClass('dashicons dashicons-' + icon).appendTo($wrapper);
+            $('<div>').text(message).appendTo($wrapper);
+
+            $container.empty().append($wrapper).show();
+            
+            if (type === 'success') {
+                setTimeout(function() {
+                    $container.fadeOut();
+                }, 5000);
+            }
+        },
+
+        /**
+         * Bind connection test button
+         */
+        bindConnectionTest: function() {
+            const self = this;
+            
+            $('#test-connection-btn, #header-test-connection').on('click', function(e) {
+                e.preventDefault();
+                
+                const $button = $(this);
+                const $result = $('#connection-test-result');
+                const originalHtml = $button.html();
+                
+                // Read form values
+                const formData = {
+                    api_url: $('#erp7sync_api_url').val() || '',
+                    odoo_url: $('#erp7sync_odoo_url').val() || '',
+                    database: $('#erp7sync_database').val() || '',
+                    username: $('#erp7sync_username').val() || '',
+                    password: $('#erp7sync_password').val() || '',
+                };
+                
+                // Validate
+                if (!formData.api_url || !formData.odoo_url || !formData.database || !formData.username || !formData.password) {
+                    self.showMessage($result, erp7sync_ajax.strings.error + ' Please fill in all required fields.', 'error');
+                    return;
+                }
+                
+                self.showLoading($button, erp7sync_ajax.strings.connection_testing);
+                $result.empty().hide();
+                
+                $.ajax({
+                    url: erp7sync_ajax.ajax_url,
+                    type: 'POST',
+                    data: {
+                        action: 'erp7sync_test_connection',
+                        nonce: erp7sync_ajax.nonce,
+                        settings: formData
+                    },
+                    success: function(response) {
+                        self.hideLoading($button, originalHtml);
+
+                        if (response.success) {
+                            self.showMessage($result, response.data.message || erp7sync_ajax.strings.connection_success, 'success');
+                            // Reload page after 2 seconds to update connection status
+                            setTimeout(function() {
+                                location.reload();
+                            }, 2000);
+                        } else {
+                            let errorMessage = response.data.message || erp7sync_ajax.strings.connection_failed;
+
+                            if (response.data.message && response.data.message.includes('401')) {
+                                errorMessage = 'Authentication failed. Please check your Odoo username, password, and database name.';
+                            } else if (response.data.message && response.data.message.includes('404')) {
+                                errorMessage = 'API endpoint not found. Please check your API URL.';
+                            } else if (response.data.message && response.data.message.includes('connection')) {
+                                errorMessage = 'Cannot connect to the API server. Please check the API URL and your internet connection.';
+                            } else if (response.data.message && response.data.message.includes('database')) {
+                                errorMessage = 'Database connection failed. Please check your Odoo database name.';
+                            }
+
+                            self.showMessage($result, errorMessage, 'error');
+                        }
+                    },
+                    error: function(xhr, status, error) {
+                        self.hideLoading($button, originalHtml);
+
+                        let errorMessage = erp7sync_ajax.strings.error + ' ' + error;
+
+                        // Provide specific error messages based on HTTP status
+                        if (xhr.status === 0) {
+                            errorMessage = 'Cannot connect to the API server. Please check the API URL and your internet connection.';
+                        } else if (xhr.status === 401) {
+                            errorMessage = 'Authentication failed. Please check your Odoo credentials.';
+                        } else if (xhr.status === 404) {
+                            errorMessage = 'API endpoint not found. Please check your API URL configuration.';
+                        } else if (xhr.status >= 500) {
+                            errorMessage = 'Server error. The API server encountered an error. Please try again later.';
+                        }
+
+                        self.showMessage($result, errorMessage, 'error');
+                    }
+                });
+            });
+        },
+
+        /**
+         * Bind sync buttons
+         */
+        bindSyncButtons: function() {
+            const self = this;
+            // Sync Orders
+            $('#sync-recent-orders, #header-sync-orders').on('click', function(e) {
+                e.preventDefault();
+                if (self.validateConnection()) {
+                    self.performSync($(this), 'erp7sync_sync_orders', erp7sync_ajax.strings.loading);
+                }
+            });
+
+            // Manual Order Export
+            $('#manual-export-orders').on('click', function(e) {
+                e.preventDefault();
+                self.performSync($(this), 'erp7sync_export_orders', 'Exporting orders...');
+            });
+        },
+                success: function(response) {
+                    if (response.success) {
+                        $progressFill.css('width', '100%');
+                        $progressText.text('Import completed successfully!');
+                        $progressMessage.empty().append(
+                            $('<div class="wc-odoo-message success"><span class="dashicons dashicons-yes-alt"></span></div>')
+                                .append(document.createTextNode(' ' + (response.data.message || 'Products imported successfully')))
+                        );
+                    } else {
+                        $progressFill.css('width', '100%');
+                        $progressFill.css('background-color', '#dc3232');
+                        $progressText.text('Import failed');
+                        $progressMessage.empty().append(
+                            $('<div class="wc-odoo-message error"><span class="dashicons dashicons-dismiss"></span></div>')
+                                .append(document.createTextNode(' ' + (response.data.message || 'Import failed')))
+                        );
+                    }
+                },
+                error: function(xhr, status, error) {
+                    $progressFill.css('width', '100%');
+                    $progressFill.css('background-color', '#dc3232');
+                    $progressText.text('Import failed');
+                    $progressMessage.empty().append(
+                        $('<div class="wc-odoo-message error"><span class="dashicons dashicons-dismiss"></span></div>')
+                            .append(document.createTextNode(' Error: ' + error))
+                    );
+                },
+                complete: function() {
+                    $button.prop('disabled', false);
+                    // Hide progress after 5 seconds
+                    setTimeout(function() {
+                        $progressContainer.fadeOut();
+                    }, 5000);
+                }
+            });
+        },
+
+        /**
+         * Perform sync operation
+         */
+        performSync: function($button, action, loadingText) {
+            const self = this;
+            const originalHtml = $button.html();
+            const $progress = $('#sync-progress, #header-sync-progress').first();
+            
+            self.showLoading($button, loadingText);
+            $progress.empty().hide();
+            
+            $.ajax({
+                url: erp7sync_ajax.ajax_url,
+                type: 'POST',
+                data: {
+                    action: action,
+                    nonce: erp7sync_ajax.nonce
+                },
+                success: function(response) {
+                    self.hideLoading($button, originalHtml);
+
+                    if (response.success) {
+                        self.showMessage($progress, response.data.message || erp7sync_ajax.strings.sync_completed, 'success');
+                    } else {
+                        // Provide more helpful error messages based on response
+                        let errorMessage = response.data.message || erp7sync_ajax.strings.sync_failed;
+
+                        if (response.data.message && response.data.message.includes('401')) {
+                            errorMessage = 'Authentication failed. Please check your Odoo API credentials and try again.';
+                        } else if (response.data.message && response.data.message.includes('connection')) {
+                            errorMessage = 'Connection failed. Please check your internet connection and Odoo server status.';
+                        } else if (response.data.message && response.data.message.includes('timeout')) {
+                            errorMessage = 'Request timed out. The Odoo server may be busy. Please try again later.';
+                        }
+
+                        self.showMessage($progress, errorMessage, 'error');
+                    }
+                },
+                error: function(xhr, status, error) {
+                    self.hideLoading($button, originalHtml);
+
+                    let errorMessage = erp7sync_ajax.strings.error + ' ' + error;
+
+                    // Provide more specific error messages based on HTTP status
+                    if (xhr.status === 401) {
+                        errorMessage = 'Authentication failed. Please check your API credentials in the settings.';
+                    } else if (xhr.status === 403) {
+                        errorMessage = 'Access denied. You may not have permission to perform this action.';
+                    } else if (xhr.status === 404) {
+                        errorMessage = 'Service not found. Please check your API URL configuration.';
+                    } else if (xhr.status === 500) {
+                        errorMessage = 'Server error. The Odoo server encountered an error. Please try again later.';
+                    } else if (xhr.status === 0) {
+                        errorMessage = 'Connection failed. Please check your internet connection and try again.';
+                    }
+
+                    self.showMessage($progress, errorMessage, 'error');
+                }
+            });
+        },
+
+        /**
+         * Bind cache management buttons
+         */
+        bindCacheManagement: function() {
+            const self = this;
+            
+            // Refresh all cache
+            $('#refresh-all-cache-btn, #config-refresh-cache').on('click', function(e) {
+                e.preventDefault();
+                self.refreshCache($(this), null);
+            });
+            
+            // Clear all cache
+            $('#clear-all-cache-btn').on('click', function(e) {
+                e.preventDefault();
+                
+                if (!confirm('Are you sure you want to clear all cached data? This will require re-fetching data from Odoo.')) {
+                    return;
+                }
+                
+                self.clearCache($(this), null);
+            });
+            
+            // Individual cache actions (delegated events)
+            $(document).on('click', '.refresh-cache-btn', function(e) {
+                e.preventDefault();
+                const type = $(this).data('type');
+                self.refreshCache($(this), type);
+            });
+            
+            $(document).on('click', '.clear-cache-btn', function(e) {
+                e.preventDefault();
+                const type = $(this).data('type');
+                self.clearCache($(this), type);
+            });
+        },
+
+        /**
+         * Refresh cache
+         */
+        refreshCache: function($button, type) {
+            const self = this;
+            const originalHtml = $button.html();
+            const $result = $('#cache-action-result, #config-cache-progress').first();
+            
+            self.showLoading($button, '<span class="dashicons dashicons-update"></span> ' + erp7sync_ajax.strings.loading);
+            $result.empty().hide();
+            
+            $.ajax({
+                url: erp7sync_ajax.ajax_url,
+                type: 'POST',
+                data: {
+                    action: 'erp7sync_refresh_cache',
+                    nonce: erp7sync_ajax.nonce,
+                    type: type
+                },
+                success: function(response) {
+                    self.hideLoading($button, originalHtml);
+                    
+                    if (response.success) {
+                        self.showMessage($result, response.data.message, 'success');
+                        // Reload cache status
+                        setTimeout(function() {
+                            self.loadCacheStatus();
+                        }, 1000);
+                    } else {
+                        self.showMessage($result, response.data.message, 'error');
+                    }
+                },
+                error: function(xhr, status, error) {
+                    self.hideLoading($button, originalHtml);
+                    self.showMessage($result, erp7sync_ajax.strings.error + ' ' + error, 'error');
+                }
+            });
+        },
+
+        /**
+         * Clear cache
+         */
+        clearCache: function($button, type) {
+            const self = this;
+            const originalHtml = $button.html();
+            const $result = $('#cache-action-result').first();
+            
+            self.showLoading($button, '<span class="dashicons dashicons-trash"></span> ' + erp7sync_ajax.strings.loading);
+            $result.empty().hide();
+            
+            $.ajax({
+                url: erp7sync_ajax.ajax_url,
+                type: 'POST',
+                data: {
+                    action: 'erp7sync_clear_cache',
+                    nonce: erp7sync_ajax.nonce,
+                    type: type
+                },
+                success: function(response) {
+                    self.hideLoading($button, originalHtml);
+                    
+                    if (response.success) {
+                        self.showMessage($result, response.data.message, 'success');
+                        // Reload cache status
+                        setTimeout(function() {
+                            self.loadCacheStatus();
+                        }, 1000);
+                    } else {
+                        self.showMessage($result, response.data.message, 'error');
+                    }
+                },
+                error: function(xhr, status, error) {
+                    self.hideLoading($button, originalHtml);
+                    self.showMessage($result, erp7sync_ajax.strings.error + ' ' + error, 'error');
+                }
+            });
+        },
+
+        /**
+         * Load cache status
+         */
+        loadCacheStatus: function() {
+            const $tbody = $('#cache-status-tbody');
+            if ($tbody.length === 0) {
+                return;
+            }
+            
+            $.ajax({
+                url: erp7sync_ajax.ajax_url,
+                type: 'POST',
+                data: {
+                    action: 'erp7sync_get_cache_status',
+                    nonce: erp7sync_ajax.nonce
+                },
+                success: function(response) {
+                    if (response.success && response.data.status) {
+                        $tbody.empty();
+                        
+                        const status = response.data.status;
+                        $.each(status, function(type, info) {
+                            const statusBadge = info.exists ? 
+                                '<span class="cache-status-badge cached">Cached</span>' : 
+                                '<span class="cache-status-badge empty">Empty</span>';
+                            
+                            const expiresIn = info.expires_in > 0 ? 
+                                Math.floor(info.expires_in / 3600) + 'h ' + Math.floor((info.expires_in % 3600) / 60) + 'm' : 
+                                'Expired';
+                            
+                            const row = `<tr>
+                                <td>${type.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase())}</td>
+                                <td>${statusBadge}</td>
+                                <td>${info.count}</td>
+                                <td>${expiresIn}</td>
+                                <td>
+                                    <button type="button" class="button button-small refresh-cache-btn" data-type="${type}">
+                                        <span class="dashicons dashicons-update"></span> Refresh
+                                    </button>
+                                    <button type="button" class="button button-small clear-cache-btn" data-type="${type}">
+                                        <span class="dashicons dashicons-trash"></span> Clear
+                                    </button>
+                                </td>
+                            </tr>`;
+                            
+                            $tbody.append(row);
+                        });
+                    }
+                },
+                error: function() {
+                    $tbody.html('<tr><td colspan="5" style="text-align: center;">Failed to load cache status</td></tr>');
+                }
+            });
+        },
+
+        /**
+         * Bind log management
+         */
+        bindLogManagement: function() {
+            const self = this;
+            
+            // Download logs
+            $('#download-logs-btn').on('click', function(e) {
+                e.preventDefault();
+                
+                const $button = $(this);
+                const originalHtml = $button.html();
+                
+                self.showLoading($button, '<span class="dashicons dashicons-download"></span> Downloading...');
+                
+                $.ajax({
+                    url: erp7sync_ajax.ajax_url,
+                    type: 'POST',
+                    data: {
+                        action: 'erp7sync_download_logs',
+                        nonce: erp7sync_ajax.nonce
+                    },
+                    success: function(response) {
+                        self.hideLoading($button, originalHtml);
+                        
+                        if (response.success) {
+                            // Create download link and trigger download
+                            const content = atob(response.data.content);
+                            const blob = new Blob([content], { type: 'text/csv' });
+                            const url = window.URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = response.data.filename;
+                            document.body.appendChild(a);
+                            a.click();
+                            window.URL.revokeObjectURL(url);
+                            document.body.removeChild(a);
+                        } else {
+                            alert(response.data.message || 'Failed to download logs');
+                        }
+                    },
+                    error: function(xhr, status, error) {
+                        self.hideLoading($button, originalHtml);
+                        alert('Error downloading logs: ' + error);
+                    }
+                });
+            });
+            
+            // Clear logs
+            $('#clear-logs-btn').on('click', function(e) {
+                e.preventDefault();
+                
+                if (!confirm('Are you sure you want to clear all logs? This action cannot be undone.')) {
+                    return;
+                }
+                
+                const $button = $(this);
+                const originalHtml = $button.html();
+                
+                self.showLoading($button, '<span class="dashicons dashicons-trash"></span> Clearing...');
+                
+                $.ajax({
+                    url: erp7sync_ajax.ajax_url,
+                    type: 'POST',
+                    data: {
+                        action: 'erp7sync_clear_logs',
+                        nonce: erp7sync_ajax.nonce
+                    },
+                    success: function(response) {
+                        self.hideLoading($button, originalHtml);
+                        
+                        if (response.success) {
+                            alert(response.data.message);
+                            // Reload page to show empty logs
+                            location.reload();
+                        } else {
+                            alert(response.data.message || 'Failed to clear logs');
+                        }
+                    },
+                    error: function(xhr, status, error) {
+                        self.hideLoading($button, originalHtml);
+                        alert('Error clearing logs: ' + error);
+                    }
+                });
+            });
+            
+            // Apply log filter
+            $('#apply-log-filter-btn').on('click', function(e) {
+                e.preventDefault();
+                
+                const filterType = $('#log-filter-type').val() || '';
+                const filterContext = $('#log-filter-context').val() || '';
+                
+                // Build URL with filter parameters
+                const url = new URL(window.location.href);
+                
+                // Remove existing filter params
+                url.searchParams.delete('log_type');
+                url.searchParams.delete('log_context');
+                url.searchParams.delete('paged'); // Reset to page 1 when filtering
+                
+                // Add new filter params if selected
+                if (filterType) {
+                    url.searchParams.set('log_type', filterType);
+                }
+                if (filterContext) {
+                    url.searchParams.set('log_context', filterContext);
+                }
+                
+                // Reload page with filters
+                window.location.href = url.toString();
+            });
+        },
+
+        /**
+         * Bind configuration dropdown logic
+         */
+        bindConfigurationDropdowns: function() {
+            const self = this;
+            const $selects = $('select[data-source]');
+
+            if ($selects.length === 0) {
+                return;
+            }
+
+            $selects.each(function() {
+                const $select = $(this);
+                if ($select.is('#erp7sync_fiscal_position') && !self.isFiscalPositionsEnabled()) {
+                    return true;
+                }
+                
+                // Initialize placeholder text if not already set
+                if (!$select.data('placeholder-text')) {
+                    const firstOption = $select.find('option').first();
+                    if (firstOption.length && firstOption.val() === '') {
+                        $select.data('placeholder-text', firstOption.text());
+                    }
+                }
+                
+                // Check if already preloaded from server
+                if (String($select.data('preloaded')) === 'true') {
+                    // Still check cache to avoid unnecessary reloads
+                    const source = $select.data('source');
+                    const requiresCompany = String($select.data('company-filter')) === 'true';
+                    const companyId = self.getSelectedCompany();
+                    const accountType = $select.data('account-type') || '';
+                    const taxUsage = $select.data('tax-usage') || '';
+                    const journalType = $select.data('journal-type') || '';
+                    const cacheKey = self.buildCacheKey(source, {
+                        companyId: requiresCompany ? companyId : '',
+                        accountType: accountType,
+                        taxUsage: taxUsage,
+                        journalType: journalType
+                    });
+                    
+                    // If we have cached data, use it instead of reloading
+                    if (cacheKey && self.metadataCache[cacheKey]) {
+                        // Only populate if select is empty or only has placeholder
+                        const options = $select.find('option');
+                        if (options.length <= 1 || (options.length === 1 && options.first().val() === '')) {
+                            self.populateSelect($select, self.metadataCache[cacheKey]);
+                        }
+                    }
+                    return true;
+                }
+                
+                // Check if select already has options loaded (more than just placeholder)
+                const options = $select.find('option');
+                const hasOptions = options.length > 1 || (options.length === 1 && options.first().val() !== '');
+                
+                // Only load if select is empty or only has placeholder
+                if (!hasOptions) {
+                    self.loadSelectOptions($select);
+                }
+            });
+
+            $selects.on('change', function() {
+                const $select = $(this);
+                const newValue = $select.val();
+                $select.data('current-value', newValue);
+                // Also update the option group if this is the company selector
+                if ($select.is('#erp7sync_company')) {
+                    // Trigger reload of dependent dropdowns
+                    const selectors = [
+                        '#erp7sync_invoice_journal',
+                        '#erp7sync_fiscal_position',
+                        '#erp7sync_default_tax',
+                        '#erp7sync_shipping_tax',
+                    ];
+                    selectors.forEach(function(selector) {
+                        const $target = $(selector);
+                        if ($target.length) {
+                            if ($target.is('#erp7sync_fiscal_position') && !self.isFiscalPositionsEnabled()) {
+                                return;
+                            }
+                            // Clear current value temporarily to force reload
+                            $target.data('current-value', $target.val());
+                            self.loadSelectOptions($target, true);
+                        }
+                    });
+                }
+            });
+
+            $('#refresh-invoice-journals-btn').on('click', function(e) {
+                e.preventDefault();
+                self.loadSelectOptions($('#erp7sync_invoice_journal'), true);
+            });
+
+            $('#refresh-company-btn').on('click', function(e) {
+                e.preventDefault();
+                self.loadSelectOptions($('#erp7sync_company'), true);
+            });
+
+            $('#refresh-warehouse-btn').on('click', function(e) {
+                e.preventDefault();
+                self.loadSelectOptions($('#erp7sync_warehouse'), true);
+            });
+
+            $('#refresh-price-list-btn').on('click', function(e) {
+                e.preventDefault();
+                self.loadSelectOptions($('#erp7sync_price_list'), true);
+            });
+
+            $('#refresh-fiscal-positions-btn').on('click', function(e) {
+                e.preventDefault();
+                self.loadSelectOptions($('#erp7sync_fiscal_position'), true);
+            });
+
+            $('#refresh-taxes-btn').on('click', function(e) {
+                e.preventDefault();
+                self.loadSelectOptions($('#erp7sync_default_tax'), true);
+            });
+
+            $('#refresh-shipping-taxes-btn').on('click', function(e) {
+                e.preventDefault();
+                self.loadSelectOptions($('#erp7sync_shipping_tax'), true);
+            });
+
+            $('#erp7sync_company').on('change', function() {
+                const selectors = [
+                    '#erp7sync_warehouse',
+                    '#erp7sync_price_list',
+                    '#erp7sync_invoice_journal',
+                    '#erp7sync_fiscal_position',
+                    '#erp7sync_default_tax',
+                    '#erp7sync_shipping_tax',
+                ];
+
+                selectors.forEach(function(selector) {
+                    const $target = $(selector);
+                    if ($target.length) {
+                        if ($target.is('#erp7sync_fiscal_position') && !self.isFiscalPositionsEnabled()) {
+                            return;
+                        }
+                        self.loadSelectOptions($target, true);
+                    }
+                });
+            });
+            this.toggleFiscalPosition();
+            $('#erp7sync_use_fiscal_positions').on('change', function() {
+                self.toggleFiscalPosition();
+                if (self.isFiscalPositionsEnabled()) {
+                    self.loadSelectOptions($('#erp7sync_fiscal_position'), true);
+                }
+            });
+        },
+
+        toggleFiscalPosition: function() {
+            const isEnabled = this.isFiscalPositionsEnabled();
+            const $select = $('#erp7sync_fiscal_position');
+            if (!$select.length) {
+                return;
+            }
+            $select.prop('disabled', !isEnabled);
+        },
+
+        isFiscalPositionsEnabled: function() {
+            const $toggle = $('#erp7sync_use_fiscal_positions');
+            return $toggle.length ? $toggle.is(':checked') : false;
+        },
+
+        loadSelectOptions: function($select, forceRefresh = false) {
+            const self = this;
+            const source = $select.data('source');
+
+            if (!source) {
+                return;
+            }
+
+            if ($select.is('#erp7sync_fiscal_position') && !this.isFiscalPositionsEnabled()) {
+                return;
+            }
+
+            const action = this.getAjaxActionForSource(source);
+            if (!action) {
+                return;
+            }
+
+            const requiresCompany = String($select.data('company-filter')) === 'true';
+            const companyId = this.getSelectedCompany();
+
+            if (requiresCompany && !companyId) {
+                const msg = $select.data('requires-company-text') || erp7sync_ajax.strings.select_company || 'Select a company to load options.';
+                this.resetSelect($select, msg, true);
+                return;
+            }
+
+            const accountType = $select.data('account-type') || '';
+            const taxUsage = $select.data('tax-usage') || '';
+            const journalType = $select.data('journal-type') || '';
+            const cacheKey = this.buildCacheKey(source, {
+                companyId: requiresCompany ? companyId : '',
+                accountType: accountType,
+                taxUsage: taxUsage,
+                journalType: journalType
+            });
+
+            // Check cache first (unless force refresh)
+            if (!forceRefresh && cacheKey && this.metadataCache[cacheKey]) {
+                // Only populate if select is empty or only has placeholder
+                const options = $select.find('option');
+                const hasOptions = options.length > 1 || (options.length === 1 && options.first().val() !== '');
+                if (!hasOptions) {
+                    this.populateSelect($select, this.metadataCache[cacheKey]);
+                    return;
+                }
+            }
+            
+            // Check if select already has options loaded (more than just placeholder)
+            if (!forceRefresh) {
+                const options = $select.find('option');
+                const hasOptions = options.length > 1 || (options.length === 1 && options.first().val() !== '');
+                if (hasOptions) {
+                    // Already loaded, don't reload
+                    return;
+                }
+            }
+
+            this.showSelectLoading($select);
+
+            const ajaxData = {
+                action: action,
+                nonce: erp7sync_ajax.nonce,
+            };
+
+            if (requiresCompany) {
+                ajaxData.company_id = companyId;
+            }
+
+            if (accountType) {
+                ajaxData.account_type = accountType;
+            }
+
+            if (taxUsage) {
+                ajaxData.tax_usage = taxUsage;
+            }
+
+            if (journalType) {
+                ajaxData.journal_type = journalType;
+            }
+
+            $.ajax({
+                url: erp7sync_ajax.ajax_url,
+                type: 'POST',
+                data: ajaxData,
+                success: function(response) {
+                    if (response.success) {
+                        const payload = self.extractItemsFromResponse(response);
+                        
+                        // Debug: Log if payload is empty or doesn't have name fields
+                        if (payload.length > 0 && !payload[0].name && !payload[0].label) {
+                            console.warn('Odoo Admin: Response items missing name field', {
+                                source: source,
+                                firstItem: payload[0],
+                                fullResponse: response
+                            });
+                        }
+                        
+                        if (cacheKey) {
+                            self.metadataCache[cacheKey] = payload;
+                        }
+                        self.populateSelect($select, payload);
+                    } else {
+                        const message = self.getErrorMessage(response);
+                        if (message) {
+                            self.showMessage($('#config-cache-progress'), message, 'error');
+                        }
+                    }
+                },
+                error: function(xhr, status, error) {
+                    self.showMessage($('#config-cache-progress'), erp7sync_ajax.strings.error + ' ' + error, 'error');
+                },
+                complete: function() {
+                    self.hideSelectLoading($select);
+                }
+            });
+        },
+
+        extractItemsFromResponse: function(response) {
+            if (!response) {
+                return [];
+            }
+
+            if (Array.isArray(response.data)) {
+                return response.data;
+            }
+
+            if (response.data && Array.isArray(response.data.data)) {
+                return response.data.data;
+            }
+
+            if (response.success && response.data && typeof response.data === 'object') {
+                const items = [];
+                Object.keys(response.data).forEach(function(key) {
+                    const value = response.data[key];
+                    if (value && typeof value === 'object') {
+                        items.push(value);
+                    }
+                });
+                if (items.length) {
+                    return items;
+                }
+            }
+
+            return [];
+        },
+
+        getErrorMessage: function(response) {
+            if (!response) {
+                return '';
+            }
+
+            if (response.data) {
+                if (typeof response.data === 'string') {
+                    return response.data;
+                }
+
+                if (response.data.message) {
+                    return response.data.message;
+                }
+            }
+
+            return '';
+        },
+
+        populateSelect: function($select, items) {
+            if (!$select.length) {
+                return;
+            }
+
+            $select.prop('disabled', false);
+            const currentValue = $select.data('current-value') ? String($select.data('current-value')) : '';
+            let placeholder = $select.data('placeholder-text');
+
+            if (!placeholder) {
+                const initialOption = $select.find('option').first();
+                placeholder = initialOption.length ? initialOption.text() : '';
+                $select.data('placeholder-text', placeholder);
+            }
+
+            const filteredItems = this.applyFiltersToItems($select, items || []);
+
+            $select.empty();
+
+            if (placeholder) {
+                $select.append(new Option(placeholder, '', '' === currentValue, '' === currentValue));
+            }
+
+            filteredItems.forEach(function(item) {
+                const value = item.id ? String(item.id) : '';
+                // Try multiple possible name fields
+                const label = item.name || item.label || item.display_name || (item.id ? 'Item #' + item.id : value);
+                const selected = currentValue === value;
+                $select.append(new Option(label, value, selected, selected));
+            });
+
+            $select.trigger('change');
+        },
+
+        applyFiltersToItems: function($select, items) {
+            const source = $select.data('source');
+            const selectedCompany = this.getSelectedCompany();
+            const needsCompanyFilter = ['journals', 'fiscal_positions', 'tax_templates'];
+            const accountType = $select.data('account-type');
+            const taxUsage = $select.data('tax-usage');
+
+            return (items || []).filter(function(item) {
+                if (needsCompanyFilter.includes(source) && selectedCompany) {
+                    const company = item.company || item.parent_company || null;
+                    const companyId = company && company.id ? String(company.id) : '';
+                    if (companyId && companyId !== String(selectedCompany)) {
+                        return false;
+                    }
+                }
+
+                if (accountType) {
+                    const normalizedType =
+                        item.internal_type ||
+                        item.internal_group ||
+                        (item.account_type && item.account_type.name ? item.account_type.name.toLowerCase().replace(/\s+/g, '-') : '');
+                    if (!normalizedType || normalizedType !== accountType) {
+                        return false;
+                    }
+                }
+
+                if (taxUsage && item.type_tax_use && item.type_tax_use !== taxUsage) {
+                    return false;
+                }
+
+                return true;
+            });
+        },
+
+        getAjaxActionForSource: function(source) {
+            const map = {
+                companies: 'erp7sync_get_companies',
+                warehouses: 'erp7sync_get_warehouses',
+                price_lists: 'erp7sync_get_price_lists',
+                accounts: 'erp7sync_get_accounts',
+                tax_templates: 'erp7sync_get_taxes',
+                journals: 'erp7sync_get_journals',
+                fiscal_positions: 'erp7sync_get_fiscal_positions',
+                payment_terms: 'erp7sync_get_payment_terms',
+                categories: 'erp7sync_get_categories',
+            };
+
+            return map[source] || null;
+        },
+
+        getSelectedCompany: function() {
+            const $company = $('#erp7sync_company');
+            return $company.length ? $company.val() : '';
+        },
+
+        showSelectLoading: function($select) {
+            if (!$select.length) {
+                return;
+            }
+
+            // Save the current placeholder if not already saved
+            let placeholder = $select.data('placeholder-text');
+            if (!placeholder) {
+                // Try to get it from the first option
+                const firstOption = $select.find('option').first();
+                if (firstOption.length && firstOption.val() === '') {
+                    placeholder = firstOption.text();
+                }
+                // If still no placeholder, try to get it from the select's initial HTML
+                if (!placeholder) {
+                    const selectId = $select.attr('id');
+                    if (selectId === 'erp7sync_default_tax') {
+                        placeholder = 'Select Tax Type';
+                    } else if (selectId === 'erp7sync_shipping_tax') {
+                        placeholder = 'Select Shipping Tax Type';
+                    }
+                }
+                $select.data('placeholder-text', placeholder);
+            }
+            
+            $select.prop('disabled', true);
+            const loadingText = erp7sync_ajax.strings.loading || 'Loading...';
+            $select.html('<option value="">' + loadingText + '</option>');
+        },
+
+        hideSelectLoading: function($select) {
+            if (!$select.length) {
+                return;
+            }
+
+            $select.prop('disabled', false);
+            
+            // If select only has "Loading..." option, restore the placeholder
+            const options = $select.find('option');
+            if (options.length === 1 && options.first().text().indexOf('Loading') !== -1) {
+                const placeholder = $select.data('placeholder-text') || '';
+                if (placeholder) {
+                    $select.html('<option value="">' + placeholder + '</option>');
+                } else {
+                    // Fallback to default placeholders based on select ID
+                    const selectId = $select.attr('id');
+                    let defaultPlaceholder = '';
+                    if (selectId === 'erp7sync_default_tax') {
+                        defaultPlaceholder = 'Select Tax Type';
+                    } else if (selectId === 'erp7sync_shipping_tax') {
+                        defaultPlaceholder = 'Select Shipping Tax Type';
+                    }
+                    if (defaultPlaceholder) {
+                        $select.html('<option value="">' + defaultPlaceholder + '</option>');
+                        $select.data('placeholder-text', defaultPlaceholder);
+                    }
+                }
+            }
+        },
+
+        resetSelect: function($select, placeholder, disabled = false) {
+            if (!$select.length) {
+                return;
+            }
+
+            const message = placeholder || $select.data('placeholder-text') || '';
+            $select.html('<option value="">' + message + '</option>');
+            $select.prop('disabled', !!disabled);
+        },
+
+        buildCacheKey: function(source, params) {
+            if (!source) {
+                return '';
+            }
+
+            const parts = [source];
+            if (params && typeof params === 'object') {
+                parts.push(params.companyId || '');
+                parts.push(params.accountType || '');
+                parts.push(params.taxUsage || '');
+                parts.push(params.journalType || '');
+            }
+
+            return parts.join('::');
+        },
+
+        /**
+         * Bind order sync settings progressive disclosure
+         */
+        bindOrderSyncSettings: function() {
+            const self = this;
+            
+            // Only bind if we're on the orders settings tab
+            if ($('#erp7sync_order_sync_enabled').length === 0) {
+                return;
+            }
+            
+            // Find manual export containers
+            const $manualExportDisabled = $('#wc-odoo-manual-export-disabled');
+            const $manualExportEnabled = $('#wc-odoo-manual-export-enabled');
+            
+            // Master switch - show/hide auto sync settings and manual export
+            $('#erp7sync_order_sync_enabled').on('change', function() {
+                const enabled = $(this).is(':checked');
+                const $autoSyncRow = $('#wc-odoo-auto-sync-row');
+                const $checkoutRow = $('#wc-odoo-checkout-row');
+                const $frequencyRow = $('#wc-odoo-frequency-row');
+                
+                // Toggle manual export visibility
+                if (enabled) {
+                    $manualExportDisabled.slideUp();
+                    $manualExportEnabled.slideDown();
+                } else {
+                    $manualExportEnabled.slideUp();
+                    $manualExportDisabled.slideDown();
+                }
+                
+                if (enabled) {
+                    $autoSyncRow.slideDown();
+                    // Show auto sync dependent rows if auto sync is checked
+                    if ($('#erp7sync_order_auto_sync').is(':checked')) {
+                        $checkoutRow.slideDown();
+                        $frequencyRow.slideDown();
+                    }
+                } else {
+                    // Disable and hide dependent settings
+                    $('#erp7sync_order_auto_sync').prop('checked', false);
+                    $('#erp7sync_order_export_on_checkout').prop('checked', false);
+                    $autoSyncRow.slideUp();
+                    $checkoutRow.slideUp();
+                    $frequencyRow.slideUp();
+                }
+            });
+            
+            // Auto sync - show/hide checkout and frequency
+            $('#erp7sync_order_auto_sync').on('change', function() {
+                const enabled = $(this).is(':checked');
+                const $checkoutRow = $('#wc-odoo-checkout-row');
+                const $frequencyRow = $('#wc-odoo-frequency-row');
+                
+                if (enabled) {
+                    $checkoutRow.slideDown();
+                    $frequencyRow.slideDown();
+                } else {
+                    $('#erp7sync_order_export_on_checkout').prop('checked', false);
+                    $checkoutRow.slideUp();
+                    $frequencyRow.slideUp();
+                }
+            });
+        },
+
+        /**
+         * Bind log pagination controls
+         */
+        bindLogPagination: function() {
+            const self = this;
+            
+            // Handle page input field - navigate on Enter key
+            $('#current-page-selector').on('keypress', function(e) {
+                if (e.which === 13) { // Enter key
+                    e.preventDefault();
+                    const pageInput = $(this);
+                    const page = parseInt(pageInput.val(), 10);
+                    const totalPages = parseInt($('.total-pages').text().replace(/,/g, ''), 10);
+                    
+                    if (isNaN(page) || page < 1) {
+                        pageInput.val(1);
+                        return;
+                    }
+                    
+                    if (page > totalPages) {
+                        pageInput.val(totalPages);
+                        return;
+                    }
+                    
+                    // Build URL with current filters and new page
+                    const url = new URL(window.location.href);
+                    url.searchParams.set('paged', page);
+                    
+                    // Navigate to the new page
+                    window.location.href = url.toString();
+                }
+            });
+            
+            // Prevent non-numeric input in page field
+            $('#current-page-selector').on('keydown', function(e) {
+                // Allow: backspace, delete, tab, escape, enter
+                if ([8, 9, 27, 13, 46].indexOf(e.keyCode) !== -1 ||
+                    // Allow: Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+X
+                    (e.keyCode === 65 && e.ctrlKey === true) ||
+                    (e.keyCode === 67 && e.ctrlKey === true) ||
+                    (e.keyCode === 86 && e.ctrlKey === true) ||
+                    (e.keyCode === 88 && e.ctrlKey === true) ||
+                    // Allow: home, end, left, right
+                    (e.keyCode >= 35 && e.keyCode <= 39)) {
+                    return;
+                }
+                // Ensure that it is a number and stop the keypress
+                if ((e.shiftKey || (e.keyCode < 48 || e.keyCode > 57)) && (e.keyCode < 96 || e.keyCode > 105)) {
+                    e.preventDefault();
+                }
+            });
+        },
+
+        /**
+         * Initialize real-time last sync timer update
+         */
+        initLastSyncTimer: function() {
+            const self = this;
+            const $lastSyncElement = $('#last-sync-time');
+            
+            // Only run on dashboard page
+            if ($lastSyncElement.length === 0) {
+                return;
+            }
+            
+            // Update immediately on page load
+            self.updateLastSyncTime();
+            
+            // Update every 10 seconds
+            setInterval(function() {
+                self.updateLastSyncTime();
+            }, 10000);
+        },
+
+        /**
+         * Update last sync time via AJAX
+         */
+        updateLastSyncTime: function() {
+            const self = this;
+            const $lastSyncElement = $('#last-sync-time');
+            
+            // Only update if element exists (dashboard page)
+            if ($lastSyncElement.length === 0) {
+                return;
+            }
+            
+            $.ajax({
+                url: erp7sync_ajax.ajax_url,
+                type: 'POST',
+                data: {
+                    action: 'erp7sync_get_last_sync_time',
+                    nonce: erp7sync_ajax.nonce
+                },
+                success: function(response) {
+                    // Handle both success and error responses gracefully
+                    if (response && response.success && response.data) {
+                        // Update with last_sync value, or "Never" if not set (fresh install)
+                        const lastSync = response.data.last_sync || 'Never';
+                        $lastSyncElement.text(lastSync);
+                    } else if (response && response.data && response.data.last_sync) {
+                        // Fallback: check if last_sync exists directly
+                        $lastSyncElement.text(response.data.last_sync);
+                    }
+                    // If response is invalid, keep current display (don't update)
+                },
+                error: function() {
+                    // Silently fail - don't disrupt user experience
+                    // The display will remain as it was initially loaded
+                }
+            });
+        }
+    };
+
+    // Initialize when document is ready
+    $(document).ready(function() {
+        OdooAdmin.init();
+    });
+
+    // Expose for Pro add-on scripts.
+    window.ERP7SyncAdmin = OdooAdmin;
+
+})(jQuery);

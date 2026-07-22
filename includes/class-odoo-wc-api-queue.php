@@ -1,0 +1,658 @@
+<?php
+/**
+ * API Request Queue
+ *
+ * Stores API requests (e.g. order export) in a DB table for background processing.
+ * Workers process pending rows and perform the actual API calls.
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Custom API queue table; names use $wpdb->prefix.
+
+/**
+ * ERP7Sync_Api_Queue
+ */
+class ERP7Sync_Api_Queue {
+
+	const TYPE_ORDER_EXPORT = 'order_export';
+	const TYPE_ORDER_IMPORT = 'order_import';
+	const TYPE_PRODUCT_EXPORT = 'product_export';
+	const TYPE_PRODUCT_IMPORT = 'product_import';
+	const TYPE_INVENTORY_SYNC = 'inventory_sync';
+	const TYPE_CUSTOMER_EXPORT = 'customer_export';
+
+	const STATUS_PENDING          = 'pending';
+	const STATUS_PROCESSING       = 'processing';
+	const STATUS_AWAITING_WEBHOOK = 'awaiting_webhook';
+	const STATUS_WEBHOOK_RECEIVED = 'webhook_received';
+	const STATUS_COMPLETED         = 'completed';
+	const STATUS_FAILED           = 'failed';
+
+	/**
+	 * Table name (with prefix).
+	 *
+	 * @var string
+	 */
+	private $table;
+
+	/**
+	 * Constructor.
+	 */
+	public function __construct() {
+		global $wpdb;
+		$this->table = $wpdb->prefix . 'odoo_api_queue';
+	}
+
+	/**
+	 * Ensure the API queue table exists (creates it on first use if plugin was updated without reactivation).
+	 */
+	private function ensure_table_exists() {
+		global $wpdb;
+		$found = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $this->table ) );
+		if ( $found && ( $found === $this->table || strtolower( (string) $found ) === strtolower( $this->table ) ) ) {
+			return;
+		}
+		if ( function_exists( 'erp7sync_create_queue_tables' ) ) {
+			erp7sync_create_queue_tables();
+		}
+	}
+
+	/**
+	 * Enqueue an API request.
+	 *
+	 * @param string $type    Request type (e.g. order_export).
+	 * @param array  $payload Payload (e.g. ['order_id' => 123]).
+	 * @return int|false Row ID or false on failure.
+	 */
+	public function enqueue( $type, array $payload ) {
+		global $wpdb;
+		$this->ensure_table_exists();
+		$now = current_time( 'mysql' );
+		$payload_json = wp_json_encode( $payload );
+
+		// De-dupe: if same type+payload is already active, skip creating a duplicate row.
+		// Active states = pending, processing, awaiting_webhook.
+		$existing_id = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT id FROM {$this->table}
+				WHERE type = %s AND status IN (%s, %s, %s, %s) AND payload = %s
+				ORDER BY id DESC
+				LIMIT 1",
+				$type,
+				self::STATUS_PENDING,
+				self::STATUS_PROCESSING,
+				self::STATUS_AWAITING_WEBHOOK,
+				self::STATUS_WEBHOOK_RECEIVED,
+				$payload_json
+			)
+		);
+		if ( $existing_id > 0 ) {
+			return $existing_id;
+		}
+
+		$r   = $wpdb->insert(
+			$this->table,
+			array(
+				'type'         => $type,
+				'payload'      => $payload_json,
+				'status'       => self::STATUS_PENDING,
+				'attempts'     => 0,
+				'max_attempts' => 3,
+				'created_at'   => $now,
+				'available_at' => $now,
+			),
+			array( '%s', '%s', '%s', '%d', '%d', '%s', '%s' )
+		);
+		if ( ! $r && $wpdb->last_error ) {
+			if ( class_exists( 'ERP7Sync_Logger' ) ) {
+				( new ERP7Sync_Logger() )->error( 'Odoo API Queue enqueue failed: table=' . $this->table . ' error=' . $wpdb->last_error, 'api_queue' );
+			}
+		}
+		return $r ? (int) $wpdb->insert_id : false;
+	}
+
+	/**
+	 * Check if same type+payload already exists in active queue states.
+	 *
+	 * @param string $type    Request type.
+	 * @param array  $payload Payload to match.
+	 * @return int Existing row ID or 0 when not found.
+	 */
+	public function find_active_duplicate( $type, array $payload ) {
+		global $wpdb;
+		$this->ensure_table_exists();
+		$type         = sanitize_text_field( (string) $type );
+		$payload_json = wp_json_encode( $payload );
+		if ( '' === $type || '' === $payload_json ) {
+			return 0;
+		}
+
+		return (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT id FROM {$this->table}
+				WHERE type = %s AND status IN (%s, %s, %s, %s) AND payload = %s
+				ORDER BY id DESC
+				LIMIT 1",
+				$type,
+				self::STATUS_PENDING,
+				self::STATUS_PROCESSING,
+				self::STATUS_AWAITING_WEBHOOK,
+				self::STATUS_WEBHOOK_RECEIVED,
+				$payload_json
+			)
+		);
+	}
+
+	/**
+	 * Reserve and return next pending row(s) for a type.
+	 *
+	 * @param string $type  Request type.
+	 * @param int    $limit Max rows to reserve.
+	 * @return array List of rows (id, type, payload, attempts).
+	 */
+	public function reserve_next( $type, $limit = 1 ) {
+		global $wpdb;
+		$now = current_time( 'mysql' );
+		$wpdb->query( 'START TRANSACTION' );
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT id, type, payload, attempts, max_attempts FROM {$this->table}
+				WHERE type = %s AND status = %s AND available_at <= %s
+				ORDER BY id ASC
+				LIMIT %d
+				FOR UPDATE",
+				$type,
+				self::STATUS_PENDING,
+				$now,
+				$limit
+			),
+			ARRAY_A
+		);
+		if ( empty( $rows ) ) {
+			$wpdb->query( 'COMMIT' );
+			return array();
+		}
+		$ids = array_map( function ( $r ) {
+			return (int) $r['id'];
+		}, $rows );
+		$wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$this->table} SET status = %s, reserved_at = %s WHERE id IN (" . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')',
+				array_merge( array( self::STATUS_PROCESSING, $now ), $ids )
+			)
+		);
+		$wpdb->query( 'COMMIT' );
+		foreach ( $rows as &$r ) {
+			$r['payload'] = json_decode( $r['payload'], true );
+			if ( ! is_array( $r['payload'] ) ) {
+				$r['payload'] = array();
+			}
+		}
+		unset( $r );
+		return $rows;
+	}
+
+	/**
+	 * Mark a row as awaiting webhook (middleware queued the job; we store job_id and wait for callback).
+	 *
+	 * @param int    $id     Row ID.
+	 * @param string $job_id Middleware job ID.
+	 * @return bool
+	 */
+	public function mark_awaiting_webhook( $id, $job_id ) {
+		global $wpdb;
+		
+		$job_id = sanitize_text_field( $job_id );
+		if ( '' === $job_id ) {
+			return false;
+		}
+		return false !== $wpdb->update(
+			$this->table,
+			array(
+				'status'           => self::STATUS_AWAITING_WEBHOOK,
+				'middleware_job_id' => $job_id,
+			),
+			array( 'id' => $id ),
+			array( '%s', '%s' ),
+			array( '%d' )
+		);
+	}
+
+	/**
+	 * Store webhook product payload and defer WooCommerce import to background worker.
+	 *
+	 * @param int   $id           Row ID.
+	 * @param array $product_data Product payload from middleware.
+	 * @return bool
+	 */
+	public function mark_webhook_received( $id, array $product_data ) {
+		global $wpdb;
+
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT id, payload FROM {$this->table} WHERE id = %d", $id ), ARRAY_A );
+		if ( ! $row ) {
+			return false;
+		}
+
+		$payload = json_decode( (string) $row['payload'], true );
+		if ( ! is_array( $payload ) ) {
+			$payload = array();
+		}
+		$payload['product_data'] = $product_data;
+
+		return false !== $wpdb->update(
+			$this->table,
+			array(
+				'status'  => self::STATUS_WEBHOOK_RECEIVED,
+				'payload' => wp_json_encode( $payload ),
+			),
+			array( 'id' => $id ),
+			array( '%s', '%s' ),
+			array( '%d' )
+		);
+	}
+
+	/**
+	 * Reserve rows that received webhook payloads and are ready for local import.
+	 *
+	 * @param string $type  Request type.
+	 * @param int    $limit Max rows to reserve.
+	 * @return array
+	 */
+	public function reserve_webhook_received( $type, $limit = 1 ) {
+		global $wpdb;
+		$now = current_time( 'mysql' );
+		$wpdb->query( 'START TRANSACTION' );
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT id, type, payload, attempts, max_attempts FROM {$this->table}
+				WHERE type = %s AND status = %s AND available_at <= %s
+				ORDER BY id ASC
+				LIMIT %d
+				FOR UPDATE",
+				$type,
+				self::STATUS_WEBHOOK_RECEIVED,
+				$now,
+				$limit
+			),
+			ARRAY_A
+		);
+		if ( empty( $rows ) ) {
+			$wpdb->query( 'COMMIT' );
+			return array();
+		}
+		$ids = array_map(
+			function ( $r ) {
+				return (int) $r['id'];
+			},
+			$rows
+		);
+		$wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$this->table} SET status = %s, reserved_at = %s WHERE id IN (" . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')',
+				array_merge( array( self::STATUS_PROCESSING, $now ), $ids )
+			)
+		);
+		$wpdb->query( 'COMMIT' );
+		foreach ( $rows as &$r ) {
+			$r['payload'] = json_decode( $r['payload'], true );
+			if ( ! is_array( $r['payload'] ) ) {
+				$r['payload'] = array();
+			}
+		}
+		unset( $r );
+		return $rows;
+	}
+
+	/**
+	 * Get a row by middleware job ID (for webhook callback).
+	 *
+	 * @param string $job_id Middleware job ID.
+	 * @param string $type   Optional type filter (e.g. order_export).
+	 * @return array|null Row (id, type, payload, status, ...) or null.
+	 */
+	public function get_row_by_middleware_job_id( $job_id, $type = null ) {
+		global $wpdb;
+		$job_id = is_numeric( $job_id ) ? (string) $job_id : sanitize_text_field( (string) $job_id );
+		if ( '' === $job_id ) {
+			return null;
+		}
+		// Match middleware_job_id as string or int so DB column type doesn't cause misses.
+		if ( $type ) {
+			$row = $wpdb->get_row(
+				$wpdb->prepare(
+					"SELECT id, type, payload, status, middleware_job_id FROM {$this->table}
+					WHERE type = %s AND ( middleware_job_id = %s OR middleware_job_id = %d )
+					LIMIT 1",
+					$type,
+					$job_id,
+					absint( $job_id )
+				),
+				ARRAY_A
+			);
+		} else {
+			$row = $wpdb->get_row(
+				$wpdb->prepare(
+					"SELECT id, type, payload, status, middleware_job_id FROM {$this->table}
+					WHERE ( middleware_job_id = %s OR middleware_job_id = %d )
+					LIMIT 1",
+					$job_id,
+					absint( $job_id )
+				),
+				ARRAY_A
+			);
+		}
+		if ( $row && ! empty( $row['payload'] ) ) {
+			$row['payload'] = json_decode( $row['payload'], true );
+			if ( ! is_array( $row['payload'] ) ) {
+				$row['payload'] = array();
+			}
+		}
+		return $row;
+	}
+
+	/**
+	 * Mark a row as completed.
+	 *
+	 * @param int $id Row ID.
+	 * @return bool
+	 */
+	public function mark_completed( $id ) {
+		global $wpdb;
+		$now = current_time( 'mysql' );
+		return false !== $wpdb->update(
+			$this->table,
+			array(
+				'status'       => self::STATUS_COMPLETED,
+				'processed_at' => $now,
+				'error_message' => null,
+			),
+			array( 'id' => $id ),
+			array( '%s', '%s', '%s' ),
+			array( '%d' )
+		);
+	}
+
+	/**
+	 * Mark a row as failed.
+	 *
+	 * @param int    $id      Row ID.
+	 * @param string $message Error message.
+	 * @return bool
+	 */
+	public function mark_failed( $id, $message = '' ) {
+		global $wpdb;
+		$now = current_time( 'mysql' );
+		return false !== $wpdb->update(
+			$this->table,
+			array(
+				'status'        => self::STATUS_FAILED,
+				'processed_at'  => $now,
+				'error_message' => $message,
+			),
+			array( 'id' => $id ),
+			array( '%s', '%s', '%s' ),
+			array( '%d' )
+		);
+	}
+
+	/**
+	 * Release row for retry (increment attempts, set available_at, status back to pending).
+	 *
+	 * @param int $id     Row ID.
+	 * @param int $delay_seconds Seconds until available again.
+	 * @return bool
+	 */
+	public function release_for_retry( $id, $delay_seconds = 60 ) {
+		global $wpdb;
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT id, attempts, max_attempts FROM {$this->table} WHERE id = %d", $id ), ARRAY_A );
+		if ( ! $row ) {
+			return false;
+		}
+		$attempts = (int) $row['attempts'] + 1;
+		$max      = (int) $row['max_attempts'];
+		if ( $attempts >= $max ) {
+			/* translators: %d: maximum number of attempts */
+			return $this->mark_failed( $id, sprintf( __( 'Max attempts (%d) reached', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $max ) );
+		}
+		$available_at = gmdate( 'Y-m-d H:i:s', time() + $delay_seconds );
+		return false !== $wpdb->update(
+			$this->table,
+			array(
+				'status'       => self::STATUS_PENDING,
+				'reserved_at'  => null,
+				'attempts'     => $attempts,
+				'available_at' => $available_at,
+			),
+			array( 'id' => $id ),
+			array( '%s', '%s', '%d', '%s' ),
+			array( '%d' )
+		);
+	}
+
+	/**
+	 * Count pending rows for a type (or all types).
+	 *
+	 * @param string|null $type Optional type filter.
+	 * @return int
+	 */
+	public function count_pending( $type = null ) {
+		global $wpdb;
+		if ( $type ) {
+			return (int) $wpdb->get_var( $wpdb->prepare(
+				"SELECT COUNT(*) FROM {$this->table} WHERE type = %s AND status = %s AND available_at <= %s",
+				$type,
+				self::STATUS_PENDING,
+				current_time( 'mysql' )
+			) );
+		}
+		return (int) $wpdb->get_var( $wpdb->prepare(
+			"SELECT COUNT(*) FROM {$this->table} WHERE status = %s AND available_at <= %s",
+			self::STATUS_PENDING,
+			current_time( 'mysql' )
+		) );
+	}
+
+	/**
+	 * Count rows by status for a given type.
+	 *
+	 * @param string $type   Request type.
+	 * @param string $status Status.
+	 * @return int
+	 */
+	public function count_by_status( $type, $status ) {
+		global $wpdb;
+		$type   = sanitize_text_field( (string) $type );
+		$status = sanitize_text_field( (string) $status );
+		if ( '' === $type || '' === $status ) {
+			return 0;
+		}
+		
+		return (int) $wpdb->get_var( $wpdb->prepare(
+			"SELECT COUNT(*) FROM {$this->table} WHERE type = %s AND status = %s",
+			$type,
+			$status
+		) );
+	}
+
+	/**
+	 * Delete pending and processing rows for a type (e.g. on "Stop Export").
+	 *
+	 * @param string $type Request type.
+	 * @return int|false Number of rows deleted or false.
+	 */
+	public function delete_pending_by_type( $type ) {
+		global $wpdb;
+		return $wpdb->query( $wpdb->prepare(
+			"DELETE FROM {$this->table} WHERE type = %s AND status IN (%s, %s, %s, %s)",
+			$type,
+			self::STATUS_PENDING,
+			self::STATUS_PROCESSING,
+			self::STATUS_AWAITING_WEBHOOK,
+			self::STATUS_WEBHOOK_RECEIVED
+		) );
+	}
+
+	/**
+	 * Delete completed and failed rows for a type.
+	 *
+	 * Prevents the next import run from mixing prior completed/failed rows into progress totals
+	 * (e.g. 93 old completed + 93 new pending showing as 50% on a “new” run).
+	 *
+	 * @param string $type Request type.
+	 * @return int|false Number of rows deleted, or false on query failure.
+	 */
+	public function delete_completed_and_failed_for_type( $type ) {
+		global $wpdb;
+		$this->ensure_table_exists();
+		$type = sanitize_text_field( (string) $type );
+		if ( '' === $type ) {
+			return 0;
+		}
+		$result = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$this->table} WHERE type = %s AND status IN (%s, %s)",
+				$type,
+				self::STATUS_COMPLETED,
+				self::STATUS_FAILED
+			)
+		);
+		return false === $result ? false : (int) $result;
+	}
+
+	/**
+	 * Requeue rows stuck in "processing" for too long.
+	 *
+	 * This happens when a PHP fatal/timeout occurs after reserve_next() sets status=processing.
+	 * We move those rows back to pending so the worker can retry them.
+	 *
+	 * If a row is already at/over max_attempts, we mark it failed instead of requeuing.
+	 *
+	 * @param int         $stale_minutes Minutes a row can stay in processing before considered stale.
+	 * @param string|null $type          Optional type filter.
+	 * @return array{requeued:int, failed:int} Counts of affected rows.
+	 */
+	public function requeue_stale_processing( $stale_minutes = 15, $type = null ) {
+		global $wpdb;
+		$this->ensure_table_exists();
+
+		$stale_minutes = max( 1, absint( $stale_minutes ) );
+		$type          = $type ? sanitize_text_field( (string) $type ) : null;
+
+		$cutoff_ts = time() - ( $stale_minutes * MINUTE_IN_SECONDS );
+		$cutoff    = gmdate( 'Y-m-d H:i:s', $cutoff_ts );
+		$now       = current_time( 'mysql' );
+
+		$failed_error = sprintf(
+			/* translators: %d: number of minutes a job was stuck in processing */
+			__( 'Stuck in processing for > %d minutes (max attempts reached)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			$stale_minutes
+		);
+
+		if ( $type ) {
+			// First: mark rows that already reached max attempts as failed.
+			$failed_count = (int) $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$this->table}
+					SET status = %s, processed_at = %s, error_message = %s
+					WHERE status = %s AND reserved_at IS NOT NULL AND reserved_at < %s
+					AND attempts >= max_attempts AND type = %s",
+					self::STATUS_FAILED,
+					$now,
+					$failed_error,
+					self::STATUS_PROCESSING,
+					$cutoff,
+					$type
+				)
+			);
+
+			// Then: requeue remaining stale processing rows.
+			$requeued_count = (int) $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$this->table}
+					SET status = %s, reserved_at = NULL, available_at = %s
+					WHERE status = %s AND reserved_at IS NOT NULL AND reserved_at < %s
+					AND attempts < max_attempts AND type = %s",
+					self::STATUS_PENDING,
+					$now,
+					self::STATUS_PROCESSING,
+					$cutoff,
+					$type
+				)
+			);
+		} else {
+			// First: mark rows that already reached max attempts as failed.
+			$failed_count = (int) $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$this->table}
+					SET status = %s, processed_at = %s, error_message = %s
+					WHERE status = %s AND reserved_at IS NOT NULL AND reserved_at < %s
+					AND attempts >= max_attempts",
+					self::STATUS_FAILED,
+					$now,
+					$failed_error,
+					self::STATUS_PROCESSING,
+					$cutoff
+				)
+			);
+
+			// Then: requeue remaining stale processing rows.
+			$requeued_count = (int) $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$this->table}
+					SET status = %s, reserved_at = NULL, available_at = %s
+					WHERE status = %s AND reserved_at IS NOT NULL AND reserved_at < %s
+					AND attempts < max_attempts",
+					self::STATUS_PENDING,
+					$now,
+					self::STATUS_PROCESSING,
+					$cutoff
+				)
+			);
+		}
+
+		return array(
+			'requeued' => max( 0, $requeued_count ),
+			'failed'   => max( 0, $failed_count ),
+		);
+	}
+
+	/**
+	 * Delete completed/failed rows older than a given number of hours.
+	 *
+	 * Uses processed_at when present; falls back to created_at.
+	 *
+	 * @param int $hours Age threshold in hours (default: 2).
+	 * @return int Number of rows deleted.
+	 */
+	public function delete_old_processed( $hours = 2 ) {
+		global $wpdb;
+		$this->ensure_table_exists();
+
+		$hours = max( 1, absint( $hours ) );
+		$cutoff_ts = time() - ( $hours * HOUR_IN_SECONDS );
+		$cutoff    = gmdate( 'Y-m-d H:i:s', $cutoff_ts );
+
+		$deleted = (int) $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$this->table}
+				WHERE status IN (%s, %s)
+				AND (
+					( processed_at IS NOT NULL AND processed_at < %s )
+					OR ( ( processed_at IS NULL OR processed_at = '' ) AND created_at < %s )
+				)",
+				self::STATUS_COMPLETED,
+				self::STATUS_FAILED,
+				$cutoff,
+				$cutoff
+			)
+		);
+
+		return max( 0, $deleted );
+	}
+}
+// phpcs:enable

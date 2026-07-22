@@ -1,0 +1,2077 @@
+<?php
+/**
+ * Base API Class - Shared utilities and abstract interface
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Base API Class
+ *
+ * Abstract base class providing shared utilities and defining the interface
+ * that both legacy and JSON-2 backend implementations must follow.
+ */
+abstract class ERP7Sync_API_Base {
+
+	/**
+	 * Logger instance.
+	 *
+	 * @var ERP7Sync_Logger
+	 */
+	protected $logger;
+
+	/**
+	 * Cached settings array.
+	 *
+	 * @var array
+	 */
+	protected $settings;
+
+	/**
+	 * Middleware/connector API base URL (e.g. http://localhost:3000/api).
+	 * Set by subclasses that use middleware auth (Legacy, JSON2).
+	 *
+	 * @var string
+	 */
+	protected $api_url = '';
+
+	/**
+	 * JWT token from middleware login/register.
+	 * Set by subclasses that use middleware auth (Legacy, JSON2).
+	 *
+	 * @var string
+	 */
+	protected $token = '';
+
+	/**
+	 * Constructor.
+	 */
+	public function __construct() {
+		$this->logger = new ERP7Sync_Logger();
+	}
+
+	/**
+	 * Check if JWT token is expired.
+	 *
+	 * @param string $token JWT token.
+	 * @return bool True if expired or invalid, false if valid.
+	 */
+	protected function is_token_expired( $token ) {
+		if ( empty( $token ) ) {
+			return true;
+		}
+		try {
+			$parts = explode( '.', $token );
+			if ( 3 !== count( $parts ) ) {
+				return true;
+			}
+			$payload = json_decode( base64_decode( str_replace( array( '-', '_' ), array( '+', '/' ), $parts[1] ) ), true );
+			if ( ! $payload || ! isset( $payload['exp'] ) ) {
+				return true;
+			}
+			return $payload['exp'] < time();
+		} catch ( Exception $e ) {
+			$this->logger->warning( 'Error checking token expiration: ' . $e->getMessage(), 'api' );
+			return true;
+		}
+	}
+
+	/**
+	 * Authenticate with middleware (login with domain, fallback to register).
+	 *
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function authenticate() {
+		$domain = erp7sync_get_setting( 'domain', get_site_url() );
+
+		if ( empty( $domain ) || empty( $this->api_url ) ) {
+			return new WP_Error( 'missing_credentials', __( 'API URL and domain are required', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// If the Odoo credentials (URL/DB/username/password or API key/version) changed since the last
+		// successful registration, /auth/login (which only sends the domain) would keep the connector on the
+		// old stored key. Force a re-register so the new credentials are pushed with settings_updated=1.
+		// Throttle so a persistently failing key doesn't add a slow XML-RPC register to every single
+		// API call. The throttle is cleared when settings are saved, so a real key change re-registers
+		// immediately; otherwise we retry at most once per window.
+		if ( $this->credentials_changed_since_registration() && false === get_transient( 'erp7sync_force_register_throttle' ) ) {
+			set_transient( 'erp7sync_force_register_throttle', time(), 120 );
+			$this->logger->info( 'Odoo credentials changed since last registration; forcing re-register to push new key', 'api' );
+			$this->token = '';
+			delete_option( 'erp7sync_api_token' );
+			$register_result = $this->register();
+			if ( ! is_wp_error( $register_result ) ) {
+				return $register_result;
+			}
+			// If forced re-register failed, fall through to the normal login/register flow below.
+			$this->logger->warning( 'Forced re-register failed, falling back to login flow: ' . $register_result->get_error_message(), 'api' );
+		}
+
+		$login_payload = array( 'domain' => $domain );
+		if ( function_exists( 'erp7sync_get_callback_base_url' ) ) {
+			$callback_base_url = erp7sync_get_callback_base_url();
+			if ( '' !== $callback_base_url ) {
+				$login_payload['callback_base_url'] = $callback_base_url;
+			}
+		}
+		if ( function_exists( 'erp7sync_ensure_order_sync_webhook_secret' ) ) {
+			$login_payload['webhook_secret'] = erp7sync_ensure_order_sync_webhook_secret();
+		}
+		if ( function_exists( 'erp7sync_get_auth_plan_type' ) ) {
+			$plan_type = erp7sync_get_auth_plan_type();
+			if ( '' !== $plan_type ) {
+				$login_payload['plan_type'] = $plan_type;
+			}
+		}
+
+		$this->logger->info( 'Attempting middleware login', 'api' );
+		$response = $this->post_auth_request( '/auth/login', $login_payload );
+		$login_error = $this->parse_auth_response( $response );
+		if ( true === $login_error ) {
+			return true;
+		}
+
+		if ( $this->is_subscription_required_auth_error( $login_error ) && empty( $login_payload['plan_type'] ) ) {
+			$login_payload['plan_type'] = 'free';
+			$this->logger->info( 'Retrying middleware login with plan_type free', 'api' );
+			$response = $this->post_auth_request( '/auth/login', $login_payload );
+			$login_error = $this->parse_auth_response( $response );
+			if ( true === $login_error ) {
+				return true;
+			}
+		}
+
+		$this->logger->info( 'Login failed or token expired, falling back to register', 'api' );
+		return $this->register();
+	}
+
+	/**
+	 * Register with middleware (same endpoint and payload for Legacy and JSON2).
+	 *
+	 * @param string|null $forced_plan_type Optional plan_type override (e.g. "free").
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function register( $forced_plan_type = null ) {
+		$settings = $this->get_settings();
+
+		$odoo_url      = isset( $settings['odoo_url'] ) ? trim( $settings['odoo_url'] ) : '';
+		$odoo_database = isset( $settings['odoo_database'] ) ? trim( $settings['odoo_database'] ) : ( isset( $settings['database'] ) ? trim( $settings['database'] ) : '' );
+		$odoo_username = isset( $settings['odoo_username'] ) ? trim( $settings['odoo_username'] ) : '';
+		$odoo_password = isset( $settings['odoo_password'] ) ? trim( $settings['odoo_password'] ) : ( isset( $settings['password'] ) ? trim( $settings['password'] ) : '' );
+
+		if ( empty( $odoo_url ) || empty( $odoo_database ) || empty( $odoo_username ) || empty( $odoo_password ) ) {
+			$missing = array();
+			if ( empty( $odoo_url ) ) {
+				$missing[] = 'Odoo URL';
+			}
+			if ( empty( $odoo_database ) ) {
+				$missing[] = 'Database';
+			}
+			if ( empty( $odoo_username ) ) {
+				$missing[] = 'Username';
+			}
+			if ( empty( $odoo_password ) ) {
+				$missing[] = 'Password';
+			}
+			$this->logger->error(
+				sprintf(
+					/* translators: %s: comma-separated list of missing fields */
+					__( 'Cannot register: Missing required fields: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					implode( ', ', $missing )
+				),
+				'api'
+			);
+			return new WP_Error( 'missing_required_fields', __( 'Cannot register: missing Odoo URL, database, username or password.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$version_raw = erp7sync_get_setting( 'version', get_option( 'erp7sync_version', '14' ) );
+		$version_raw = $version_raw ? $version_raw : '14';
+		if ( preg_match( '/^\d+$/', (string) $version_raw ) ) {
+			$odoo_server_version = $version_raw . '.0';
+		} elseif ( preg_match( '/^\d+\.\d+$/', (string) $version_raw ) ) {
+			$odoo_server_version = $version_raw;
+		} else {
+			$odoo_server_version = '15.0';
+		}
+
+		$data = array(
+			'domain'               => get_site_url(),
+			'callback_base_url'    => function_exists( 'erp7sync_get_callback_base_url' ) ? erp7sync_get_callback_base_url() : untrailingslashit( home_url() ),
+			'odoo_host'            => $odoo_url,
+			'odoo_db_name'         => $odoo_database,
+			'odoo_username'        => $odoo_username,
+			'odoo_password'        => $odoo_password,
+			'settings_updated'     => 1,
+			'admin_email'          => get_option( 'admin_email' ),
+			'odoo_plugin_version'  => defined( 'ERP7SYNC_VERSION' ) ? ERP7SYNC_VERSION : '',
+			'odoo_server_version'   => $odoo_server_version,
+			'webhook_secret'       => function_exists( 'erp7sync_ensure_order_sync_webhook_secret' ) ? erp7sync_ensure_order_sync_webhook_secret() : '',
+		);
+
+		// Free tier: product sync without paid subscription (middleware may provision a free plan).
+		$plan_type = is_string( $forced_plan_type ) ? $forced_plan_type : '';
+		if ( '' === $plan_type && function_exists( 'erp7sync_get_auth_plan_type' ) ) {
+			$plan_type = erp7sync_get_auth_plan_type();
+		}
+		if ( '' !== $plan_type ) {
+			$data['plan_type'] = $plan_type;
+		}
+		$data = apply_filters( 'erp7sync_auth_register_data', $data );
+
+		$response = $this->post_auth_request( '/auth/register', $data );
+
+		if ( is_wp_error( $response ) ) {
+			$this->logger->error( 'Registration failed: ' . $response->get_error_message(), 'api' );
+			return $response;
+		}
+
+		$body = json_decode( wp_remote_retrieve_body( $response ), true );
+
+		if ( isset( $body['success'] ) && $body['success'] ) {
+			if ( isset( $body['data']['token'] ) ) {
+				$this->token = $body['data']['token'];
+				update_option( 'erp7sync_api_token', $this->token );
+				if ( isset( $body['data']['odoo_version'] ) ) {
+					$this->save_detected_version( $body['data']['odoo_version'] );
+				}
+				if ( isset( $body['data']['odoo_uid'] ) ) {
+					update_option( 'erp7sync_odoo_uid', $body['data']['odoo_uid'] );
+				}
+				// Record which credentials were pushed so future authenticate() calls can detect changes.
+				update_option( 'erp7sync_registered_credentials_hash', $this->get_credentials_hash() );
+				$this->logger->info( 'Registration successful', 'api' );
+				return true;
+			}
+		}
+
+		$error_message = isset( $body['message'] ) ? $body['message'] : __( 'Unknown registration error', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		$error_code    = isset( $body['data']['error_code'] ) ? $body['data']['error_code'] : 'UNKNOWN_ERROR';
+		$database      = isset( $body['data']['database'] ) ? $body['data']['database'] : '';
+		$suggestion    = isset( $body['data']['suggestion'] ) ? $body['data']['suggestion'] : '';
+
+		if ( $this->is_subscription_required_auth_error( $error_message ) && 'free' !== $plan_type ) {
+			$this->logger->info( 'Registration rejected for subscription, retrying with plan_type free', 'api' );
+			return $this->register( 'free' );
+		}
+
+		if ( $this->is_subscription_required_auth_error( $error_message ) && function_exists( 'erp7sync_subscription_required_message' ) ) {
+			$error_message = erp7sync_subscription_required_message( $this->api_url );
+		}
+
+		if ( 'DATABASE_NOT_FOUND' === $error_code && $database ) {
+			$error_message = sprintf(
+				/* translators: %s: Database name */
+				__( 'Database "%s" does not exist on the Odoo server. Please verify the database name in your WordPress settings matches the exact database name in Odoo (case-sensitive).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$database
+			);
+			if ( $suggestion ) {
+				$error_message .= "\n\n" . $suggestion;
+			}
+		}
+
+		$this->logger->error( 'Registration failed: ' . $error_message . ( $database ? ' (Database: ' . $database . ')' : '' ), 'api' );
+		return new WP_Error(
+			'registration_failed',
+			$error_message,
+			array(
+				'error_code' => $error_code,
+				'database'   => $database,
+				'suggestion' => $suggestion,
+			)
+		);
+	}
+
+	/**
+	 * POST JSON to a middleware auth endpoint.
+	 *
+	 * @param string $endpoint Path such as /auth/login.
+	 * @param array  $payload  Request body.
+	 * @return array|WP_Error
+	 */
+	protected function post_auth_request( $endpoint, $payload ) {
+		return wp_remote_post(
+			rtrim( $this->api_url, '/' ) . $endpoint,
+			array(
+				'headers' => array( 'Content-Type' => 'application/json' ),
+				'body'    => wp_json_encode( $payload ),
+				'timeout' => 30,
+			)
+		);
+	}
+
+	/**
+	 * Parse a middleware auth response and persist token metadata.
+	 *
+	 * @param array|WP_Error $response HTTP response.
+	 * @return true|string|WP_Error True on success, otherwise an error message.
+	 */
+	protected function parse_auth_response( $response ) {
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$body = json_decode( wp_remote_retrieve_body( $response ), true );
+		if ( isset( $body['success'] ) && $body['success'] && isset( $body['data']['token'] ) ) {
+			$this->token = $body['data']['token'];
+			update_option( 'erp7sync_api_token', $this->token );
+			if ( isset( $body['data']['odoo_version'] ) ) {
+				$this->save_detected_version( $body['data']['odoo_version'] );
+			}
+			if ( isset( $body['data']['odoo_uid'] ) ) {
+				update_option( 'erp7sync_odoo_uid', $body['data']['odoo_uid'] );
+			}
+			return true;
+		}
+
+		if ( isset( $body['message'] ) && is_string( $body['message'] ) && '' !== $body['message'] ) {
+			return $body['message'];
+		}
+
+		return __( 'Authentication failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+
+	/**
+	 * Whether an auth error indicates the connector rejected the site for billing.
+	 *
+	 * @param string|WP_Error $error Error message or object.
+	 * @return bool
+	 */
+	protected function is_subscription_required_auth_error( $error ) {
+		$message = is_wp_error( $error ) ? $error->get_error_message() : (string) $error;
+		$message = strtolower( $message );
+		return false !== strpos( $message, 'subscription required' )
+			|| false !== strpos( $message, 'subscription_required' );
+	}
+
+	/**
+	 * Build a hash of the current Odoo credentials used for registration.
+	 *
+	 * Used to detect when the connection details (including the API key) have changed so the
+	 * plugin can force a re-register and push the new credentials to the connector.
+	 *
+	 * @return string MD5 hash, or empty string when required credentials are missing.
+	 */
+	protected function get_credentials_hash() {
+		$settings = $this->get_settings();
+
+		$odoo_url      = isset( $settings['odoo_url'] ) ? trim( $settings['odoo_url'] ) : '';
+		$odoo_database = isset( $settings['odoo_database'] ) ? trim( $settings['odoo_database'] ) : ( isset( $settings['database'] ) ? trim( $settings['database'] ) : '' );
+		$odoo_username = isset( $settings['odoo_username'] ) ? trim( $settings['odoo_username'] ) : ( isset( $settings['username'] ) ? trim( $settings['username'] ) : '' );
+		$odoo_password = isset( $settings['odoo_password'] ) ? trim( $settings['odoo_password'] ) : ( isset( $settings['password'] ) ? trim( $settings['password'] ) : '' );
+		$version       = isset( $settings['version'] ) ? trim( (string) $settings['version'] ) : '';
+
+		// Require the same fields register() requires; otherwise a hash would be meaningless.
+		if ( '' === $odoo_url || '' === $odoo_database || '' === $odoo_username || '' === $odoo_password ) {
+			return '';
+		}
+
+		return md5( implode( '|', array( $odoo_url, $odoo_database, $odoo_username, $odoo_password, $version ) ) );
+	}
+
+	/**
+	 * Whether the Odoo credentials changed since the last successful registration.
+	 *
+	 * @return bool
+	 */
+	protected function credentials_changed_since_registration() {
+		$current_hash = $this->get_credentials_hash();
+		if ( '' === $current_hash ) {
+			return false;
+		}
+
+		$registered_hash = get_option( 'erp7sync_registered_credentials_hash', '' );
+		return $current_hash !== $registered_hash;
+	}
+
+	/**
+	 * Get cached settings (single place to pull unified settings).
+	 *
+	 * @return array
+	 */
+	protected function get_settings() {
+		if ( null === $this->settings ) {
+			$this->settings = erp7sync_get_settings();
+		}
+
+		return $this->settings;
+	}
+
+	/**
+	 * Get unified settings (all plugin settings in one array).
+	 *
+	 * @return array
+	 */
+	protected function get_unified_settings() {
+		return get_option( 'erp7sync_integration_settings', array() );
+	}
+
+	/**
+	 * Normalize version string to "major.minor".
+	 *
+	 * @param string $version Raw version string.
+	 * @return array { normalized: string, major: int }
+	 */
+	protected function normalize_version( $version ) {
+		$normalized = '';
+		$major = 0;
+
+		if ( empty( $version ) ) {
+			return array(
+				'normalized' => '',
+				'major'      => 0,
+			);
+		}
+
+		if ( is_numeric( $version ) ) {
+			$version_int = absint( $version );
+			// Validate reasonable version range (Odoo versions are typically 8-25)
+			if ( $version_int >= 8 && $version_int <= 25 ) {
+				$normalized = $version_int . '.0';
+				$major      = $version_int;
+			}
+		} elseif ( is_string( $version ) ) {
+			// First try to match standard version format: X.Y or X.Y.Z
+			if ( preg_match( '/^(\\d{1,2})\\.(\\d{1,2})(?:\\.(\\d+))?/', $version, $matches ) ) {
+				$major_int = absint( $matches[1] );
+				// Validate reasonable version range
+				if ( $major_int >= 8 && $major_int <= 25 ) {
+					$major      = $major_int;
+					$normalized = $matches[1] . '.' . $matches[2];
+				}
+			} elseif ( preg_match( '/^(\\d{1,2})(?![\\d\\.])/', $version, $matches ) ) {
+				// Match standalone version number (not part of larger number)
+				// e.g., "19" but not "300" or "19.0.1" (already handled above)
+				$major_int = absint( $matches[1] );
+				if ( $major_int >= 8 && $major_int <= 25 ) {
+					$major      = $major_int;
+					$normalized = $matches[1] . '.0';
+				}
+			}
+		}
+
+		return array(
+			'normalized' => $normalized,
+			'major'      => $major,
+		);
+	}
+
+	/**
+	 * Get effective Odoo version (detected preferred, fallback to configured).
+	 *
+	 * @return array { detected: string, configured: string, normalized: string, major: int }
+	 */
+	protected function get_effective_odoo_version() {
+		$settings           = $this->get_settings();
+		$configured_version = isset( $settings['version'] ) ? $settings['version'] : '';
+		$detected_version   = get_option( 'erp7sync_version', '' );
+
+		if ( empty( $detected_version ) ) {
+			// Backward compatible key name.
+			$detected_version = get_option( 'erp7sync_odoo_version', '' );
+		}
+
+		// Try detected version first, but validate it
+		$version_to_use = $configured_version; // Default to configured
+		$detected_normalized = null;
+		$valid_detected_version = ''; // Only store valid detected versions
+		
+		if ( ! empty( $detected_version ) ) {
+			$detected_normalized = $this->normalize_version( $detected_version );
+			// Only use detected version if it's valid (has normalized value and reasonable major version)
+			if ( ! empty( $detected_normalized['normalized'] ) && $detected_normalized['major'] >= 8 && $detected_normalized['major'] <= 25 ) {
+				$version_to_use = $detected_version;
+				$valid_detected_version = $detected_version; // Store valid version
+			} else {
+				// Invalid detected version - log, clear it, and fall back to configured
+				$this->logger->warning( sprintf( 'Invalid detected version "%s" (normalized: %s, major: %d). Clearing invalid version and using configured version instead.', $detected_version, $detected_normalized['normalized'] ?? 'empty', $detected_normalized['major'] ?? 0 ), 'api' );
+				// Clear invalid detected versions from database
+				delete_option( 'erp7sync_version' );
+				delete_option( 'erp7sync_odoo_version' );
+			}
+		}
+
+		// Normalize the version we're actually using
+		$normalized = $this->normalize_version( $version_to_use );
+		
+		// If configured version is also invalid, try to use it anyway but log a warning
+		if ( empty( $normalized['normalized'] ) && ! empty( $configured_version ) ) {
+			$this->logger->warning( sprintf( 'Configured version "%s" could not be normalized. Backend selection may default to legacy.', $configured_version ), 'api' );
+		}
+
+		return array(
+			'detected'   => $valid_detected_version ? $valid_detected_version : '', // Only return valid detected version
+			'configured' => $configured_version,
+			'normalized' => $normalized['normalized'],
+			'major'      => $normalized['major'],
+		);
+	}
+
+	/**
+	 * Get Odoo server version formatted for connector (e.g. "19.0", "14.0").
+	 * Used so the connector can identify version and request type (legacy vs JSON-2).
+	 *
+	 * @return string Version string in X.0 format.
+	 */
+	protected function get_odoo_server_version_formatted() {
+		$version   = $this->get_effective_odoo_version();
+		$normalized = isset( $version['normalized'] ) ? $version['normalized'] : '';
+		return is_string( $normalized ) && $normalized !== '' ? $normalized : '14.0';
+	}
+
+	/**
+	 * Save detected Odoo version to WordPress options.
+	 * 
+	 * IMPORTANT: This saves the detected version (from Odoo) separately from user-selected version.
+	 * - User-selected version: stays in erp7sync_integration_settings['version']
+	 * - Detected version: saved in erp7sync_version (legacy option)
+	 *
+	 * @param string $version Detected version from Odoo.
+	 * @return void
+	 */
+	protected function save_detected_version( $version ) {
+		$detected_version = sanitize_text_field( $version );
+		
+		// Save detected version to legacy option (erp7sync_version)
+		// This is the actual database version detected from Odoo
+		update_option( 'erp7sync_version', $detected_version );
+		
+		// Also save to erp7sync_odoo_version for backward compatibility
+		update_option( 'erp7sync_odoo_version', $detected_version );
+		
+		// NOTE: We do NOT overwrite erp7sync_integration_settings['version']
+		// That should remain as the user-selected version from settings
+		
+		$this->logger->info( 'Detected Odoo version: ' . $detected_version . ' (saved to erp7sync_version, user-selected version preserved in settings)', 'api' );
+	}
+
+	/**
+	 * Prepare product data for API sync.
+	 *
+	 * @param WC_Product $product Product object.
+	 * @return array Product data array.
+	 * @throws Exception If product is invalid.
+	 */
+	protected function prepare_product_data( $product ) {
+		if ( ! is_a( $product, 'WC_Product' ) ) {
+			throw new Exception( esc_html__( 'Invalid product object', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$product_id = $product->get_id();
+		if ( ! $product_id ) {
+			throw new Exception( esc_html__( 'Product ID is missing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// Validate required fields.
+		$name = $product->get_name();
+		if ( empty( $name ) ) {
+			/*
+			 * Translators: %d: Product ID.
+			 */
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped,WordPress.Security.EscapeOutput.OutputNotEscaped -- Exception message, not output
+			// phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+			throw new Exception( esc_html( sprintf( __( 'Product %d has no name', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $product_id ) ) ); // phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+		}
+
+		$sku = $product->get_sku();
+		if ( empty( $sku ) ) {
+			$sku = '';
+		}
+
+		$stock_quantity = $product->get_stock_quantity();
+		if ( empty( $stock_quantity ) ) {
+			$stock_quantity = 0;
+		}
+
+		$product_data = array(
+			'woo_id' => $product_id,
+			'name' => sanitize_text_field( $name ),
+			'sku' => sanitize_text_field( $sku ),
+			'price' => erp7sync_format_price( $product->get_regular_price() ),
+			'sale_price' => erp7sync_format_price( $product->get_sale_price() ),
+			'description' => wp_kses_post( $product->get_description() ),
+			'short_description' => wp_kses_post( $product->get_short_description() ),
+			'stock_quantity' => absint( $stock_quantity ),
+			'manage_stock' => $product->get_manage_stock() ? true : false,
+			'type' => sanitize_text_field( $product->get_type() ),
+		);
+
+		// Handle variable products with variations.
+		if ( $product->is_type( 'variable' ) ) {
+			$product_data['is_variable'] = true;
+			$product_data['variations'] = $this->prepare_variations_data( $product );
+			$product_data['attributes'] = $this->prepare_attributes_data( $product );
+		}
+
+		return $product_data;
+	}
+
+	/**
+	 * Prepare variations data for variable product.
+	 *
+	 * @param WC_Product_Variable $product Variable product.
+	 * @return array Variations data.
+	 */
+	protected function prepare_variations_data( $product ) {
+		if ( ! is_a( $product, 'WC_Product_Variable' ) ) {
+			return array();
+		}
+
+		$variations = array();
+		$children = $product->get_children();
+
+		if ( empty( $children ) ) {
+			$this->logger->warning(
+				sprintf(
+					/* translators: 1: product name, 2: WC product ID */
+					__(
+						'Variable product "%1$s" (ID: %2$d) has no variation rows in WooCommerce — only attribute options exist. Open the product → Variations → create variations (e.g. "Generate variations from all attributes") so each combination exists as a variation with its own SKU. Until then, bulk-sync will send an empty "variations" array.',
+						'erp7-solutions-sync-for-odoo-and-woocommerce'
+					),
+					$product->get_name(),
+					$product->get_id()
+				),
+				'product'
+			);
+		}
+
+		foreach ( $children as $variation_id ) {
+			$variation = wc_get_product( $variation_id );
+
+			if ( ! $variation || ! is_a( $variation, 'WC_Product_Variation' ) ) {
+				continue;
+			}
+
+			// Each variation must have a unique SKU (Odoo default_code). Allow filter to supply or normalize SKU.
+			$variation_sku = $variation->get_sku();
+			$variation_sku = is_string( $variation_sku ) ? trim( $variation_sku ) : '';
+			$variation_sku = apply_filters( 'erp7sync_variation_sku_for_export', $variation_sku, $variation, $product );
+			$variation_sku = is_string( $variation_sku ) ? trim( $variation_sku ) : '';
+
+			$parent_sku = $product->get_sku();
+			$parent_sku = is_string( $parent_sku ) ? trim( $parent_sku ) : '';
+
+			if ( $variation_sku === '' ) {
+				$this->logger->warning(
+					sprintf(
+						'Variation "%s" (ID: %d) of product "%s" (ID: %d) has no SKU. Skipping from export. Add a unique SKU on each variation.',
+						$variation->get_name(),
+						$variation_id,
+						$product->get_name(),
+						$product->get_id()
+					),
+					'product'
+				);
+				continue;
+			}
+
+			// Only treat "same as parent" as invalid when the parent actually has a SKU.
+			if ( $parent_sku !== '' && $variation_sku === $parent_sku ) {
+				$this->logger->warning(
+					sprintf(
+						'Variation "%s" (ID: %d) of product "%s" (ID: %d) has the same SKU as the parent. Skipping from export.',
+						$variation->get_name(),
+						$variation_id,
+						$product->get_name(),
+						$product->get_id()
+					),
+					'product'
+				);
+				continue;
+			}
+
+			// Get variation attributes.
+			$variation_attributes = array();
+			$attributes = $variation->get_attributes();
+
+			foreach ( $attributes as $attr_name => $attr_value ) {
+				// Remove 'pa_' prefix if present.
+				$clean_attr_name = str_replace( 'pa_', '', $attr_name );
+				$variation_attributes[ $clean_attr_name ] = $attr_value;
+			}
+
+			$variation_stock = $variation->get_stock_quantity();
+			if ( empty( $variation_stock ) ) {
+				$variation_stock = 0;
+			}
+
+			// CRITICAL: Get variation's own price - MUST read from variation's meta, NOT parent product
+			// This ensures each WC variation's price is correctly synced to its corresponding Odoo variant
+			$variation_regular_price = get_post_meta( $variation_id, '_regular_price', true );
+			$variation_sale_price = get_post_meta( $variation_id, '_sale_price', true );
+			
+			// If meta is empty, try get_regular_price() as fallback (but log it as a warning)
+			if ( empty( $variation_regular_price ) || $variation_regular_price === '' ) {
+				$variation_regular_price = $variation->get_regular_price();
+				if ( ! empty( $variation_regular_price ) && $variation_regular_price !== '' ) {
+					$this->logger->warning( 
+						sprintf( 
+							'Variation %d (SKU: %s) has no _regular_price meta, falling back to get_regular_price() = %s', 
+							$variation_id, 
+							$variation_sku,
+							$variation_regular_price
+						), 
+						'product' 
+					);
+				} else {
+					// If still empty, log error - this variation has no price set
+					$this->logger->error( 
+						sprintf( 
+							'Variation %d (SKU: %s) has NO price set - neither _regular_price meta nor get_regular_price() returned a value', 
+							$variation_id, 
+							$variation_sku
+						), 
+						'product' 
+					);
+				}
+			} else {
+				// Log successful price retrieval for debugging
+				$this->logger->debug( 
+					sprintf( 
+						'Variation %d (SKU: %s) price fetched from _regular_price meta = %s', 
+						$variation_id, 
+						$variation_sku,
+						$variation_regular_price
+					), 
+					'product' 
+				);
+			}
+			
+			// If sale price meta is empty, try get_sale_price() as fallback
+			if ( empty( $variation_sale_price ) || $variation_sale_price === '' ) {
+				$variation_sale_price = $variation->get_sale_price();
+			}
+
+			// Format price for Odoo (ensure it's a float with 2 decimal places)
+			$formatted_price = erp7sync_format_price( $variation_regular_price );
+			$formatted_sale_price = erp7sync_format_price( $variation_sale_price );
+			
+			$variation_data = array(
+				'woo_id' => $variation_id,
+				'sku' => sanitize_text_field( $variation_sku ),
+				'price' => $formatted_price,
+				'sale_price' => $formatted_sale_price,
+				'stock_quantity' => absint( $variation_stock ),
+				'manage_stock' => $variation->get_manage_stock() ? true : false,
+				'attributes' => $variation_attributes,
+				'image_id' => $variation->get_image_id(),
+			);
+			
+			// Log the price being synced for debugging - explicitly show WC variation → Odoo variant mapping
+			$this->logger->info( 
+				sprintf( 
+					'[Price Fetch] WC Variation %d (SKU: %s): Regular price = %s (raw: %s) → Formatted for Odoo = %.2f', 
+					$variation_id, 
+					$variation_sku,
+					$variation_regular_price,
+					$variation_regular_price,
+					$formatted_price
+				), 
+				'product' 
+			);
+			$this->logger->debug( 
+				sprintf( 
+					'Variation %d (SKU: %s) - Regular Price: %s, Sale Price: %s', 
+					$variation_id, 
+					$variation_sku,
+					$variation_data['price'],
+					$variation_data['sale_price']
+				), 
+				'product' 
+			);
+
+			// Get Odoo variation ID if synced before.
+			$odoo_variation_id = get_post_meta( $variation_id, '_odoo_variation_id', true );
+			if ( $odoo_variation_id ) {
+				$variation_data['odoo_variation_id'] = absint( $odoo_variation_id );
+			}
+
+			$variations[] = $variation_data;
+		}
+
+		// If all variations were skipped, log warning.
+		if ( empty( $variations ) && ! empty( $children ) ) {
+			$this->logger->warning(
+				sprintf(
+					/* translators: 1: product name, 2: product ID, 3: number of variation rows */
+					__(
+						'All %3$d variation row(s) of variable product "%1$s" (ID: %2$d) were skipped (missing or duplicate SKU). Fix SKUs on each variation or use filter erp7sync_variation_sku_for_export.',
+						'erp7-solutions-sync-for-odoo-and-woocommerce'
+					),
+					$product->get_name(),
+					$product->get_id(),
+					count( $children )
+				),
+				'product'
+			);
+		}
+
+		return $variations;
+	}
+
+	/**
+	 * Prepare attributes data for variable product
+	 *
+	 * @param WC_Product_Variable $product Variable product.
+	 * @return array Attributes data
+	 */
+	protected function prepare_attributes_data( $product ) {
+		if ( ! is_a( $product, 'WC_Product_Variable' ) ) {
+			return array();
+		}
+
+		$attributes_data = array();
+		$attributes = $product->get_attributes();
+
+		foreach ( $attributes as $attribute ) {
+			if ( ! $attribute->get_variation() ) {
+				continue; // Skip non-variation attributes.
+			}
+
+			$attribute_name = $attribute->get_name();
+			$clean_name = str_replace( 'pa_', '', $attribute_name );
+
+			$terms = $attribute->get_terms();
+			$term_names = array();
+
+			if ( ! empty( $terms ) ) {
+				foreach ( $terms as $term ) {
+					$term_names[] = $term->name;
+				}
+			} else {
+				// Get terms from options if terms not loaded (taxonomy attribute).
+				$options = $attribute->get_options();
+				if ( ! empty( $options ) ) {
+					foreach ( $options as $option_id ) {
+						$term = get_term( $option_id );
+						if ( $term && ! is_wp_error( $term ) ) {
+							$term_names[] = $term->name;
+						}
+					}
+				}
+			}
+
+			// Fallback: collect unique values from variations (e.g. custom/non-taxonomy attributes).
+			if ( empty( $term_names ) ) {
+				$term_names = $this->get_attribute_options_from_variations( $product, $attribute_name, $clean_name );
+			}
+
+			$attributes_data[] = array(
+				'name' => sanitize_text_field( $clean_name ),
+				'slug' => sanitize_text_field( $attribute_name ),
+				'options' => array_map( 'sanitize_text_field', array_values( array_unique( $term_names ) ) ),
+			);
+		}
+
+		return $attributes_data;
+	}
+
+	/**
+	 * Get unique attribute option values from variable product variations.
+	 * Used when product attribute has no terms (e.g. custom/non-taxonomy variation attributes).
+	 *
+	 * @param WC_Product_Variable $product       Variable product.
+	 * @param string              $attribute_name Attribute name (e.g. pa_size or size).
+	 * @param string              $clean_name    Attribute name without pa_ prefix.
+	 * @return array List of unique option values (slugs or names).
+	 */
+	protected function get_attribute_options_from_variations( $product, $attribute_name, $clean_name ) {
+		$values = array();
+		$children = $product->get_children();
+		$possible_keys = array( $attribute_name, $clean_name, 'pa_' . $clean_name, 'attribute_' . $attribute_name, 'attribute_' . $clean_name );
+
+		foreach ( $children as $variation_id ) {
+			$variation = wc_get_product( $variation_id );
+			if ( ! $variation || ! is_a( $variation, 'WC_Product_Variation' ) ) {
+				continue;
+			}
+			$attrs = $variation->get_attributes();
+			foreach ( $possible_keys as $key ) {
+				if ( isset( $attrs[ $key ] ) && $attrs[ $key ] !== '' ) {
+					$values[] = $attrs[ $key ];
+					break;
+				}
+			}
+		}
+
+		return array_values( array_unique( array_filter( $values ) ) );
+	}
+
+	/**
+	 * Prepare customer data for API sync.
+	 *
+	 * @param WC_Customer $customer Customer object.
+	 * @return array Customer data array.
+	 * @throws Exception If customer is invalid.
+	 */
+	protected function prepare_customer_data( $customer ) {
+		if ( ! is_a( $customer, 'WC_Customer' ) ) {
+			throw new Exception( esc_html__( 'Invalid customer object', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$customer_id = $customer->get_id();
+		if ( ! $customer_id ) {
+			throw new Exception( esc_html__( 'Customer ID is missing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// Validate email.
+		$email = $customer->get_email();
+		if ( empty( $email ) || ! is_email( $email ) ) {
+			/*
+			 * Translators: %d: Customer ID.
+			 */
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped,WordPress.Security.EscapeOutput.OutputNotEscaped -- Exception message, not output
+			// phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+			throw new Exception( esc_html( sprintf( __( 'Customer %d has invalid or missing email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $customer_id ) ) ); // phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+		}
+
+		return array(
+			'woo_id' => $customer_id,
+			'email' => sanitize_email( $email ),
+			'first_name' => sanitize_text_field( $customer->get_first_name() ),
+			'last_name' => sanitize_text_field( $customer->get_last_name() ),
+			'phone' => sanitize_text_field( $customer->get_billing_phone() ),
+			'company' => sanitize_text_field( $customer->get_billing_company() ),
+			'address' => array(
+				'street' => sanitize_text_field( $customer->get_billing_address_1() ),
+				'street2' => sanitize_text_field( $customer->get_billing_address_2() ),
+				'city' => sanitize_text_field( $customer->get_billing_city() ),
+				'state' => sanitize_text_field( $customer->get_billing_state() ),
+				'zip' => sanitize_text_field( $customer->get_billing_postcode() ),
+				'country' => sanitize_text_field( $customer->get_billing_country() ),
+			),
+			'shipping' => array(
+				'street' => sanitize_text_field( $customer->get_shipping_address_1() ),
+				'street2' => sanitize_text_field( $customer->get_shipping_address_2() ),
+				'city' => sanitize_text_field( $customer->get_shipping_city() ),
+				'state' => sanitize_text_field( $customer->get_shipping_state() ),
+				'zip' => sanitize_text_field( $customer->get_shipping_postcode() ),
+				'country' => sanitize_text_field( $customer->get_shipping_country() ),
+			),
+		);
+	}
+
+	/**
+	 * Prepare order data for API sync.
+	 *
+	 * @param WC_Order $order Order object.
+	 * @return array Order data array.
+	 * @throws Exception If order is invalid.
+	 */
+	protected function prepare_order_data( $order ) {
+		if ( ! is_a( $order, 'WC_Order' ) ) {
+			throw new Exception( esc_html__( 'Invalid order object', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$order_id = $order->get_id();
+		if ( ! $order_id ) {
+			throw new Exception( esc_html__( 'Order ID is missing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// Validate + choose emails for payload.
+		// - billing.email must stay aligned with WooCommerce billing details (address/name/etc).
+		// - customer_email may be overridden when mapping to a single Odoo customer is enabled.
+		$billing_email  = $order->get_billing_email();
+		$customer_email = $billing_email;
+
+		// If the active backend supports mapping orders to a single Odoo customer,
+		// override only the outgoing `customer_email` (top-level field) for /orders/sync.
+		if ( method_exists( $this, 'get_mapped_customer_email' ) ) {
+			$mapped_email = $this->get_mapped_customer_email( $order );
+			if ( ! empty( $mapped_email ) && is_email( $mapped_email ) ) {
+				$customer_email = $mapped_email;
+			}
+		}
+
+		// Export requires a valid customer_email for Odoo mapping.
+		// (billing.email may be empty/invalid; we still pass it through as-is.)
+		if ( empty( $customer_email ) || ! is_email( $customer_email ) ) {
+			/*
+			 * Translators: %d: Order ID.
+			 */
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped,WordPress.Security.EscapeOutput.OutputNotEscaped -- Exception message, not output
+			// phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+			throw new Exception( esc_html( sprintf( __( 'Order %d has invalid or missing email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ) ) ); // phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+		}
+
+		$line_items = array();
+		$all_items = $order->get_items();
+		$total_items_count = count( $all_items );
+		$this->logger->info( sprintf( 'Order %d has %d total items to process', $order_id, $total_items_count ), 'api' );
+
+		foreach ( $all_items as $item ) {
+			if ( ! is_a( $item, 'WC_Order_Item_Product' ) ) {
+				$this->logger->info( sprintf( 'Order %d: Skipping non-product item (type: %s)', $order_id, get_class( $item ) ), 'api' );
+				continue;
+			}
+
+			$product = $item->get_product();
+			$quantity = $item->get_quantity();
+			$woo_product_id = absint( $item->get_product_id() );
+			$woo_variation_id = absint( $item->get_variation_id() );
+			$item_name = $item->get_name();
+			
+			// Try to get SKU from product first, then from item meta, then from deleted product meta.
+			$item_sku = '';
+			if ( $product ) {
+				$item_sku = $product->get_sku();
+			} else {
+				// Try item meta.
+				$item_sku = $item->get_meta( '_sku' );
+				// If still empty, try deleted product meta.
+				if ( empty( $item_sku ) && $woo_product_id > 0 ) {
+					$item_sku = get_post_meta( $woo_product_id, '_sku', true );
+				}
+			}
+			
+			$this->logger->info( sprintf( 'Order %d: Processing item "%s" (product_id: %d, variation_id: %d, quantity: %s, SKU: %s)', $order_id, $item_name, $woo_product_id, $woo_variation_id, $quantity, $item_sku ? $item_sku : 'N/A' ), 'api' );
+
+			// Check quantity first - skip if invalid.
+			if ( $quantity <= 0 ) {
+				$this->logger->warning( sprintf( 'Order %d: Item "%s" has invalid quantity (%s), skipping', $order_id, $item_name, $quantity ), 'api' );
+				continue;
+			}
+
+			// If product not found in WooCommerce, try to find it in Odoo by SKU or stored Odoo ID.
+			if ( ! $product ) {
+				$this->logger->warning( sprintf( 'Order %d: Item "%s" - Product not found in WooCommerce (product_id: %d). Attempting to find in Odoo...', $order_id, $item_name, $woo_product_id ), 'api' );
+				
+				// Try to get SKU from item if available.
+				if ( empty( $item_sku ) ) {
+					// Try to get SKU from deleted product meta if available.
+					$item_sku = get_post_meta( $woo_product_id, '_sku', true );
+				}
+				
+				// Try to get stored Odoo ID from order item meta or product meta.
+				$stored_odoo_id = erp7sync_get_order_meta( $order, '_odoo_product_id_' . $woo_product_id, true );
+				if ( empty( $stored_odoo_id ) ) {
+				$stored_odoo_id = function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_product_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_product_id', true );
+				}
+			$stored_odoo_variant_id = function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_variation_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_variation_id', true );
+				
+				// Try to find product in Odoo by SKU or stored Odoo ID.
+				$odoo_product_id = null;
+				if ( ! empty( $item_sku ) ) {
+					$this->logger->info( sprintf( 'Order %d: Searching for product in Odoo by SKU "%s"...', $order_id, $item_sku ), 'api' );
+					if ( method_exists( $this, 'find_product_in_odoo_by_sku' ) ) {
+						$odoo_product_id = $this->find_product_in_odoo_by_sku( $item_sku );
+						if ( $odoo_product_id && $odoo_product_id > 0 ) {
+							$this->logger->info( sprintf( 'Order %d: ✓ Found product in Odoo by SKU "%s" (Odoo ID: %d)', $order_id, $item_sku, $odoo_product_id ), 'api' );
+						} else {
+							$this->logger->warning( sprintf( 'Order %d: ✗ Product not found in Odoo by SKU "%s" (returned: %s)', $order_id, $item_sku, wp_json_encode( $odoo_product_id ) ), 'api' );
+						}
+					} else {
+						$this->logger->warning( sprintf( 'Order %d: find_product_in_odoo_by_sku method not available in API backend', $order_id ), 'api' );
+					}
+				} else {
+					$this->logger->warning( sprintf( 'Order %d: No SKU available to search in Odoo (item_sku: %s)', $order_id, wp_json_encode( $item_sku ) ), 'api' );
+				}
+				
+				// If not found by SKU, try stored Odoo ID.
+				if ( ( ! $odoo_product_id || $odoo_product_id <= 0 ) && ! empty( $stored_odoo_variant_id ) ) {
+					$odoo_product_id = absint( $stored_odoo_variant_id );
+					$this->logger->info( sprintf( 'Order %d: Using stored Odoo variant ID: %d', $order_id, $odoo_product_id ), 'api' );
+				} elseif ( ( ! $odoo_product_id || $odoo_product_id <= 0 ) && ! empty( $stored_odoo_id ) ) {
+					$odoo_product_id = absint( $stored_odoo_id );
+					$this->logger->info( sprintf( 'Order %d: Using stored Odoo template ID: %d', $order_id, $odoo_product_id ), 'api' );
+				}
+				
+				// If found in Odoo, use it. Otherwise skip.
+				if ( ! $odoo_product_id || $odoo_product_id <= 0 ) {
+					$this->logger->error( sprintf( 'Order %d: Item "%s" - Product not found in WooCommerce and could not be located in Odoo (SKU: %s, Stored Odoo ID: %s, Stored Variant ID: %s). Skipping item.', $order_id, $item_name, $item_sku ? $item_sku : 'N/A', $stored_odoo_id ? $stored_odoo_id : 'N/A', $stored_odoo_variant_id ? $stored_odoo_variant_id : 'N/A' ), 'api' );
+					continue;
+				}
+				
+				// Use Odoo product ID directly since WooCommerce product is missing.
+				$product_id_for_odoo = $odoo_product_id;
+				$odoo_template_id = $stored_odoo_id ? absint( $stored_odoo_id ) : 0;
+				$odoo_variant_id = $stored_odoo_variant_id ? absint( $stored_odoo_variant_id ) : 0;
+				
+				// Create a minimal product data structure for the line item.
+				$parent_name = $item_name;
+				$variation_attributes = array();
+				$all_parent_attributes = array();
+				$product_regular_price = (float) $item->get_total() / max( 1, absint( $quantity ) ); // Use order line price.
+				$item_sku_final = $item_sku ? $item_sku : '';
+				
+				// Add line item with Odoo product ID.
+				$line_items[] = array(
+					'product_id' => $product_id_for_odoo,
+					'product_template_id' => $odoo_template_id,
+					'odoo_variant_id' => $odoo_variant_id,
+					'woo_product_id' => $woo_product_id,
+					'woo_variation_id' => $woo_variation_id,
+					'variation_id' => $woo_variation_id,
+					'parent_id' => null,
+					'parent_name' => $parent_name,
+					'variation_attributes' => $variation_attributes,
+					'all_parent_attributes' => $all_parent_attributes,
+					'name' => sanitize_text_field( $item_name ),
+					'sku' => sanitize_text_field( $item_sku_final ),
+					'quantity' => absint( $quantity ),
+					'price' => erp7sync_format_price( (float) $item->get_total() / max( 1, absint( $quantity ) ) ),
+					'regular_price' => erp7sync_format_price( $product_regular_price ),
+					'stock_quantity' => 0, // Unknown since product doesn't exist in WC.
+					'total' => erp7sync_format_price( $item->get_total() ),
+				);
+				
+				continue; // Skip the rest of the loop since we've added the item.
+			}
+
+			$odoo_template_id = $woo_product_id ? absint( function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_product_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_product_id', true ) ) : 0;
+			$odoo_variant_id = 0;
+
+			if ( $product && $product->is_type( 'variation' ) ) {
+				$odoo_variant_id = absint( function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $product->get_id(), '_erp7sync_variation_id', true ) : get_post_meta( $product->get_id(), '_erp7sync_variation_id', true ) );
+
+				// Prefer template mapping from parent for variants.
+				$parent_id = $product->get_parent_id();
+				if ( $parent_id ) {
+					$parent_template_id = absint( function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $parent_id, '_erp7sync_product_id', true ) : get_post_meta( $parent_id, '_erp7sync_product_id', true ) );
+					if ( $parent_template_id ) {
+						$odoo_template_id = $parent_template_id;
+					}
+				}
+			} else {
+				// Some simple products also store _odoo_variation_id as product.product id.
+				$odoo_variant_id = $woo_product_id ? absint( function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_variation_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_variation_id', true ) ) : 0;
+			}
+
+			$product_id_for_odoo = $woo_product_id;
+			if ( $odoo_variant_id ) {
+				$product_id_for_odoo = $odoo_variant_id;
+			} elseif ( $odoo_template_id ) {
+				$product_id_for_odoo = $odoo_template_id;
+			}
+
+			// Quantity check already done above for missing products, but check again here for existing products.
+			if ( $quantity <= 0 ) {
+				$this->logger->warning( sprintf( 'Order %d: Item "%s" has invalid quantity (%s), skipping', $order_id, $item_name, $quantity ), 'api' );
+				continue;
+			}
+
+			// Get parent product name and attributes for variations.
+			$parent_name = '';
+			$variation_attributes = array();
+			$all_parent_attributes = array(); // All attributes from parent product (for proper variant creation).
+
+			if ( $product && $product->is_type( 'variation' ) && is_a( $product, 'WC_Product_Variation' ) ) {
+				$parent_product = wc_get_product( $product->get_parent_id() );
+				if ( $parent_product && is_a( $parent_product, 'WC_Product_Variable' ) ) {
+					$parent_name = $parent_product->get_name();
+
+					// Get this variation's specific attributes.
+					$variation_attrs = $product->get_variation_attributes();
+					foreach ( $variation_attrs as $attr_name => $attr_value ) {
+						$variation_attributes[] = array(
+							'name' => wc_attribute_label( str_replace( 'attribute_', '', $attr_name ) ),
+							'value' => $attr_value,
+							'slug' => $attr_name,
+						);
+					}
+
+					// Get ALL attributes from parent product (needed for proper variant creation).
+					$parent_attrs = $parent_product->get_attributes();
+					foreach ( $parent_attrs as $attr ) {
+						if ( $attr->get_variation() ) {
+							$attr_name = wc_attribute_label( $attr->get_name() );
+							$attr_options = $attr->get_options();
+							$all_parent_attributes[] = array(
+								'name' => $attr_name,
+								'values' => $attr_options, // All possible values for this attribute.
+								'slug' => $attr->get_name(),
+							);
+						}
+					}
+				}
+			}
+
+			// Get product's regular price (not order line price) for variant creation.
+			$product_regular_price = 0;
+			if ( $product ) {
+				// For variations, get the variation's regular price.
+				// For simple products, get the product's regular price.
+				$product_regular_price = $product->get_regular_price();
+				if ( empty( $product_regular_price ) || '' === $product_regular_price ) {
+					// Fallback to current price if regular price not set.
+					$product_regular_price = $product->get_price();
+				}
+			}
+
+			$line_items[] = array(
+				'product_id' => $product_id_for_odoo,
+				'product_template_id' => $odoo_template_id,
+				'odoo_variant_id' => $odoo_variant_id,
+				'woo_product_id' => $woo_product_id,
+				'woo_variation_id' => $woo_variation_id,
+				'variation_id' => $woo_variation_id, // For connector server.
+				'parent_id' => $product && $product->is_type( 'variation' ) ? $product->get_parent_id() : null, // For connector server.
+				'parent_name' => $parent_name, // For connector server.
+				'variation_attributes' => $variation_attributes, // For connector server - this variation's specific attributes.
+				'all_parent_attributes' => $all_parent_attributes, // For connector server - all attributes from parent (for proper variant creation).
+				'name' => sanitize_text_field( $item->get_name() ),
+				'sku' => $product ? sanitize_text_field( $product->get_sku() ) : '',
+				'quantity' => absint( $quantity ),
+				'price' => erp7sync_format_price( (float) $item->get_total() / max( 1, absint( $quantity ) ) ), // Order line price (for order line creation).
+				'regular_price' => erp7sync_format_price( $product_regular_price ), // Product's regular price (for variant creation).
+				'stock_quantity' => absint( $product ? $product->get_stock_quantity() : 0 ), // Stock quantity for variant creation.
+				'total' => erp7sync_format_price( $item->get_total() ),
+			);
+		}
+
+		$this->logger->info( sprintf( 'Order %d: Prepared %d valid line items out of %d total items', $order_id, count( $line_items ), $total_items_count ), 'api' );
+
+		if ( empty( $line_items ) ) {
+			/*
+			 * Translators: %d: Order ID.
+			 */
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped,WordPress.Security.EscapeOutput.OutputNotEscaped -- Exception message, not output
+			// phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+			$this->logger->error( sprintf( 'Order %d: No valid line items after processing. Total items: %d. All items were skipped.', $order_id, $total_items_count ), 'api' );
+			throw new Exception( esc_html( sprintf( __( 'Order %d has no valid line items', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ) ) ); // phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+		}
+
+		// Get order date in proper format for Odoo.
+		$order_date = $order->get_date_created();
+		$date_order = $this->format_odoo_datetime( $order_date );
+
+		// Debug helper: ensure no ISO or milliseconds slip through.
+		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+			$this->logger->debug( '[ERP7 Sync] order ' . $order_id . ' date_order payload: ' . $date_order, 'api' );
+		}
+
+		// Get SKU mapping and customer export settings.
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$sku_mapping = $unified_settings['sku_mapping'] ?? 'default_code';
+		$customer_export_enabled = ( $unified_settings['customer_export_enabled'] ?? 'no' ) === 'yes';
+		$customer_export_guest = ( $unified_settings['customer_export_guest'] ?? 'no' ) === 'yes';
+
+		// Get all order settings.
+		$order_use_wc_order_number = ( $unified_settings['order_use_wc_order_number'] ?? 'no' ) === 'yes';
+		$order_wc_number_prefix = $unified_settings['order_wc_number_prefix'] ?? '';
+		$order_wc_number_suffix = $unified_settings['order_wc_number_suffix'] ?? '';
+		$order_export_invoice = ( $unified_settings['order_export_invoice'] ?? 'no' ) === 'yes';
+		$order_invoice_create_for = $unified_settings['order_invoice_create_for'] ?? array();
+		$order_mark_invoice_paid = ( $unified_settings['order_mark_invoice_paid'] ?? 'no' ) === 'yes';
+		$order_invoice_paid_for_statuses = $unified_settings['order_invoice_paid_for_statuses'] ?? array();
+		$order_invoice_in_payment_for_statuses = $unified_settings['order_invoice_in_payment_for_statuses'] ?? array();
+		$order_auto_validate = ( $unified_settings['order_auto_validate'] ?? 'no' ) === 'yes';
+		$order_auto_register_payment = ( $unified_settings['order_auto_register_payment'] ?? 'no' ) === 'yes';
+		$order_auto_confirm_shipment = ( $unified_settings['order_auto_confirm_shipment'] ?? 'no' ) === 'yes';
+		$order_force_invoice_date_to_order_date = ( $unified_settings['order_force_invoice_date_to_order_date'] ?? 'no' ) === 'yes';
+		$order_creation_state = $unified_settings['order_creation_state'] ?? 'quotation';
+		$order_sync_by_status = $unified_settings['order_sync_by_status'] ?? 'all';
+		$order_sync_tax_included = ( $unified_settings['order_sync_tax_included'] ?? 'no' ) === 'yes';
+		$default_tax_id = absint( $unified_settings['default_tax'] ?? 0 );
+		$shipping_tax_id = absint( $unified_settings['shipping_tax'] ?? 0 );
+		$order_sync_payment_method_as_line = ( $unified_settings['order_sync_payment_method_as_line'] ?? 'no' ) === 'yes';
+		$order_default_discount_product = $unified_settings['order_default_discount_product'] ?? '';
+		$order_map_discount_to_product_line = ( $unified_settings['order_map_discount_to_product_line'] ?? 'no' ) === 'yes';
+		// If a default discount product mapping is configured, we always send the discount as a separate
+		// `is_discount` line item (like shipping). In that mode, we must disable
+		// `map_discount_to_product_line` to avoid double-discounting (percent + line item).
+		$order_map_discount_to_product_line_effective = $order_map_discount_to_product_line;
+		if ( ! empty( $order_default_discount_product ) ) {
+			$order_map_discount_to_product_line_effective = false;
+		}
+		$order_default_shipping_product = $unified_settings['order_default_shipping_product'] ?? '';
+		$order_map_to_single_customer = ( $unified_settings['order_map_to_single_customer'] ?? 'no' ) === 'yes';
+		$order_map_customer_by_tag = ( $unified_settings['order_map_customer_by_tag'] ?? 'no' ) === 'yes';
+		$order_default_warehouse = $unified_settings['order_default_warehouse'] ?? '';
+		$order_sales_team = $unified_settings['order_sales_team'] ?? '';
+
+		// Format order number with prefix/suffix if enabled.
+		$order_number = sanitize_text_field( $order->get_order_number() );
+		if ( $order_use_wc_order_number ) {
+			$order_number = $order_wc_number_prefix . $order_number . $order_wc_number_suffix;
+		}
+
+		// Handle invoice date if force_invoice_date_to_order_date is enabled.
+		$invoice_date = $date_order;
+		if ( $order_force_invoice_date_to_order_date ) {
+			$invoice_date = $date_order;
+		}
+
+		// Add shipping as line item when order contains shipping lines (including free shipping).
+		$shipping_total       = (float) $order->get_shipping_total();
+		$has_shipping_details = false;
+		$has_shipping_method   = false;
+		$raw_shipping_method_name = '';
+		$shipping_method_title    = '';
+		if ( method_exists( $order, 'get_items' ) ) {
+			$shipping_items       = $order->get_items( 'shipping' );
+			$has_shipping_details = ! empty( $shipping_items );
+		}
+		if ( method_exists( $order, 'get_shipping_method' ) ) {
+			$raw_shipping_method_name = (string) $order->get_shipping_method();
+		}
+		if ( method_exists( $order, 'get_shipping_method_title' ) ) {
+			$shipping_method_title = (string) $order->get_shipping_method_title();
+		}
+		$has_shipping_method = ! empty( $raw_shipping_method_name ) || ! empty( $shipping_method_title );
+		// Some Woo configurations return an empty value from get_shipping_method()
+		// even when shipping exists, so also check get_shipping_methods() for a stronger signal.
+		if ( ! $has_shipping_method && method_exists( $order, 'get_shipping_methods' ) ) {
+			$shipping_methods = $order->get_shipping_methods();
+			if ( ! empty( $shipping_methods ) && is_array( $shipping_methods ) ) {
+				$has_shipping_method = true;
+			}
+		}
+		if ( $has_shipping_details || $has_shipping_method ) {
+			$line_items[] = array(
+				'product_id' => 0, // May be resolved by connector server using default_shipping_product when provided.
+				'product_template_id' => 0,
+				'odoo_variant_id' => 0,
+				'woo_product_id' => 0,
+				'woo_variation_id' => 0,
+				'variation_id' => 0,
+				'parent_id' => null,
+				'parent_name' => '',
+				'variation_attributes' => array(),
+				'all_parent_attributes' => array(),
+				// Prefer method slug; fall back to title (common for free shipping).
+				'name' => sanitize_text_field(
+					! empty( $raw_shipping_method_name )
+						? $raw_shipping_method_name
+						: ( ! empty( $shipping_method_title ) ? $shipping_method_title : __( 'Shipping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) )
+				),
+				'sku' => sanitize_text_field( $order_default_shipping_product ),
+				'quantity' => 1,
+				'price' => erp7sync_format_price( $shipping_total ),
+				'regular_price' => erp7sync_format_price( $shipping_total ),
+				'stock_quantity' => 0,
+				'total' => erp7sync_format_price( $shipping_total ),
+				'is_shipping' => true,
+			);
+		}
+
+		// Add discount as line item if default_discount_product is set and not mapping to product lines.
+		$discount_total = abs( (float) $order->get_total_discount() );
+		if ( $discount_total > 0 && ! empty( $order_default_discount_product ) ) {
+			$line_items[] = array(
+				'product_id' => 0, // Will be resolved by connector server using default_discount_product.
+				'product_template_id' => 0,
+				'odoo_variant_id' => 0,
+				'woo_product_id' => 0,
+				'woo_variation_id' => 0,
+				'variation_id' => 0,
+				'parent_id' => null,
+				'parent_name' => '',
+				'variation_attributes' => array(),
+				'all_parent_attributes' => array(),
+				'name' => __( 'Discount', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'sku' => sanitize_text_field( $order_default_discount_product ),
+				'quantity' => 1,
+				'price' => erp7sync_format_price( -$discount_total ), // Negative for discount.
+				'regular_price' => erp7sync_format_price( -$discount_total ),
+				'stock_quantity' => 0,
+				'total' => erp7sync_format_price( -$discount_total ),
+				'is_discount' => true,
+			);
+		}
+
+		// Add payment method as line item if enabled.
+		if ( $order_sync_payment_method_as_line ) {
+			$payment_method = $order->get_payment_method();
+			$payment_method_title = $order->get_payment_method_title();
+			if ( ! empty( $payment_method ) ) {
+				$payment_fee = 0; // WooCommerce doesn't track payment fees by default, but this can be extended.
+				$line_items[] = array(
+					'product_id' => 0,
+					'product_template_id' => 0,
+					'odoo_variant_id' => 0,
+					'woo_product_id' => 0,
+					'woo_variation_id' => 0,
+					'variation_id' => 0,
+					'parent_id' => null,
+					'parent_name' => '',
+					'variation_attributes' => array(),
+					'all_parent_attributes' => array(),
+					'name' => sanitize_text_field( $payment_method_title ? $payment_method_title : $payment_method ),
+					'sku' => sanitize_text_field( $payment_method ),
+					'quantity' => 1,
+					'price' => erp7sync_format_price( $payment_fee ),
+					'regular_price' => erp7sync_format_price( $payment_fee ),
+					'stock_quantity' => 0,
+					'total' => erp7sync_format_price( $payment_fee ),
+					'is_payment_method' => true,
+				);
+			}
+		}
+
+		// Get order tags for customer mapping.
+		$order_tags = array();
+		if ( $order_map_customer_by_tag ) {
+			$order_tag_terms = wp_get_post_terms( $order_id, 'product_tag', array( 'fields' => 'names' ) );
+			if ( ! is_wp_error( $order_tag_terms ) && ! empty( $order_tag_terms ) ) {
+				$order_tags = $order_tag_terms;
+			}
+		}
+
+		// Add tax hints per line item so middleware can attach taxes explicitly.
+		if ( ! empty( $line_items ) ) {
+			foreach ( $line_items as &$line_item ) {
+				if ( ! is_array( $line_item ) ) {
+					continue;
+				}
+
+				if ( ! empty( $line_item['is_shipping'] ) ) {
+					if ( $shipping_tax_id > 0 ) {
+						$line_item['shipping_tax'] = $shipping_tax_id;
+					}
+					if ( $default_tax_id > 0 ) {
+						$line_item['default_tax'] = $default_tax_id;
+					}
+					continue;
+				}
+
+				if ( $default_tax_id > 0 ) {
+					$line_item['default_tax'] = $default_tax_id;
+				}
+			}
+			unset( $line_item );
+		}
+
+		return array(
+			'woo_id' => $order_id,
+			'order_number' => $order_number,
+			'customer_id' => absint( $order->get_customer_id() ),
+			'customer_email' => sanitize_email( $customer_email ),
+			'customer_export_enabled' => $customer_export_enabled, // Pass customer export setting.
+			'customer_export_guest' => $customer_export_guest, // Pass guest customer export setting.
+			'status' => sanitize_text_field( $order->get_status() ),
+			'order_date' => $date_order, // Try different field name.
+			'date_order' => $date_order, // Standard Odoo field.
+			'create_date' => $date_order, // Alternative field name.
+			'invoice_date' => $invoice_date, // Invoice date (may be forced to order date).
+			'total' => erp7sync_format_price( $order->get_total() ),
+			'subtotal' => erp7sync_format_price( $order->get_subtotal() ),
+			'tax_total' => erp7sync_format_price( $order->get_total_tax() ),
+			'shipping_total' => erp7sync_format_price( $order->get_shipping_total() ),
+			'discount_total' => erp7sync_format_price( $discount_total ),
+			'sku_mapping' => sanitize_text_field( $sku_mapping ), // Pass SKU mapping setting to connector.
+			'line_items' => $line_items,
+			// Order settings.
+			'order_settings' => array(
+				'use_wc_order_number' => $order_use_wc_order_number,
+				'export_invoice' => $order_export_invoice,
+				'invoice_create_for' => is_array( $order_invoice_create_for ) ? $order_invoice_create_for : array(),
+				'mark_invoice_paid' => $order_mark_invoice_paid,
+				'invoice_paid_for_statuses' => is_array( $order_invoice_paid_for_statuses ) ? $order_invoice_paid_for_statuses : array(),
+				'invoice_in_payment_for_statuses' => is_array( $order_invoice_in_payment_for_statuses ) ? $order_invoice_in_payment_for_statuses : array(),
+				'auto_validate' => $order_auto_validate,
+				'auto_register_payment' => $order_auto_register_payment,
+				'auto_confirm_shipment' => $order_auto_confirm_shipment,
+				'force_invoice_date_to_order_date' => $order_force_invoice_date_to_order_date,
+				'creation_state' => sanitize_text_field( $order_creation_state ),
+				'sync_by_status' => sanitize_text_field( $order_sync_by_status ),
+				'sync_tax_included' => $order_sync_tax_included,
+				'default_tax' => $default_tax_id,
+				'shipping_tax' => $shipping_tax_id,
+				'default_discount_product' => sanitize_text_field( $order_default_discount_product ),
+				'map_discount_to_product_line' => $order_map_discount_to_product_line_effective,
+				'default_shipping_product' => sanitize_text_field( $order_default_shipping_product ),
+				'map_to_single_customer' => $order_map_to_single_customer,
+				'map_customer_by_tag' => $order_map_customer_by_tag,
+				'default_warehouse' => sanitize_text_field( $order_default_warehouse ),
+				'sales_team' => sanitize_text_field( $order_sales_team ),
+			),
+			'order_tags' => $order_tags, // For customer mapping by tag.
+			'billing' => array(
+				'first_name' => sanitize_text_field( $order->get_billing_first_name() ),
+				'last_name' => sanitize_text_field( $order->get_billing_last_name() ),
+				'company' => sanitize_text_field( $order->get_billing_company() ),
+				'address_1' => sanitize_text_field( $order->get_billing_address_1() ),
+				'address_2' => sanitize_text_field( $order->get_billing_address_2() ),
+				'city' => sanitize_text_field( $order->get_billing_city() ),
+				'state' => sanitize_text_field( $order->get_billing_state() ),
+				'postcode' => sanitize_text_field( $order->get_billing_postcode() ),
+				'country' => sanitize_text_field( $order->get_billing_country() ),
+				// Keep billing.email aligned with WooCommerce billing details.
+				'email' => sanitize_email( $billing_email ),
+				'phone' => sanitize_text_field( $order->get_billing_phone() ),
+			),
+			'shipping' => array(
+				'first_name' => sanitize_text_field( $order->get_shipping_first_name() ),
+				'last_name' => sanitize_text_field( $order->get_shipping_last_name() ),
+				'company' => sanitize_text_field( $order->get_shipping_company() ),
+				'address_1' => sanitize_text_field( $order->get_shipping_address_1() ),
+				'address_2' => sanitize_text_field( $order->get_shipping_address_2() ),
+				'city' => sanitize_text_field( $order->get_shipping_city() ),
+				'state' => sanitize_text_field( $order->get_shipping_state() ),
+				'postcode' => sanitize_text_field( $order->get_shipping_postcode() ),
+				'country' => sanitize_text_field( $order->get_shipping_country() ),
+			),
+		);
+	}
+
+	/**
+	 * Normalize datetime string for Odoo (no milliseconds, no timezone suffix).
+	 *
+	 * @param WC_DateTime|null $date Date object.
+	 * @return string Formatted date string.
+	 */
+	protected function format_odoo_datetime( $date ) {
+		if ( $date instanceof WC_DateTime ) {
+			// Use Woo date formatting then strip milliseconds/timezone artifacts if any.
+			$formatted = $date->date_i18n( 'Y-m-d H:i:s' );
+		} else {
+			$formatted = gmdate( 'Y-m-d H:i:s' );
+		}
+
+		// Safety: remove any leftover 'T' or timezone markers.
+		$formatted = str_replace( array( 'T', 'Z' ), ' ', $formatted );
+		$formatted = trim( preg_replace( '/[\\+\\-]\\d{2}:?\\d{2}$/', '', $formatted ) );
+
+		// Trim milliseconds if somehow present.
+		if ( false !== strpos( $formatted, '.' ) ) {
+			$formatted = substr( $formatted, 0, strpos( $formatted, '.' ) );
+		}
+
+		return $formatted;
+	}
+
+	/**
+	 * Final guard: clean any datetime-like strings in order payload to Odoo format.
+	 *
+	 * @param array $payload Order payload data.
+	 * @return array Sanitized payload.
+	 */
+	protected function sanitize_order_datetime_fields( $payload ) {
+		$datetime_keys = array( 'date_order', 'order_date', 'create_date' );
+
+		foreach ( $payload as $key => $value ) {
+			if ( is_array( $value ) ) {
+				$payload[ $key ] = $this->sanitize_order_datetime_fields( $value );
+				continue;
+			}
+
+			if ( in_array( $key, $datetime_keys, true ) && is_string( $value ) ) {
+				$clean = str_replace( array( 'T', 'Z' ), ' ', $value );
+				$clean = trim( preg_replace( '/\\.(\\d+)/', '', $clean ) );
+				$clean = trim( preg_replace( '/[\\+\\-]\\d{2}:?\\d{2}$/', '', $clean ) );
+
+				$timestamp = strtotime( $clean );
+				if ( $timestamp ) {
+					$payload[ $key ] = gmdate( 'Y-m-d H:i:s', $timestamp );
+				} else {
+					$payload[ $key ] = gmdate( 'Y-m-d H:i:s' );
+				}
+			}
+		}
+
+		return $payload;
+	}
+
+	/**
+	 * Normalize date fields in order payload (defensive guard even if upstream data is ISO).
+	 *
+	 * @param array $order_data Order data array.
+	 * @return array Normalized order data.
+	 */
+	protected function normalize_order_datetime_fields( $order_data ) {
+		$fields = array( 'date_order', 'order_date', 'create_date' );
+
+		foreach ( $fields as $field ) {
+			if ( empty( $order_data[ $field ] ) ) {
+				continue;
+			}
+
+			$raw = $order_data[ $field ];
+
+			// If already WC_DateTime, format it.
+			if ( $raw instanceof WC_DateTime ) {
+				$order_data[ $field ] = $this->format_odoo_datetime( $raw );
+				continue;
+			}
+
+			// If it's a string, strip ISO artifacts and reformat.
+			if ( is_string( $raw ) ) {
+				// Remove milliseconds and timezone markers.
+				$clean = str_replace( array( 'T', 'Z' ), ' ', $raw );
+				$clean = trim( preg_replace( '/\\.(\\d+)/', '', $clean ) );
+				$clean = trim( preg_replace( '/[\\+\\-]\\d{2}:?\\d{2}$/', '', $clean ) );
+
+				$timestamp = strtotime( $clean );
+				if ( $timestamp ) {
+					$order_data[ $field ] = gmdate( 'Y-m-d H:i:s', $timestamp );
+				} else {
+					// If parsing fails, fall back to current time to avoid fatal parse in Odoo.
+					$order_data[ $field ] = gmdate( 'Y-m-d H:i:s' );
+				}
+			}
+		}
+
+		return $order_data;
+	}
+
+	/**
+	 * Build domain for search.
+	 *
+	 * @param array $conditions Search conditions.
+	 * @return array Odoo domain array.
+	 */
+	protected function build_domain( $conditions ) {
+		if ( empty( $conditions ) ) {
+			return array();
+		}
+
+		// Already formatted domain.
+		if ( isset( $conditions[0] ) && is_array( $conditions[0] ) && array_key_exists( 0, $conditions[0] ) ) {
+			return $conditions;
+		}
+
+		$domain = array();
+
+		foreach ( (array) $conditions as $condition ) {
+			if ( is_array( $condition ) && isset( $condition[0], $condition[1] ) && array_key_exists( 2, $condition ) ) {
+				$domain[] = array( $condition[0], $condition[1], $condition[2] );
+				continue;
+			}
+
+			if ( ! is_array( $condition ) ) {
+				continue;
+			}
+
+			$field    = isset( $condition['field'] ) ? $condition['field'] : ( isset( $condition['field_key'] ) ? $condition['field_key'] : '' );
+			$operator = isset( $condition['operator'] ) ? $condition['operator'] : ( isset( $condition['field_operator'] ) ? $condition['field_operator'] : '=' );
+			$value    = isset( $condition['value'] ) ? $condition['value'] : ( isset( $condition['field_value'] ) ? $condition['field_value'] : '' );
+
+			if ( empty( $field ) ) {
+				continue;
+			}
+
+			$domain[] = array( $field, $operator, $value );
+		}
+
+		return $domain;
+	}
+
+	/**
+	 * Format many2one response.
+	 *
+	 * @param mixed $value Many2one value to format.
+	 * @return array Formatted many2one array with id and name.
+	 */
+	protected function format_many2one_value( $value ) {
+		if ( is_array( $value ) && count( $value ) >= 2 ) {
+			return array(
+				'id'   => absint( $value[0] ),
+				'name' => sanitize_text_field( $value[1] ),
+			);
+		}
+
+		if ( is_numeric( $value ) ) {
+			return array(
+				'id'   => absint( $value ),
+				'name' => '',
+			);
+		}
+
+		return array(
+			'id'   => 0,
+			'name' => '',
+		);
+	}
+
+	/**
+	 * Prepare success response.
+	 *
+	 * @param array $items Response items.
+	 * @return array Formatted success response.
+	 */
+	protected function prepare_success_response( $items ) {
+		return array(
+			'success' => true,
+			'data'    => $items,
+		);
+	}
+
+	/**
+	 * Get SKU mapping field name (default_code or barcode).
+	 *
+	 * @return string SKU mapping field name.
+	 */
+	protected function get_sku_mapping_field() {
+		$sku_mapping = erp7sync_get_setting( 'sku_mapping', 'default_code' );
+		return ( $sku_mapping === 'barcode' ) ? 'barcode' : 'default_code';
+	}
+
+	/**
+	 * Find product in Odoo by SKU.
+	 * This is an abstract method that should be implemented by API backends.
+	 *
+	 * @param string $sku Product SKU.
+	 * @return int|null Odoo product ID or null if not found.
+	 */
+	protected function find_product_in_odoo_by_sku( $sku ) {
+		// This should be implemented by API backends.
+		// Default implementation returns null.
+		return null;
+	}
+
+	/**
+	 * Check if array is associative.
+	 *
+	 * @param array $array Array to check.
+	 * @return bool True if associative, false otherwise.
+	 */
+	protected function is_assoc_array( $array ) {
+		if ( ! is_array( $array ) || array() === $array ) {
+			return false;
+		}
+
+		return array_keys( $array ) !== range( 0, count( $array ) - 1 );
+	}
+
+	/**
+	 * Recursively convert associative arrays to indexed arrays for JSON-2 compatibility.
+	 * Odoo requires lists (indexed arrays), not dictionaries (associative arrays).
+	 *
+	 * @param mixed $data Data to normalize.
+	 * @return mixed Normalized data with all arrays as indexed arrays.
+	 */
+	protected function normalize_domain_array( $data ) {
+		if ( ! is_array( $data ) ) {
+			return $data;
+		}
+
+		// If it's an associative array, convert to indexed array
+		if ( $this->is_assoc_array( $data ) ) {
+			$data = array_values( $data );
+		}
+
+		// Recursively normalize nested arrays
+		$normalized = array();
+		foreach ( $data as $key => $value ) {
+			if ( is_array( $value ) ) {
+				$normalized[] = $this->normalize_domain_array( $value );
+			} else {
+				$normalized[] = $value;
+			}
+		}
+
+		return $normalized;
+	}
+
+	// Abstract methods that must be implemented by backend classes
+
+	/**
+	 * Test API connection.
+	 *
+	 * @return array Connection test result with success status and message.
+	 */
+	abstract public function test_connection();
+
+
+
+	/**
+	 * Sync order to Odoo.
+	 *
+	 * @param int|WC_Order $order Order ID or WC_Order object.
+	 * @return array|WP_Error Response data or WP_Error on failure.
+	 */
+	abstract public function sync_order( $order );
+
+	/**
+	 * Sync order refund to Odoo.
+	 *
+	 * @param array $refund_data Refund data array.
+	 * @return array|WP_Error Response data or error.
+	 */
+	abstract public function sync_refund( $refund_data );
+
+	/**
+	 * Execute generic callmethod requests
+	 *
+	 * @param string $model Odoo model name.
+	 * @param string $method Method name.
+	 * @param array  $params Method parameters.
+	 * @param array  $options Additional options.
+	 * @return array|WP_Error Response data or WP_Error on failure.
+	 */
+	abstract public function call_method( $model, $method, $params = array(), $options = array() );
+
+	/**
+	 * Run a search query.
+	 *
+	 * @param string $model Odoo model name.
+	 * @param array  $conditions Search conditions.
+	 * @param int    $limit Result limit.
+	 * @param int    $offset Result offset.
+	 * @return array|WP_Error Array of IDs or WP_Error on failure.
+	 */
+	abstract public function search_records( $model, $conditions = array(), $limit = 0, $offset = 0 );
+
+	/**
+	 * Search and retrieve records.
+	 *
+	 * @param string $model Odoo model name.
+	 * @param array  $conditions Search conditions.
+	 * @param array  $fields Fields to return.
+	 * @param int    $limit Result limit.
+	 * @param int    $offset Result offset.
+	 * @param string $order Sort order.
+	 * @return array|WP_Error Array of records or WP_Error on failure.
+	 */
+	abstract public function search_read( $model, $conditions = array(), $fields = array(), $limit = 100, $offset = 0, $order = '' );
+
+	/**
+	 * Create a record.
+	 *
+	 * @param string $model Odoo model name.
+	 * @param array  $data Record data.
+	 * @return int|WP_Error Created record ID or WP_Error on failure.
+	 */
+	abstract public function create_record( $model, $data );
+
+	/**
+	 * Update records.
+	 *
+	 * @param string    $model Odoo model name.
+	 * @param int|array $ids Record ID(s).
+	 * @param array     $data Update data.
+	 * @return array|WP_Error Updated record count or WP_Error on failure.
+	 */
+	abstract public function update_record( $model, $ids, $data );
+
+	/**
+	 * Delete records.
+	 *
+	 * @param string    $model Odoo model name.
+	 * @param int|array $ids Record ID(s).
+	 * @return array|WP_Error Deleted record count or WP_Error on failure.
+	 */
+	abstract public function delete_record( $model, $ids );
+
+
+	/**
+	 * Normalize product import conditions to standard format and ensure sale_ok/active filters.
+	 *
+	 * @param array $conditions Raw conditions (may be in field_key format or standard format).
+	 * @return array Normalized conditions array with required filters.
+	 */
+	protected function normalize_product_import_conditions( $conditions = array() ) {
+		$normalized = array();
+		$has_sale_ok = false;
+		$has_active  = false;
+
+		foreach ( $conditions as $condition ) {
+			if ( isset( $condition['field_key'] ) ) {
+				$field    = $condition['field_key'];
+				$operator = isset( $condition['operator'] ) ? $condition['operator'] : '=';
+				$value    = $condition['field_value'];
+				$normalized[] = array( $field, $operator, $value );
+				if ( 'sale_ok' === $field ) {
+					$has_sale_ok = true;
+				}
+				if ( 'active' === $field ) {
+					$has_active = true;
+				}
+			} else {
+				$normalized[] = $condition;
+				$field = isset( $condition[0] ) ? $condition[0] : '';
+				if ( 'sale_ok' === $field ) {
+					$has_sale_ok = true;
+				}
+				if ( 'active' === $field ) {
+					$has_active = true;
+				}
+			}
+		}
+
+		if ( ! $has_sale_ok ) {
+			array_unshift( $normalized, array( 'sale_ok', '=', true ) );
+			$this->logger->debug( 'Added sale_ok filter to product import conditions', 'api' );
+		}
+		if ( ! $has_active ) {
+			array_unshift( $normalized, array( 'active', '=', true ) );
+			$this->logger->debug( 'Added active filter to product import conditions', 'api' );
+		}
+
+		$this->logger->debug(
+			sprintf( 'Normalized product import conditions: %s', wp_json_encode( $normalized ) ),
+			'api'
+		);
+
+		return $normalized;
+	}
+
+	/**
+	 * Get product template IDs for import.
+	 *
+	 * Unified implementation used by all backends. Always talks to the middleware
+	 * via call_method()/search_records and lets the middleware decide how to
+	 * execute the request against Odoo (RPC vs JSON-2), so we avoid maintaining
+	 * duplicate logic per backend.
+	 *
+	 * @param array $conditions Search conditions.
+	 * @return array|WP_Error Array of IDs or WP_Error on failure.
+	 */
+	public function get_product_template_ids_for_import( $conditions = array() ) {
+		$this->logger->info(
+			sprintf( 'get_product_template_ids_for_import called with %d initial conditions', count( $conditions ) ),
+			'api'
+		);
+
+		// Normalize conditions and apply required filters (sale_ok, active, etc.).
+		$conditions = $this->normalize_product_import_conditions( $conditions );
+
+		$this->logger->info(
+			sprintf( 'After normalization: %d conditions - %s', count( $conditions ), json_encode( $conditions ) ),
+			'api'
+		);
+
+		// Add company condition if multi-company enabled (OPMC pattern).
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$multi_company = get_option( '_erp7sync_is_multi_company' );
+			if ( 1 == $multi_company ) {
+				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
+				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
+					$company_id   = $company_condition['field_value'];
+					$conditions[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+					$this->logger->info(
+						sprintf( 'Added company condition (company_id in [%d, false])', $company_id ),
+						'api'
+					);
+				}
+			}
+		}
+
+		$this->logger->info(
+			sprintf( 'Searching product.template with final conditions (%d total): %s', count( $conditions ), json_encode( $conditions ) ),
+			'api'
+		);
+
+		$ids = $this->search_records( 'product.template', $conditions );
+
+		if ( is_wp_error( $ids ) ) {
+			$this->logger->error(
+				sprintf( 'Failed to search product.template: %s', $ids->get_error_message() ),
+				'api'
+			);
+			return $ids;
+		}
+
+		$result = array_values( array_unique( array_map( 'absint', (array) $ids ) ) );
+
+		$this->logger->info(
+			sprintf( 'Returning %d product.template IDs for import', count( $result ) ),
+			'api'
+		);
+
+		return $result;
+	}
+
+	/**
+	 * Fetch list of companies from Odoo.
+	 *
+	 * @return array|WP_Error Array of companies or WP_Error on failure.
+	 */
+	abstract public function get_companies();
+
+	/**
+	 * Fetch warehouses.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @return array|WP_Error Array of warehouses or WP_Error on failure.
+	 */
+	abstract public function get_warehouses( $company_id = null );
+
+	/**
+	 * Fetch price lists.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @return array|WP_Error Array of price lists or WP_Error on failure.
+	 */
+	abstract public function get_price_lists( $company_id = null );
+
+	/**
+	 * Fetch currencies.
+	 *
+	 * @return array|WP_Error Array of currencies or WP_Error on failure.
+	 */
+	abstract public function get_currencies();
+
+	/**
+	 * Fetch accounts.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @param array    $types Account types to filter by.
+	 * @return array|WP_Error Array of accounts or WP_Error on failure.
+	 */
+	abstract public function get_accounts( $company_id = null, $types = array() );
+
+	/**
+	 * Fetch analytic accounts/cost centers.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @return array|WP_Error Array of cost centers or WP_Error on failure.
+	 */
+	abstract public function get_cost_centers( $company_id = null );
+
+	/**
+	 * Fetch taxes.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @param string   $usage Tax usage type (sale, purchase, etc.).
+	 * @return array|WP_Error Array of taxes or WP_Error on failure.
+	 */
+	abstract public function get_tax_templates( $company_id = null, $usage = 'sale' );
+
+	/**
+	 * Fetch territories (states).
+	 *
+	 * @return array|WP_Error Array of territories or WP_Error on failure.
+	 */
+	abstract public function get_territories();
+
+	/**
+	 * Fetch customer groups.
+	 *
+	 * @return array|WP_Error Array of customer groups or WP_Error on failure.
+	 */
+	abstract public function get_customer_groups();
+
+	/**
+	 * Fetch item/product categories.
+	 *
+	 * @return array|WP_Error Array of product categories or WP_Error on failure.
+	 */
+	abstract public function get_item_groups();
+
+	/**
+	 * Fetch units of measure.
+	 *
+	 * @return array|WP_Error Array of UOMs or WP_Error on failure.
+	 */
+	abstract public function get_uoms();
+
+	/**
+	 * Fetch fiscal positions.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @return array|WP_Error Array of fiscal positions or WP_Error on failure.
+	 */
+	abstract public function get_fiscal_positions( $company_id = null );
+
+	/**
+	 * Fetch journals.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @param string   $type Journal type.
+	 * @return array|WP_Error Array of journals or WP_Error on failure.
+	 */
+	abstract public function get_journals( $company_id = null, $type = 'sale' );
+
+	/**
+	 * Fetch payment terms.
+	 *
+	 * @return array|WP_Error Array of payment terms or WP_Error on failure.
+	 */
+	abstract public function get_payment_terms();
+}
+

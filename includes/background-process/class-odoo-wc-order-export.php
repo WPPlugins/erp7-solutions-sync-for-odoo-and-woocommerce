@@ -1,0 +1,314 @@
+<?php
+/**
+ * Order Export Background Process
+ * Exports orders from WooCommerce to Odoo
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+// Ensure WP_Background_Process is available.
+if ( ! class_exists( 'WP_Background_Process' ) ) {
+	$erp7sync_wc_abspath = defined( 'WC_ABSPATH' ) ? WC_ABSPATH : ( defined( 'WC_PLUGIN_FILE' ) ? dirname( WC_PLUGIN_FILE ) . '/' : '' );
+	if ( class_exists( 'WC_Background_Process' ) && $erp7sync_wc_abspath ) {
+		require_once $erp7sync_wc_abspath . 'includes/abstracts/class-wc-background-process.php';
+	} elseif ( $erp7sync_wc_abspath && file_exists( $erp7sync_wc_abspath . 'includes/libraries/wp-background-process.php' ) ) {
+		require_once $erp7sync_wc_abspath . 'includes/libraries/wp-background-process.php';
+	}
+}
+
+/**
+ * Order Export Background Process Class
+ */
+class ERP7Sync_Order_Export extends WP_Background_Process {
+
+	/**
+	 * Action identifier
+	 *
+	 * @var string
+	 */
+	protected $action = 'odoo_wc_order_export';
+
+	/**
+	 * Logger instance
+	 *
+	 * @var ERP7Sync_Logger
+	 */
+	private $logger;
+
+	/**
+	 * Constructor
+	 */
+	/**
+	 * Cron interval in minutes (fallback when non-blocking dispatch doesn't run; default in parent is 5).
+	 *
+	 * @var int
+	 */
+	protected $cron_interval = 1;
+
+	public function __construct() {
+		parent::__construct();
+		$this->logger = new ERP7Sync_Logger();
+	}
+
+	/**
+	 * Task: Export a single order to Odoo.
+	 *
+	 * @param mixed $item Order ID from WooCommerce.
+	 * @return bool|mixed False to remove from queue, or item to retry.
+	 */
+	protected function task( $item ) {
+		$order_id = absint( $item );
+
+		if ( ! $order_id ) {
+			$this->logger->warning( 'Invalid order ID in export queue', 'order' );
+			return false;
+		}
+
+		try {
+			$this->logger->debug( "Background processor: Starting export for order {$order_id}", 'order' );
+
+			// Check if order is already synced before attempting sync.
+			$order = wc_get_order( $order_id );
+			$already_synced = false;
+			if ( $order ) {
+				$already_synced = 'yes' === erp7sync_get_order_meta( $order, '_erp7sync_synced', true );
+			}
+
+			// Export order to Odoo FIRST, then update count only on success.
+			$order_sync = new ERP7Sync_Order_Sync();
+			$result = $order_sync->sync_order( $order_id );
+
+			// Verify the order was actually synced by checking the meta.
+			// sync_order may return true even if the order was skipped (e.g., pending status).
+			$order_after = wc_get_order( $order_id );
+			$was_synced = false;
+			if ( $order_after ) {
+				$was_synced = 'yes' === erp7sync_get_order_meta( $order_after, '_erp7sync_synced', true );
+			}
+
+			// Decrement remaining count for all processed orders (success, skipped, or failed).
+			$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
+			if ( $remaining > 0 ) {
+				update_option( 'erp7sync_order_export_remaining', max( 0, $remaining - 1 ) );
+			}
+
+			// Only count as success if:
+			// 1. sync_order returned true AND
+			// 2. The order was not already synced AND
+			// 3. The order is now marked as synced (was actually exported, not skipped).
+			if ( true === $result && ! $already_synced && $was_synced ) {
+				// Increment successful export count.
+				$successful = (int) get_option( 'erp7sync_order_export_successful', 0 );
+				update_option( 'erp7sync_order_export_successful', $successful + 1 );
+				update_option( 'erp7sync_order_export_last_sync', current_time( 'mysql' ) );
+
+				// Update customer count if customer was synced with order.
+				if ( $order_after ) {
+					$customer_id = $order_after->get_customer_id();
+					if ( $customer_id ) {
+						$customer_synced = function_exists( 'erp7sync_get_user_meta' ) ? erp7sync_get_user_meta( $customer_id, '_erp7sync_synced', true ) : get_user_meta( $customer_id, '_erp7sync_synced', true );
+						if ( 'yes' === $customer_synced ) {
+							// Customer was synced, trigger dashboard update.
+							// The dashboard will refresh on next page load.
+							// phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedIf -- Intentional placeholder for future dashboard update trigger
+						}
+					}
+				}
+
+				$this->logger->info(
+					sprintf( 'Successfully exported order %d to Odoo', $order_id ),
+					'order'
+				);
+			} elseif ( $already_synced ) {
+				// Order was already synced, don't count as new export.
+				$this->logger->info(
+					sprintf( 'Order %d was already synced to Odoo, skipping', $order_id ),
+					'order'
+				);
+			} else {
+				// Order was skipped or failed. Determine the specific reason.
+				$order_after = wc_get_order( $order_id );
+				$skip_reason = 'Unknown reason';
+				
+				if ( $order_after ) {
+					$order_status = $order_after->get_status();
+					$sync_error = erp7sync_get_order_meta( $order_after, '_erp7sync_sync_error', true );
+					
+					if ( in_array( $order_status, array( 'pending', 'failed', 'cancelled' ), true ) ) {
+						$skip_reason = sprintf( 'Order status is "%s" (pending/failed/cancelled orders are skipped)', $order_status );
+					} elseif ( ! empty( $sync_error ) ) {
+						$skip_reason = sprintf( 'Sync error: %s', $sync_error );
+					} elseif ( $result === false ) {
+						$skip_reason = 'sync_order() returned false (sync failed)';
+					} else {
+						$skip_reason = 'Order was not marked as synced (may have no valid line items or validation failed)';
+					}
+				} else {
+					$skip_reason = 'Order not found after sync attempt';
+				}
+				
+				$this->logger->warning(
+					sprintf( 'Order %d was skipped or failed to export: %s', $order_id, $skip_reason ),
+					'order'
+				);
+			}
+
+			return false; // Remove from queue.
+
+		} catch ( Exception $e ) {
+			$this->logger->error(
+				sprintf( 'Exception exporting order %d: %s', $order_id, $e->getMessage() ),
+				'order'
+			);
+			return false;
+		}
+	}
+
+	/**
+	 * Complete: Called when queue is empty
+	 */
+	protected function complete() {
+		parent::complete();
+
+		$total = (int) get_option( 'erp7sync_order_export_count', 0 );
+		$successful = (int) get_option( 'erp7sync_order_export_successful', 0 );
+		$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
+		$skipped = $total - $successful - $remaining;
+
+		update_option( 'erp7sync_order_export_running', false );
+		update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
+
+		// Reset successful count for next export.
+		update_option( 'erp7sync_order_export_successful', 0 );
+
+		$this->logger->info(
+			sprintf(
+				'[Order Export] Completed: %d orders exported successfully, %d skipped/failed out of %d total',
+				$successful,
+				$skipped,
+				$total
+			),
+			'order-export'
+		);
+
+		// Clear any stop flag.
+		delete_option( 'erp7sync_order_export_stop' );
+	}
+
+	/**
+	 * Cancel process and clear all queued batches
+	 */
+	public function cancel_process() {
+		delete_option( 'erp7sync_order_export_stop' );
+		update_option( 'erp7sync_order_export_running', false );
+
+		// Clear ALL batches from queue (not just one)
+		global $wpdb;
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Clear background-process batch options.
+		$key_pattern = $wpdb->esc_like( $this->identifier . '_batch_' ) . '%';
+		
+		// Delete all batch options
+		$deleted = $wpdb->query( $wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s",
+			$key_pattern
+		) );
+		
+		if ( $deleted > 0 ) {
+			$this->logger->info( sprintf( 'Order export: Deleted %d batch(es) from queue', $deleted ), 'order-export' );
+		}
+
+		// phpcs:enable
+		
+		// Clear process lock
+		delete_site_transient( $this->identifier . '_process_lock' );
+		
+		// Clear scheduled cron events
+		wp_clear_scheduled_hook( $this->cron_hook_identifier );
+		$timestamp = wp_next_scheduled( $this->cron_hook_identifier );
+		if ( $timestamp ) {
+			wp_unschedule_event( $timestamp, $this->cron_hook_identifier );
+		}
+
+		parent::cancel_process();
+	}
+
+	/**
+	 * Check if process should stop
+	 *
+	 * @return bool
+	 */
+	protected function should_stop() {
+		return (bool) get_option( 'erp7sync_order_export_stop', false );
+	}
+
+	/**
+	 * Override handle to check stop flag
+	 */
+	public function handle() {
+		$this->lock_process();
+
+		do {
+			if ( $this->should_stop() ) {
+				$this->cancel_process();
+				break;
+			}
+
+			$batch = $this->get_batch();
+
+			if ( empty( $batch->data ) ) {
+				break;
+			}
+
+			foreach ( $batch->data as $key => $value ) {
+				if ( $this->should_stop() ) {
+					break;
+				}
+
+				$task = $this->task( $value );
+
+				if ( false !== $task ) {
+					$batch->data[ $key ] = $task;
+				} else {
+					unset( $batch->data[ $key ] );
+				}
+
+				if ( $this->time_exceeded() || $this->memory_exceeded() ) {
+					break;
+				}
+			}
+
+			if ( ! empty( $batch->data ) ) {
+				$this->update( $batch->key, $batch->data );
+			} else {
+				$this->delete( $batch->key );
+			}
+		} while ( ! $this->time_exceeded() && ! $this->memory_exceeded() && ! $this->is_queue_empty() );
+
+		$this->unlock_process();
+
+		if ( ! $this->is_queue_empty() && ! $this->should_stop() ) {
+			$this->dispatch();
+		} else {
+			$this->complete();
+		}
+
+		if ( ! defined( 'ERP7SYNC_ORDER_EXPORT_SKIP_DIE' ) || ! ERP7SYNC_ORDER_EXPORT_SKIP_DIE ) {
+			wp_die();
+		}
+	}
+
+	/**
+	 * Run one batch of the queue (for direct invocation from wake handler when loopback fails).
+	 * Caller may set ERP7SYNC_ORDER_EXPORT_SKIP_DIE to true before calling so handle() returns instead of wp_die().
+	 */
+	public function run_handle() {
+		if ( $this->is_process_running() || $this->is_queue_empty() ) {
+			return;
+		}
+		$this->handle();
+	}
+}

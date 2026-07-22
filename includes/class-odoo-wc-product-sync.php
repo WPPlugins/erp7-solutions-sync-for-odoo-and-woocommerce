@@ -1,0 +1,2550 @@
+<?php
+/**
+ * Product Sync Class
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Product Sync Class
+ *
+ * Handles synchronization of WooCommerce products to and from Odoo.
+ */
+class ERP7Sync_Product_Sync {
+
+	/**
+	 * API handler instance.
+	 *
+	 * @var ERP7Sync_API
+	 */
+	private $api;
+
+	/**
+	 * Logger instance.
+	 *
+	 * @var ERP7Sync_Logger
+	 */
+	private $logger;
+
+	/**
+	 * Constructor.
+	 */
+	public function __construct() {
+		$this->api = new ERP7Sync_API();
+		$this->logger = new ERP7Sync_Logger();
+
+		if ( 'yes' === erp7sync_get_setting( 'auto_sync_products', 'no' ) ) {
+			add_action( 'woocommerce_update_product', array( $this, 'sync_product_action' ), 10, 1 );
+			add_action( 'woocommerce_new_product', array( $this, 'sync_product_action' ), 10, 1 );
+		}
+	}
+
+	/**
+	 * Action callback wrapper for sync_product (void return for action hooks).
+	 *
+	 * @param int $product_id Product ID.
+	 * @return void
+	 */
+	public function sync_product_action( $product_id ) {
+		$this->sync_product( $product_id );
+	}
+
+	/**
+	 * Log SKU error with consistent format.
+	 *
+	 * @param int    $product_id Product ID.
+	 * @param string $product_name Product name.
+	 * @param string $reason Error reason.
+	 * @param string $context Context (export/import).
+	 * @return void
+	 */
+	private function log_sku_error( $product_id, $product_name, $reason, $context = 'export' ) {
+		$edit_url = admin_url( 'post.php?post=' . $product_id . '&action=edit' );
+		$error_message = sprintf(
+			'Product "%s" (ID: %d) has missing/invalid SKU. This product will not be %s. Reason: %s',
+			$product_name,
+			$product_id,
+			'export' === $context ? 'exported' : 'imported',
+			$reason
+		);
+
+		$this->logger->error( $error_message, 'product' );
+
+		// Store error in product meta.
+		update_post_meta( $product_id, '_odoo_sync_error', sanitize_text_field( $error_message ) );
+		update_post_meta( $product_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
+	}
+
+	/**
+	 * Sync a single product to Odoo.
+	 *
+	 * @param int $product_id Product ID.
+	 * @return bool True on success, false on failure.
+	 * @throws Exception If product sync fails.
+	 */
+	public function sync_product( $product_id ) {
+		// Prevent duplicate syncs within 5 seconds (both hooks might fire).
+		$sync_lock_key = 'erp7sync_sync_lock_' . $product_id;
+		if ( get_transient( $sync_lock_key ) ) {
+			$this->logger->info( "Skipping duplicate product export for {$product_id} (sync already in progress)", 'product' );
+			return true;
+		}
+		set_transient( $sync_lock_key, true, 5 ); // Lock for 5 seconds.
+
+		// Skip outbound sync while an Odoo import is running to avoid loopback errors.
+		if ( get_option( 'erp7sync_product_import_running', false ) ||
+			get_transient( 'erp7sync_import_in_progress' ) ) {
+			delete_transient( $sync_lock_key );
+			$this->logger->info( "Skipping product export for {$product_id} because import is running", 'product' );
+			return true;
+		}
+
+		// Skip if this product was just imported from Odoo (check recent import timestamp).
+		$last_import = get_option( 'erp7sync_product_import_last_sync', '' );
+		if ( ! empty( $last_import ) ) {
+			$import_time = strtotime( $last_import );
+			$current_time = current_time( 'timestamp' );
+			// Skip export for products that were imported in the last 30 seconds.
+			if ( ( $current_time - $import_time ) < 30 ) {
+				delete_transient( $sync_lock_key );
+				$this->logger->info( "Skipping product export for {$product_id} - recently imported", 'product' );
+				return true;
+			}
+		}
+
+		// Validate product ID.
+		if ( empty( $product_id ) || ! is_numeric( $product_id ) ) {
+			delete_transient( $sync_lock_key );
+			$this->logger->error( 'Invalid product ID provided for sync', 'product' );
+			return false;
+		}
+
+		$product_id = absint( $product_id );
+
+		try {
+			$product = wc_get_product( $product_id );
+
+			if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
+				throw new Exception( sprintf( 'Invalid product ID: %d', $product_id ) );
+			}
+
+			// Check if product is excluded from sync.
+			if ( 'yes' === get_post_meta( $product_id, '_exclude_from_odoo', true ) ) {
+				delete_transient( $sync_lock_key );
+				$this->logger->info( "Product {$product_id} excluded from sync", 'product' );
+				return true;
+			}
+
+			// Check if product has required data.
+			if ( empty( $product->get_name() ) ) {
+				throw new Exception( sprintf( 'Product %d has no name', $product_id ) );
+			}
+
+			// Validate SKU requirements before export.
+			if ( ! erp7sync_is_product_exportable( $product_id ) ) {
+				$error_message = sprintf(
+					'Product "%s" (ID: %d) has missing/invalid SKU. This product will not be exported.',
+					$product->get_name(),
+					$product_id
+				);
+				$this->logger->error( $error_message, 'product' );
+				update_post_meta( $product_id, '_odoo_sync_error', sanitize_text_field( $error_message ) );
+				update_post_meta( $product_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
+				delete_transient( $sync_lock_key );
+				return false;
+			}
+
+			$backend = $this->api->get_backend();
+			if ( ! method_exists( $backend, 'sync_products' ) ) {
+				throw new Exception( __( 'Product export is not available on the current API backend.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+			$result = $backend->sync_products( array( $product ) );
+
+			if ( is_wp_error( $result ) ) {
+				throw new Exception( $result->get_error_message() );
+			}
+
+			if ( isset( $result['success'] ) && $result['success'] ) {
+				update_post_meta( $product_id, '_odoo_synced', 'yes' );
+				update_post_meta( $product_id, '_odoo_synced_date', current_time( 'mysql' ) );
+
+				// Store Odoo product ID if provided.
+				if ( isset( $result['data']['odoo_product_id'] ) ) {
+					update_post_meta( $product_id, '_odoo_product_id', sanitize_text_field( $result['data']['odoo_product_id'] ) );
+				}
+
+				$this->logger->info( "Product {$product_id} synced successfully", 'product' );
+				delete_transient( $sync_lock_key );
+				return true;
+			} else {
+				$error_message = isset( $result['message'] ) ? $result['message'] : 'Unknown sync error';
+
+				// Provide user-friendly error messages.
+				if ( false !== strpos( $error_message, '401' ) || false !== strpos( $error_message, 'authentication' ) ) {
+					$user_message = 'Authentication failed. Please check your Odoo API credentials in the settings.';
+				} elseif ( false !== strpos( $error_message, '404' ) || false !== strpos( $error_message, 'not found' ) ) {
+					$user_message = 'Product not found in Odoo. It may have been deleted or you may not have permission to access it.';
+				} elseif ( false !== strpos( $error_message, 'timeout' ) || false !== strpos( $error_message, 'connection' ) ) {
+					$user_message = 'Connection to Odoo failed. Please check your internet connection and Odoo server status.';
+				} elseif ( false !== strpos( $error_message, 'duplicate' ) || false !== strpos( $error_message, 'already exists' ) ) {
+					$user_message = 'This product already exists in Odoo. The sync may have already completed.';
+				} else {
+					$user_message = 'Sync failed: ' . $error_message;
+				}
+
+				throw new Exception( $user_message );
+			}
+		} catch ( Exception $e ) {
+			$this->logger->error( "Product sync failed for {$product_id}: " . $e->getMessage(), 'product' );
+			update_post_meta( $product_id, '_odoo_sync_error', sanitize_text_field( $e->getMessage() ) );
+			update_post_meta( $product_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
+			delete_transient( $sync_lock_key );
+			return false;
+		}
+	}
+
+	/**
+	 * Batch sync multiple products.
+	 *
+	 * @param array $product_ids Array of product IDs.
+	 * @return array Sync results with success, failed, skipped counts and errors.
+	 */
+	public function batch_sync_products( $product_ids ) {
+		if ( empty( $product_ids ) || ! is_array( $product_ids ) ) {
+			$this->logger->error( 'Invalid product IDs provided for batch sync', 'product' );
+			return array(
+				'success' => 0,
+				'failed' => 0,
+				'skipped' => 0,
+				'errors' => array(),
+			);
+		}
+
+		$results = array(
+			'success' => 0,
+			'failed' => 0,
+			'skipped' => 0,
+			'errors' => array(),
+		);
+
+		foreach ( $product_ids as $product_id ) {
+			if ( ! is_numeric( $product_id ) || $product_id <= 0 ) {
+				$results['skipped']++;
+				$this->logger->warning( "Skipped invalid product ID: {$product_id}", 'product' );
+				continue;
+			}
+
+			// Validate SKU before sync.
+			if ( ! erp7sync_is_product_exportable( $product_id ) ) {
+				$product = wc_get_product( $product_id );
+				$product_name = $product ? $product->get_name() : 'Unknown';
+				$results['skipped']++;
+				$error = get_post_meta( $product_id, '_odoo_sync_error', true );
+				if ( empty( $error ) ) {
+					$error = sprintf( 'Product "%s" (ID: %d) has missing/invalid SKU', $product_name, $product_id );
+				}
+				$results['errors'][] = array(
+					'product_id' => $product_id,
+					'error' => $error,
+				);
+				continue;
+			}
+
+			$sync_result = $this->sync_product( $product_id );
+
+			if ( true === $sync_result ) {
+				$results['success']++;
+			} else {
+				$results['failed']++;
+				$error = get_post_meta( $product_id, '_odoo_sync_error', true );
+				if ( empty( $error ) ) {
+					$error = 'Unknown error';
+				}
+				$results['errors'][] = array(
+					'product_id' => $product_id,
+					'error' => $error,
+				);
+			}
+		}
+
+		$this->logger->info(
+			sprintf(
+				'Batch sync completed: %d success, %d failed, %d skipped',
+				$results['success'],
+				$results['failed'],
+				$results['skipped']
+			),
+			'product'
+		);
+
+		return $results;
+	}
+
+	/**
+	 * Sync all products.
+	 *
+	 * @return array Sync results with success, failed, skipped counts and errors.
+	 */
+	public function sync_all_products() {
+		try {
+			$args = array(
+				'status' => 'publish',
+				'limit' => -1,
+			);
+
+			$products = wc_get_products( $args );
+
+			if ( empty( $products ) ) {
+				$this->logger->warning( 'No products found to sync', 'product' );
+				return array(
+					'success' => 0,
+					'failed' => 0,
+					'skipped' => 0,
+					'errors' => array(),
+					'message' => __( 'No products found to sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				);
+			}
+
+			$product_ids = array_map(
+				function ( $product ) {
+					return $product->get_id();
+				},
+				$products
+			);
+
+			$this->logger->info( sprintf( 'Starting sync of %d products', count( $product_ids ) ), 'product' );
+
+			return $this->batch_sync_products( $product_ids );
+		} catch ( Exception $e ) {
+			$this->logger->error( 'Failed to sync all products: ' . $e->getMessage(), 'product' );
+			return array(
+				'success' => 0,
+				'failed' => 0,
+				'skipped' => 0,
+				'errors' => array( array( 'error' => $e->getMessage() ) ),
+			);
+		}
+	}
+
+	/**
+	 * Import product from Odoo data.
+	 *
+	 * @param array  $odoo_product_data Product data from Odoo.
+	 * @param string $context Import context (e.g., 'order_import' to auto-generate SKU if missing).
+	 * @return int|WP_Error WooCommerce product ID or error.
+	 */
+	public function import_from_odoo( $odoo_product_data, $context = '' ) {
+		if ( empty( $odoo_product_data ) || ! is_array( $odoo_product_data ) ) {
+			return new WP_Error( 'invalid_data', __( 'Invalid product data from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		try {
+			// Get settings.
+			$update_products = erp7sync_get_setting( 'product_import_update', 'no' ) === 'yes';
+			$update_stocks = erp7sync_get_setting( 'product_import_update_stocks', 'no' ) === 'yes';
+			$update_price = erp7sync_get_setting( 'product_import_update_price', 'no' ) === 'yes';
+			// Fix: Use include_description setting correctly (not exclude_description).
+			$include_description = erp7sync_get_setting( 'product_import_include_description', 'yes' ) === 'yes';
+			$include_images = erp7sync_get_setting( 'product_import_include_images', 'yes' ) === 'yes';
+			$include_other_data = erp7sync_get_setting( 'product_import_include_other_data', 'yes' ) === 'yes';
+			$exclude_categories = get_option( 'erp7sync_product_import_exclude_categories', array() );
+			$exclude_pos = erp7sync_get_setting( 'product_import_exclude_pos', 'no' ) === 'yes';
+
+			// Category from callback payload (preferred), fallback to legacy categ_id field.
+			$odoo_category_details = isset( $odoo_product_data['categ_id_details'] ) && is_array( $odoo_product_data['categ_id_details'] )
+				? $odoo_product_data['categ_id_details']
+				: array();
+			$odoo_category_id = 0;
+			if ( ! empty( $odoo_category_details['id'] ) ) {
+				$odoo_category_id = absint( $odoo_category_details['id'] );
+			} elseif ( isset( $odoo_product_data['categ_id'] ) ) {
+				$odoo_category_id = is_array( $odoo_product_data['categ_id'] ) ? absint( $odoo_product_data['categ_id'][0] ) : absint( $odoo_product_data['categ_id'] );
+			}
+
+			// Check if product should be excluded by category.
+			if ( $odoo_category_id && in_array( $odoo_category_id, $exclude_categories, true ) ) {
+				$this->logger->info(
+					sprintf( 'Product %d excluded by category %d', $odoo_product_data['id'] ?? 0, $odoo_category_id ),
+					'product-import'
+				);
+				return new WP_Error( 'excluded_category', __( 'Product excluded by category setting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+
+			// Get SKU mapping setting (default_code or barcode).
+			$sku_mapping = erp7sync_get_setting( 'sku_mapping', 'default_code' );
+			$sku_field = ( 'barcode' === $sku_mapping ) ? 'barcode' : 'default_code';
+
+			// Check if product already exists by SKU or Odoo ID.
+			$odoo_id = isset( $odoo_product_data['id'] ) ? absint( $odoo_product_data['id'] ) : 0;
+			$sku = isset( $odoo_product_data[ $sku_field ] ) ? sanitize_text_field( $odoo_product_data[ $sku_field ] ) : '';
+
+			// Validate SKU for simple products.
+			$has_attribute_lines = ! empty( $odoo_product_data['attribute_line_ids'] );
+			$odoo_is_variant     = ! empty( $odoo_product_data['is_variant'] );
+			// Node.js middleware may send variants under `variants` instead of `product_variants`.
+			$variations = array();
+			if ( isset( $odoo_product_data['product_variants'] ) && is_array( $odoo_product_data['product_variants'] ) ) {
+				$variations = $odoo_product_data['product_variants'];
+			} elseif ( isset( $odoo_product_data['variants'] ) && is_array( $odoo_product_data['variants'] ) ) {
+				$variations = $odoo_product_data['variants'];
+			}
+			$variations_count   = is_array( $variations ) ? count( $variations ) : 0;
+
+			$is_variable = ( isset( $odoo_product_data['product_variant_count'] ) && (int) $odoo_product_data['product_variant_count'] > 1 )
+				|| ( $has_attribute_lines && $variations_count > 0 )
+				|| $variations_count > 1;
+
+			// If SKU is missing and this is called from order import, generate a SKU automatically
+			if ( ! $is_variable && empty( $sku ) ) {
+				if ( 'order_import' === $context ) {
+					// Generate SKU from Odoo ID for order import context
+					$product_name = isset( $odoo_product_data['name'] ) ? sanitize_text_field( $odoo_product_data['name'] ) : 'Unknown';
+					$generated_sku = 'ODOO-' . $odoo_id;
+					
+					// Check if generated SKU already exists
+					$existing_by_sku = wc_get_product_id_by_sku( $generated_sku );
+					if ( $existing_by_sku ) {
+						// If SKU exists, append timestamp to make it unique
+						$generated_sku = 'ODOO-' . $odoo_id . '-' . time();
+					}
+					
+					$sku = $generated_sku;
+					$odoo_product_data[ $sku_field ] = $sku;
+					
+					$this->logger->info(
+						sprintf( 'Generated SKU "%s" for product "%s" (Odoo ID: %d) during order import', $sku, $product_name, $odoo_id ),
+						'product-import'
+					);
+				} else {
+					// For regular imports, reject products without SKU
+					$product_name = isset( $odoo_product_data['name'] ) ? sanitize_text_field( $odoo_product_data['name'] ) : 'Unknown';
+					$error_message = sprintf(
+						'Product "%s" (Odoo ID: %d) has missing/invalid SKU (field: %s). This product will not be imported.',
+						$product_name,
+						$odoo_id,
+						$sku_field
+					);
+					// Prevent duplicate error logging for the same product within 1 hour.
+					// Use shorter transient name and longer timeout to reduce database clutter.
+					$error_log_key = 'odoo_err_' . $odoo_id;
+					if ( ! get_transient( $error_log_key ) ) {
+						$this->logger->error( $error_message, 'product-import' );
+						set_transient( $error_log_key, true, 3600 ); // 1 hour
+					}
+					return new WP_Error( 'missing_sku', $error_message );
+				}
+			}
+
+			// For variable products, check all variations have SKU before proceeding.
+			if ( $is_variable && ! empty( $variations ) ) {
+				$variations_without_sku = array();
+				foreach ( $variations as $index => $variation_data ) {
+					$variation_sku = isset( $variation_data[ $sku_field ] ) ? sanitize_text_field( $variation_data[ $sku_field ] ) : '';
+					if ( empty( $variation_sku ) ) {
+						if ( 'order_import' === $context ) {
+							// Generate SKU for variation during order import
+							$variation_id = isset( $variation_data['id'] ) ? absint( $variation_data['id'] ) : 0;
+							if ( $variation_id > 0 ) {
+								$generated_sku = 'ODOO-VAR-' . $variation_id;
+								// Check if generated SKU already exists
+								$existing_by_sku = wc_get_product_id_by_sku( $generated_sku );
+								if ( $existing_by_sku ) {
+									$generated_sku = 'ODOO-VAR-' . $variation_id . '-' . time();
+								}
+								$variations[ $index ][ $sku_field ] = $generated_sku;
+								$this->logger->info(
+									sprintf( 'Generated SKU "%s" for variation ID %d during order import', $generated_sku, $variation_id ),
+									'product-import'
+								);
+							} else {
+								$variation_name = isset( $variation_data['display_name'] ) ? $variation_data['display_name'] : ( isset( $variation_data['name'] ) ? $variation_data['name'] : 'Unknown' );
+								$variations_without_sku[] = sprintf( '"%s"', $variation_name );
+							}
+						} else {
+							$variation_name = isset( $variation_data['display_name'] ) ? $variation_data['display_name'] : ( isset( $variation_data['name'] ) ? $variation_data['name'] : 'Unknown' );
+							$variation_id = isset( $variation_data['id'] ) ? absint( $variation_data['id'] ) : 0;
+							$variations_without_sku[] = sprintf( '"%s" (ID: %d)', $variation_name, $variation_id );
+						}
+					}
+				}
+
+				if ( ! empty( $variations_without_sku ) && 'order_import' !== $context ) {
+					$product_name = isset( $odoo_product_data['name'] ) ? sanitize_text_field( $odoo_product_data['name'] ) : 'Unknown';
+					$error_message = sprintf(
+						'Variable product "%s" (Odoo ID: %d) has variations missing SKU (field: %s): %s. This product will not be imported.',
+						$product_name,
+						$odoo_id,
+						$sku_field,
+						implode( ', ', $variations_without_sku )
+					);
+					// Prevent duplicate error logging for the same product within 1 hour.
+					// Use shorter transient name and longer timeout to reduce database clutter.
+					$error_log_key = 'odoo_err_' . $odoo_id;
+					if ( ! get_transient( $error_log_key ) ) {
+						$this->logger->error( $error_message, 'product-import' );
+						set_transient( $error_log_key, true, 3600 ); // 1 hour
+					}
+					return new WP_Error( 'missing_variation_sku', $error_message );
+				}
+				
+				// Update the variations array with generated SKUs
+				if ( 'order_import' === $context ) {
+					$odoo_product_data['product_variants'] = $variations;
+					$odoo_product_data['variants']        = $variations; // keep callback shape compatible
+				}
+			}
+
+			$existing_product_id = 0;
+
+			// Search by SKU first.
+			if ( ! empty( $sku ) ) {
+				$existing_product_id = wc_get_product_id_by_sku( $sku );
+			}
+
+			// If not found by SKU, search by Odoo ID meta.
+			if ( ! $existing_product_id && $odoo_id ) {
+				$args = array(
+					'post_type' => 'product',
+					'meta_query' => array(
+						array(
+							'key' => '_odoo_product_id',
+							'value' => $odoo_id,
+							'compare' => '=',
+						),
+					),
+					'posts_per_page' => 1,
+					'fields' => 'ids',
+				);
+				$products = get_posts( $args );
+				if ( ! empty( $products ) ) {
+					$existing_product_id = $products[0];
+				}
+			}
+
+			// If product exists and update is disabled, skip.
+			if ( $existing_product_id && ! $update_products ) {
+				$this->logger->info(
+					sprintf( 'Product %d already exists and update is disabled', $existing_product_id ),
+					'product-import'
+				);
+				return $existing_product_id;
+			}
+
+			// Prepare product data.
+			$product_name = isset( $odoo_product_data['name'] ) ? sanitize_text_field( $odoo_product_data['name'] ) : '';
+			if ( empty( $product_name ) ) {
+				return new WP_Error( 'missing_name', __( 'Product name is required', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+
+			// Create or update product.
+			if ( $existing_product_id ) {
+				$product = wc_get_product( $existing_product_id );
+				// Convert to variable if needed.
+				if ( $is_variable && ! $product->is_type( 'variable' ) ) {
+					wp_set_object_terms( $existing_product_id, 'variable', 'product_type' );
+					$product = wc_get_product( $existing_product_id );
+				}
+			} elseif ( $is_variable ) {
+					$product = new WC_Product_Variable();
+			} else {
+				$product = new WC_Product();
+			}
+
+			// Set basic product data.
+			$product->set_name( $product_name );
+
+			if ( ! empty( $sku ) && ( ! $existing_product_id || $update_products ) ) {
+				$product->set_sku( $sku );
+			}
+
+			// Update price if setting allows.
+			if ( $update_price && isset( $odoo_product_data['list_price'] ) ) {
+				$product->set_regular_price( floatval( $odoo_product_data['list_price'] ) );
+			} elseif ( ! $existing_product_id && isset( $odoo_product_data['list_price'] ) ) {
+				// Set price on new products even if update is disabled.
+				$product->set_regular_price( floatval( $odoo_product_data['list_price'] ) );
+			}
+
+			// Set description if included.
+			if ( $include_description ) {
+				if ( isset( $odoo_product_data['description'] ) ) {
+					$product->set_description( wp_kses_post( $odoo_product_data['description'] ) );
+				}
+
+				if ( isset( $odoo_product_data['description_sale'] ) ) {
+					$product->set_short_description( wp_kses_post( $odoo_product_data['description_sale'] ) );
+				}
+			}
+
+			// Set stock if setting allows.
+			if ( $update_stocks && isset( $odoo_product_data['qty_available'] ) ) {
+				if ( ! $is_variable ) {
+					$product->set_manage_stock( true );
+					$qty = floatval( $odoo_product_data['qty_available'] );
+					$product->set_stock_quantity( $qty );
+					// Always set stock status from quantity: stock <= 0 → out of stock.
+					$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+				}
+			} elseif ( ! $existing_product_id && isset( $odoo_product_data['qty_available'] ) && ! $is_variable ) {
+				// Set stock on new products even if update is disabled.
+				$product->set_manage_stock( true );
+				$qty = floatval( $odoo_product_data['qty_available'] );
+				$product->set_stock_quantity( $qty );
+				$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+			}
+
+			// Set status.
+			$is_active = isset( $odoo_product_data['active'] ) ? (bool) $odoo_product_data['active'] : true;
+			$product->set_status( $is_active ? 'publish' : 'draft' );
+
+			// Save product.
+			$product_id = $product->save();
+
+			if ( ! $product_id ) {
+				return new WP_Error( 'save_failed', __( 'Failed to save product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+
+			// Store Odoo product ID (template ID) - always set for parent products
+			// Fixed: Ensure parent products always have _odoo_product_id set, even on updates
+			if ( $odoo_id ) {
+				update_post_meta( $product_id, '_odoo_product_id', $odoo_id );
+				// Clean up any incorrect _odoo_variation_id on parent products (should only be on variations)
+				if ( $is_variable ) {
+					delete_post_meta( $product_id, '_odoo_variation_id' );
+				}
+			}
+
+			// Additional Product Data: Other product fields (meta only).
+			if ( $include_other_data ) {
+				if ( isset( $odoo_product_data['barcode'] ) ) {
+					update_post_meta( $product_id, '_odoo_barcode', sanitize_text_field( (string) $odoo_product_data['barcode'] ) );
+				}
+				if ( isset( $odoo_product_data['standard_price'] ) ) {
+					update_post_meta( $product_id, '_odoo_standard_price', (string) floatval( $odoo_product_data['standard_price'] ) );
+				}
+				if ( isset( $odoo_product_data['type'] ) ) {
+					update_post_meta( $product_id, '_odoo_product_type', sanitize_text_field( (string) $odoo_product_data['type'] ) );
+				}
+			}
+
+			// Additional Product Data: Images (featured image).
+			if ( $include_images ) {
+				$this->maybe_set_featured_image_from_odoo( $product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products );
+			}
+
+			// Handle categories if setting allows.
+			if ( erp7sync_get_setting( 'product_import_categories', 'no' ) === 'yes' ) {
+				if ( ! empty( $odoo_category_details ) && ! empty( $odoo_category_details['id'] ) ) {
+					$this->import_product_category_from_details( $product_id, $odoo_category_details );
+				} elseif ( $odoo_category_id ) {
+					// Do not query Odoo for category details in callback flow.
+					$this->logger->warning(
+						sprintf(
+							'Category import skipped for product %d: categ_id_details missing (categ_id=%d).',
+							$product_id,
+							$odoo_category_id
+						),
+						'product-import'
+					);
+				}
+			}
+
+			// Handle attributes: local (product-only) or global (create WC taxonomies).
+			$attributes_as = erp7sync_get_setting( 'product_import_attributes_as', 'local' );
+			// Backward compat: old yes/no setting.
+			if ( ! in_array( $attributes_as, array( 'local', 'global' ), true ) ) {
+				$attributes_as = erp7sync_get_setting( 'product_import_attributes', 'no' ) === 'yes' ? 'global' : 'local';
+			}
+			$variants_created = 0;
+			if ( $attributes_as === 'local' || $attributes_as === 'global' ) {
+				if ( $is_variable && ! empty( $variations ) ) {
+					$variants_created = $this->create_product_variations( $product_id, $variations, $odoo_product_data, $update_stocks, $update_price, $attributes_as, $include_other_data );
+				} else {
+					$this->set_product_attributes( $product_id, $odoo_product_data, $attributes_as );
+				}
+			}
+
+			// Store sync metadata.
+			update_post_meta( $product_id, '_odoo_synced', 'yes' );
+			update_post_meta( $product_id, '_odoo_synced_date', current_time( 'mysql' ) );
+
+			// Log import with variant count if applicable.
+			if ( $is_variable && $variants_created > 0 ) {
+				$this->logger->info(
+					sprintf( 'Imported product from Odoo: %s (WC ID: %d) with %d variant(s)', $product_name, $product_id, $variants_created ),
+					'product-import'
+				);
+			} else {
+				$this->logger->info(
+					sprintf( 'Imported product from Odoo: %s (WC ID: %d)', $product_name, $product_id ),
+					'product-import'
+				);
+			}
+
+			// Store variant count in product meta for summary tracking.
+			if ( $variants_created > 0 ) {
+				update_post_meta( $product_id, '_odoo_variants_created', $variants_created );
+			}
+
+			return $product_id;
+
+		} catch ( Exception $e ) {
+			$this->logger->error(
+				'Error importing product from Odoo: ' . $e->getMessage(),
+				'product-import'
+			);
+			return new WP_Error( 'import_exception', $e->getMessage() );
+		}
+	}
+
+	/**
+	 * Set featured image for a Woo product from Odoo base64 image.
+	 *
+	 * Expects Odoo to provide `image_1920` on product.template read (base64 string).
+	 * Safe no-op if image is missing or upload fails.
+	 *
+	 * @param int   $product_id          Woo product ID.
+	 * @param int   $odoo_id             Odoo product.template ID.
+	 * @param array $odoo_product_data   Product data from Odoo.
+	 * @param int   $existing_product_id Existing Woo product ID (0 for new).
+	 * @param bool  $update_products     Whether updates are allowed.
+	 * @return void
+	 */
+	private function maybe_set_featured_image_from_odoo( $product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products ) {
+		$image_b64 = isset( $odoo_product_data['image_1920'] ) ? (string) $odoo_product_data['image_1920'] : '';
+		if ( '' === $image_b64 ) {
+			return;
+		}
+
+		// If updating is disabled and product already has an image, don't touch it.
+		if ( $existing_product_id && ! $update_products && has_post_thumbnail( $product_id ) ) {
+			return;
+		}
+
+		$hash = md5( $image_b64 );
+		$prev = (string) get_post_meta( $product_id, '_odoo_image_hash', true );
+		if ( $prev && hash_equals( $prev, $hash ) ) {
+			return;
+		}
+
+		$binary = base64_decode( $image_b64, true );
+		if ( false === $binary || '' === $binary ) {
+			return;
+		}
+
+		if ( ! function_exists( 'wp_generate_attachment_metadata' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/image.php';
+		}
+
+		$filename = 'odoo-product-' . ( $odoo_id ? absint( $odoo_id ) : absint( $product_id ) ) . '.jpg';
+		$upload = wp_upload_bits( $filename, null, $binary );
+		if ( ! empty( $upload['error'] ) || empty( $upload['file'] ) ) {
+			return;
+		}
+
+		$file_path = $upload['file'];
+		$filetype  = wp_check_filetype( $file_path, null );
+		$attachment = array(
+			'post_mime_type' => $filetype['type'] ? $filetype['type'] : 'image/jpeg',
+			'post_title'     => $odoo_id ? ( 'Odoo Product ' . absint( $odoo_id ) ) : ( 'Odoo Product ' . absint( $product_id ) ),
+			'post_content'   => '',
+			'post_status'    => 'inherit',
+		);
+
+		$attach_id = wp_insert_attachment( $attachment, $file_path, $product_id );
+		if ( ! $attach_id || is_wp_error( $attach_id ) ) {
+			return;
+		}
+
+		$attach_data = wp_generate_attachment_metadata( $attach_id, $file_path );
+		if ( is_array( $attach_data ) ) {
+			wp_update_attachment_metadata( $attach_id, $attach_data );
+		}
+
+		set_post_thumbnail( $product_id, $attach_id );
+		update_post_meta( $product_id, '_odoo_image_hash', $hash );
+	}
+
+	/**
+	 * Import product category from Odoo
+	 *
+	 * @param int $product_id WooCommerce product ID.
+	 * @param int $odoo_category_id Odoo category ID.
+	 * @return void
+	 */
+	/**
+	 * Import product category from Odoo (recursively handles parent categories).
+	 *
+	 * @param int $product_id WooCommerce product ID.
+	 * @param int $odoo_category_id Odoo category ID.
+	 * @return void
+	 */
+	private function import_product_category( $product_id, $odoo_category_id ) {
+		if ( empty( $odoo_category_id ) || $odoo_category_id <= 0 ) {
+			$this->logger->warning(
+				sprintf( 'Invalid Odoo category ID %d for product %d', $odoo_category_id, $product_id ),
+				'product-import'
+			);
+			return;
+		}
+
+		// Get or create category recursively (handles parent categories).
+		$term_ids = $this->get_or_create_category_recursive( $odoo_category_id );
+
+		if ( empty( $term_ids ) || ! is_array( $term_ids ) ) {
+			$this->logger->warning(
+				sprintf( 'Failed to get/create category %d for product %d', $odoo_category_id, $product_id ),
+				'product-import'
+			);
+			return;
+		}
+
+		// Assign all categories (parent and child) to product.
+		$assign_result = wp_set_object_terms( $product_id, $term_ids, 'product_cat', false );
+		if ( is_wp_error( $assign_result ) ) {
+			$this->logger->error(
+				sprintf( 'Failed to assign categories to product %d: %s', $product_id, $assign_result->get_error_message() ),
+				'product-import'
+			);
+			return;
+		}
+
+		update_post_meta( $product_id, '_odoo_category_id', $odoo_category_id );
+		$this->logger->info(
+			sprintf( 'Assigned categories %s to product %d', implode( ', ', $term_ids ), $product_id ),
+			'product-import'
+		);
+	}
+
+	/**
+	 * Import product category using callback payload details.
+	 *
+	 * Expected shape:
+	 * categ_id_details: {
+	 *   id: 5,
+	 *   name: "Office",
+	 *   parent_id: [4, "Furniture"],
+	 *   complete_name: "Furniture / Office"
+	 * }
+	 *
+	 * @param int   $product_id WooCommerce product ID.
+	 * @param array $category_details Category details from callback payload.
+	 * @return void
+	 */
+	private function import_product_category_from_details($product_id, $category_details)
+	{
+		if (empty($category_details) || !is_array($category_details)) {
+			return;
+		}
+
+		$odoo_category_id = isset($category_details['id']) ? absint($category_details['id']) : 0;
+		$category_name = isset($category_details['name']) ? sanitize_text_field((string) $category_details['name']) : '';
+		$complete_name = isset($category_details['complete_name']) ? sanitize_text_field((string) $category_details['complete_name']) : $category_name;
+
+		if ($odoo_category_id <= 0 || '' === $category_name) {
+			$this->logger->warning(
+				sprintf('Invalid category_details for product %d: %s', $product_id, wp_json_encode($category_details)),
+				'product-import'
+			);
+			return;
+		}
+
+		// 🔥 Build full hierarchy from complete_name
+		$names_chain = preg_split('/\s*\/\s*/', $complete_name);
+		$names_chain = array_values(array_filter(array_map('trim', $names_chain)));
+
+		if (empty($names_chain)) {
+			$names_chain = array($category_name);
+		}
+
+		$term_ids = array();
+		$parent_term_id = 0;
+
+		foreach ($names_chain as $index => $name) {
+			$name = sanitize_text_field($name);
+			if (empty($name)) {
+				continue;
+			}
+
+			// Only last item gets real Odoo ID
+			$current_odoo_id = ($index === count($names_chain) - 1) ? $odoo_category_id : 0;
+
+			$term_id = $this->get_or_create_wc_category(
+				$current_odoo_id,
+				$name,
+				implode(' / ', array_slice($names_chain, 0, $index + 1)),
+				$parent_term_id
+			);
+
+			if ($term_id) {
+				$term_ids[] = (int) $term_id;
+				$parent_term_id = (int) $term_id;
+			}
+		}
+
+		if (empty($term_ids)) {
+			return;
+		}
+
+		// ✅ Append instead of overwrite
+		$assign_result = wp_set_object_terms($product_id, $term_ids, 'product_cat', true);
+
+		if (is_wp_error($assign_result)) {
+			$this->logger->error(
+				sprintf('Failed assigning categories to product %d: %s', $product_id, $assign_result->get_error_message()),
+				'product-import'
+			);
+			return;
+		}
+
+		update_post_meta($product_id, '_odoo_category_id', $odoo_category_id);
+
+		$this->logger->info(
+			sprintf('Assigned category chain "%s" to product %d', $complete_name, $product_id),
+			'product-import'
+		);
+	}
+
+	/**
+	 * Get or create category recursively, handling parent categories.
+	 *
+	 * @param int $odoo_category_id Odoo category ID.
+	 * @return array Array of WooCommerce term IDs (parent first, then child).
+	 */
+	private function get_or_create_category_recursive( $odoo_category_id ) {
+		$api = new ERP7Sync_API();
+		$categories = $api->search_read(
+			'product.category',
+			array( array( 'id', '=', $odoo_category_id ) ),
+			array( 'id', 'name', 'complete_name', 'parent_id' ),
+			1
+		);
+
+		if ( is_wp_error( $categories ) || empty( $categories ) || ! is_array( $categories ) ) {
+			return array();
+		}
+
+		$odoo_category = $categories[0];
+		$category_name = isset( $odoo_category['name'] ) ? sanitize_text_field( $odoo_category['name'] ) : '';
+		$complete_name = isset( $odoo_category['complete_name'] ) ? sanitize_text_field( $odoo_category['complete_name'] ) : $category_name;
+		$parent_id = isset( $odoo_category['parent_id'] ) ? ( is_array( $odoo_category['parent_id'] ) ? absint( $odoo_category['parent_id'][0] ) : absint( $odoo_category['parent_id'] ) ) : 0;
+
+		if ( empty( $category_name ) ) {
+			return array();
+		}
+
+		$term_ids = array();
+
+		// If category has a parent, recursively get/create parent first.
+		if ( $parent_id > 0 ) {
+			$parent_term_ids = $this->get_or_create_category_recursive( $parent_id );
+			if ( ! empty( $parent_term_ids ) ) {
+				$term_ids = array_merge( $term_ids, $parent_term_ids );
+			}
+		}
+
+		// Get or create the current category.
+		$term_id = $this->get_or_create_wc_category( $odoo_category_id, $category_name, $complete_name, $parent_id > 0 ? end( $term_ids ) : 0 );
+
+		if ( $term_id ) {
+			$term_ids[] = $term_id;
+		}
+
+		return $term_ids;
+	}
+
+	/**
+	 * Get or create a WooCommerce category.
+	 *
+	 * @param int    $odoo_category_id Odoo category ID.
+	 * @param string $category_name Category name.
+	 * @param string $complete_name Complete category name (with parent path).
+	 * @param int    $parent_term_id Parent WooCommerce term ID.
+	 * @return int|false WooCommerce term ID or false on failure.
+	 */
+	private function get_or_create_wc_category($odoo_category_id, $category_name, $complete_name, $parent_term_id = 0)
+	{
+		global $wpdb;
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Category lookup by Odoo ID term meta.
+
+		// 🔥 1. STRICT match by Odoo ID (safest)
+		if ($odoo_category_id > 0) {
+			$term_ids = $wpdb->get_col($wpdb->prepare(
+				"SELECT term_id FROM $wpdb->termmeta WHERE meta_key = '_odoo_category_id' AND meta_value = %s",
+				$odoo_category_id
+			));
+
+			foreach ($term_ids as $tid) {
+				$term = get_term($tid, 'product_cat');
+				if ($term && !is_wp_error($term)) {
+
+					// ✅ Only update parent if safe
+					if ($parent_term_id > 0 && (int) $term->parent !== (int) $parent_term_id) {
+						wp_update_term($term->term_id, 'product_cat', [
+							'parent' => $parent_term_id
+						]);
+					}
+
+					return (int) $term->term_id;
+				}
+			}
+		}
+
+		// phpcs:enable
+
+		// 🔥 2. STRICT match by name + parent (NO loose matching)
+		$terms = get_terms([
+			'taxonomy' => 'product_cat',
+			'hide_empty' => false,
+			'parent' => $parent_term_id,
+		]);
+
+		if (!is_wp_error($terms) && !empty($terms)) {
+			foreach ($terms as $term) {
+				// Case-insensitive EXACT match
+				if (strcasecmp(trim($term->name), trim($category_name)) === 0) {
+
+					$term_id = (int) $term->term_id;
+
+					// Attach Odoo ID if missing
+					if ($odoo_category_id > 0) {
+						update_term_meta($term_id, '_odoo_category_id', $odoo_category_id);
+					}
+
+					return $term_id;
+				}
+			}
+		}
+
+		// 🔥 3. CREATE new category (safe)
+		$slug = sanitize_title($category_name);
+
+		$term_data = wp_insert_term(
+			$category_name,
+			'product_cat',
+			[
+				'description' => $complete_name,
+				'parent' => $parent_term_id,
+				'slug' => $slug,
+			]
+		);
+
+		if (is_wp_error($term_data)) {
+			$this->logger->error(
+				sprintf('Failed creating category "%s": %s', $category_name, $term_data->get_error_message()),
+				'product-import'
+			);
+			return false;
+		}
+
+		$term_id = (int) $term_data['term_id'];
+
+		// Save Odoo ID
+		if ($odoo_category_id > 0) {
+			update_term_meta($term_id, '_odoo_category_id', $odoo_category_id);
+		}
+
+		$this->logger->info(
+			sprintf('Created category "%s" (ID: %d)', $category_name, $term_id),
+			'product-import'
+		);
+
+		return $term_id;
+	}
+
+	private function find_or_create_attribute_term( $taxonomy, $term_name, $odoo_value_id = 0 ) {
+		static $term_cache = array(
+			'odoo' => array(),
+			'name' => array(),
+		);
+
+		$term_name = is_string( $term_name ) ? trim( wp_strip_all_tags( $term_name ) ) : '';
+		$odoo_value_id = absint( $odoo_value_id );
+
+		if ( empty( $taxonomy ) || '' === $term_name ) {
+			return false;
+		}
+
+		$cache_key = strtolower( $taxonomy . '|' . $term_name );
+		if ( isset( $term_cache['name'][ $cache_key ] ) ) {
+			return $term_cache['name'][ $cache_key ];
+		}
+
+		if ( $odoo_value_id ) {
+			if ( isset( $term_cache['odoo'][ $taxonomy ][ $odoo_value_id ] ) ) {
+				return $term_cache['odoo'][ $taxonomy ][ $odoo_value_id ];
+			}
+
+			$terms = get_terms(
+				array(
+					'taxonomy' => $taxonomy,
+					'hide_empty' => false,
+					'number' => 1,
+					'meta_query' => array(
+						array(
+							'key' => '_odoo_attribute_value_id',
+							'value' => (string) $odoo_value_id,
+							'compare' => '=',
+						),
+					),
+				)
+			);
+
+			if ( ! is_wp_error( $terms ) && ! empty( $terms ) ) {
+				return $terms[0];
+			}
+		}
+
+		$term = term_exists( $term_name, $taxonomy );
+		if ( ! $term ) {
+			$term_slug = sanitize_title( $term_name );
+			if ( $term_slug ) {
+				$term = term_exists( $term_slug, $taxonomy );
+				if ( ! $term ) {
+					$term = get_term_by( 'slug', $term_slug, $taxonomy );
+				}
+			}
+		}
+
+		if ( ! $term ) {
+			$term_args = array();
+			$term_slug = sanitize_title( $term_name );
+			if ( $term_slug ) {
+				$term_args['slug'] = $term_slug;
+			}
+			$term = wp_insert_term( $term_name, $taxonomy, $term_args );
+		}
+
+		if ( is_wp_error( $term ) ) {
+			if ( 'term_exists' === $term->get_error_code() ) {
+				$existing_term_id = (int) $term->get_error_data();
+				if ( $existing_term_id > 0 ) {
+					$term = get_term_by( 'id', $existing_term_id, $taxonomy );
+				} else {
+					$term_slug = sanitize_title( $term_name );
+					$term = $term_slug ? get_term_by( 'slug', $term_slug, $taxonomy ) : false;
+				}
+			}
+		}
+
+		if ( is_wp_error( $term ) ) {
+			return $term;
+		}
+
+		$term_obj = null;
+		if ( is_object( $term ) && isset( $term->term_id ) ) {
+			$term_obj = $term;
+		} else {
+			$term_id = 0;
+			if ( is_array( $term ) && isset( $term['term_id'] ) ) {
+				$term_id = (int) $term['term_id'];
+			} elseif ( is_numeric( $term ) ) {
+				$term_id = (int) $term;
+			}
+
+			if ( $term_id > 0 ) {
+				$term_obj = get_term_by( 'id', $term_id, $taxonomy );
+			}
+		}
+
+		if ( $term_obj && ! is_wp_error( $term_obj ) && $odoo_value_id ) {
+			update_term_meta( $term_obj->term_id, '_odoo_attribute_value_id', $odoo_value_id );
+		}
+
+		if ( $term_obj && ! is_wp_error( $term_obj ) ) {
+			$term_cache['name'][ $cache_key ] = $term_obj;
+			if ( $odoo_value_id ) {
+				$term_cache['odoo'][ $taxonomy ][ $odoo_value_id ] = $term_obj;
+			}
+		}
+
+		return $term_obj ?: false;
+	}
+
+	/**
+	 * Set product attributes for simple products
+	 *
+	 * @param int    $product_id   Product ID.
+	 * @param array  $product_data Main product data from Odoo.
+	 * @param string $attributes_as 'local' = product-only attributes; 'global' = create WC taxonomies.
+	 * @return void
+	 */
+	private function set_product_attributes( $product_id, $product_data, $attributes_as = 'local' ) {
+		if ( empty( $product_data ) || ! is_array( $product_data ) ) {
+			return;
+		}
+
+		$attribute_line_values = isset( $product_data['attribute_line_values'] ) ? $product_data['attribute_line_values'] : array();
+		$attr_value_map = array();
+		foreach ( $attribute_line_values as $attr_val ) {
+			if ( isset( $attr_val['id'] ) && isset( $attr_val['name'] ) ) {
+				$attr_value_map[ $attr_val['id'] ] = array(
+					'name' => $attr_val['name'],
+					'attribute_id' => isset( $attr_val['attribute_id'] ) ? ( is_array( $attr_val['attribute_id'] ) ? absint( $attr_val['attribute_id'][0] ) : absint( $attr_val['attribute_id'] ) ) : 0,
+					'slug' => sanitize_title( $attr_val['name'] ),
+				);
+			}
+		}
+
+		$attribute_lines = isset( $product_data['attribute_line_ids'] ) ? $product_data['attribute_line_ids'] : array();
+		if ( empty( $attribute_lines ) ) {
+			return;
+		}
+
+		$attributes = array();
+		$position = 0;
+
+		if ( $attributes_as === 'local' ) {
+			// Local: attribute and value on product only (no global taxonomies).
+			foreach ( $attribute_lines as $attr_line ) {
+				if ( ! isset( $attr_line['attribute_id'] ) || ! isset( $attr_line['value_ids'] ) ) {
+					continue;
+				}
+				$attr_name = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][1] : '';
+				if ( empty( $attr_name ) ) {
+					continue;
+				}
+				$value_ids = is_array( $attr_line['value_ids'] ) ? $attr_line['value_ids'] : array();
+				$option_names = array();
+				foreach ( $value_ids as $val_id ) {
+					if ( isset( $attr_value_map[ $val_id ] ) ) {
+						$option_names[] = $attr_value_map[ $val_id ]['name'];
+					}
+				}
+				if ( empty( $option_names ) ) {
+					continue;
+				}
+				$attribute_obj = new WC_Product_Attribute();
+				$attribute_obj->set_id( 0 );
+				$attribute_obj->set_name( $attr_name );
+				$attribute_obj->set_options( $option_names );
+				$attribute_obj->set_position( $position );
+				$attribute_obj->set_visible( true );
+				$attribute_obj->set_variation( false );
+				$attributes[ $attr_name ] = $attribute_obj;
+				$position++;
+			}
+		} else {
+			// Global: create attribute taxonomies and terms in WC.
+			foreach ( $attribute_lines as $attr_line ) {
+				if ( ! isset( $attr_line['attribute_id'] ) || ! isset( $attr_line['value_ids'] ) ) {
+					continue;
+				}
+				$attr_id = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][0] : $attr_line['attribute_id'];
+				$attr_name = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][1] : '';
+				if ( empty( $attr_name ) ) {
+					continue;
+				}
+				$value_ids = is_array( $attr_line['value_ids'] ) ? $attr_line['value_ids'] : array();
+				$option_map = array();
+				foreach ( $value_ids as $val_id ) {
+					if ( isset( $attr_value_map[ $val_id ] ) ) {
+						$option_map[ $val_id ] = $attr_value_map[ $val_id ]['name'];
+					}
+				}
+				if ( empty( $option_map ) ) {
+					continue;
+				}
+				$taxonomy = wc_attribute_taxonomy_name( sanitize_title( $attr_name ) );
+				if ( ! taxonomy_exists( $taxonomy ) ) {
+					$attribute_id = wc_create_attribute(
+						array(
+							'name' => $attr_name,
+							'slug' => sanitize_title( $attr_name ),
+							'type' => 'select',
+							'order_by' => 'menu_order',
+							'has_archives' => false,
+						)
+					);
+					if ( is_wp_error( $attribute_id ) ) {
+						continue;
+					}
+					register_taxonomy(
+						$taxonomy,
+						array( 'product' ),
+						array(
+							'labels' => array( 'name' => $attr_name ),
+							'hierarchical' => false,
+							'show_ui' => false,
+							'query_var' => true,
+							'rewrite' => false,
+						)
+					);
+				}
+				$term_ids = array();
+				foreach ( $option_map as $val_id => $option ) {
+					$term_obj = $this->find_or_create_attribute_term( $taxonomy, $option, $val_id );
+					if ( is_wp_error( $term_obj ) || ! $term_obj ) {
+						continue;
+					}
+					$term_ids[] = (int) $term_obj->term_id;
+				}
+				$term_ids = array_values( array_unique( $term_ids ) );
+				if ( ! empty( $term_ids ) ) {
+					$attribute_obj = new WC_Product_Attribute();
+					$attribute_obj->set_id( wc_attribute_taxonomy_id_by_name( $attr_name ) );
+					$attribute_obj->set_name( $taxonomy );
+					$attribute_obj->set_options( $term_ids );
+					$attribute_obj->set_position( $position );
+					$attribute_obj->set_visible( true );
+					$attribute_obj->set_variation( false );
+					$attributes[ $taxonomy ] = $attribute_obj;
+					$position++;
+				}
+			}
+		}
+
+		if ( ! empty( $attributes ) ) {
+			$product = wc_get_product( $product_id );
+			if ( $product ) {
+				$product->set_attributes( $attributes );
+				$product->save();
+				$this->logger->info(
+					sprintf( 'Set %d attributes on product %d (%s)', count( $attributes ), $product_id, $attributes_as ),
+					'product-import'
+				);
+			}
+		}
+	}
+
+	/**
+	 * Create product variations for variable product
+	 *
+	 * @param int   $product_id Parent product ID.
+	 * @param array $variations Variations data from Odoo.
+	 * @param array $product_data Main product data.
+	 * @param bool  $update_stocks Whether to update stocks.
+	 * @param bool  $update_price Whether to update prices.
+	 * @return void
+	 */
+	/**
+	 * Create product variations from Odoo data.
+	 *
+	 * @param int    $product_id    Product ID.
+	 * @param array  $variations    Variations data.
+	 * @param array  $product_data  Product data.
+	 * @param bool   $update_stocks Whether to update stocks.
+	 * @param bool   $update_price  Whether to update prices.
+	 * @param string $attributes_as 'local' = product-only attributes; 'global' = create WC taxonomies.
+	 * @return int Number of variants created/updated.
+	 */
+	private function create_product_variations( $product_id, $variations, $product_data, $update_stocks = true, $update_price = true, $attributes_as = 'global', $include_other_data = true ) {
+		if ( empty( $variations ) || ! is_array( $variations ) ) {
+			return 0;
+		}
+
+		// Get SKU mapping setting (default_code or barcode).
+		$sku_mapping = erp7sync_get_setting( 'sku_mapping', 'default_code' );
+		$sku_field = ( 'barcode' === $sku_mapping ) ? 'barcode' : 'default_code';
+
+		// Fallback: Node.js middleware may not provide structured `attribute_line_values` /
+		// `attribute_line_ids` for the parent. In that case, derive them from
+		// variants[*].attributes (color/legs/etc) so WC can set variation attributes.
+		$attribute_line_values_is_valid = isset( $product_data['attribute_line_values'] ) && is_array( $product_data['attribute_line_values'] ) && ! empty( $product_data['attribute_line_values'] );
+		$attribute_line_ids = isset( $product_data['attribute_line_ids'] ) ? $product_data['attribute_line_ids'] : array();
+		$attribute_line_ids_is_structured = false;
+		if ( is_array( $attribute_line_ids ) && ! empty( $attribute_line_ids ) ) {
+			$first = $attribute_line_ids[0];
+			$attribute_line_ids_is_structured = is_array( $first ) && isset( $first['attribute_id'] ) && isset( $first['value_ids'] );
+		}
+
+		if ( ! $attribute_line_values_is_valid || ! $attribute_line_ids_is_structured ) {
+			$fallback_attrs = array(); // odoo attribute id => ['name'=>..., 'values'=>[value_id => value_name]]
+			foreach ( $variations as $variation_data ) {
+				if ( empty( $variation_data['attributes'] ) || ! is_array( $variation_data['attributes'] ) ) {
+					continue;
+				}
+				foreach ( $variation_data['attributes'] as $odoo_attr ) {
+					$attr_id = isset( $odoo_attr['id'] ) ? absint( $odoo_attr['id'] ) : 0;
+					$attr_name = isset( $odoo_attr['name'] ) ? sanitize_text_field( (string) $odoo_attr['name'] ) : '';
+					if ( $attr_id <= 0 || '' === $attr_name ) {
+						continue;
+					}
+					if ( empty( $odoo_attr['values'] ) || ! is_array( $odoo_attr['values'] ) ) {
+						continue;
+					}
+					foreach ( $odoo_attr['values'] as $odoo_val ) {
+						$val_id = isset( $odoo_val['id'] ) ? absint( $odoo_val['id'] ) : 0;
+						$val_name = isset( $odoo_val['name'] ) ? sanitize_text_field( (string) $odoo_val['name'] ) : '';
+						if ( $val_id <= 0 || '' === $val_name ) {
+							continue;
+						}
+						if ( ! isset( $fallback_attrs[ $attr_id ] ) ) {
+							$fallback_attrs[ $attr_id ] = array(
+								'name' => $attr_name,
+								'values' => array(),
+							);
+						}
+						$fallback_attrs[ $attr_id ]['name'] = $attr_name;
+						$fallback_attrs[ $attr_id ]['values'][ $val_id ] = $val_name;
+					}
+				}
+			}
+
+			if ( ! empty( $fallback_attrs ) ) {
+				$fallback_attribute_line_values = array(); // product.attribute.value records
+				$fallback_attribute_line_ids = array(); // parent attribute lines: attribute_id + value_ids
+
+				foreach ( $fallback_attrs as $attr_id => $info ) {
+					$value_ids = array_keys( $info['values'] );
+					$fallback_attribute_line_ids[] = array(
+						'attribute_id' => array( $attr_id, $info['name'] ),
+						'value_ids' => array_values( $value_ids ),
+					);
+
+					foreach ( $info['values'] as $val_id => $val_name ) {
+						$fallback_attribute_line_values[] = array(
+							'id' => (int) $val_id,
+							'name' => $val_name,
+							'attribute_id' => (int) $attr_id,
+						);
+					}
+				}
+
+				$product_data['attribute_line_values'] = $fallback_attribute_line_values;
+				$product_data['attribute_line_ids']    = $fallback_attribute_line_ids;
+			}
+		}
+
+		// Get attribute line values from product data.
+		// Note: attribute_line_values contains product.attribute.value records.
+		$attribute_line_values = isset( $product_data['attribute_line_values'] ) ? $product_data['attribute_line_values'] : array();
+		$attr_value_map = array(); // product.attribute.value id => ['name' => ..., 'attribute_id' => int, 'slug' => ''].
+		foreach ( $attribute_line_values as $attr_val ) {
+			if ( isset( $attr_val['id'] ) && isset( $attr_val['name'] ) ) {
+				$attr_value_map[ $attr_val['id'] ] = array(
+					'name' => $attr_val['name'],
+					'attribute_id' => isset( $attr_val['attribute_id'] ) ? ( is_array( $attr_val['attribute_id'] ) ? absint( $attr_val['attribute_id'][0] ) : absint( $attr_val['attribute_id'] ) ) : 0,
+					'slug' => sanitize_title( $attr_val['name'] ),
+				);
+			}
+		}
+
+		// CRITICAL: Variations use product.template.attribute.value IDs, not product.attribute.value IDs!
+		// We need to fetch product.template.attribute.value records to map variation attribute values.
+		$template_value_ids = array();
+		foreach ( $variations as $variation_data ) {
+			if ( isset( $variation_data['product_template_attribute_value_ids'] ) && is_array( $variation_data['product_template_attribute_value_ids'] ) ) {
+				$template_value_ids = array_merge( $template_value_ids, $variation_data['product_template_attribute_value_ids'] );
+			}
+		}
+		$template_value_ids = array_unique( array_filter( $template_value_ids ) );
+
+		// Map product.template.attribute.value IDs to product.attribute.value IDs and names.
+		$template_value_map = array(); // product.template.attribute.value id => ['name' => ..., 'attribute_id' => int, 'product_attribute_value_id' => int].
+		if ( ! empty( $template_value_ids ) ) {
+			$api = new ERP7Sync_API();
+			$template_values = $api->search_read(
+				'product.template.attribute.value',
+				array( array( 'id', 'in', $template_value_ids ) ),
+				array( 'id', 'name', 'product_attribute_value_id', 'attribute_id' ),
+				count( $template_value_ids )
+			);
+
+			if ( ! is_wp_error( $template_values ) && ! empty( $template_values ) && is_array( $template_values ) ) {
+				foreach ( $template_values as $template_val ) {
+					$template_id = isset( $template_val['id'] ) ? absint( $template_val['id'] ) : 0;
+					$template_name = isset( $template_val['name'] ) ? $template_val['name'] : '';
+					$product_attr_value_id = isset( $template_val['product_attribute_value_id'] ) 
+						? ( is_array( $template_val['product_attribute_value_id'] ) ? absint( $template_val['product_attribute_value_id'][0] ) : absint( $template_val['product_attribute_value_id'] ) )
+						: 0;
+					$attribute_id = isset( $template_val['attribute_id'] )
+						? ( is_array( $template_val['attribute_id'] ) ? absint( $template_val['attribute_id'][0] ) : absint( $template_val['attribute_id'] ) )
+						: 0;
+
+					if ( $template_id && $template_name ) {
+						$template_value_map[ $template_id ] = array(
+							'name' => $template_name,
+							'attribute_id' => $attribute_id,
+							'product_attribute_value_id' => $product_attr_value_id,
+							'slug' => sanitize_title( $template_name ),
+						);
+					}
+				}
+			} else {
+				$this->logger->warning(
+					sprintf( 'Failed to fetch product.template.attribute.value records for %d IDs', count( $template_value_ids ) ),
+					'product-import'
+				);
+			}
+		}
+
+		// Get attribute lines to create attributes.
+		$attribute_lines = isset( $product_data['attribute_line_ids'] ) ? $product_data['attribute_line_ids'] : array();
+
+		// Create attributes: local (product-only) or global (WC taxonomies).
+		$attributes = array();
+		$attribute_tax_map = array(); // odoo attribute id => taxonomy (global only).
+		$attribute_name_map = array(); // odoo attribute id => attribute name (local and global).
+		$attr_term_map = array();     // odoo value id => term slug (global only).
+		$position = 0;
+
+		if ( $attributes_as === 'local' ) {
+			// Local: parent attributes as product-only (id 0, name, options as strings), set_variation(true).
+			foreach ( $attribute_lines as $attr_line ) {
+				if ( ! isset( $attr_line['attribute_id'] ) || ! isset( $attr_line['value_ids'] ) ) {
+					continue;
+				}
+				$attr_id = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][0] : $attr_line['attribute_id'];
+				$attr_name = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][1] : '';
+				if ( empty( $attr_name ) ) {
+					continue;
+				}
+					// WooCommerce local attribute keys are stored using sanitized slugs (e.g. `color`).
+					$attr_key = sanitize_title( $attr_name );
+				$attribute_name_map[ $attr_id ] = $attr_name;
+				$value_ids = is_array( $attr_line['value_ids'] ) ? $attr_line['value_ids'] : array();
+				$option_names = array();
+				foreach ( $value_ids as $val_id ) {
+					if ( isset( $attr_value_map[ $val_id ] ) ) {
+						$option_names[] = $attr_value_map[ $val_id ]['name'];
+					}
+				}
+				if ( empty( $option_names ) ) {
+					continue;
+				}
+				$attribute_obj = new WC_Product_Attribute();
+				$attribute_obj->set_id( 0 );
+				$attribute_obj->set_name( $attr_name );
+				$attribute_obj->set_options( $option_names );
+				$attribute_obj->set_position( $position );
+				$attribute_obj->set_visible( true );
+				$attribute_obj->set_variation( true );
+					$attributes[ $attr_key ] = $attribute_obj;
+				$position++;
+			}
+		} else {
+		foreach ( $attribute_lines as $attr_line ) {
+			if ( ! isset( $attr_line['attribute_id'] ) || ! isset( $attr_line['value_ids'] ) ) {
+				continue;
+			}
+
+			$attr_id = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][0] : $attr_line['attribute_id'];
+			$attr_name = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][1] : '';
+
+			if ( empty( $attr_name ) ) {
+				continue;
+			}
+
+			// Get attribute values.
+			$value_ids = is_array( $attr_line['value_ids'] ) ? $attr_line['value_ids'] : array();
+			$option_map = array();
+
+			foreach ( $value_ids as $val_id ) {
+				if ( isset( $attr_value_map[ $val_id ] ) ) {
+					$option_map[ $val_id ] = $attr_value_map[ $val_id ]['name'];
+				}
+			}
+
+			if ( empty( $option_map ) ) {
+				continue;
+			}
+
+			// Create or get attribute taxonomy.
+			$taxonomy = wc_attribute_taxonomy_name( sanitize_title( $attr_name ) );
+
+			// Check if attribute exists.
+			if ( ! taxonomy_exists( $taxonomy ) ) {
+				// Create attribute.
+				$attribute_id = wc_create_attribute(
+					array(
+						'name' => $attr_name,
+						'slug' => sanitize_title( $attr_name ),
+						'type' => 'select',
+						'order_by' => 'menu_order',
+						'has_archives' => false,
+					)
+				);
+
+				if ( is_wp_error( $attribute_id ) ) {
+					continue;
+				}
+
+				// Register taxonomy.
+				register_taxonomy(
+					$taxonomy,
+					array( 'product' ),
+					array(
+						'labels' => array(
+							'name' => $attr_name,
+						),
+						'hierarchical' => false,
+						'show_ui' => false,
+						'query_var' => true,
+						'rewrite' => false,
+					)
+				);
+			}
+
+			// Create terms for attribute values.
+			$term_ids = array();
+			$term_slugs = array();
+			foreach ( $option_map as $val_id => $option ) {
+				$term_obj = $this->find_or_create_attribute_term( $taxonomy, $option, $val_id );
+				if ( is_wp_error( $term_obj ) || ! $term_obj ) {
+					continue;
+				}
+
+				$term_ids[] = (int) $term_obj->term_id;
+				$term_slugs[] = $term_obj->slug;
+				// Map back to Odoo value id for faster lookup.
+				$val_name = $attr_value_map[ $val_id ]['name'];
+				if ( $val_name === $term_obj->name || sanitize_title( $val_name ) === $term_obj->slug ) {
+					$attr_term_map[ $val_id ] = $term_obj->slug;
+				}
+			}
+			$term_ids = array_values( array_unique( $term_ids ) );
+			$term_slugs = array_values( array_unique( $term_slugs ) );
+
+			// Create attribute object.
+			$attribute_obj = new WC_Product_Attribute();
+			$attribute_obj->set_id( wc_attribute_taxonomy_id_by_name( $attr_name ) );
+			$attribute_obj->set_name( $taxonomy );
+			$attribute_obj->set_options( $term_ids );
+			$attribute_obj->set_position( $position );
+			$attribute_obj->set_visible( true );
+			$attribute_obj->set_variation( true );
+
+			$attributes[ $taxonomy ] = $attribute_obj;
+			$attribute_tax_map[ $attr_id ] = $taxonomy;
+			$attribute_name_map[ $attr_id ] = $attr_name;
+			$position++;
+		}
+		}
+
+		$product = wc_get_product( $product_id );
+		if ( $product && is_a( $product, 'WC_Product_Variable' ) ) {
+			// Set attributes to product.
+			if ( ! empty( $attributes ) ) {
+				$product->set_attributes( $attributes );
+				$product->save();
+			}
+		} else {
+			return 0;
+		}
+
+		$existing_variations = $product->get_children();
+		$existing_variations_by_sku = array();
+		$existing_variations_by_odoo_id = array();
+		
+		// Fixed: Clean up any incorrect _odoo_product_id from all existing variations
+		// This handles edge cases and race conditions where variations might have incorrect meta
+		foreach ( $existing_variations as $var_id ) {
+			$sku = get_post_meta( $var_id, '_sku', true );
+			if ( ! empty( $sku ) ) {
+				$existing_variations_by_sku[ $sku ] = $var_id;
+			}
+
+			$var_odoo_id = get_post_meta( $var_id, '_odoo_variation_id', true );
+			if ( ! empty( $var_odoo_id ) ) {
+				$existing_variations_by_odoo_id[ absint( $var_odoo_id ) ] = $var_id;
+			}
+			
+			// Clean up incorrect _odoo_product_id from variations (should only be on parent)
+			$incorrect_odoo_product_id = get_post_meta( $var_id, '_odoo_product_id', true );
+			if ( ! empty( $incorrect_odoo_product_id ) ) {
+				delete_post_meta( $var_id, '_odoo_product_id' );
+				$this->logger->debug(
+					sprintf( 
+						'Cleaned up: Removed incorrect _odoo_product_id (%s) from variation %d (bulk cleanup)', 
+						$incorrect_odoo_product_id,
+						$var_id
+					),
+					'product-import'
+				);
+			}
+		}
+
+		$missing_template_value_ids = array();
+		$missing_taxonomy_attr_ids = array();
+		$missing_term_values = array();
+		$missing_term_count = 0;
+		$no_attribute_variations = 0;
+
+		// Track valid variations (with SKU).
+		$valid_variations_count = 0;
+		$skipped_variations_count = 0;
+		$variants_created_count = 0;
+		$variants_updated_count = 0;
+
+		// Create or update variations.
+		foreach ( $variations as $variation_data ) {
+			// Get SKU using mapped field (default_code or barcode).
+			$variation_sku = isset( $variation_data[ $sku_field ] ) ? sanitize_text_field( $variation_data[ $sku_field ] ) : '';
+			$variation_odoo_id = isset( $variation_data['id'] ) ? absint( $variation_data['id'] ) : 0;
+
+			// Skip variations without SKU.
+			if ( empty( $variation_sku ) ) {
+				$variation_name = isset( $variation_data['display_name'] ) ? $variation_data['display_name'] : ( isset( $variation_data['name'] ) ? $variation_data['name'] : 'Unknown' );
+				$this->logger->debug(
+					sprintf(
+						'Variation "%s" (Odoo ID: %d) of product "%s" (WC ID: %d) has missing/invalid SKU (field: %s). Skipping variation.',
+						$variation_name,
+						$variation_odoo_id,
+						$product->get_name(),
+						$product_id,
+						$sku_field
+					),
+					'product-import'
+				);
+				$skipped_variations_count++;
+				continue;
+			}
+
+			$valid_variations_count++;
+
+			// Find existing variation by SKU or Odoo ID.
+			$existing_variation_id = 0;
+
+			if ( ! empty( $variation_sku ) && isset( $existing_variations_by_sku[ $variation_sku ] ) ) {
+				$existing_variation_id = $existing_variations_by_sku[ $variation_sku ];
+			}
+
+			if ( ! $existing_variation_id && $variation_odoo_id && isset( $existing_variations_by_odoo_id[ $variation_odoo_id ] ) ) {
+				$existing_variation_id = $existing_variations_by_odoo_id[ $variation_odoo_id ];
+			}
+
+			// Create or update variation.
+			$is_new_variation = false;
+			if ( $existing_variation_id ) {
+				$variation = wc_get_product( $existing_variation_id );
+				$variants_updated_count++;
+				
+				// Fixed: Clean up any incorrect _odoo_product_id from existing variations
+				// Variations should ONLY have _odoo_variation_id, NOT _odoo_product_id
+				$existing_odoo_product_id = get_post_meta( $existing_variation_id, '_odoo_product_id', true );
+				if ( ! empty( $existing_odoo_product_id ) ) {
+					delete_post_meta( $existing_variation_id, '_odoo_product_id' );
+					$this->logger->info(
+						sprintf( 
+							'Cleaned up: Removed incorrect _odoo_product_id (%s) from existing variation %d during import', 
+							$existing_odoo_product_id,
+							$existing_variation_id
+						),
+						'product-import'
+					);
+				}
+			} else {
+				$variation = new WC_Product_Variation();
+				$is_new_variation = true;
+				$variants_created_count++;
+			}
+
+			// Set parent.
+			$variation->set_parent_id( $product_id );
+
+			// Set SKU.
+			if ( ! empty( $variation_sku ) ) {
+				$variation->set_sku( $variation_sku );
+			}
+
+			// Set attributes - local (name => value) or global (taxonomy => term slug).
+			$variation_attributes = array();
+			$assigned_attribute_ids = array();
+			// Clear possible stale meta keys from earlier runs (e.g. `attribute_Color` vs `attribute_pa_color`).
+			$variation_attribute_meta_keys_to_clear = array();
+
+			if ( $attributes_as === 'local' ) {
+				// Local: attribute name => value name (string) on the product only.
+				if ( isset( $variation_data['product_template_attribute_value_ids'] ) && is_array( $variation_data['product_template_attribute_value_ids'] ) ) {
+					foreach ( $variation_data['product_template_attribute_value_ids'] as $template_value_id ) {
+						if ( ! isset( $template_value_map[ $template_value_id ] ) ) {
+							continue;
+						}
+						$template_info = $template_value_map[ $template_value_id ];
+						$attribute_id = $template_info['attribute_id'];
+						$attr_name = isset( $attribute_name_map[ $attribute_id ] ) ? $attribute_name_map[ $attribute_id ] : '';
+						if ( empty( $attr_name ) ) {
+							continue;
+						}
+						$attr_key = sanitize_title( $attr_name );
+						$attr_value_name = '';
+						if ( isset( $template_info['product_attribute_value_id'] ) && isset( $attr_value_map[ $template_info['product_attribute_value_id'] ] ) ) {
+							$attr_value_name = $attr_value_map[ $template_info['product_attribute_value_id'] ]['name'];
+						}
+						if ( empty( $attr_value_name ) ) {
+							$attr_value_name = $template_info['name'];
+						}
+						if ( ! empty( $attr_value_name ) ) {
+							$variation_attributes[ $attr_key ] = $attr_value_name;
+							// Clear both possible meta key formats before writing.
+							$variation_attribute_meta_keys_to_clear[] = 'attribute_' . $attr_key;
+							$variation_attribute_meta_keys_to_clear[] = 'attribute_' . wc_attribute_taxonomy_name( $attr_key );
+							$assigned_attribute_ids[] = $attribute_id;
+						}
+					}
+				}
+				// Single-value attributes for local mode.
+				foreach ( $attribute_lines as $attr_line ) {
+					if ( ! isset( $attr_line['attribute_id'] ) || ! isset( $attr_line['value_ids'] ) ) {
+						continue;
+					}
+					$attr_id = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][0] : $attr_line['attribute_id'];
+					if ( in_array( $attr_id, $assigned_attribute_ids, true ) ) {
+						continue;
+					}
+					$attr_name = isset( $attribute_name_map[ $attr_id ] ) ? $attribute_name_map[ $attr_id ] : '';
+					if ( empty( $attr_name ) ) {
+						continue;
+					}
+					$attr_key = sanitize_title( $attr_name );
+					$value_ids = is_array( $attr_line['value_ids'] ) ? $attr_line['value_ids'] : array();
+					if ( count( $value_ids ) === 1 && isset( $attr_value_map[ $value_ids[0] ] ) ) {
+						$variation_attributes[ $attr_key ] = $attr_value_map[ $value_ids[0] ]['name'];
+						$variation_attribute_meta_keys_to_clear[] = 'attribute_' . $attr_key;
+						$variation_attribute_meta_keys_to_clear[] = 'attribute_' . wc_attribute_taxonomy_name( $attr_key );
+					}
+				}
+			} else {
+				// Global: taxonomy => term slug (create attributes in WC).
+			if ( isset( $variation_data['product_template_attribute_value_ids'] ) && is_array( $variation_data['product_template_attribute_value_ids'] ) ) {
+				foreach ( $variation_data['product_template_attribute_value_ids'] as $template_value_id ) {
+					if ( ! isset( $template_value_map[ $template_value_id ] ) ) {
+						$missing_template_value_ids[ $template_value_id ] = $template_value_id;
+						continue;
+					}
+
+					$template_info = $template_value_map[ $template_value_id ];
+					$attribute_id = $template_info['attribute_id'];
+					$taxonomy = isset( $attribute_tax_map[ $attribute_id ] ) ? $attribute_tax_map[ $attribute_id ] : '';
+
+					if ( empty( $taxonomy ) ) {
+						$missing_taxonomy_attr_ids[ $attribute_id ] = $attribute_id;
+						continue;
+					}
+
+					$assigned_attribute_ids[] = $attribute_id;
+
+					$product_attribute_value_id = isset( $template_info['product_attribute_value_id'] ) ? absint( $template_info['product_attribute_value_id'] ) : 0;
+					$attr_value_name = '';
+					if ( $product_attribute_value_id && isset( $attr_value_map[ $product_attribute_value_id ] ) ) {
+						$attr_value_name = $attr_value_map[ $product_attribute_value_id ]['name'];
+					}
+					if ( empty( $attr_value_name ) ) {
+						$attr_value_name = $template_info['name'];
+					}
+					if ( empty( $attr_value_name ) ) {
+						continue;
+					}
+
+					if ( $product_attribute_value_id && isset( $attr_term_map[ $product_attribute_value_id ] ) ) {
+						$variation_attributes[ $taxonomy ] = $attr_term_map[ $product_attribute_value_id ];
+						continue;
+					}
+
+					$term = $this->find_or_create_attribute_term( $taxonomy, $attr_value_name, $product_attribute_value_id );
+					if ( $term && ! is_wp_error( $term ) ) {
+						$variation_attributes[ $taxonomy ] = $term->slug;
+					} else {
+						$error_msg = is_wp_error( $term ) ? $term->get_error_message() : 'Term not found';
+						$missing_term_count++;
+						if ( count( $missing_term_values ) < 5 ) {
+							$missing_term_values[] = sprintf( '%s (%s)', $attr_value_name, $error_msg );
+						}
+					}
+				}
+			}
+
+			foreach ( $attribute_lines as $attr_line ) {
+				if ( ! isset( $attr_line['attribute_id'] ) || ! isset( $attr_line['value_ids'] ) ) {
+					continue;
+				}
+
+				$attr_id = is_array( $attr_line['attribute_id'] ) ? $attr_line['attribute_id'][0] : $attr_line['attribute_id'];
+				$taxonomy = isset( $attribute_tax_map[ $attr_id ] ) ? $attribute_tax_map[ $attr_id ] : '';
+
+				if ( in_array( $attr_id, $assigned_attribute_ids, true ) || empty( $taxonomy ) ) {
+					continue;
+				}
+
+				$value_ids = is_array( $attr_line['value_ids'] ) ? $attr_line['value_ids'] : array();
+				if ( count( $value_ids ) === 1 ) {
+					$single_value_id = $value_ids[0];
+					$attr_value_name = '';
+
+					if ( isset( $attr_term_map[ $single_value_id ] ) ) {
+						$variation_attributes[ $taxonomy ] = $attr_term_map[ $single_value_id ];
+						continue;
+					}
+
+					if ( isset( $attr_value_map[ $single_value_id ] ) ) {
+						$attr_value_name = $attr_value_map[ $single_value_id ]['name'];
+					} else {
+						foreach ( $template_value_map as $template_val_id => $template_info ) {
+							if ( isset( $template_info['product_attribute_value_id'] ) && $template_info['product_attribute_value_id'] === $single_value_id ) {
+								$attr_value_name = $template_info['name'];
+								break;
+							}
+						}
+					}
+
+					if ( ! empty( $attr_value_name ) ) {
+						$term = $this->find_or_create_attribute_term( $taxonomy, $attr_value_name, $single_value_id );
+						if ( $term && ! is_wp_error( $term ) ) {
+							$variation_attributes[ $taxonomy ] = $term->slug;
+						}
+					}
+				}
+			}
+			}
+
+			// Node.js payload also contains a simple, per-variation attribute mapping:
+			// variation_data['attributes'] = [{ id, name, values:[{id,name}, ...] }, ...]
+			//
+			// Even if the "product_template_attribute_value_ids" mapping fails or doesn't
+			// align with how WC stored parent attributes, we can always use this shape
+			// to force correct variation selections.
+			if ( isset( $variation_data['attributes'] ) && is_array( $variation_data['attributes'] ) ) {
+				foreach ( $variation_data['attributes'] as $odoo_attr ) {
+					$attr_name = isset( $odoo_attr['name'] ) ? sanitize_text_field( (string) $odoo_attr['name'] ) : '';
+					$attr_id = isset( $odoo_attr['id'] ) ? absint( $odoo_attr['id'] ) : 0;
+
+					if ( empty( $attr_name ) || $attr_id <= 0 ) {
+						continue;
+					}
+
+					if ( empty( $odoo_attr['values'] ) || ! is_array( $odoo_attr['values'] ) ) {
+						continue;
+					}
+
+					// Variations usually have exactly one value per attribute.
+					$first_val = reset( $odoo_attr['values'] );
+					if ( empty( $first_val ) || ! is_array( $first_val ) ) {
+						continue;
+					}
+
+					$val_name = isset( $first_val['name'] ) ? sanitize_text_field( (string) $first_val['name'] ) : '';
+					$val_id = isset( $first_val['id'] ) ? absint( $first_val['id'] ) : 0;
+					if ( empty( $val_name ) || $val_id <= 0 ) {
+						continue;
+					}
+
+					// Set in the key format Woo expects for the configured mode.
+					if ( 'local' === $attributes_as ) {
+						$attr_key = sanitize_title( $attr_name );
+						$variation_attributes[ $attr_key ] = $val_name;
+
+						// Clear both possible meta key formats.
+						$variation_attribute_meta_keys_to_clear[] = 'attribute_' . $attr_key;
+						$variation_attribute_meta_keys_to_clear[] = 'attribute_' . wc_attribute_taxonomy_name( $attr_key );
+						continue;
+					}
+
+					// Global mode: taxonomy => term slug.
+					$taxonomy = wc_attribute_taxonomy_name( sanitize_title( $attr_name ) );
+					$variation_attribute_meta_keys_to_clear[] = 'attribute_' . $attr_name;
+					$variation_attribute_meta_keys_to_clear[] = 'attribute_' . $taxonomy;
+
+					if ( ! taxonomy_exists( $taxonomy ) ) {
+						$attribute_id = wc_create_attribute(
+							array(
+								'name' => $attr_name,
+								'slug' => sanitize_title( $attr_name ),
+								'type' => 'select',
+								'order_by' => 'menu_order',
+								'has_archives' => false,
+							)
+						);
+						if ( is_wp_error( $attribute_id ) ) {
+							continue;
+						}
+						register_taxonomy(
+							$taxonomy,
+							array( 'product' ),
+							array(
+								'labels' => array(
+									'name' => $attr_name,
+								),
+								'hierarchical' => false,
+								'show_ui' => false,
+								'query_var' => true,
+								'rewrite' => false,
+							)
+						);
+					}
+
+					$term = $this->find_or_create_attribute_term( $taxonomy, $val_name, $val_id );
+					if ( $term && ! is_wp_error( $term ) ) {
+						$variation_attributes[ $taxonomy ] = $term->slug;
+					}
+				}
+			}
+
+			// Set attributes on variation before saving.
+			if ( ! empty( $variation_attributes ) ) {
+				$variation->set_attributes( $variation_attributes );
+				// Only log at debug level to reduce log noise.
+				$this->logger->debug(
+					sprintf( 'Setting attributes on variation (Odoo ID: %d): %s', $variation_odoo_id, json_encode( $variation_attributes ) ),
+					'product-import'
+				);
+			} else {
+				$no_attribute_variations++;
+			}
+
+			// Set price - check pricelist setting first, then fallback to sales price
+			$variant_price = 0;
+			$price_source = '';
+			
+			// Get pricelist setting
+			$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+			$selected_pricelist = isset( $unified_settings['price_list'] ) ? $unified_settings['price_list'] : '';
+			// Treat "Default", empty, or pricelist ID "1" (Odoo's default pricelist) as no pricelist configured - use sales price instead
+			$is_default_pricelist = empty( $selected_pricelist ) || 
+			                         strtolower( trim( $selected_pricelist ) ) === 'default' ||
+			                         absint( $selected_pricelist ) === 1;
+			$has_pricelist_setting = ! $is_default_pricelist;
+			
+			// Debug: Log all available price fields for this variation
+			$this->logger->debug(
+				sprintf( 
+					'Variation %d (Odoo ID: %d, SKU: %s) price fields - lst_price: %s, list_price: %s, price_extra: %s, price: %s, pricelist_price: %s, standard_price: %s. Pricelist setting: %s (has_pricelist: %s)',
+					$variation_odoo_id,
+					$variation_odoo_id,
+					$variation_sku,
+					isset( $variation_data['lst_price'] ) ? $variation_data['lst_price'] : 'not set',
+					isset( $variation_data['list_price'] ) ? $variation_data['list_price'] : 'not set',
+					isset( $variation_data['price_extra'] ) ? $variation_data['price_extra'] : 'not set',
+					isset( $variation_data['price'] ) ? $variation_data['price'] : 'not set',
+					isset( $variation_data['pricelist_price'] ) ? $variation_data['pricelist_price'] : 'not set',
+					isset( $variation_data['standard_price'] ) ? $variation_data['standard_price'] : 'not set',
+					$selected_pricelist ? $selected_pricelist : 'empty/Default',
+					$has_pricelist_setting ? 'yes' : 'no'
+				),
+				'product-import'
+			);
+			
+			// Priority logic: Separate logic for pricelist vs no pricelist
+			$variant_has_own_price = false;
+			$variant_price = 0;
+			$price_source = '';
+			
+			if ( $has_pricelist_setting ) {
+				// PRICELIST IS CONFIGURED: Use ONLY pricelist prices, never product sales prices
+				// Priority 1: Variant's pricelist_price
+				if ( isset( $variation_data['pricelist_price'] ) && $variation_data['pricelist_price'] > 0 ) {
+					$variant_price = floatval( $variation_data['pricelist_price'] );
+					$price_source = 'pricelist_price';
+					$variant_has_own_price = true;
+					$this->logger->info(
+						sprintf( 
+							'Using variation pricelist_price %.2f for variation %d (Odoo ID: %d, SKU: %s) - pricelist %s configured',
+							$variant_price,
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku,
+							$selected_pricelist
+						),
+						'product-import'
+					);
+				}
+				// Priority 2: Template's pricelist_price (if variant doesn't have pricelist entry)
+				elseif ( isset( $product_data['pricelist_price'] ) && $product_data['pricelist_price'] > 0 ) {
+					$variant_price = floatval( $product_data['pricelist_price'] );
+					$price_source = 'template_pricelist_price';
+					$variant_has_own_price = true;
+					$this->logger->info(
+						sprintf( 
+							'Variation %d (Odoo ID: %d, SKU: %s) has no pricelist_price. Using template pricelist_price %.2f (pricelist %s configured)',
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku,
+							$variant_price,
+							$selected_pricelist
+						),
+						'product-import'
+					);
+				}
+				// Priority 3: Template's list_price (last resort when pricelist has no entry)
+				elseif ( isset( $product_data['list_price'] ) && $product_data['list_price'] > 0 ) {
+					$variant_price = floatval( $product_data['list_price'] );
+					$price_source = 'template_list_price';
+					$variant_has_own_price = true;
+					$this->logger->warning(
+						sprintf( 
+							'No pricelist price found for variation %d (Odoo ID: %d, SKU: %s). Using template list_price %.2f as last resort (pricelist %s configured but no pricelist entry found)',
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku,
+							$variant_price,
+							$selected_pricelist
+						),
+						'product-import'
+					);
+				} else {
+					$this->logger->error(
+						sprintf( 
+							'No price found for variation %d (Odoo ID: %d, SKU: %s) with pricelist %s configured. Pricelist price not available and template price also not available.',
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku,
+							$selected_pricelist
+						),
+						'product-import'
+					);
+				}
+			} else {
+				// NO PRICELIST CONFIGURED: Use variant's own sales price (lst_price), never template price
+				// Priority 1: Variant's lst_price (computed sales price = list_price + price_extra)
+				if ( isset( $variation_data['lst_price'] ) && $variation_data['lst_price'] > 0 ) {
+					$variant_price = floatval( $variation_data['lst_price'] );
+					$price_source = 'lst_price';
+					$variant_has_own_price = true;
+					$list_price = isset( $variation_data['list_price'] ) ? $variation_data['list_price'] : 0;
+					$price_extra = isset( $variation_data['price_extra'] ) ? $variation_data['price_extra'] : 0;
+					$this->logger->info(
+						sprintf( 
+							'Using variation lst_price (computed sales price) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured. Breakdown: list_price=%.2f, price_extra=%.2f',
+							$variant_price,
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku,
+							$list_price,
+							$price_extra
+						),
+						'product-import'
+					);
+				}
+				// Priority 2: Compute lst_price manually if not available: list_price + price_extra
+				elseif ( isset( $variation_data['list_price'] ) || isset( $variation_data['price_extra'] ) ) {
+					$list_price_val = isset( $variation_data['list_price'] ) ? floatval( $variation_data['list_price'] ) : 0;
+					$price_extra_val = isset( $variation_data['price_extra'] ) ? floatval( $variation_data['price_extra'] ) : 0;
+					$computed_lst_price = $list_price_val + $price_extra_val;
+					
+					if ( $computed_lst_price > 0 ) {
+						$variant_price = $computed_lst_price;
+						$price_source = 'computed_lst_price';
+						$variant_has_own_price = true;
+						$this->logger->info(
+							sprintf( 
+								'Using computed lst_price (list_price + price_extra) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured. Breakdown: list_price=%.2f, price_extra=%.2f',
+								$variant_price,
+								$variation_odoo_id,
+								$variation_odoo_id,
+								$variation_sku,
+								$list_price_val,
+								$price_extra_val
+							),
+							'product-import'
+						);
+					}
+				}
+				// Priority 3: Variant's list_price (base price)
+				if ( ! $variant_has_own_price && isset( $variation_data['list_price'] ) && $variation_data['list_price'] > 0 ) {
+					$variant_price = floatval( $variation_data['list_price'] );
+					$price_source = 'list_price';
+					$variant_has_own_price = true;
+					$this->logger->info(
+						sprintf( 
+							'Using variation list_price (base price) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured, lst_price not available',
+							$variant_price,
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku
+						),
+						'product-import'
+					);
+				}
+				// Priority 4: Variant's price field
+				if ( ! $variant_has_own_price && isset( $variation_data['price'] ) && $variation_data['price'] > 0 ) {
+					$variant_price = floatval( $variation_data['price'] );
+					$price_source = 'price';
+					$variant_has_own_price = true;
+					$this->logger->info(
+						sprintf( 
+							'Using variation price field %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured',
+							$variant_price,
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku
+						),
+						'product-import'
+					);
+				}
+				// If still no price found, log warning (never use template price when no pricelist)
+				if ( ! $variant_has_own_price ) {
+					$this->logger->warning(
+						sprintf( 
+							'Variation %d (Odoo ID: %d, SKU: %s) has no own price and no pricelist is configured. Cannot use template price - variant must have its own price. Available fields: lst_price=%s, list_price=%s, price_extra=%s, price=%s',
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku,
+							isset( $variation_data['lst_price'] ) ? $variation_data['lst_price'] : 'not set',
+							isset( $variation_data['list_price'] ) ? $variation_data['list_price'] : 'not set',
+							isset( $variation_data['price_extra'] ) ? $variation_data['price_extra'] : 'not set',
+							isset( $variation_data['price'] ) ? $variation_data['price'] : 'not set'
+						),
+						'product-import'
+					);
+					$variant_price = 0;
+				}
+			}
+			
+			// Last resort: standard_price (cost price)
+			if ( $variant_price <= 0 && isset( $variation_data['standard_price'] ) && $variation_data['standard_price'] > 0 ) {
+				$variant_price = floatval( $variation_data['standard_price'] );
+				$price_source = 'standard_price';
+				$this->logger->warning(
+					sprintf( 
+						'Using standard_price (cost) %.2f as last resort for variation %d (Odoo ID: %d, SKU: %s)',
+						$variant_price,
+						$variation_odoo_id,
+						$variation_odoo_id,
+						$variation_sku
+					),
+					'product-import'
+				);
+			}
+
+			// Always set price for new variations
+			// For existing variations: always update when using sales price (no pricelist), or if update_price setting allows
+			$should_set_price = false;
+			if ( $variant_price > 0 ) {
+				if ( ! $existing_variation_id ) {
+					// Always set price for new variations
+					$should_set_price = true;
+					$this->logger->info(
+						sprintf( 
+							'Setting price %.2f (from %s) for NEW variation %d (Odoo ID: %d, SKU: %s)',
+							$variant_price,
+							$price_source,
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku
+						),
+						'product-import'
+					);
+				} elseif ( ! $has_pricelist_setting ) {
+					// No pricelist configured - ALWAYS update price from sales price
+					$should_set_price = true;
+					$old_price = $variation->get_regular_price();
+					$this->logger->info(
+						sprintf( 
+							'Updating price from %.2f to %.2f (from %s) for EXISTING variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured, using sales price',
+							$old_price,
+							$variant_price,
+							$price_source,
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku
+						),
+						'product-import'
+					);
+				} elseif ( $update_price ) {
+					// Pricelist configured and update_price setting is enabled
+					$should_set_price = true;
+					$old_price = $variation->get_regular_price();
+					$this->logger->info(
+						sprintf( 
+							'Updating price from %.2f to %.2f (from %s) for EXISTING variation %d (Odoo ID: %d, SKU: %s) - update_price setting enabled',
+							$old_price,
+							$variant_price,
+							$price_source,
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku
+						),
+						'product-import'
+					);
+				} else {
+					$this->logger->debug(
+						sprintf( 
+							'Skipping price update for existing variation %d (Odoo ID: %d, SKU: %s) - pricelist configured (%s) and update_price setting is disabled',
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku,
+							$selected_pricelist
+						),
+						'product-import'
+					);
+				}
+				
+				if ( $should_set_price ) {
+					$variation->set_regular_price( $variant_price );
+					$this->logger->debug(
+						sprintf( 
+							'Called set_regular_price(%.2f) on variation object for variation %d (Odoo ID: %d, SKU: %s)',
+							$variant_price,
+							$variation_odoo_id,
+							$variation_odoo_id,
+							$variation_sku
+						),
+						'product-import'
+					);
+				}
+			} else {
+				// Log when no price is found
+					$pricelist_status = $has_pricelist_setting ? sprintf( 'configured (%s)', $selected_pricelist ) : sprintf( 'not configured (value: %s, treated as Default)', $selected_pricelist ? $selected_pricelist : 'empty' );
+				$this->logger->warning(
+					sprintf( 
+						'No valid price found for variation %d (Odoo ID: %d, SKU: %s). Pricelist setting: %s. Available price fields: pricelist_price=%s, lst_price=%s, list_price=%s, price_extra=%s, price=%s, standard_price=%s',
+						$variation_odoo_id,
+						$variation_odoo_id,
+						$variation_sku,
+						$pricelist_status,
+						isset( $variation_data['pricelist_price'] ) ? $variation_data['pricelist_price'] : 'not set',
+						isset( $variation_data['lst_price'] ) ? $variation_data['lst_price'] : 'not set',
+						isset( $variation_data['list_price'] ) ? $variation_data['list_price'] : 'not set',
+						isset( $variation_data['price_extra'] ) ? $variation_data['price_extra'] : 'not set',
+						isset( $variation_data['price'] ) ? $variation_data['price'] : 'not set',
+						isset( $variation_data['standard_price'] ) ? $variation_data['standard_price'] : 'not set'
+					),
+					'product-import'
+				);
+			}
+
+			// Set stock.
+			if ( $update_stocks && isset( $variation_data['qty_available'] ) ) {
+				$variation->set_manage_stock( true );
+				$var_qty = floatval( $variation_data['qty_available'] );
+				$variation->set_stock_quantity( $var_qty );
+				$variation->set_stock_status( $var_qty > 0 ? 'instock' : 'outofstock' );
+			} elseif ( ! $existing_variation_id && isset( $variation_data['qty_available'] ) ) {
+				$variation->set_manage_stock( true );
+				$var_qty = floatval( $variation_data['qty_available'] );
+				$variation->set_stock_quantity( $var_qty );
+				$variation->set_stock_status( $var_qty > 0 ? 'instock' : 'outofstock' );
+			}
+
+			// Set status.
+			$is_active = isset( $variation_data['active'] ) ? (bool) $variation_data['active'] : true;
+			$variation->set_status( $is_active ? 'publish' : 'private' );
+
+			// Save variation.
+			$variation_id = $variation->save();
+
+			if ( $variation_id ) {
+				// Additional Product Data: store variation meta (barcode/cost) when enabled.
+				if ( $include_other_data ) {
+					if ( isset( $variation_data['barcode'] ) ) {
+						update_post_meta( $variation_id, '_odoo_barcode', sanitize_text_field( (string) $variation_data['barcode'] ) );
+					}
+					if ( isset( $variation_data['standard_price'] ) ) {
+						update_post_meta( $variation_id, '_odoo_standard_price', (string) floatval( $variation_data['standard_price'] ) );
+					}
+				}
+
+				// Always verify and set price directly via post meta to ensure it's saved correctly
+				if ( $variant_price > 0 && $should_set_price ) {
+					$saved_price = get_post_meta( $variation_id, '_regular_price', true );
+					$price_needs_update = empty( $saved_price ) || abs( floatval( $saved_price ) - $variant_price ) > 0.01;
+					
+					if ( $price_needs_update ) {
+						// Force update price via post meta to ensure it's saved
+						update_post_meta( $variation_id, '_regular_price', $variant_price );
+						update_post_meta( $variation_id, '_price', $variant_price );
+						// Clear any sale price if regular price is set
+						delete_post_meta( $variation_id, '_sale_price' );
+						
+						// Also update via WooCommerce product object to ensure consistency
+						$wc_variation = wc_get_product( $variation_id );
+						if ( $wc_variation ) {
+							$wc_variation->set_regular_price( $variant_price );
+							$wc_variation->set_price( $variant_price );
+							$wc_variation->set_sale_price( '' );
+							$wc_variation->save();
+						}
+						
+						$this->logger->info(
+							sprintf( 
+								'Price UPDATE: Set price %.2f (from %s) for variation %d (Odoo ID: %d, SKU: %s) - previous price was: %s',
+								$variant_price,
+								$price_source,
+								$variation_id,
+								$variation_odoo_id,
+								$variation_sku,
+								$saved_price ? $saved_price : 'empty'
+							),
+							'product-import'
+						);
+					} else {
+						$this->logger->debug(
+							sprintf( 
+								'Price verification: Price %.2f already correct for variation %d (Odoo ID: %d, SKU: %s)',
+								$variant_price,
+								$variation_id,
+								$variation_odoo_id,
+								$variation_sku
+							),
+							'product-import'
+						);
+					}
+				} elseif ( $variant_price > 0 && ! $should_set_price ) {
+					// Price was found but not set - log why
+					$this->logger->warning(
+						sprintf( 
+							'Price %.2f found but NOT SET for variation %d (Odoo ID: %d, SKU: %s) - should_set_price=false, existing=%s, update_price=%s, has_pricelist=%s',
+							$variant_price,
+							$variation_id,
+							$variation_odoo_id,
+							$variation_sku,
+							$existing_variation_id ? 'yes' : 'no',
+							$update_price ? 'yes' : 'no',
+							$has_pricelist_setting ? 'yes' : 'no'
+						),
+						'product-import'
+					);
+				}
+				
+				// Store Odoo variation ID (product.product ID).
+				if ( $variation_odoo_id ) {
+					update_post_meta( $variation_id, '_odoo_variation_id', $variation_odoo_id );
+				}
+
+				// Clear stale attribute meta before writing the new attributes.
+				if ( ! empty( $variation_attribute_meta_keys_to_clear ) && is_array( $variation_attribute_meta_keys_to_clear ) ) {
+					$variation_attribute_meta_keys_to_clear = array_values( array_unique( array_filter( $variation_attribute_meta_keys_to_clear ) ) );
+					foreach ( $variation_attribute_meta_keys_to_clear as $meta_key ) {
+						delete_post_meta( $variation_id, (string) $meta_key );
+					}
+				}
+				
+				// Fixed: Clean up any incorrect _odoo_product_id from variations
+				// Variations should ONLY have _odoo_variation_id, NOT _odoo_product_id
+				// This prevents data integrity issues where multiple products share the same _odoo_product_id
+				$existing_odoo_product_id = get_post_meta( $variation_id, '_odoo_product_id', true );
+				if ( ! empty( $existing_odoo_product_id ) ) {
+					delete_post_meta( $variation_id, '_odoo_product_id' );
+					$this->logger->info(
+						sprintf( 
+							'Cleaned up: Removed incorrect _odoo_product_id (%s) from variation %d during import (variations should only have _odoo_variation_id)', 
+							$existing_odoo_product_id,
+							$variation_id
+						),
+						'product-import'
+					);
+				}
+
+					// Ensure attributes are properly saved as post meta (WooCommerce requirement).
+					// For global product attributes, WooCommerce stores variation attributes as
+					// `attribute_pa_color` meta keys (i.e. keys beginning with `pa_`).
+					if ( ! empty( $variation_attributes ) ) {
+						foreach ( $variation_attributes as $taxonomy => $term_slug ) {
+							$taxonomy = (string) $taxonomy;
+							update_post_meta( $variation_id, 'attribute_' . $taxonomy, $term_slug );
+						}
+					
+						// Reload and verify attributes are set correctly.
+						$variation_reload = wc_get_product( $variation_id );
+						if ( $variation_reload ) {
+							$reload_attrs = $variation_reload->get_attributes();
+							if ( empty( $reload_attrs ) ) {
+								// Attributes not set, try setting again.
+								$variation_reload->set_attributes( $variation_attributes );
+								$variation_reload->save();
+								// Only log warning if we had to retry.
+								$this->logger->warning(
+									sprintf( 'Had to retry setting attributes on variation %d (Odoo ID: %d)', $variation_id, $variation_odoo_id ),
+									'product-import'
+								);
+							}
+						}
+						// Only log at debug level to reduce log noise.
+						$this->logger->debug(
+							sprintf( 'Set %d attributes on variation %d (Odoo ID: %d)', count( $variation_attributes ), $variation_id, $variation_odoo_id ),
+							'product-import'
+						);
+					} else {
+					}
+			}
+
+			if ( $variation_id && $is_new_variation ) {
+				if ( ! empty( $variation_sku ) ) {
+					$existing_variations_by_sku[ $variation_sku ] = $variation_id;
+				}
+				if ( $variation_odoo_id ) {
+					$existing_variations_by_odoo_id[ $variation_odoo_id ] = $variation_id;
+				}
+			}
+		}
+
+		if ( ! empty( $missing_template_value_ids ) ) {
+			$missing_ids = array_slice( array_values( $missing_template_value_ids ), 0, 10 );
+			$this->logger->warning(
+				sprintf(
+					'Missing %d template value ID(s) for product %d. Sample: %s',
+					count( $missing_template_value_ids ),
+					$product_id,
+					implode( ', ', $missing_ids )
+				),
+				'product-import'
+			);
+		}
+
+		if ( ! empty( $missing_taxonomy_attr_ids ) ) {
+			$missing_ids = array_slice( array_values( $missing_taxonomy_attr_ids ), 0, 10 );
+			$this->logger->warning(
+				sprintf(
+					'Missing taxonomy for %d attribute ID(s) on product %d. Sample: %s',
+					count( $missing_taxonomy_attr_ids ),
+					$product_id,
+					implode( ', ', $missing_ids )
+				),
+				'product-import'
+			);
+		}
+
+		if ( $missing_term_count > 0 ) {
+			$sample = '';
+			if ( ! empty( $missing_term_values ) ) {
+				$sample = implode( ', ', $missing_term_values );
+			}
+			$this->logger->warning(
+				sprintf(
+					'Could not create %d attribute term(s) on product %d. Sample: %s',
+					$missing_term_count,
+					$product_id,
+					$sample
+				),
+				'product-import'
+			);
+		}
+
+		if ( $no_attribute_variations > 0 ) {
+			$this->logger->warning(
+				sprintf(
+					'%d variation(s) on product %d have no attributes set and may show as "Any".',
+					$no_attribute_variations,
+					$product_id
+				),
+				'product-import'
+			);
+		}
+
+		// Log variation creation summary.
+		if ( $variants_created_count > 0 || $variants_updated_count > 0 ) {
+			$this->logger->info(
+				sprintf(
+					'Variable product "%s" (WC ID: %d): Created %d variant(s), Updated %d variant(s), Skipped %d variant(s)',
+					$product->get_name(),
+					$product_id,
+					$variants_created_count,
+					$variants_updated_count,
+					$skipped_variations_count
+				),
+				'product-import'
+			);
+		}
+
+		// If all variations were skipped, log warning.
+		if ( $skipped_variations_count > 0 && $valid_variations_count === 0 ) {
+			$this->logger->warning(
+				sprintf(
+					'All variations of variable product "%s" (WC ID: %d, Odoo ID: %d) were skipped due to missing SKU. Product creation skipped.',
+					$product->get_name(),
+					$product_id,
+					$product_data['id'] ?? 0
+				),
+				'product-import'
+			);
+		}
+
+		// Return total variants created/updated.
+		return $variants_created_count + $variants_updated_count;
+	}
+}

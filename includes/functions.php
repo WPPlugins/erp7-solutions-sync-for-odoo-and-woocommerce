@@ -1,0 +1,1642 @@
+<?php
+/**
+ * Core functions for ERP7 Sync
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+// Helpers must be available during activation/uninstall (before erp7sync_load_files).
+if ( defined( 'ERP7SYNC_PLUGIN_DIR' ) && file_exists( ERP7SYNC_PLUGIN_DIR . 'includes/helpers.php' ) ) {
+	require_once ERP7SYNC_PLUGIN_DIR . 'includes/helpers.php';
+}
+
+/**
+ * Production connector API base URL.
+ *
+ * @return string
+ */
+function erp7sync_get_production_connector_api_url() {
+	if ( defined( 'ERP7SYNC_PRODUCTION_API_BASE_URL' ) ) {
+		return trailingslashit( ERP7SYNC_PRODUCTION_API_BASE_URL );
+	}
+	return 'https://wp.odooconnector.cloud/api/';
+}
+
+/**
+ * Former production API bases (migrate saved settings away from these).
+ *
+ * @return string[]
+ */
+function erp7sync_get_legacy_production_connector_api_urls() {
+	$urls = array(
+		'https://odooconector.cloud/api/',
+		'https://odoowpconnector.devwork.in/api/',
+	);
+	/**
+	 * Filter legacy production connector API URLs.
+	 *
+	 * @param string[] $urls Trailing-slash normalized bases.
+	 */
+	$urls = apply_filters( 'erp7sync_legacy_production_connector_api_urls', $urls );
+	return array_values(
+		array_filter(
+			array_map(
+				static function ( $url ) {
+					return erp7sync_normalize_connector_api_url( $url );
+				},
+				(array) $urls
+			)
+		)
+	);
+}
+
+/**
+ * Local connector API base URL for development.
+ *
+ * @return string
+ */
+function erp7sync_get_local_connector_api_url() {
+	if ( defined( 'ERP7SYNC_LOCAL_API_BASE_URL' ) ) {
+		return trailingslashit( ERP7SYNC_LOCAL_API_BASE_URL );
+	}
+	return 'http://localhost:7041/api/';
+}
+
+/**
+ * Whether this WordPress site should use the local connector server.
+ *
+ * @return bool
+ */
+/**
+ * Base URL the connector should POST webhooks to (no trailing slash).
+ *
+ * @return string
+ */
+function erp7sync_get_callback_base_url() {
+	$url = function_exists( 'home_url' ) ? home_url() : '';
+	return untrailingslashit( is_string( $url ) ? $url : '' );
+}
+
+function erp7sync_is_local_dev_site() {
+	if ( defined( 'ERP7SYNC_USE_LOCAL_CONNECTOR' ) ) {
+		return (bool) ERP7SYNC_USE_LOCAL_CONNECTOR;
+	}
+	if ( defined( 'WP_ENVIRONMENT_TYPE' ) && in_array( WP_ENVIRONMENT_TYPE, array( 'local', 'development' ), true ) ) {
+		return true;
+	}
+	if ( function_exists( 'wp_get_environment_type' ) ) {
+		$env = wp_get_environment_type();
+		if ( in_array( $env, array( 'local', 'development' ), true ) ) {
+			return true;
+		}
+	}
+	if ( function_exists( 'home_url' ) ) {
+		$host = wp_parse_url( home_url(), PHP_URL_HOST );
+		if ( is_string( $host ) ) {
+			if ( in_array( $host, array( 'localhost', '127.0.0.1' ), true ) ) {
+				return true;
+			}
+			$local_tlds = array( '.local', '.test', '.localhost' );
+			foreach ( $local_tlds as $tld ) {
+				if ( strlen( $host ) > strlen( $tld ) && substr( $host, -strlen( $tld ) ) === $tld ) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Fetch active sellable plans from the connector (cached).
+ *
+ * @return array Plans keyed by slug.
+ */
+function erp7sync_get_connector_pricing_plans() {
+	$cached = get_transient( 'erp7sync_connector_pricing_plans' );
+	if ( is_array( $cached ) ) {
+		return $cached;
+	}
+
+	$plans = array();
+	if ( ! class_exists( 'ERP7Sync_Middleware_API' ) ) {
+		return $plans;
+	}
+
+	$api    = new ERP7Sync_Middleware_API();
+	$result = $api->get_pricing_plans();
+	if ( is_wp_error( $result ) ) {
+		set_transient( 'erp7sync_connector_pricing_plans', array(), 5 * MINUTE_IN_SECONDS );
+		return array();
+	}
+
+	$items = array();
+	if ( isset( $result['data'] ) && is_array( $result['data'] ) ) {
+		$items = $result['data'];
+	} elseif ( is_array( $result ) && isset( $result[0] ) && is_array( $result[0] ) ) {
+		$items = $result;
+	}
+
+	foreach ( $items as $item ) {
+		if ( ! is_array( $item ) || empty( $item['slug'] ) ) {
+			continue;
+		}
+		$slug = sanitize_key( (string) $item['slug'] );
+		if ( '' === $slug ) {
+			continue;
+		}
+		$price = isset( $item['price'] ) ? (float) $item['price'] : 0;
+		if ( $price <= 0 ) {
+			continue;
+		}
+		$plans[ $slug ] = array(
+			'name'             => isset( $item['name'] ) ? sanitize_text_field( (string) $item['name'] ) : $slug,
+			'slug'             => $slug,
+			'price'            => $price,
+			'billing_period'   => isset( $item['billing_period'] ) ? sanitize_text_field( (string) $item['billing_period'] ) : 'month',
+			'billing_interval' => isset( $item['billing_interval'] ) ? absint( $item['billing_interval'] ) : 1,
+		);
+	}
+
+	set_transient( 'erp7sync_connector_pricing_plans', $plans, 5 * MINUTE_IN_SECONDS );
+	return $plans;
+}
+
+/**
+ * Whether the Features tab should offer paid subscription checkout.
+ *
+ * Shown only when the connector reports at least one sellable plan.
+ *
+ * @return bool
+ */
+function erp7sync_should_show_paid_subscription() {
+	if ( defined( 'ERP7SYNC_SHOW_PAID_SUBSCRIPTION' ) ) {
+		return (bool) ERP7SYNC_SHOW_PAID_SUBSCRIPTION;
+	}
+	$plans = erp7sync_get_connector_pricing_plans();
+	if ( ! empty( $plans ) ) {
+		return true;
+	}
+	return (bool) apply_filters( 'erp7sync_show_paid_subscription', false );
+}
+
+/**
+ * Default connector API URL for this environment.
+ *
+ * @return string
+ */
+function erp7sync_get_default_api_base_url() {
+	if ( defined( 'ERP7SYNC_DEFAULT_API_BASE_URL' ) ) {
+		return trailingslashit( ERP7SYNC_DEFAULT_API_BASE_URL );
+	}
+	if ( erp7sync_is_local_dev_site() ) {
+		return erp7sync_get_local_connector_api_url();
+	}
+	return erp7sync_get_production_connector_api_url();
+}
+
+/**
+ * Normalize a connector API URL.
+ *
+ * @param string $url Raw URL.
+ * @return string
+ */
+function erp7sync_normalize_connector_api_url( $url ) {
+	$url = is_string( $url ) ? trim( $url ) : '';
+	if ( '' === $url ) {
+		return '';
+	}
+	return trailingslashit( esc_url_raw( untrailingslashit( $url ) ) );
+}
+
+/**
+ * Saved connector URL from options (without local/production resolution).
+ *
+ * @return string
+ */
+function erp7sync_get_saved_connector_api_url() {
+	$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+	if ( is_array( $unified_settings ) && ! empty( $unified_settings['api_url'] ) ) {
+		return (string) $unified_settings['api_url'];
+	}
+	$saved = get_option( 'erp7sync_api_url', '' );
+	return is_string( $saved ) ? $saved : '';
+}
+
+/**
+ * Resolve which connector API URL to use (local dev auto-switch supported).
+ *
+ * @param string $saved_url Saved URL from settings, if any.
+ * @return string
+ */
+function erp7sync_resolve_connector_api_url( $saved_url = '' ) {
+	$saved_url  = erp7sync_normalize_connector_api_url( $saved_url );
+	$production = erp7sync_normalize_connector_api_url( erp7sync_get_production_connector_api_url() );
+	$local      = erp7sync_normalize_connector_api_url( erp7sync_get_local_connector_api_url() );
+	$legacy     = function_exists( 'erp7sync_get_legacy_production_connector_api_urls' )
+		? erp7sync_get_legacy_production_connector_api_urls()
+		: array();
+
+	// Treat former defaults as "no custom URL" so installs move to the current production base.
+	if ( '' !== $saved_url && in_array( $saved_url, $legacy, true ) ) {
+		$saved_url = '';
+	}
+
+	if ( erp7sync_is_local_dev_site() && ( '' === $saved_url || $saved_url === $production ) ) {
+		return $local;
+	}
+
+	if ( '' !== $saved_url ) {
+		return $saved_url;
+	}
+
+	return erp7sync_get_default_api_base_url();
+}
+
+/**
+ * Effective connector API URL for all plugin HTTP calls.
+ *
+ * @return string
+ */
+function erp7sync_get_connector_api_url() {
+	return erp7sync_resolve_connector_api_url( erp7sync_get_saved_connector_api_url() );
+}
+
+/**
+ * Run the unified API queue dispatcher in the current HTTP request (does not rely on wp-cron.php loopback).
+ * Call after enqueueing rows so exports/imports start immediately on Local/staging where cron is unreliable.
+ *
+ * @return void
+ */
+function erp7sync_run_api_queue_dispatcher_now() {
+	static $depth = 0;
+	if ( $depth > 0 ) {
+		return;
+	}
+	if ( ! has_action( 'erp7sync_process_api_queue_all' ) ) {
+		return;
+	}
+	++$depth;
+	do_action( 'erp7sync_process_api_queue_all' );
+	--$depth;
+}
+
+/**
+ * Activation hook callback
+ */
+/**
+ * Plugin activation hook callback.
+ *
+ * Fires when the plugin is activated.
+ *
+ * @hook register_activation_hook
+ */
+function erp7sync_activate() {
+	// Check if WooCommerce is active.
+	$erp7sync_active_plugins = (array) get_option( 'active_plugins', array() );
+	if ( is_multisite() ) {
+		$erp7sync_active_plugins = array_merge( $erp7sync_active_plugins, array_keys( (array) get_site_option( 'active_sitewide_plugins', array() ) ) );
+	}
+	if ( ! in_array( 'woocommerce/woocommerce.php', $erp7sync_active_plugins, true ) ) {
+		wp_die(
+			esc_html__( 'WooCommerce plugin is required. ERP7 Sync requires WooCommerce to be installed and active.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			esc_html__( 'Plugin Activation Error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array( 'back_link' => true )
+		);
+	}
+
+	// Create database tables.
+	erp7sync_create_tables();
+
+	// Set default options.
+	erp7sync_set_default_options();
+
+	// Mandatory webhook secret for middleware callbacks.
+	erp7sync_ensure_order_sync_webhook_secret();
+}
+
+/**
+ * Ensure a webhook secret exists for order-sync callbacks.
+ *
+ * @return string Secret value.
+ */
+function erp7sync_ensure_order_sync_webhook_secret() {
+	$secret = get_option( 'erp7sync_order_sync_webhook_secret', '' );
+	if ( is_string( $secret ) && '' !== $secret ) {
+		return $secret;
+	}
+	$secret = wp_generate_password( 48, false, false );
+	update_option( 'erp7sync_order_sync_webhook_secret', $secret, false );
+	return $secret;
+}
+
+/**
+ * Deactivation hook callback
+ */
+function erp7sync_deactivate() {
+	global $wpdb;
+
+	// Clear scheduled cron jobs.
+	wp_clear_scheduled_hook( 'erp7sync_sync_products' );
+	wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
+	wp_clear_scheduled_hook( 'erp7sync_sync_customers' );
+	wp_clear_scheduled_hook( 'erp7sync_sync_stock' );
+	wp_clear_scheduled_hook( 'erp7sync_sync_price' );
+	wp_clear_scheduled_hook( 'erp7sync_connection_monitor' );
+	wp_clear_scheduled_hook( 'erp7sync_daily_cache_refresh' );
+	wp_clear_scheduled_hook( 'erp7sync_subscription_sync' );
+
+	// Remove plugin settings/options (clean deactivation).
+	// All plugin options are prefixed with 'erp7sync_'.
+	// This includes unified settings, legacy options, and transients stored in options table.
+	$options_table = $wpdb->options;
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin deactivation cleanup of prefixed options.
+
+	// Delete regular options starting with erp7sync_.
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$options_table} WHERE option_name LIKE %s",
+			'erp7sync_%'
+		)
+	);
+
+	// Delete transients related to this plugin (both value and timeout rows).
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$options_table} WHERE option_name LIKE %s OR option_name LIKE %s",
+			'_transient_erp7sync_%',
+			'_transient_timeout_erp7sync_%'
+		)
+	);
+
+	// phpcs:enable
+}
+
+/**
+ * Create plugin database tables
+ */
+function erp7sync_create_tables() {
+	global $wpdb;
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin activation creates custom tables via dbDelta.
+
+	$charset_collate = $wpdb->get_charset_collate();
+	$table_name = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
+
+	$sql = "CREATE TABLE IF NOT EXISTS `{$table_name}` (
+        id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+        log_time datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        log_message text NOT NULL,
+        log_type varchar(50) DEFAULT '' NOT NULL,
+        log_context varchar(100) DEFAULT '' NOT NULL,
+        PRIMARY KEY (id),
+        KEY log_type (log_type),
+        KEY log_time (log_time)
+    ) {$charset_collate};";
+
+	require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+	dbDelta( $sql );
+
+	// Migrate existing tables - add log_context column if missing.
+	erp7sync_migrate_logs_table();
+
+	// Subscription table for SaaS billing.
+	$subscription_table = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
+	$subscription_sql = "CREATE TABLE IF NOT EXISTS `{$subscription_table}` (
+		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+		contract_id varchar(64) NOT NULL,
+		user_id bigint(20) unsigned NOT NULL,
+		plan_id varchar(100) DEFAULT '' NOT NULL,
+		plan_name varchar(191) DEFAULT '' NOT NULL,
+		price decimal(10,2) DEFAULT 0 NOT NULL,
+		billing_period varchar(20) DEFAULT '' NOT NULL,
+		billing_interval int(11) unsigned DEFAULT 1 NOT NULL,
+		status varchar(20) DEFAULT '' NOT NULL,
+		next_payment_date datetime DEFAULT NULL,
+		end_date datetime DEFAULT NULL,
+		created_at datetime NOT NULL,
+		updated_at datetime NOT NULL,
+		PRIMARY KEY (id),
+		UNIQUE KEY contract_id (contract_id),
+		KEY user_id (user_id),
+		KEY status (status)
+	) {$charset_collate};";
+	dbDelta( $subscription_sql );
+
+	// Create queue tables
+	erp7sync_create_queue_tables();
+
+	// phpcs:enable
+}
+
+/**
+ * Migrate logs table to add missing columns
+ */
+function erp7sync_migrate_logs_table() {
+	global $wpdb;
+	$table_name = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Migration for custom logs table.
+
+	// Check if table exists.
+	$table_exists = $wpdb->get_var(
+		$wpdb->prepare(
+			'SHOW TABLES LIKE %s',
+			$table_name
+		)
+	);
+
+	if ( ! $table_exists ) {
+		return; // Table doesn't exist, will be created by dbDelta.
+	}
+
+	// Check if log_context column exists.
+	// Note: Table name is escaped via erp7sync_db_table().
+	$column_exists = $wpdb->get_results(
+		$wpdb->prepare(
+			"SHOW COLUMNS FROM `{$table_name}` LIKE %s",
+			'log_context'
+		)
+	);
+
+	if ( empty( $column_exists ) ) {
+		// Add log_context column.
+		$wpdb->query(
+			"ALTER TABLE `{$table_name}` ADD COLUMN log_context varchar(100) DEFAULT '' NOT NULL AFTER log_type"
+		);
+	}
+
+	// phpcs:enable
+}
+
+/**
+ * Set default plugin options
+ */
+function erp7sync_set_default_options() {
+	$defaults = array(
+		'erp7sync_auto_sync_products' => 'no',
+		'erp7sync_auto_sync_orders' => 'yes',
+		'erp7sync_auto_sync_customers' => 'yes',
+		'erp7sync_sync_interval' => 'hourly',
+		'erp7sync_log_level' => 'info',
+	);
+
+	foreach ( $defaults as $key => $value ) {
+		if ( get_option( $key ) === false ) {
+			add_option( $key, $value );
+		}
+	}
+
+	erp7sync_ensure_order_sync_webhook_secret();
+}
+
+/**
+ * Initialize plugin
+ */
+function erp7sync_init() {
+	// Check if WooCommerce is active.
+	if ( ! class_exists( 'WooCommerce' ) ) {
+		add_action( 'admin_notices', 'erp7sync_wc_missing_notice' );
+		return;
+	}
+
+	// Load required files.
+	erp7sync_load_files();
+
+	// Delay main plugin class instantiation until after init to prevent early WooCommerce translation loading.
+	if ( class_exists( 'ERP7Sync_Integration' ) ) {
+		add_action( 'init', array( 'ERP7Sync_Integration', 'get_instance' ), 20 );
+	}
+}
+
+/**
+ * Load plugin files
+ *
+ * Loads core files on every request; loads admin/cron-only files only when
+ * is_admin() or DOING_CRON so the plugin does not slow front-end when active.
+ */
+function erp7sync_load_files() {
+	// Core: needed on front-end (checkout, logging, API, queue jobs) and everywhere.
+	$core = array(
+		'helpers.php',
+		'class-odoo-wc-logger.php',
+		'class-odoo-wc-api-queue.php',
+		'class-odoo-wc-api-base.php',
+		'backends/class-odoo-wc-api-json2.php',
+		'class-odoo-wc-api.php',
+		'class-odoo-wc-connection-validator.php',
+		'class-odoo-wc-cache-manager.php',
+		'class-odoo-wc-company-helper.php',
+		'class-odoo-wc-order-import.php',
+		'background-process/class-odoo-wc-customer-export.php',
+		'background-process/class-odoo-wc-order-export.php',
+	);
+
+	// Admin/cron only: settings UI, sync classes, batch, cron, subscription/SaaS.
+	$admin_cron = array(
+		'class-odoo-wc-middleware-api.php',
+		'class-odoo-wc-saas-validator.php',
+		'class-odoo-wc-subscription-manager.php',
+		'class-odoo-wc-subscription-callback.php',
+		'class-odoo-wc-subscription-sync.php',
+		'class-odoo-wc-subscription-frontend.php',
+		'class-odoo-wc-settings.php',
+		'class-odoo-wc-dashboard.php',
+		'class-odoo-wc-customer-sync.php',
+		'class-odoo-wc-product-sync.php',
+		'class-odoo-wc-order-sync.php',
+		'class-odoo-wc-batch-processor.php',
+		'class-odoo-wc-cron.php',
+		'background-process/class-odoo-wc-product-import.php',
+		'background-process/class-odoo-wc-realtime-sync.php',
+	);
+
+	$load_admin_cron = is_admin() || ( defined( 'DOING_CRON' ) && DOING_CRON );
+
+	$includes = $core;
+	if ( $load_admin_cron ) {
+		$includes = array_merge( $includes, $admin_cron );
+	}
+	$includes = array_unique( $includes );
+
+	$profile = is_admin() && isset( $_GET['erp7sync_profile'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Admin-only profiling flag.
+	if ( $profile && ! isset( $GLOBALS['erp7sync_load_times'] ) ) {
+		$GLOBALS['erp7sync_load_times'] = array();
+	}
+
+	foreach ( $includes as $file ) {
+		$filepath = erp7sync_resolve_include_path( $file );
+		if ( ! $filepath ) {
+			continue;
+		}
+		if ( $profile ) {
+			$t0 = microtime( true );
+		}
+		require_once $filepath;
+		if ( $profile ) {
+			$GLOBALS['erp7sync_load_times'][] = array(
+				'file' => $file,
+				'ms'   => round( ( microtime( true ) - $t0 ) * 1000, 2 ),
+			);
+		}
+	}
+}
+
+/**
+ * Resolve an includes-relative path from Pro plugin dir (if set) or Lite plugin dir.
+ *
+ * @param string $file Relative path under includes/.
+ * @return string|null Absolute path or null.
+ */
+function erp7sync_resolve_include_path( $file ) {
+	$file = ltrim( (string) $file, '/' );
+	if ( defined( 'ERP7SYNC_PRO_PLUGIN_DIR' ) ) {
+		$pro = ERP7SYNC_PRO_PLUGIN_DIR . 'includes/' . $file;
+		if ( file_exists( $pro ) ) {
+			return $pro;
+		}
+	}
+	if ( defined( 'ERP7SYNC_PLUGIN_DIR' ) ) {
+		$lite = ERP7SYNC_PLUGIN_DIR . 'includes/' . $file;
+		if ( file_exists( $lite ) ) {
+			return $lite;
+		}
+	}
+	return null;
+}
+
+/**
+ * Instantiate JSON2 API backend (Pro may replace via filter).
+ *
+ * @return ERP7Sync_API_JSON2
+ */
+function erp7sync_make_api_json2() {
+	$class = apply_filters( 'erp7sync_api_json2_class', 'ERP7Sync_API_JSON2' );
+	if ( ! is_string( $class ) || ! class_exists( $class ) ) {
+		$class = 'ERP7Sync_API_JSON2';
+	}
+	return new $class();
+}
+
+
+/**
+ * Display admin notice when WooCommerce is missing
+ */
+function erp7sync_wc_missing_notice() {
+	?>
+	<div class="error">
+		<p>
+			<?php
+			printf(
+				/* translators: 1: Plugin name, 2: WooCommerce link opening, 3: WooCommerce link closing */
+				esc_html__( '%1$s requires %2$sWooCommerce%3$s to be installed and active.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'<strong>' . esc_html__( 'ERP7 Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong>',
+				'<a href="' . esc_url( admin_url( 'plugin-install.php?tab=search&s=WooCommerce' ) ) . '">',
+				'</a>'
+			);
+			?>
+		</p>
+	</div>
+	<?php
+}
+
+/**
+ * Get HPOS enabled status
+ *
+ * @return bool
+ */
+function erp7sync_is_hpos_enabled() {
+	if ( class_exists( \Automattic\WooCommerce\Utilities\OrderUtil::class ) ) {
+		return \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+	}
+	return false;
+}
+
+/**
+ * Get order meta data (HPOS compatible)
+ *
+ * @param int|WC_Order $order Order ID or object.
+ * @param string       $key Meta key.
+ * @param bool         $single Return single value.
+ * @return mixed
+ */
+function erp7sync_get_order_meta( $order, $key, $single = true ) {
+	if ( is_numeric( $order ) ) {
+		$order = wc_get_order( $order );
+	}
+
+	if ( ! $order ) {
+		return $single ? '' : array();
+	}
+
+	$new_key = function_exists( 'erp7sync_normalize_meta_key' ) ? erp7sync_normalize_meta_key( $key ) : $key;
+	$value   = $order->get_meta( $new_key, $single );
+	if ( ( $single && '' !== $value && false !== $value && null !== $value ) || ( ! $single && ! empty( $value ) ) ) {
+		return $value;
+	}
+	$legacy = function_exists( 'erp7sync_legacy_meta_key' ) ? erp7sync_legacy_meta_key( $new_key ) : '';
+	if ( $legacy ) {
+		return $order->get_meta( $legacy, $single );
+	}
+	return $value;
+}
+
+/**
+ * Update order meta data (HPOS compatible)
+ *
+ * @param int|WC_Order $order Order ID or object.
+ * @param string       $key Meta key.
+ * @param mixed        $value Meta value.
+ * @return bool True on success, false on failure
+ */
+function erp7sync_update_order_meta( $order, $key, $value ) {
+	if ( is_numeric( $order ) ) {
+		$order = wc_get_order( $order );
+	}
+
+	if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+		return false;
+	}
+
+	$new_key = function_exists( 'erp7sync_normalize_meta_key' ) ? erp7sync_normalize_meta_key( $key ) : sanitize_key( $key );
+
+	try {
+		$order->update_meta_data( $new_key, $value );
+		$order->save();
+		return true;
+	} catch ( Exception $e ) {
+		if ( class_exists( 'ERP7Sync_Logger' ) ) {
+			( new ERP7Sync_Logger() )->error( 'ERP7 Sync: Failed to update order meta - ' . $e->getMessage(), 'order_meta' );
+		}
+		return false;
+	}
+}
+
+/**
+ * Delete order meta data (HPOS compatible)
+ *
+ * @param int|WC_Order $order Order ID or object.
+ * @param string       $key Meta key.
+ * @return bool True on success, false on failure
+ */
+function erp7sync_delete_order_meta( $order, $key ) {
+	if ( is_numeric( $order ) ) {
+		$order = wc_get_order( $order );
+	}
+
+	if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+		return false;
+	}
+
+	try {
+		$order->delete_meta_data( sanitize_key( $key ) );
+		$order->save();
+		return true;
+	} catch ( Exception $e ) {
+		if ( class_exists( 'ERP7Sync_Logger' ) ) {
+			( new ERP7Sync_Logger() )->error( 'ERP7 Sync: Failed to delete order meta - ' . $e->getMessage(), 'order_meta' );
+		}
+		return false;
+	}
+}
+
+/**
+ * Get plugin settings from unified option key
+ *
+ * @return array
+ */
+function erp7sync_get_settings() {
+	// Get unified settings first.
+	$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+
+	// If unified settings exist, use them.
+	if ( ! empty( $unified_settings ) ) {
+		return array(
+			'api_url' => erp7sync_resolve_connector_api_url( $unified_settings['api_url'] ?? '' ),
+			'odoo_url' => $unified_settings['odoo_url'] ?? '',
+			'odoo_database' => $unified_settings['database'] ?? '',
+			'odoo_username' => $unified_settings['username'] ?? '',
+			'odoo_password' => $unified_settings['password'] ?? '',
+			'database' => $unified_settings['database'] ?? '',
+			'username' => $unified_settings['username'] ?? '',
+			'password' => $unified_settings['password'] ?? '',
+			'version' => $unified_settings['version'] ?? '',
+			'debug_mode' => $unified_settings['debug_mode'] ?? false,
+			'company' => $unified_settings['company'] ?? '',
+			'invoice_journal' => $unified_settings['invoice_journal'] ?? '',
+			'fiscal_position' => $unified_settings['fiscal_position'] ?? '',
+			'sku_mapping' => $unified_settings['sku_mapping'] ?? 'default_code',
+			'default_tax' => $unified_settings['default_tax'] ?? '',
+			'shipping_tax' => $unified_settings['shipping_tax'] ?? '',
+			'use_fiscal_positions' => $unified_settings['use_fiscal_positions'] ?? false,
+			'auto_sync_products' => get_option( 'erp7sync_auto_sync_products', 'no' ),
+			'auto_sync_orders' => get_option( 'erp7sync_auto_sync_orders', 'yes' ),
+			'auto_sync_customers' => get_option( 'erp7sync_auto_sync_customers', 'yes' ),
+			'sync_interval' => get_option( 'erp7sync_sync_interval', 'hourly' ),
+		);
+	}
+
+	// Fallback to individual options for backward compatibility.
+	return array(
+		'api_url' => erp7sync_resolve_connector_api_url( get_option( 'erp7sync_api_url', '' ) ),
+		'odoo_url' => get_option( 'erp7sync_odoo_url', '' ),
+		'odoo_database' => get_option( 'erp7sync_database', '' ),
+		'odoo_username' => get_option( 'erp7sync_username', '' ),
+		'odoo_password' => get_option( 'erp7sync_password', '' ),
+		'database' => get_option( 'erp7sync_database', '' ),
+		'username' => get_option( 'erp7sync_username', '' ),
+		'password' => get_option( 'erp7sync_password', '' ),
+		'version' => get_option( 'erp7sync_version', '' ),
+		'debug_mode' => get_option( 'erp7sync_debug_mode', false ),
+		'company' => get_option( 'erp7sync_company', '' ),
+		'invoice_journal' => get_option( 'erp7sync_invoice_journal', '' ),
+		'fiscal_position' => get_option( 'erp7sync_fiscal_position', '' ),
+		'sku_mapping' => get_option( 'erp7sync_sku_mapping', 'default_code' ),
+		'default_tax' => get_option( 'erp7sync_default_tax', '' ),
+		'shipping_tax' => get_option( 'erp7sync_shipping_tax', '' ),
+		'use_fiscal_positions' => get_option( 'erp7sync_use_fiscal_positions', false ),
+		'auto_sync_products' => get_option( 'erp7sync_auto_sync_products', 'yes' ),
+		'auto_sync_orders' => get_option( 'erp7sync_auto_sync_orders', 'yes' ),
+		'auto_sync_customers' => get_option( 'erp7sync_auto_sync_customers', 'yes' ),
+		'sync_interval' => get_option( 'erp7sync_sync_interval', 'hourly' ),
+	);
+}
+
+/**
+ * Get a specific plugin setting from unified option key
+ *
+ * @param string $key Setting key.
+ * @param mixed  $default Default value.
+ * @return mixed Setting value or default
+ */
+function erp7sync_get_setting( $key, $default = '' ) {
+	if ( empty( $key ) || ! is_string( $key ) ) {
+		return $default;
+	}
+
+	// Get unified settings first.
+	$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+
+	// Map key names for unified settings.
+	$key_mapping = array(
+		'api_url' => 'api_url',
+		'odoo_url' => 'odoo_url',
+		'odoo_database' => 'database',
+		'odoo_username' => 'username',
+		'odoo_password' => 'password',
+		'database' => 'database',
+		'username' => 'username',
+		'password' => 'password',
+		'version' => 'version',
+		'debug_mode' => 'debug_mode',
+		'log_level' => 'log_level',
+		'company' => 'company',
+		'invoice_journal' => 'invoice_journal',
+		'fiscal_position' => 'fiscal_position',
+		'sku_mapping' => 'sku_mapping',
+		'default_tax' => 'default_tax',
+		'shipping_tax' => 'shipping_tax',
+		'use_fiscal_positions' => 'use_fiscal_positions',
+	);
+
+	// Check unified settings first.
+	if ( ! empty( $unified_settings ) ) {
+		$mapped_key = $key_mapping[ $key ] ?? $key;
+		if ( isset( $unified_settings[ $mapped_key ] ) ) {
+			if ( 'api_url' === $key ) {
+				return erp7sync_resolve_connector_api_url( (string) $unified_settings[ $mapped_key ] );
+			}
+			return $unified_settings[ $mapped_key ];
+		}
+	}
+
+	// Fallback to individual option for backward compatibility.
+	$option_key = 'erp7sync_' . $key;
+	$value = get_option( $option_key, null );
+
+	if ( null !== $value ) {
+		if ( 'api_url' === $key ) {
+			return erp7sync_resolve_connector_api_url( (string) $value );
+		}
+		return $value;
+	}
+
+	// Final fallback to settings array.
+	$settings = erp7sync_get_settings();
+	if ( 'api_url' === $key ) {
+		return erp7sync_get_connector_api_url();
+	}
+	return isset( $settings[ $key ] ) ? $settings[ $key ] : $default;
+}
+
+/**
+ * Sanitize settings array
+ *
+ * @param array $input Raw input.
+ * @return array Sanitized settings
+ */
+function erp7sync_sanitize_settings( $input ) {
+	$sanitized = array();
+
+	if ( isset( $input['api_url'] ) ) {
+		$sanitized['api_url'] = esc_url_raw( $input['api_url'] );
+	}
+
+	if ( isset( $input['odoo_url'] ) ) {
+		$sanitized['odoo_url'] = esc_url_raw( $input['odoo_url'] );
+	}
+
+	if ( isset( $input['database'] ) ) {
+		$sanitized['database'] = sanitize_text_field( $input['database'] );
+	}
+
+	if ( isset( $input['username'] ) ) {
+		$sanitized['username'] = sanitize_text_field( $input['username'] );
+	}
+
+	if ( isset( $input['password'] ) ) {
+		$sanitized['password'] = sanitize_text_field( $input['password'] );
+	}
+
+	if ( isset( $input['debug_mode'] ) ) {
+		$sanitized['debug_mode'] = (bool) $input['debug_mode'];
+	}
+
+	if ( isset( $input['auto_sync_products'] ) ) {
+		$sanitized['auto_sync_products'] = sanitize_text_field( $input['auto_sync_products'] );
+	}
+
+	if ( isset( $input['auto_sync_orders'] ) ) {
+		$sanitized['auto_sync_orders'] = sanitize_text_field( $input['auto_sync_orders'] );
+	}
+
+	if ( isset( $input['auto_sync_customers'] ) ) {
+		$sanitized['auto_sync_customers'] = sanitize_text_field( $input['auto_sync_customers'] );
+	}
+
+	if ( isset( $input['sync_interval'] ) ) {
+		$sanitized['sync_interval'] = sanitize_text_field( $input['sync_interval'] );
+	}
+
+	return $sanitized;
+}
+
+/**
+ * Delete all plugin data (options, transients, scheduled hooks).
+ *
+ * @param array $args {
+ *     Optional arguments to control cleanup.
+ *
+ *     @type bool $drop_tables Drop custom plugin tables.
+ *     @type bool $clean_meta  Remove related post/user/order meta.
+ * }
+ * @return int Number of option rows deleted.
+ */
+function erp7sync_delete_plugin_data( $args = array() ) {
+	global $wpdb;
+
+	$args = wp_parse_args(
+		$args,
+		array(
+			'drop_tables' => false,
+			'clean_meta' => false,
+		)
+	);
+
+	$deleted = 0;
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin data cleanup uses prefixed options and custom tables.
+
+	// Delete option rows that use plugin prefixes.
+	$option_prefixes = array( 'erp7sync_', 'odoo_wc_' );
+	foreach ( $option_prefixes as $prefix ) {
+		$like = $wpdb->esc_like( $prefix ) . '%';
+		$result = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s",
+				$like
+			)
+		);
+
+		if ( false !== $result ) {
+			$deleted += (int) $result;
+		}
+	}
+
+	// Explicitly remove unified settings so they are not recreated unexpectedly.
+	$specific_options = array( 'erp7sync_integration_settings' );
+	foreach ( $specific_options as $option_key ) {
+		if ( delete_option( $option_key ) ) {
+			$deleted++;
+		}
+
+		if ( is_multisite() ) {
+			delete_site_option( $option_key );
+		}
+	}
+
+	// Remove transients created by the plugin (regular and timeouts).
+	$transient_prefixes = array(
+		'_transient_erp7sync_',
+		'_transient_timeout_erp7sync_',
+		'_site_transient_erp7sync_',
+		'_site_transient_timeout_erp7sync_',
+		'_transient_erp7sync_wc_cache_',
+		'_transient_timeout_erp7sync_wc_cache_',
+		'_site_transient_erp7sync_wc_cache_',
+		'_site_transient_timeout_erp7sync_wc_cache_',
+		'_transient_odoo_wc_cache_',
+		'_transient_timeout_odoo_wc_cache_',
+		'_site_transient_odoo_wc_cache_',
+		'_site_transient_timeout_odoo_wc_cache_',
+	);
+
+	foreach ( $transient_prefixes as $prefix ) {
+		$like = $wpdb->esc_like( $prefix ) . '%';
+
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s",
+				$like
+			)
+		);
+
+		if ( is_multisite() ) {
+			$wpdb->query(
+				$wpdb->prepare(
+					"DELETE FROM {$wpdb->sitemeta} WHERE meta_key LIKE %s",
+					$like
+				)
+			);
+		}
+	}
+
+	// Ensure single transients are flushed.
+	$transient_keys = array(
+		'erp7sync_clear_db_notice',
+		'erp7sync_connection_status',
+		'erp7sync_last_connection_check',
+	);
+
+	foreach ( $transient_keys as $transient_key ) {
+		delete_transient( $transient_key );
+		if ( is_multisite() ) {
+			delete_site_transient( $transient_key );
+		}
+	}
+
+	// Clear caches and logs if the classes are available.
+	if ( class_exists( 'ERP7Sync_Cache_Manager' ) ) {
+		ERP7Sync_Cache_Manager::clear_cache( null );
+	}
+
+	if ( class_exists( 'ERP7Sync_Logger' ) ) {
+		$logger = new ERP7Sync_Logger();
+		if ( method_exists( $logger, 'clear_logs' ) ) {
+			$logger->clear_logs();
+		}
+	}
+
+	// Remove scheduled events.
+	$cron_hooks = array(
+		'erp7sync_sync_products',
+		'erp7sync_sync_orders',
+		'erp7sync_sync_customers',
+		'erp7sync_connection_monitor',
+		'erp7sync_daily_cache_refresh',
+	);
+
+	foreach ( $cron_hooks as $hook ) {
+		wp_clear_scheduled_hook( $hook );
+	}
+
+	// Drop custom tables if requested (used during uninstall).
+	if ( ! empty( $args['drop_tables'] ) ) {
+		$table_name = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Escaped custom table drop on uninstall.
+		$wpdb->query( "DROP TABLE IF EXISTS `{$table_name}`" );
+	}
+
+	// Clean up any meta data left on posts/users/orders if requested.
+	if ( ! empty( $args['clean_meta'] ) ) {
+		$odoo_prefix = $wpdb->esc_like( '_odoo_' ) . '%';
+		$exclude_key = '_exclude_from_odoo';
+
+		// Delete product/order/refund meta with _odoo_ prefix (plus exclude flag).
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->postmeta} WHERE meta_key LIKE %s OR meta_key = %s",
+				$odoo_prefix,
+				$exclude_key
+			)
+		);
+
+		// Delete customer meta with _odoo_ prefix (plus exclude flag).
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->usermeta} WHERE meta_key LIKE %s OR meta_key = %s",
+				$odoo_prefix,
+				$exclude_key
+			)
+		);
+
+		// Delete order meta from HPOS table when enabled (also remove _odoo_ prefix and exclude flag).
+		if ( class_exists( \Automattic\WooCommerce\Utilities\OrderUtil::class ) &&
+			\Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() ) {
+			$wpdb->query(
+				$wpdb->prepare(
+					"DELETE FROM {$wpdb->prefix}wc_orders_meta WHERE meta_key LIKE %s OR meta_key = %s",
+					$odoo_prefix,
+					$exclude_key
+				)
+			);
+		}
+	}
+
+	// phpcs:enable
+
+	return $deleted;
+}
+
+/**
+ * Create queue database tables
+ */
+function erp7sync_create_queue_tables() {
+	global $wpdb;
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin activation creates custom queue tables via dbDelta.
+
+	$charset_collate = $wpdb->get_charset_collate();
+	require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+	// Jobs table
+	$jobs_table = esc_sql( erp7sync_db_table( 'odoo_wc_jobs' ) );
+	$jobs_sql = "CREATE TABLE IF NOT EXISTS `{$jobs_table}` (
+		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+		job_class varchar(255) NOT NULL,
+		payload longtext NOT NULL,
+		queue varchar(255) NOT NULL DEFAULT 'default',
+		attempts tinyint(3) unsigned NOT NULL DEFAULT 0,
+		reserved_at datetime NULL,
+		available_at datetime NOT NULL,
+		created_at datetime NOT NULL,
+		PRIMARY KEY (id),
+		KEY queue (queue),
+		KEY reserved_at (reserved_at),
+		KEY available_at (available_at)
+	) {$charset_collate};";
+
+	dbDelta( $jobs_sql );
+
+	// Failed jobs table
+	$failed_table = esc_sql( erp7sync_db_table( 'odoo_wc_failed_jobs' ) );
+	$failed_sql = "CREATE TABLE IF NOT EXISTS `{$failed_table}` (
+		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+		job_class varchar(255) NOT NULL,
+		payload longtext NOT NULL,
+		queue varchar(255) NOT NULL,
+		exception longtext NOT NULL,
+		failed_at datetime NOT NULL,
+		PRIMARY KEY (id),
+		KEY failed_at (failed_at)
+	) {$charset_collate};";
+
+	dbDelta( $failed_sql );
+
+	// Batches table
+	$batches_table = esc_sql( erp7sync_db_table( 'odoo_wc_batches' ) );
+	$batches_sql = "CREATE TABLE IF NOT EXISTS `{$batches_table}` (
+		id varchar(36) NOT NULL,
+		total_jobs int(11) NOT NULL DEFAULT 0,
+		pending_jobs int(11) NOT NULL DEFAULT 0,
+		failed_jobs int(11) NOT NULL DEFAULT 0,
+		completed_jobs int(11) NOT NULL DEFAULT 0,
+		cancelled tinyint(1) NOT NULL DEFAULT 0,
+		created_at datetime NOT NULL,
+		PRIMARY KEY (id),
+		KEY created_at (created_at)
+	) {$charset_collate};";
+
+		dbDelta( $batches_sql );
+
+	// API request queue (order export, etc.) — processed in background
+	$api_queue_table = $wpdb->prefix . 'odoo_api_queue';
+	$api_queue_sql   = "CREATE TABLE IF NOT EXISTS {$api_queue_table} (
+		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+		type varchar(64) NOT NULL,
+		payload longtext NOT NULL,
+		status varchar(24) NOT NULL DEFAULT 'pending',
+		attempts tinyint(3) unsigned NOT NULL DEFAULT 0,
+		max_attempts tinyint(3) unsigned NOT NULL DEFAULT 3,
+		created_at datetime NOT NULL,
+		available_at datetime NOT NULL,
+		reserved_at datetime NULL,
+		processed_at datetime NULL,
+		error_message text NULL,
+		middleware_job_id varchar(64) NULL,
+		PRIMARY KEY (id),
+		KEY type_status (type, status),
+		KEY available_at (available_at),
+		KEY status (status),
+		KEY middleware_job_id (middleware_job_id)
+	) {$charset_collate};";
+	dbDelta( $api_queue_sql );
+
+	// phpcs:enable
+}
+
+function erp7sync_apply_order_import_data( $odoo_order_id, array $data ) {
+	$logger = new ERP7Sync_Logger();
+
+	// order_for_wc format: use dedicated order import class (no Settings needed).
+	$is_order_for_wc = isset( $data['line_items'] ) && is_array( $data['line_items'] ) && isset( $data['billing'] ) && is_array( $data['billing'] );
+	if ( $is_order_for_wc && class_exists( 'ERP7Sync_Order_Import' ) ) {
+		$order_import = new ERP7Sync_Order_Import();
+		$result       = $order_import->create_order_from_order_for_wc( $odoo_order_id, $data, $logger );
+		return is_wp_error( $result ) ? $result : true;
+	}
+
+	// Raw Odoo format: use Settings (requires admin/cron includes).
+	$includes_dir = dirname( __FILE__ );
+	if ( ! class_exists( 'ERP7Sync_Settings' ) ) {
+		if ( file_exists( $includes_dir . '/class-odoo-wc-dashboard.php' ) ) {
+			require_once $includes_dir . '/class-odoo-wc-dashboard.php';
+		}
+		if ( file_exists( $includes_dir . '/class-odoo-wc-settings.php' ) ) {
+			require_once $includes_dir . '/class-odoo-wc-settings.php';
+		}
+	}
+	if ( ! class_exists( 'ERP7Sync_Settings' ) ) {
+		return new WP_Error( 'settings_missing', __( 'Settings class not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+	if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
+		return new WP_Error( 'api_missing', __( 'API class not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+	$settings = new ERP7Sync_Settings();
+	$api      = erp7sync_make_api_json2();
+	$result   = $settings->import_single_order_data( $odoo_order_id, $data, $api, $logger );
+	if ( is_wp_error( $result ) ) {
+		return $result;
+	}
+	return true;
+}
+
+function erp7sync_normalize_middleware_webhook_result( $body ) {
+	// Middleware responses typically include top-level `success`.
+	// For queued callmethod jobs, nested returnValue often omits a `success` field,
+	// so we must start from the top-level value.
+	$success = ! empty( $body['success'] );
+	$data    = array();
+	$message = isset( $body['message'] ) ? sanitize_text_field( (string) $body['message'] ) : '';
+
+	$candidates = array();
+	if ( isset( $body['returnValue'] ) && is_array( $body['returnValue'] ) ) {
+		$candidates[] = $body['returnValue'];
+	}
+	if ( isset( $body['data']['returnValue'] ) && is_array( $body['data']['returnValue'] ) ) {
+		$candidates[] = $body['data']['returnValue'];
+	}
+
+	foreach ( $candidates as $rv ) {
+		if ( array_key_exists( 'success', $rv ) ) {
+			$success = ! empty( $rv['success'] );
+		}
+		if ( isset( $rv['data'] ) && is_array( $rv['data'] ) ) {
+			$data = array_merge( $data, $rv['data'] );
+		}
+		// Queued callmethod jobs may return raw record(s) without `{ data: ... }`.
+		// If we didn't collect anything yet, treat the returnValue as the data payload.
+		if ( empty( $data ) ) {
+			if ( is_array( $rv ) ) {
+				// List => take first element if it looks like a record.
+				if ( array_values( $rv ) === $rv && ! empty( $rv ) && isset( $rv[0] ) && is_array( $rv[0] ) ) {
+					$data = $rv[0];
+				} elseif ( array_values( $rv ) !== $rv && ! empty( $rv ) ) {
+					$data = $rv;
+				}
+			}
+		}
+		if ( ! empty( $rv['odoo_order_id'] ) && empty( $data['odoo_order_id'] ) ) {
+			$data['odoo_order_id'] = $rv['odoo_order_id'];
+		}
+		if ( ! empty( $rv['odoo_customer_id'] ) && empty( $data['odoo_customer_id'] ) ) {
+			$data['odoo_customer_id'] = $rv['odoo_customer_id'];
+		}
+		if ( isset( $rv['message'] ) && (string) $rv['message'] !== '' ) {
+			$message = sanitize_text_field( (string) $rv['message'] );
+		}
+	}
+
+	if ( empty( $candidates ) ) {
+		// Flat payloads: { success, data: {...} }
+		if ( isset( $body['data'] ) && is_array( $body['data'] ) ) {
+			$data = $body['data'];
+		}
+	}
+
+	// Job-wrapper payloads may have: { data: { jobName, jobData, returnValue } }
+	// Ensure we still extract returnValue when candidates did not match.
+	if ( empty( $data ) && isset( $body['data']['returnValue'] ) ) {
+		$rv = $body['data']['returnValue'];
+		if ( is_array( $rv ) ) {
+			if ( array_values( $rv ) === $rv && ! empty( $rv ) && isset( $rv[0] ) && is_array( $rv[0] ) ) {
+				$data = $rv[0];
+			} else {
+				$data = $rv;
+			}
+		}
+	}
+
+	// Fallbacks from nested sale.order payload (connector often returns full "order" record).
+	if ( ! empty( $data['order'] ) && is_array( $data['order'] ) ) {
+		$order_rec = $data['order'];
+		if ( empty( $data['odoo_order_id'] ) && ! empty( $order_rec['id'] ) ) {
+			$data['odoo_order_id'] = $order_rec['id'];
+		}
+		if ( empty( $data['odoo_customer_id'] ) && ! empty( $order_rec['partner_id'] ) && is_array( $order_rec['partner_id'] ) && isset( $order_rec['partner_id'][0] ) ) {
+			$data['odoo_customer_id'] = absint( $order_rec['partner_id'][0] );
+		}
+	}
+
+	// Job-wrapper payloads may nest `order_for_wc` (billing, shipping, line_items) alongside
+	// `returnValue` (raw sale.order). Normalizing returnValue alone would drop WC-ready fields.
+	if ( isset( $body['data']['order_for_wc'] ) && is_array( $body['data']['order_for_wc'] ) ) {
+		$data = array_merge( $data, $body['data']['order_for_wc'] );
+	}
+	if ( isset( $body['data']['odoo_order_id'] ) && empty( $data['odoo_order_id'] ) ) {
+		$data['odoo_order_id'] = $body['data']['odoo_order_id'];
+	}
+
+	// Product export: variant_mappings may sit only on body.data (not inside returnValue.data).
+	if ( isset( $body['data']['variant_mappings'] ) && is_array( $body['data']['variant_mappings'] ) && empty( $data['variant_mappings'] ) ) {
+		$data['variant_mappings'] = $body['data']['variant_mappings'];
+	}
+
+	return array(
+		'success' => (bool) $success,
+		'data'    => $data,
+		'message' => $message,
+	);
+}
+
+/**
+ * Extract order payload for WC import from webhook only (no import_order() re-fetch).
+ *
+ * Supported shapes:
+ * - order_for_wc: billing + line_items
+ * - data.order: nested formatted / Odoo order dict
+ * - Root-level import_order-style: order_line, partner, id, …
+ * - Single-element list from sale.order read: [ { ... } ]
+ * - Raw JSON-RPC: body.result
+ *
+ * @param array $normalized_data From erp7sync_normalize_middleware_webhook_result()['data'].
+ * @param array $raw_body        Full decoded webhook body for fallbacks.
+ * @param int   $odoo_order_id   Odoo sale.order ID (for error messages).
+ * @return array|WP_Error
+ */
+function erp7sync_order_import_payload_from_webhook( $normalized_data, $raw_body, $odoo_order_id ) {
+	$data     = is_array( $normalized_data ) ? $normalized_data : array();
+	$raw_body = is_array( $raw_body ) ? $raw_body : array();
+
+	// Nested middleware shape: data.order_for_wc { billing, line_items, customer, ... }.
+	if ( ! empty( $raw_body['data']['order_for_wc'] ) && is_array( $raw_body['data']['order_for_wc'] ) ) {
+		$of = $raw_body['data']['order_for_wc'];
+		if ( ! empty( $of['line_items'] ) && is_array( $of['line_items'] ) && ! empty( $of['billing'] ) && is_array( $of['billing'] ) ) {
+			return $of;
+		}
+	}
+	if ( ! empty( $data['order_for_wc'] ) && is_array( $data['order_for_wc'] ) ) {
+		$of = $data['order_for_wc'];
+		if ( ! empty( $of['line_items'] ) && is_array( $of['line_items'] ) && ! empty( $of['billing'] ) && is_array( $of['billing'] ) ) {
+			return $of;
+		}
+	}
+
+	// order_for_wc: billing + line_items (after normalize merge, fields are at root).
+	if ( ! empty( $data['line_items'] ) && is_array( $data['line_items'] ) && ! empty( $data['billing'] ) && is_array( $data['billing'] ) ) {
+		return $data;
+	}
+
+	// data.order nested (middleware wraps full order).
+	if ( ! empty( $data['order'] ) && is_array( $data['order'] ) ) {
+		return $data['order'];
+	}
+
+	// import_order()-style formatted record at root.
+	if ( isset( $data['order_line'] ) || isset( $data['partner'] ) ) {
+		return $data;
+	}
+	if ( isset( $data['id'] ) && ( isset( $data['name'] ) || isset( $data['date_order'] ) || isset( $data['order_line'] ) ) ) {
+		return $data;
+	}
+
+	// sale.order read list: [ { id, ... } ].
+	if ( isset( $data[0] ) && is_array( $data[0] ) && isset( $data[0]['id'] ) && ! isset( $data['id'] ) ) {
+		return $data[0];
+	}
+
+	// JSON-RPC style on raw body: result = [ record ] or record.
+	if ( ! empty( $raw_body['result'] ) && is_array( $raw_body['result'] ) ) {
+		$r = $raw_body['result'];
+		if ( isset( $r[0] ) && is_array( $r[0] ) && isset( $r[0]['id'] ) ) {
+			return $r[0];
+		}
+		if ( isset( $r['id'] ) || isset( $r['order_line'] ) ) {
+			return $r;
+		}
+	}
+
+	// returnValue.data.order or full data.
+	if ( ! empty( $raw_body['returnValue']['data'] ) && is_array( $raw_body['returnValue']['data'] ) ) {
+		$d = $raw_body['returnValue']['data'];
+		if ( ! empty( $d['order'] ) && is_array( $d['order'] ) ) {
+			return $d['order'];
+		}
+		if ( isset( $d['order_line'] ) || isset( $d['partner'] ) || isset( $d['line_items'] ) ) {
+			return $d;
+		}
+	}
+
+	return new WP_Error(
+		'webhook_missing_order_payload',
+		sprintf(
+			/* translators: %d: Odoo sale.order id */
+			__( 'Webhook has no usable order data for Odoo order %d. Send order_for_wc (billing + line_items), or data.order / formatted order with order_line and partner.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			$odoo_order_id
+		)
+	);
+}
+
+/**
+ * Default webhook handler for catalog/customer API queue rows.
+ *
+ * @param array              $row       Queue row.
+ * @param bool               $success   Whether middleware reported success.
+ * @param array              $data      Normalized result data.
+ * @param string             $message   Error message when failed.
+ * @param string             $job_id    Middleware job id.
+ * @param ERP7Sync_Api_Queue $api_queue Queue instance.
+ * @param ERP7Sync_Logger    $logger    Logger.
+ * @return WP_REST_Response|null
+ */
+function erp7sync_handle_catalog_webhook_row_default( $row, $success, $data, $message, $job_id, $api_queue, $logger ) {
+	$type = isset( $row['type'] ) ? (string) $row['type'] : '';
+	if ( $success ) {
+		$api_queue->mark_completed( $row['id'] );
+		$logger->info( sprintf( 'Catalog webhook ignored in Lite for %s (job_id: %s)', $type, $job_id ), 'queue' );
+	} else {
+		$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		$logger->error( sprintf( 'Catalog webhook ignored in Lite for %s (job_id: %s) - %s', $type, $job_id, $message ), 'queue' );
+	}
+	return null;
+}
+
+function erp7sync_handle_order_sync_webhook( $request ) {
+	$logger = new ERP7Sync_Logger();
+	$body   = $request->get_json_params();
+	if ( empty( $body ) && $request->get_body() ) {
+		$decoded = json_decode( $request->get_body(), true );
+		if ( is_array( $decoded ) ) {
+			$body = $decoded;
+		}
+	}
+	$job_id_raw = isset( $body['job_id'] ) ? $body['job_id'] : ( isset( $body['jobId'] ) ? $body['jobId'] : '' );
+	if ( '' === $job_id_raw && 0 !== $job_id_raw ) {
+		$res = new WP_REST_Response( array( 'success' => false, 'message' => 'Missing job_id' ), 400 );
+		$res->header( 'Content-Type', 'application/json' );
+		return $res;
+	}
+	$job_id = is_numeric( $job_id_raw ) ? (string) $job_id_raw : sanitize_text_field( (string) $job_id_raw );
+
+	// Log webhook receipt (avoid dumping full product payloads — they can include large base64 images).
+	$logger->info(
+		sprintf( 'Webhook received for job_id %s', (string) $job_id ),
+		'queue'
+	);
+	$secret = function_exists( 'erp7sync_ensure_order_sync_webhook_secret' )
+		? erp7sync_ensure_order_sync_webhook_secret()
+		: (string) get_option( 'erp7sync_order_sync_webhook_secret', '' );
+	if ( '' === $secret ) {
+		$res = new WP_REST_Response( array( 'success' => false, 'message' => 'Webhook secret is not configured' ), 403 );
+		$res->header( 'Content-Type', 'application/json' );
+		return $res;
+	}
+	$header_val = (string) $request->get_header( 'X-Odoo-Webhook-Secret' );
+	$body_val   = isset( $body['webhook_secret'] ) ? (string) $body['webhook_secret'] : '';
+	$provided   = '' !== $header_val ? $header_val : $body_val;
+	if ( '' === $provided || ! hash_equals( $secret, $provided ) ) {
+		$res = new WP_REST_Response( array( 'success' => false, 'message' => 'Invalid or missing webhook secret' ), 403 );
+		$res->header( 'Content-Type', 'application/json' );
+		return $res;
+	}
+
+	$normalized = erp7sync_normalize_middleware_webhook_result( is_array( $body ) ? $body : array() );
+	$success    = $normalized['success'];
+	$data       = $normalized['data'];
+	$message    = $normalized['message'];
+
+	$api_queue = new ERP7Sync_Api_Queue();
+	$row       = $api_queue->get_row_by_middleware_job_id( $job_id, null );
+	if ( ! $row || empty( $row['type'] ) || empty( $row['payload'] ) || ! is_array( $row['payload'] ) ) {
+		$logger->warning( sprintf( 'Webhook callback: job_id %s not found or invalid payload', $job_id ), 'queue' );
+		$res = new WP_REST_Response( array( 'success' => false, 'message' => 'Job not found' ), 404 );
+		$res->header( 'Content-Type', 'application/json' );
+		return $res;
+	}
+
+	// Idempotency: middleware may retry webhooks; only skip when row is already finalized.
+	// Allow processing even if row is still pending/processing (webhook can arrive before we mark awaiting_webhook).
+	if ( in_array( $row['status'], array( ERP7Sync_Api_Queue::STATUS_COMPLETED, ERP7Sync_Api_Queue::STATUS_FAILED ), true ) ) {
+		$logger->info( sprintf( 'Webhook callback: job_id %s already finalized (status: %s)', $job_id, $row['status'] ), 'queue' );
+		$res = new WP_REST_Response( array( 'success' => true, 'received' => true, 'already_processed' => true ), 200 );
+		$res->header( 'Content-Type', 'application/json' );
+		return $res;
+	}
+
+	// Catalog/customer queue types (product export/import, inventory, customer export).
+	$catalog_types = array(
+		ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT,
+		ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT,
+		ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC,
+		ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT,
+	);
+	if ( in_array( $row['type'], $catalog_types, true ) ) {
+		$catalog_response = apply_filters(
+			'erp7sync_handle_catalog_webhook_row',
+			null,
+			$row,
+			$success,
+			$data,
+			$message,
+			$job_id,
+			is_array( $body ) ? $body : array(),
+			$api_queue,
+			$logger
+		);
+		if ( $catalog_response instanceof WP_REST_Response ) {
+			return $catalog_response;
+		}
+		if ( null === $catalog_response ) {
+			$catalog_response = erp7sync_handle_catalog_webhook_row_default(
+				$row,
+				$success,
+				$data,
+				$message,
+				$job_id,
+				$api_queue,
+				$logger
+			);
+			if ( $catalog_response instanceof WP_REST_Response ) {
+				return $catalog_response;
+			}
+		}
+	}
+
+	// Handle by queue row type.
+	if ( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT === $row['type'] ) {
+		$order_id = isset( $row['payload']['order_id'] ) ? absint( $row['payload']['order_id'] ) : 0;
+		if ( ! $order_id ) {
+			$res = new WP_REST_Response( array( 'success' => false, 'message' => 'Invalid order_id in payload' ), 400 );
+			$res->header( 'Content-Type', 'application/json' );
+			return $res;
+		}
+		if ( $success ) {
+			$api_queue->mark_completed( $row['id'] );
+			$success_count = (int) get_option( 'erp7sync_order_export_successful', 0 );
+			update_option( 'erp7sync_order_export_successful', $success_count + 1 );
+			update_option( 'erp7sync_order_export_last_sync', current_time( 'mysql' ) );
+			if ( function_exists( 'erp7sync_increment_order_sync_count' ) && ! erp7sync_is_pro_active() ) {
+				erp7sync_increment_order_sync_count();
+			}
+			$order = wc_get_order( $order_id );
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->update_meta_data( '_erp7sync_synced', 'yes' );
+				$order->update_meta_data( '_erp7sync_synced_date', current_time( 'mysql' ) );
+				if ( ! empty( $data['odoo_order_id'] ) ) {
+					$order->update_meta_data( '_erp7sync_order_id', sanitize_text_field( (string) $data['odoo_order_id'] ) );
+				}
+				// Clear previous sync error markers after a successful webhook.
+				$order->delete_meta_data( '_erp7sync_sync_error' );
+				$order->delete_meta_data( '_erp7sync_sync_error' );
+				$order->delete_meta_data( '_erp7sync_sync_error_date' );
+				$order->delete_meta_data( '_erp7sync_sync_error_date' );
+				$order->save();
+				$customer_id = $order->get_customer_id();
+				if ( $customer_id && ! empty( $data['odoo_customer_id'] ) ) {
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_customer_id', absint( $data['odoo_customer_id'] ) );
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_synced', 'yes' );
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_synced_date', current_time( 'mysql' ) );
+				}
+			}
+			$logger->info( sprintf( 'Order sync webhook: order %d completed (job_id: %s)', $order_id, $job_id ), 'order-export' );
+		} else {
+			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			$logger->error( sprintf( 'Order sync webhook: order %d failed (job_id: %s) - %s', $order_id, $job_id, $message ), 'order-export' );
+		}
+		// Decrement remaining and clear running when all order exports are finalized.
+		$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
+		if ( $remaining > 0 ) {
+			update_option( 'erp7sync_order_export_remaining', max( 0, $remaining - 1 ) );
+		}
+		$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
+		$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
+		if ( 0 === $remaining && 0 === $pending && 0 === $awaiting ) {
+			update_option( 'erp7sync_order_export_running', false );
+			update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
+		}
+	} elseif ( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT === $row['type'] ) {
+		$odoo_order_id = isset( $row['payload']['odoo_order_id'] ) ? absint( $row['payload']['odoo_order_id'] ) : 0;
+		if ( ! $odoo_order_id ) {
+			$res = new WP_REST_Response( array( 'success' => false, 'message' => 'Invalid odoo_order_id in payload' ), 400 );
+			$res->header( 'Content-Type', 'application/json' );
+			return $res;
+		}
+		if ( $success ) {
+			// Apply WC order using webhook payload only (no import_order() re-fetch to Node).
+			$order_payload = erp7sync_order_import_payload_from_webhook( $data, is_array( $body ) ? $body : array(), $odoo_order_id );
+			if ( is_wp_error( $order_payload ) ) {
+				$api_queue->mark_failed( $row['id'], $order_payload->get_error_message() );
+				$logger->error(
+					sprintf( 'Order import webhook: order %d - %s (job_id: %s)', $odoo_order_id, $order_payload->get_error_message(), $job_id ),
+					'order-import'
+				);
+			} else {
+				$apply_result = erp7sync_apply_order_import_data( $odoo_order_id, $order_payload );
+				if ( is_wp_error( $apply_result ) ) {
+					$api_queue->mark_failed( $row['id'], $apply_result->get_error_message() );
+					$logger->error( sprintf( 'Order import webhook: order %d apply failed (job_id: %s) - %s', $odoo_order_id, $job_id, $apply_result->get_error_message() ), 'order-import' );
+				} else {
+					$api_queue->mark_completed( $row['id'] );
+					update_option( 'erp7sync_order_import_last_sync_date', current_time( 'mysql' ) );
+					update_option( 'erp7sync_order_import_last_sync_order_id', $odoo_order_id );
+					$logger->info( sprintf( 'Order import webhook: order %d imported from webhook payload (job_id: %s)', $odoo_order_id, $job_id ), 'order-import' );
+				}
+			}
+		} else {
+			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			$logger->error( sprintf( 'Order import webhook: order %d failed (job_id: %s) - %s', $odoo_order_id, $job_id, $message ), 'order-import' );
+		}
+		$remaining = (int) get_option( 'erp7sync_order_import_remaining', 0 );
+		if ( $remaining > 0 ) {
+			$remaining = max( 0, $remaining - 1 );
+			update_option( 'erp7sync_order_import_remaining', $remaining );
+		}
+		$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+		$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
+		if ( 0 === $remaining && 0 === $pending && 0 === $awaiting ) {
+			update_option( 'erp7sync_order_import_running', false );
+			update_option( 'erp7sync_order_import_completed_at', current_time( 'mysql' ) );
+		}
+	} else {
+		$logger->warning( sprintf( 'Webhook callback: unsupported queue type "%s" for job_id %s', $row['type'], $job_id ), 'queue' );
+	}
+
+	$res = new WP_REST_Response( array( 'success' => true, 'received' => true ), 200 );
+	$res->header( 'Content-Type', 'application/json' );
+	return $res;
+}

@@ -1,0 +1,1799 @@
+<?php
+/**
+ * Order Sync Class
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Order Sync Class
+ *
+ * Handles synchronization of WooCommerce orders to Odoo.
+ */
+class ERP7Sync_Order_Sync {
+
+	/**
+	 * API handler instance.
+	 *
+	 * @var ERP7Sync_API
+	 */
+	private $api;
+
+	/**
+	 * Logger instance.
+	 *
+	 * @var ERP7Sync_Logger
+	 */
+	private $logger;
+
+	/**
+	 * Track if hooks have been registered to prevent duplicate registrations.
+	 *
+	 * @var bool
+	 */
+	public static $hooks_registered = false;
+
+	/**
+	 * Track orders currently being queued to prevent duplicate queueing.
+	 *
+	 * @var array
+	 */
+	private static $queuing_orders = array();
+
+	/**
+	 * Log a debug message when log level permits.
+	 *
+	 * @param string $message Log message.
+	 */
+	private function debug_log( $message ) {
+		$this->logger->debug( $message, 'order_sync' );
+	}
+
+	/**
+	 * Constructor.
+	 */
+	public function __construct() {
+		$this->api = new ERP7Sync_API();
+		$this->logger = new ERP7Sync_Logger();
+
+		// Only register hooks once (prevent duplicate registrations on multiple instantiations).
+		if ( self::$hooks_registered ) {
+			return;
+		}
+
+		// Check if order sync is enabled (support both new and old setting keys).
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
+		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
+		// Backward compatibility: also check old auto_sync_orders setting.
+		$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
+
+		if ( $order_sync_enabled && $order_wc_to_odoo_enabled && $order_auto_sync && $auto_sync_orders ) {
+			// Hook into order completion - use background processing.
+			// IMPORTANT: Use woocommerce_thankyou (fires AFTER order received page loads) to avoid blocking checkout.
+			add_action( 'woocommerce_thankyou', array( $this, 'queue_order_for_sync' ), 10, 1 );
+			
+			// Also hook into checkout completion events (some checkouts may not hit thankyou reliably)
+			// NOTE: This only queues the order and is guarded by the "Export on Checkout" setting inside queue_order_for_sync().
+			add_action( 'woocommerce_checkout_order_processed', array( $this, 'queue_order_for_sync' ), 10, 1 );
+			
+			// WooCommerce Blocks / Store API checkout (if available in this WC version)
+			add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'queue_order_for_sync' ), 10, 1 );
+
+			// Also hook into order status changes for completed orders.
+			add_action( 'woocommerce_order_status_changed', array( $this, 'sync_order_status_change' ), 10, 3 );
+
+			// Fallback hook for admin status changes (WooCommerce 4.7.0+ bug workaround)
+			// This hook fires when status is changed via admin edit page
+			add_action( 'woocommerce_order_edit_status', array( $this, 'sync_order_status_change_admin' ), 10, 2 );
+
+			// Additional fallback: save_post_shop_order for HPOS compatibility
+			add_action( 'save_post_shop_order', array( $this, 'check_status_change_on_save' ), 20, 3 );
+
+			// More aggressive hooks to catch status changes
+			add_action( 'woocommerce_update_order', array( $this, 'check_status_change_on_update' ), 20, 2 );
+			
+			add_action( 'woocommerce_process_shop_order_meta', array( $this, 'check_status_change_on_process_meta' ), 50, 2 );
+
+			// HPOS compatibility: Hook into order save for HPOS
+			if ( function_exists( 'wc_get_container' ) && class_exists( '\Automattic\WooCommerce\Utilities\OrderUtil' ) ) {
+				// Check if HPOS is enabled
+				if ( \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() ) {
+					// HPOS: Hook into order save via different mechanism
+					add_action( 'woocommerce_after_order_object_save', array( $this, 'check_status_change_hpos' ), 20, 1 );
+					
+					// Also hook into before save to capture old status
+					add_action( 'woocommerce_before_order_object_save', array( $this, 'capture_status_before_save' ), 10, 1 );
+				}
+			}
+
+			// Universal hook: Hook into order save regardless of HPOS status
+			// NOTE: Only register if HPOS is NOT enabled, to avoid duplicate hooks
+			if ( ! ( function_exists( 'wc_get_container' ) && class_exists( '\Automattic\WooCommerce\Utilities\OrderUtil' ) && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() ) ) {
+				add_action( 'woocommerce_before_order_object_save', array( $this, 'capture_status_before_save' ), 10, 1 );
+				add_action( 'woocommerce_after_order_object_save', array( $this, 'check_status_change_after_save' ), 20, 1 );
+			}
+
+			// Also hook into the specific status transition hooks - these fire BEFORE woocommerce_order_status_changed
+			add_action( 'woocommerce_order_status_processing', array( $this, 'handle_specific_status_change' ), 5, 2 );
+			add_action( 'woocommerce_order_status_completed', array( $this, 'handle_specific_status_change' ), 5, 2 );
+			add_action( 'woocommerce_order_status_pending', array( $this, 'handle_specific_status_change' ), 5, 2 );
+			add_action( 'woocommerce_order_status_on-hold', array( $this, 'handle_specific_status_change' ), 5, 2 );
+			add_action( 'woocommerce_order_status_cancelled', array( $this, 'handle_specific_status_change' ), 5, 2 );
+			add_action( 'woocommerce_order_status_refunded', array( $this, 'handle_specific_status_change' ), 5, 2 );
+			add_action( 'woocommerce_order_status_failed', array( $this, 'handle_specific_status_change' ), 5, 2 );
+
+			// Hook into status transition hooks (these fire for specific transitions)
+			add_action( 'woocommerce_order_status_pending_to_processing', array( $this, 'handle_status_transition' ), 10, 2 );
+			add_action( 'woocommerce_order_status_pending_to_completed', array( $this, 'handle_status_transition' ), 10, 2 );
+			add_action( 'woocommerce_order_status_processing_to_completed', array( $this, 'handle_status_transition' ), 10, 2 );
+			add_action( 'woocommerce_order_status_on-hold_to_processing', array( $this, 'handle_status_transition' ), 10, 2 );
+			add_action( 'woocommerce_order_status_on-hold_to_completed', array( $this, 'handle_status_transition' ), 10, 2 );
+
+			// Hook into WooCommerce core AJAX status change (this is a WC action name, not a custom plugin prefix).
+			add_action( 'wp_ajax_woocommerce_mark_order_status', array( $this, 'handle_ajax_status_change' ), 5 );
+
+			// Hook into refunds if refund sync is enabled.
+			$order_refund_sync_enabled = ( $unified_settings['order_refund_sync_enabled'] ?? 'no' ) === 'yes';
+			if ( $order_refund_sync_enabled ) {
+				add_action( 'woocommerce_order_refunded', array( $this, 'sync_order_refund' ), 10, 2 );
+			}
+
+			// When an already-synced order is updated (e.g. shipping/billing changed), queue to push new invoice/delivery contacts to Odoo.
+			add_action( 'woocommerce_after_order_object_save', array( $this, 'maybe_queue_order_for_address_update' ), 30, 1 );
+
+			// Log only once when hooks are first registered.
+			self::$hooks_registered = true;
+
+			// NOTE: We keep woocommerce_thankyou as the primary hook, but also listen to checkout processed hooks
+			// because some gateways/flows may not land on the thankyou page.
+		}
+	}
+
+	/**
+	 * Get the path to the status-change test log file in the uploads directory.
+	 *
+	 * Uses the uploads directory instead of WP_CONTENT_DIR because plugin/content
+	 * directories may not be writable and are wiped on upgrade.
+	 *
+	 * @return string Full path to the test log file.
+	 */
+	private function get_test_log_file() {
+		$upload_dir = wp_upload_dir();
+		$base = trailingslashit( $upload_dir['basedir'] ) . 'erp7-solutions-sync-for-odoo-and-woocommerce';
+		if ( ! is_dir( $base ) ) {
+			wp_mkdir_p( $base );
+		}
+		return $base . '/odoo-status-change-test.log';
+	}
+
+	/**
+	 * Queue order for background sync
+	 *
+	 * @param int  $order_id          Order ID.
+	 * @param bool $for_address_update When true, allow already-synced orders to be queued so Odoo invoice/shipping contacts are updated.
+	 */
+	public function queue_order_for_sync( $order_id, $for_address_update = false ) {
+		try {
+			// Prevent duplicate queueing from multiple hooks firing simultaneously (same request).
+			if ( isset( self::$queuing_orders[ $order_id ] ) ) {
+				$this->logger->debug( "Order {$order_id} is already being queued, skipping duplicate call from hook: " . current_filter(), 'order' );
+				return;
+			}
+
+			// Throttle: do not re-queue the same order within 60s to avoid DB log spam and duplicate jobs
+			// when woocommerce_after_order_object_save fires repeatedly (e.g. after background processor saves).
+			$throttle_key = 'erp7sync_queued_' . $order_id;
+			if ( get_transient( $throttle_key ) ) {
+				$this->logger->debug( "Order {$order_id} was already queued recently, skipping (throttle).", 'order' );
+				return;
+			}
+			
+			// Mark order as being queued (expires after 5 seconds to prevent stale locks)
+			self::$queuing_orders[ $order_id ] = time();
+			
+			// Clean up old entries (older than 5 seconds)
+			foreach ( self::$queuing_orders as $oid => $timestamp ) {
+				if ( time() - $timestamp > 5 ) {
+					unset( self::$queuing_orders[ $oid ] );
+				}
+			}
+			
+			$this->logger->debug( "Queue order for sync called for order ID: {$order_id}, Hook: " . current_filter(), 'order' );
+
+			// Check if order sync is enabled (support both new and old setting keys).
+			$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+			$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
+			$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+			$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
+			$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
+
+			if ( ! $order_sync_enabled ) {
+				$this->logger->debug( "Order sync is disabled in settings, skipping order {$order_id}", 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			if ( ! $order_wc_to_odoo_enabled ) {
+				$this->logger->debug( "WooCommerce → Odoo is disabled in Orders settings, skipping order {$order_id}", 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			if ( ! $order_auto_sync || ! $auto_sync_orders ) {
+				$this->logger->debug( "Auto sync is disabled in settings, skipping order {$order_id}", 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			// Check if export on checkout is enabled (for checkout-related hooks).
+			$export_on_checkout = ( $unified_settings['order_export_on_checkout'] ?? 'no' ) === 'yes';
+			$current_hook = current_filter();
+
+			$checkout_hooks = array(
+				'woocommerce_thankyou',
+				'woocommerce_checkout_order_processed',
+				'woocommerce_store_api_checkout_order_processed',
+			);
+
+			if ( in_array( $current_hook, $checkout_hooks, true ) && ! $export_on_checkout ) {
+				$this->logger->debug( "Export on checkout is disabled, skipping order {$order_id}", 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			// Basic validation.
+			$order = wc_get_order( $order_id );
+			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+				$this->logger->error( "Invalid order ID: {$order_id}", 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			// Check order status against allowed statuses (skip for address-only update on already-synced orders).
+			$order_status = $order->get_status();
+			$allowed_statuses = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
+
+			if ( ! is_array( $allowed_statuses ) ) {
+				$allowed_statuses = array( 'processing', 'completed' );
+			}
+
+			if ( ! $for_address_update && ! in_array( $order_status, $allowed_statuses, true ) ) {
+				$this->logger->debug( "Order {$order_id} status '{$order_status}' is not in allowed export statuses: " . implode( ', ', $allowed_statuses ), 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			// Check if order is already queued or synced (skip this for address update so we can push new shipping/billing to Odoo).
+			$odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
+			if ( ! $for_address_update && ! empty( $odoo_order_id ) ) {
+				$this->logger->debug( "Order {$order_id} already synced to Odoo (Odoo ID: {$odoo_order_id})", 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			if ( $for_address_update && empty( $odoo_order_id ) ) {
+				$this->logger->debug( "Order {$order_id} has no Odoo ID, skipping address-update queue", 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			// Do not re-queue orders that recently failed (stops log/DB flood when sync keeps failing).
+			$sync_error = erp7sync_get_order_meta( $order, '_erp7sync_sync_error', true );
+			$sync_error_date = erp7sync_get_order_meta( $order, '_erp7sync_sync_error_date', true );
+			if ( ! empty( $sync_error ) && ! empty( $sync_error_date ) ) {
+				$failed_ts = strtotime( $sync_error_date );
+				if ( $failed_ts && ( time() - $failed_ts ) < 300 ) {
+					$this->logger->debug( "Order {$order_id} recently failed sync, skipping re-queue for 5 minutes.", 'order' );
+					unset( self::$queuing_orders[ $order_id ] );
+					return;
+				}
+			}
+
+			// Validate order has email before queueing (to prevent queueing invalid orders).
+			$email = $order->get_billing_email();
+			
+			// Check if customer mapping is enabled and get mapped email
+			$order_map_to_single_customer = ( $unified_settings['order_map_to_single_customer'] ?? 'no' ) === 'yes';
+			$order_map_customer_by_tag = ( $unified_settings['order_map_customer_by_tag'] ?? 'no' ) === 'yes';
+			
+			// If mapping is enabled, try to get mapped email (same logic as sync so auto-queue and manual export behave the same).
+			if ( ( $order_map_to_single_customer || $order_map_customer_by_tag ) && class_exists( 'ERP7Sync_API' ) ) {
+				try {
+					$api = new ERP7Sync_API();
+					$reflection = new ReflectionClass( $api );
+					$get_backend_method = $reflection->getMethod( 'get_backend' );
+					$get_backend_method->setAccessible( true );
+					$api_backend = $get_backend_method->invoke( $api );
+					
+					if ( $api_backend && method_exists( $api_backend, 'get_mapped_customer_email' ) ) {
+						$mapped_email = $api_backend->get_mapped_customer_email( $order );
+						if ( ! empty( $mapped_email ) && is_email( $mapped_email ) ) {
+							$email = $mapped_email;
+						}
+					}
+				} catch ( Exception $e ) {
+					// If reflection fails, continue with original email
+					$this->logger->debug( sprintf( 'Order %d: Could not access backend for email mapping: %s', $order_id, $e->getMessage() ), 'order' );
+				}
+			}
+
+			// When "Map to single customer" (all orders) is on and billing email is empty, use the configured single-customer email so queueing is allowed (consistent with manual export).
+			if ( ( empty( $email ) || ! is_email( $email ) ) && $order_map_to_single_customer ) {
+				$order_single_customer_type = $unified_settings['order_single_customer_type'] ?? 'guest_only';
+				$order_single_customer_email = $unified_settings['order_single_customer_email'] ?? '';
+				if ( 'all' === $order_single_customer_type && ! empty( $order_single_customer_email ) && is_email( $order_single_customer_email ) ) {
+					$email = $order_single_customer_email;
+					$this->logger->debug( sprintf( 'Order %d: Using single-customer email for queue (billing empty)', $order_id ), 'order' );
+				}
+			}
+			
+			// Validate email before queueing
+			if ( empty( $email ) || ! is_email( $email ) ) {
+				$this->logger->warning( "Order {$order_id} has invalid or missing email, skipping queue. Email: " . ( $email ? $email : 'empty' ), 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			// For address update, use a separate throttle to avoid flooding when order is edited repeatedly.
+			if ( $for_address_update ) {
+				$address_throttle_key = 'erp7sync_address_update_queued_' . $order_id;
+				if ( get_transient( $address_throttle_key ) ) {
+					$this->logger->debug( "Order {$order_id} address update already queued recently, skipping", 'order' );
+					unset( self::$queuing_orders[ $order_id ] );
+					return;
+				}
+				set_transient( $address_throttle_key, 1, 60 );
+			} else {
+				set_transient( $throttle_key, 1, 60 );
+			}
+
+			// Queue for background processing.
+			if ( ! class_exists( 'ERP7Sync_Order_Export' ) ) {
+				$this->logger->error( 'Order export background processor not found', 'order' );
+				unset( self::$queuing_orders[ $order_id ] );
+				return;
+			}
+
+			$processor = new ERP7Sync_Order_Export();
+			$processor->push_to_queue( $order_id );
+			$processor->save()->dispatch();
+
+			$this->logger->debug( "Order {$order_id} queued for background sync" . ( $for_address_update ? ' (address update)' : '' ) . " (Status: {$order_status})", 'order' );
+			
+			// Remove from queuing tracking after successful queue
+			unset( self::$queuing_orders[ $order_id ] );
+
+		} catch ( Exception $e ) {
+			$this->logger->error( "Failed to queue order {$order_id} for sync: " . $e->getMessage(), 'order' );
+			// Remove from queuing tracking on error
+			unset( self::$queuing_orders[ $order_id ] );
+		}
+	}
+
+	/**
+	 * When an already-synced order is saved (e.g. shipping or billing changed), queue it so Odoo invoice/delivery contacts are updated.
+	 *
+	 * @param WC_Order $order Order object.
+	 */
+	public function maybe_queue_order_for_address_update( $order ) {
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			return;
+		}
+
+		$order_id = $order->get_id();
+		if ( ! $order_id ) {
+			return;
+		}
+
+		// Do not run when we are saving the order during our own sync (would re-queue unnecessarily).
+		if ( 'yes' === erp7sync_get_order_meta( $order, '_erp7sync_syncing', true ) ) {
+			return;
+		}
+
+		// Only push address updates for orders that are already in Odoo.
+		$odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
+		if ( empty( $odoo_order_id ) ) {
+			return;
+		}
+
+		// Avoid re-queueing right after we synced (e.g. within last 60 seconds).
+		$synced_date = erp7sync_get_order_meta( $order, '_erp7sync_synced_date', true );
+		if ( $synced_date ) {
+			$synced_ts = strtotime( $synced_date );
+			if ( $synced_ts && ( time() - $synced_ts ) < 60 ) {
+				return;
+			}
+		}
+
+		// Master switch: WC → Odoo must be enabled.
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		if ( ! $order_wc_to_odoo_enabled ) {
+			return;
+		}
+
+		$this->logger->debug( "Order {$order_id}: address/order updated and already synced to Odoo; queuing to update invoice/shipping contacts", 'order' );
+		$this->queue_order_for_sync( $order_id, true );
+	}
+
+	/**
+	 * Sync a single order to Odoo.
+	 *
+	 * @param int $order_id Order ID.
+	 * @return bool True on success, false on failure.
+	 * @throws Exception If sync fails.
+	 */
+	public function sync_order( $order_id ) {
+		$this->logger->debug( "Starting sync for order ID: {$order_id}", 'order' );
+
+		// Validate order ID.
+		if ( empty( $order_id ) || ! is_numeric( $order_id ) ) {
+			$this->logger->error( 'Invalid order ID provided for sync', 'order' );
+			return false;
+		}
+
+		$order_id = absint( $order_id );
+
+		// Prevent multiple simultaneous sync attempts for the same order.
+		$sync_lock_key = 'erp7sync_order_sync_' . $order_id;
+		if ( get_transient( $sync_lock_key ) ) {
+			$this->logger->debug( "Order {$order_id} sync already in progress, skipping", 'order' );
+			return true; // Return true to avoid triggering errors.
+		}
+
+		// Set sync lock for 30 seconds to prevent rapid-fire syncs.
+		set_transient( $sync_lock_key, true, 30 );
+
+		// Master switch: do not export when WooCommerce → Odoo is disabled.
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		if ( ! $order_wc_to_odoo_enabled ) {
+			$this->logger->debug( "WooCommerce → Odoo is disabled in Orders settings, skipping sync for order {$order_id}", 'order' );
+			delete_transient( $sync_lock_key );
+			return false;
+		}
+
+		// Memory constraints are handled by background processes, not individual syncs.
+
+		try {
+			$order = wc_get_order( $order_id );
+
+			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+				throw new Exception( sprintf( 'Invalid order ID: %d', $order_id ) );
+			}
+
+			$order_status = $order->get_status();
+			$this->logger->debug( "Processing order {$order_id} with status: {$order_status}", 'order' );
+
+			// Basic order validation - similar to reference plugin approach.
+
+			// Skip sync for orders that are still pending or failed - let them stabilize first.
+			if ( in_array( $order_status, array( 'pending', 'failed', 'cancelled' ), true ) ) {
+				$this->logger->debug( "Order {$order_id} has status '{$order_status}', skipping sync", 'order' );
+				delete_transient( $sync_lock_key );
+				return true;
+			}
+
+			// Check if order is excluded from sync.
+			if ( 'yes' === erp7sync_get_order_meta( $order, '_exclude_from_odoo', true ) ) {
+				$this->logger->debug( "Order {$order_id} excluded from sync", 'order' );
+				delete_transient( $sync_lock_key );
+				return true;
+			}
+
+			// Validate order has email (check mapped email first if settings are configured).
+			$email = $order->get_billing_email();
+			
+			// Check if customer mapping is enabled and get mapped email
+			$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+			$order_map_to_single_customer = ( $unified_settings['order_map_to_single_customer'] ?? 'no' ) === 'yes';
+			$order_map_customer_by_tag = ( $unified_settings['order_map_customer_by_tag'] ?? 'no' ) === 'yes';
+			
+			// If mapping is enabled, try to get mapped email
+			if ( $order_map_to_single_customer || $order_map_customer_by_tag ) {
+				// Access backend using reflection (get_backend is private)
+				try {
+					$reflection = new ReflectionClass( $this->api );
+					$get_backend_method = $reflection->getMethod( 'get_backend' );
+					$get_backend_method->setAccessible( true );
+					$api_backend = $get_backend_method->invoke( $this->api );
+					
+					if ( $api_backend && method_exists( $api_backend, 'get_mapped_customer_email' ) ) {
+						$mapped_email = $api_backend->get_mapped_customer_email( $order );
+						if ( ! empty( $mapped_email ) && is_email( $mapped_email ) ) {
+							$email = $mapped_email;
+							$this->logger->debug( sprintf( 'Order %d: Using mapped customer email for validation: %s (original: %s)', 
+								$order_id, 
+								$email,
+								$order->get_billing_email()
+							), 'order' );
+						}
+					}
+				} catch ( Exception $e ) {
+					// If reflection fails, log warning but continue with original email
+					$this->logger->warning( sprintf( 'Order %d: Could not access backend for email mapping: %s', $order_id, $e->getMessage() ), 'order' );
+				}
+			}
+			
+			// Final validation: email must be valid
+			if ( empty( $email ) || ! is_email( $email ) ) {
+				throw new Exception( sprintf( 'Order %d has invalid or missing email', $order_id ) );
+			}
+
+			// Validate order has items.
+			$items = $order->get_items();
+			if ( empty( $items ) ) {
+				throw new Exception( sprintf( 'Order %d has no items', $order_id ) );
+			}
+
+			$this->logger->debug( "Order {$order_id} validation passed. Email: {$email}, Items: " . count( $items ), 'order' );
+
+			// Sync customer first if exists (optimize: skip if already synced).
+			// IMPORTANT: Only sync customer if customer export is enabled.
+			$customer_id = $order->get_customer_id();
+			if ( $customer_id && $customer_id > 0 ) {
+				// Check customer export settings.
+				// Try unified settings first, then fallback to direct option.
+				$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+				$customer_export_enabled = ( $unified_settings['customer_export_enabled'] ?? get_option( 'erp7sync_customer_export_enabled', 'no' ) ) === 'yes';
+				$export_guest_customers = ( $unified_settings['customer_export_guest'] ?? get_option( 'erp7sync_customer_export_guest', 'no' ) ) === 'yes';
+
+				// Check if this is a guest customer.
+				$is_guest = 0 === $order->get_customer_id() || ! $order->get_user();
+
+				// DEBUG: Log the settings for troubleshooting.
+				$this->logger->debug( "Customer sync check for order {$order_id}: customer_id={$customer_id}, is_guest=" . ( $is_guest ? 'yes' : 'no' ) . ', customer_export_enabled=' . ( $customer_export_enabled ? 'yes' : 'no' ) . ', export_guest_customers=' . ( $export_guest_customers ? 'yes' : 'no' ), 'order' );
+
+				// Only sync if customer export is enabled.
+				// For logged-in customers: only sync if customer_export_enabled is true.
+				// For guest customers: only sync if customer_export_enabled is true AND export_guest_customers is true.
+				if ( $customer_export_enabled ) {
+					// For logged-in customers, always sync if export is enabled.
+					// For guest customers, only sync if guest export is also enabled.
+					if ( ! $is_guest || ( $is_guest && $export_guest_customers ) ) {
+						try {
+							// Check if customer is already synced to avoid redundant sync.
+							$already_synced = 'yes' === erp7sync_get_user_meta( $customer_id, '_erp7sync_synced', true );
+							$odoo_customer_id = erp7sync_get_user_meta( $customer_id, '_erp7sync_customer_id', true );
+
+							if ( $already_synced && ! empty( $odoo_customer_id ) ) {
+								$this->logger->debug( "Customer {$customer_id} already synced (Odoo ID: {$odoo_customer_id}), skipping customer sync for order {$order_id}", 'order' );
+							} elseif ( class_exists( 'ERP7Sync_Customer_Sync' ) ) {
+								$this->logger->debug( "Syncing customer {$customer_id} for order {$order_id}", 'order' );
+								$customer_sync = new ERP7Sync_Customer_Sync();
+								$customer_result = $customer_sync->sync_customer( $customer_id );
+								if ( $customer_result ) {
+									$this->logger->debug( "Customer {$customer_id} synced successfully for order {$order_id}", 'order' );
+								} else {
+									$this->logger->warning( "Customer {$customer_id} sync returned false for order {$order_id}", 'order' );
+								}
+							}
+						} catch ( Exception $e ) {
+							$this->logger->warning( "Failed to sync customer {$customer_id} for order {$order_id}: " . $e->getMessage(), 'order' );
+							// Continue with order sync even if customer sync fails.
+						}
+					} else {
+						$this->logger->debug( "Guest customer export is disabled, skipping guest customer sync for order {$order_id}", 'order' );
+					}
+				} else {
+					$this->logger->debug( "Customer export is disabled, skipping customer sync for order {$order_id}", 'order' );
+				}
+			} else {
+				$this->logger->debug( "Order {$order_id} has no customer ID (guest checkout)", 'order' );
+			}
+
+			$this->logger->debug( "Sending order {$order_id} to connector server", 'order' );
+			$result = $this->api->sync_order( $order );
+
+			if ( is_wp_error( $result ) ) {
+				$error_msg = $result->get_error_message();
+				$this->logger->error( "API error for order {$order_id}: {$error_msg}", 'order' );
+				throw new Exception( $error_msg );
+			}
+
+			if ( isset( $result['success'] ) && $result['success'] ) {
+				$odoo_order_id = isset( $result['data']['odoo_order_id'] ) ? $result['data']['odoo_order_id'] : 'unknown';
+
+				// Batch all meta updates together and save once to avoid infinite loops
+				// Use update_meta_data directly without save to prevent triggering hooks
+				$order->update_meta_data( '_erp7sync_synced', 'yes' );
+				$order->update_meta_data( '_erp7sync_synced_date', current_time( 'mysql' ) );
+
+				if ( isset( $result['data']['odoo_order_id'] ) ) {
+					$order->update_meta_data( '_erp7sync_order_id', sanitize_text_field( $result['data']['odoo_order_id'] ) );
+				}
+
+				// Store customer ID from order sync response (if provided).
+				if ( isset( $result['data']['odoo_customer_id'] ) && $customer_id && $customer_id > 0 ) {
+					$odoo_customer_id = absint( $result['data']['odoo_customer_id'] );
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_customer_id', $odoo_customer_id );
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_synced', 'yes' );
+					erp7sync_update_user_meta( $customer_id, '_erp7sync_synced_date', current_time( 'mysql' ) );
+
+					// Clear any previous customer sync errors.
+					delete_user_meta( $customer_id, '_erp7sync_sync_error' );
+					delete_user_meta( $customer_id, '_erp7sync_sync_error' );
+					delete_user_meta( $customer_id, '_erp7sync_sync_error_date' );
+					delete_user_meta( $customer_id, '_erp7sync_sync_error_date' );
+
+					$this->logger->debug( "Stored Odoo customer ID {$odoo_customer_id} for customer {$customer_id} from order sync", 'order' );
+				}
+
+				// Clear any previous sync errors.
+				$order->delete_meta_data( '_erp7sync_sync_error' );
+				$order->delete_meta_data( '_erp7sync_sync_error' );
+				$order->delete_meta_data( '_erp7sync_sync_error_date' );
+				$order->delete_meta_data( '_erp7sync_sync_error_date' );
+
+				// Save all meta changes at once to avoid triggering hooks multiple times
+				// Use a flag to prevent our hooks from processing during this save
+				$order->update_meta_data( '_erp7sync_syncing', 'yes' );
+				$order->save();
+				$order->delete_meta_data( '_erp7sync_syncing' );
+				$order->save(); // Final save to remove the flag
+
+				$this->logger->info( "Order {$order_id} synced successfully to Odoo (Odoo Order ID: {$odoo_order_id})", 'order' );
+				delete_transient( $sync_lock_key );
+				return true;
+			} else {
+				$error_msg = isset( $result['message'] ) ? $result['message'] : 'Unknown error';
+				$this->logger->error( "Order sync failed for {$order_id}: {$error_msg}", 'order' );
+				throw new Exception( 'Sync failed: ' . $error_msg );
+			}
+		} catch ( Exception $e ) {
+			$this->logger->error( "Order sync failed for {$order_id}: " . $e->getMessage(), 'order' );
+			if ( isset( $order ) && is_a( $order, 'WC_Order' ) ) {
+				// Use update_meta_data directly to avoid infinite loops
+				$order->update_meta_data( '_erp7sync_sync_error', sanitize_text_field( $e->getMessage() ) );
+				$order->update_meta_data( '_erp7sync_sync_error_date', current_time( 'mysql' ) );
+				$order->update_meta_data( '_erp7sync_syncing', 'yes' );
+				$order->save();
+				$order->delete_meta_data( '_erp7sync_syncing' );
+				$order->save();
+			}
+			delete_transient( $sync_lock_key );
+			return false;
+		}
+	}
+
+	/**
+	 * Sync order when status changes.
+	 *
+	 * @param int    $order_id Order ID.
+	 * @param string $old_status Old order status.
+	 * @param string $new_status New order status.
+	 */
+	public function sync_order_status_change( $order_id, $old_status, $new_status ) {
+		// Prevent duplicate processing if called multiple times
+		static $processed = array();
+		$key = $order_id . '_' . $old_status . '_' . $new_status;
+		if ( isset( $processed[ $key ] ) ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d status change already processed, skipping duplicate', $order_id ) );
+			return;
+		}
+		$processed[ $key ] = true;
+
+		// Log immediately to ensure hook is firing - use multiple methods to ensure we catch it
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== ORDER STATUS CHANGE HOOK FIRED ==========' ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, Old Status: %s, New Status: %s', $order_id, $old_status, $new_status ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Hook fired at: %s', current_time( 'mysql' ) ) );
+		
+		// Also write to a test file to ensure we catch it
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] HOOK FIRED: Order %d, %s -> %s\n", current_time( 'mysql' ), $order_id, $old_status, $new_status ), FILE_APPEND );
+		
+		$this->logger->info( "========== ORDER STATUS CHANGE HOOK FIRED ==========", 'order' );
+		$this->logger->info( "Order status changed for order {$order_id}: {$old_status} -> {$new_status}", 'order' );
+
+		// Store previous status for next time (for save_post fallback)
+		// Note: We don't save here to avoid infinite loops - the status will be saved by the hooks that detect changes
+		$order = wc_get_order( $order_id );
+		if ( $order && is_a( $order, 'WC_Order' ) ) {
+			// Use update_meta_data without save to avoid triggering save hooks
+			$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+			// Schedule save for later to avoid triggering hooks
+			add_action( 'shutdown', function() use ( $order ) {
+				if ( $order && is_a( $order, 'WC_Order' ) ) {
+					$order->save();
+				}
+			}, 999 );
+		}
+
+		// Check if order sync is enabled (support both new and old setting keys).
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$this->debug_log( sprintf( '[ERP7 Sync] Unified settings keys: %s', implode( ', ', array_keys( $unified_settings ) ) ) );
+		
+		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
+		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
+		$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
+		
+		$this->debug_log( sprintf( '[ERP7 Sync] Settings check - order_sync_enabled: %s, order_wc_to_odoo_enabled: %s, order_auto_sync: %s, auto_sync_orders: %s', 
+			$order_sync_enabled ? 'yes' : 'no',
+			$order_wc_to_odoo_enabled ? 'yes' : 'no',
+			$order_auto_sync ? 'yes' : 'no',
+			$auto_sync_orders ? 'yes' : 'no'
+		) );
+		$this->logger->info( sprintf( 'Settings check - order_sync_enabled: %s, order_wc_to_odoo_enabled: %s, order_auto_sync: %s, auto_sync_orders: %s', 
+			$order_sync_enabled ? 'yes' : 'no',
+			$order_wc_to_odoo_enabled ? 'yes' : 'no',
+			$order_auto_sync ? 'yes' : 'no',
+			$auto_sync_orders ? 'yes' : 'no'
+		), 'order' );
+
+		if ( ! $order_sync_enabled || ! $order_wc_to_odoo_enabled || ! $order_auto_sync || ! $auto_sync_orders ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Order sync is disabled, skipping status change sync for order %d', $order_id ) );
+			$this->logger->info( "Order sync is disabled, skipping status change sync for order {$order_id}", 'order' );
+			return;
+		}
+
+		// Check allowed export statuses.
+		$allowed_statuses = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
+		if ( ! is_array( $allowed_statuses ) ) {
+			$allowed_statuses = array( 'processing', 'completed' );
+		}
+		$this->debug_log( sprintf( '[ERP7 Sync] Allowed export statuses: %s', implode( ', ', $allowed_statuses ) ) );
+		$this->logger->info( sprintf( 'Allowed export statuses: %s', implode( ', ', $allowed_statuses ) ), 'order' );
+
+		// Only sync when status changes to an allowed status.
+		if ( ! in_array( $new_status, $allowed_statuses, true ) ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d status "%s" is not in allowed export statuses, skipping sync', $order_id, $new_status ) );
+			$this->logger->info( "Order {$order_id} status '{$new_status}' is not in allowed export statuses, skipping sync", 'order' );
+			return;
+		}
+
+		// When old status was also allowed (e.g. completed -> completed), avoid duplicate sync but still sync if order is not in Odoo yet.
+		if ( in_array( $old_status, $allowed_statuses, true ) ) {
+			$order = wc_get_order( $order_id );
+			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+				$this->debug_log( sprintf( '[ERP7 Sync] ERROR: Could not load order %d', $order_id ) );
+				$this->logger->error( sprintf( 'Could not load order %d', $order_id ), 'order' );
+				return;
+			}
+
+			$existing_odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d Odoo order ID: %s', $order_id, $existing_odoo_order_id ? $existing_odoo_order_id : 'NOT FOUND' ) );
+
+			if ( ! empty( $existing_odoo_order_id ) ) {
+				// Order already in Odoo: skip full sync, only check invoice creation for this status.
+				$this->debug_log( sprintf( '[ERP7 Sync] Skipping order %d full sync - status change between allowed statuses: %s -> %s', $order_id, $old_status, $new_status ) );
+				$this->logger->info( "Skipping order {$order_id} full sync - status change between allowed statuses: {$old_status} -> {$new_status}", 'order' );
+				$this->logger->info( "Order {$order_id} exists in Odoo (ID: {$existing_odoo_order_id}), checking if invoice should be created for status '{$new_status}'", 'order' );
+				$this->maybe_create_invoice_for_status_change( $order, $new_status );
+				return;
+			}
+
+			// Order has allowed status (e.g. completed) but is not in Odoo yet — queue so it syncs.
+			$this->logger->info( "Order {$order_id} has allowed status '{$new_status}' but is not in Odoo yet. Queuing for export.", 'order' );
+			$this->queue_order_for_sync( $order_id );
+			return;
+		}
+
+		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d status changed to allowed status "%s", queuing for export', $order_id, $new_status ) );
+		}
+		$this->logger->debug( "Order {$order_id} status changed to allowed status '{$new_status}', queuing for background export", 'order' );
+		// Queue for background process so sync only runs in cron/export context, not inline on every status change.
+		$this->queue_order_for_sync( $order_id );
+		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] ========== ORDER STATUS CHANGE HOOK COMPLETED ==========' ) );
+		}
+	}
+
+	/**
+	 * Check and create invoice for status change (when order already exists in Odoo).
+	 *
+	 * @param WC_Order $order Order object.
+	 * @param string   $new_status New order status.
+	 */
+	private function maybe_create_invoice_for_status_change( $order, $new_status ) {
+		$order_id = $order->get_id();
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== CHECKING INVOICE CREATION FOR STATUS CHANGE ==========' ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Checking invoice creation for status "%s"', $order_id, $new_status ) );
+		$this->logger->info( sprintf( '========== CHECKING INVOICE CREATION FOR STATUS CHANGE ==========' ), 'order' );
+		$this->logger->info( sprintf( 'Order %d: Checking invoice creation for status "%s"', $order_id, $new_status ), 'order' );
+		
+		// Skip invoice creation for orders imported from Odoo (they already exist in Odoo with invoices)
+		$odoo_imported = erp7sync_get_order_meta( $order, '_erp7sync_imported', true );
+		if ( 'yes' === $odoo_imported ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Skipping invoice creation - order was imported from Odoo', $order_id ) );
+			$this->logger->info( sprintf( 'Order %d: Skipping invoice creation - order was imported from Odoo', $order_id ), 'order' );
+			return;
+		}
+		
+		try {
+			$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Loaded unified settings, keys: %s', $order_id, implode( ', ', array_keys( $unified_settings ) ) ) );
+			
+			// Check if invoice creation is enabled
+			$order_export_invoice = ( $unified_settings['order_export_invoice'] ?? 'no' ) === 'yes';
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice creation enabled setting: %s', $order_id, $order_export_invoice ? 'yes' : 'no' ) );
+			$this->logger->info( sprintf( 'Order %d: Invoice creation enabled setting: %s', $order_id, $order_export_invoice ? 'yes' : 'no' ), 'order' );
+			
+			if ( ! $order_export_invoice ) {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice creation is disabled in settings', $order_id ) );
+				$this->logger->info( sprintf( 'Order %d: Invoice creation is disabled in settings', $order_id ), 'order' );
+				return;
+			}
+			
+			// Check if invoice should be created for this status
+			$order_invoice_create_for = $unified_settings['order_invoice_create_for'] ?? array();
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice create for statuses: %s', $order_id, is_array( $order_invoice_create_for ) ? implode( ', ', $order_invoice_create_for ) : 'NOT ARRAY' ) );
+			$this->logger->info( sprintf( 'Order %d: Invoice create for statuses: %s', $order_id, is_array( $order_invoice_create_for ) ? implode( ', ', $order_invoice_create_for ) : 'NOT ARRAY' ), 'order' );
+			
+			if ( empty( $order_invoice_create_for ) ) {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: No statuses selected for invoice creation', $order_id ) );
+				$this->logger->info( sprintf( 'Order %d: No statuses selected for invoice creation', $order_id ), 'order' );
+				return;
+			}
+			
+			$status_key = 'wc-' . $new_status;
+			$should_create_invoice = false;
+			$status_found = false;
+			
+			if ( in_array( $status_key, $order_invoice_create_for, true ) ) {
+				$should_create_invoice = true;
+				$status_found = true;
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Status key "%s" found in invoice create for list', $order_id, $status_key ) );
+			} elseif ( in_array( $new_status, $order_invoice_create_for, true ) ) {
+				$should_create_invoice = true;
+				$status_found = true;
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Status "%s" found in invoice create for list (without wc- prefix)', $order_id, $new_status ) );
+			} else {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Status "%s" (key: "%s") NOT found in invoice create for list', $order_id, $new_status, $status_key ) );
+			}
+			
+			if ( $should_create_invoice ) {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice creation enabled for status "%s"', $order_id, $new_status ) );
+				$this->logger->info( sprintf( 'Order %d: Invoice creation enabled for status "%s"', $order_id, $new_status ), 'order' );
+			} else {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Status "%s" is not selected for invoice creation', $order_id, $new_status ) );
+				$this->logger->info( sprintf( 'Order %d: Status "%s" is not selected for invoice creation', $order_id, $new_status ), 'order' );
+				return;
+			}
+			
+			// Check if invoice already exists
+			$existing_invoice_id = erp7sync_get_order_meta( $order, '_erp7sync_invoice_id', true );
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Existing invoice ID: %s', $order_id, $existing_invoice_id ? $existing_invoice_id : 'NONE' ) );
+			
+			if ( ! empty( $existing_invoice_id ) ) {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice already exists in Odoo (Invoice ID: %d), skipping creation', $order_id, $existing_invoice_id ) );
+				$this->logger->info( sprintf( 'Order %d: Invoice already exists in Odoo (Invoice ID: %d), skipping creation', $order_id, $existing_invoice_id ), 'order' );
+				return;
+			}
+			
+			// Get Odoo order ID
+			$odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Odoo order ID: %s', $order_id, $odoo_order_id ? $odoo_order_id : 'NOT FOUND' ) );
+			
+			if ( empty( $odoo_order_id ) ) {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Cannot create invoice - order does not exist in Odoo', $order_id ) );
+				$this->logger->warning( sprintf( 'Order %d: Cannot create invoice - order does not exist in Odoo', $order_id ), 'order' );
+				return;
+			}
+			
+			// Use API to create invoice
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Creating invoice in Odoo for status change to "%s"...', $order_id, $new_status ) );
+			$this->logger->info( sprintf( 'Order %d: Creating invoice in Odoo for status change to "%s"...', $order_id, $new_status ), 'order' );
+			
+			// Get the API backend instance (JSON2) - use reflection to access private method
+			try {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Attempting to get API backend via reflection...', $order_id ) );
+				$reflection = new ReflectionClass( $this->api );
+				$get_backend_method = $reflection->getMethod( 'get_backend' );
+				$get_backend_method->setAccessible( true );
+				$api_backend = $get_backend_method->invoke( $this->api );
+				
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: API backend class: %s', $order_id, $api_backend ? get_class( $api_backend ) : 'NULL' ) );
+				
+				if ( $api_backend && method_exists( $api_backend, 'create_invoice_for_order' ) ) {
+					$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Calling create_invoice_for_order method...', $order_id ) );
+					$result = $api_backend->create_invoice_for_order( $order, $odoo_order_id, $new_status );
+					
+					if ( is_wp_error( $result ) ) {
+						$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Failed to create invoice: %s', $order_id, $result->get_error_message() ) );
+						$this->logger->error( sprintf( 'Order %d: Failed to create invoice: %s', $order_id, $result->get_error_message() ), 'order' );
+					} else {
+						$this->debug_log( sprintf( '[ERP7 Sync] Order %d: ✓ Invoice created successfully via status change', $order_id ) );
+						$this->logger->info( sprintf( 'Order %d: ✓ Invoice created successfully via status change', $order_id ), 'order' );
+					}
+				} else {
+					$this->debug_log( sprintf( '[ERP7 Sync] Order %d: API backend does not support create_invoice_for_order method. Backend: %s', $order_id, $api_backend ? get_class( $api_backend ) : 'NULL' ) );
+					$this->logger->error( sprintf( 'Order %d: API backend does not support create_invoice_for_order method', $order_id ), 'order' );
+				}
+			} catch ( Exception $e ) {
+				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Exception while accessing API backend: %s', $order_id, $e->getMessage() ) );
+				$this->logger->error( sprintf( 'Order %d: Failed to access API backend: %s', $order_id, $e->getMessage() ), 'order' );
+			}
+		} catch ( Exception $e ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Exception while creating invoice for status change: %s', $order_id, $e->getMessage() ) );
+			$this->logger->error( sprintf( 'Order %d: Exception while creating invoice for status change: %s', $order_id, $e->getMessage() ), 'order' );
+		}
+		
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== INVOICE CREATION CHECK COMPLETED ==========' ) );
+	}
+
+	/**
+	 * Fallback hook for admin status changes (WooCommerce 4.7.0+ bug workaround).
+	 * This hook may fire when status is changed via admin edit page.
+	 * Note: This hook may not exist in all WooCommerce versions.
+	 *
+	 * @param int    $order_id Order ID.
+	 * @param string $new_status New order status.
+	 */
+	public function sync_order_status_change_admin( $order_id, $new_status ) {
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== ADMIN STATUS CHANGE HOOK FIRED (woocommerce_order_edit_status) ==========' ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, New Status: %s', $order_id, $new_status ) );
+		
+		// Write to test log
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] ADMIN HOOK FIRED: Order %d -> %s\n", current_time( 'mysql' ), $order_id, $new_status ), FILE_APPEND );
+		
+		$order = wc_get_order( $order_id );
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Could not load order %d', $order_id ) );
+			return;
+		}
+
+		// Get the previous status from order meta (we store it)
+		$old_status = erp7sync_get_order_meta( $order, '_erp7sync_previous_status', true );
+		
+		// If no previous status stored, try to get from WooCommerce's status transition
+		if ( empty( $old_status ) ) {
+			// Check if order has status_transition property (set during set_status)
+			if ( isset( $order->status_transition ) && ! empty( $order->status_transition['from'] ) ) {
+				$old_status = $order->status_transition['from'];
+				$this->debug_log( sprintf( '[ERP7 Sync] Got old status from status_transition: %s', $old_status ) );
+			} else {
+				// Last resort: use current status (but this means no real change detected)
+				$current_status = $order->get_status();
+				if ( $current_status === $new_status ) {
+					$this->debug_log( sprintf( '[ERP7 Sync] WARNING: Cannot determine old status for order %d, status appears unchanged', $order_id ) );
+					return; // Don't process if we can't determine old status
+				}
+				$old_status = $current_status;
+				$this->debug_log( sprintf( '[ERP7 Sync] Using current status as old status fallback: %s', $old_status ) );
+			}
+		}
+
+		// Don't process if old and new are the same
+		if ( $old_status === $new_status ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Status unchanged (%s -> %s), skipping', $old_status, $new_status ) );
+			return;
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] Admin status change: %s -> %s', $old_status, $new_status ) );
+		
+		// Update stored status for next time - use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+		
+		// Call the main status change handler
+		$this->sync_order_status_change( $order_id, $old_status, $new_status );
+	}
+
+	/**
+	 * Fallback hook for save_post to catch status changes (HPOS compatibility).
+	 *
+	 * @param int      $post_id Post ID.
+	 * @param WP_Post  $post Post object.
+	 * @param bool     $update Whether this is an update.
+	 */
+	public function check_status_change_on_save( $post_id, $post, $update ) {
+		// Log that this hook fired
+		$this->debug_log( sprintf( '[ERP7 Sync] save_post_shop_order hook fired for post %d, update: %s', $post_id, $update ? 'yes' : 'no' ) );
+		
+		// Write to test log
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] SAVE_POST HOOK: Order %d, Update: %s\n", current_time( 'mysql' ), $post_id, $update ? 'yes' : 'no' ), FILE_APPEND );
+
+		// Only process updates, not new posts
+		if ( ! $update ) {
+			return;
+		}
+
+		// Skip autosaves
+		if ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Skipping autosave for post %d', $post_id ) );
+			return;
+		}
+
+		// Only process shop_order post type
+		if ( 'shop_order' !== $post->post_type ) {
+			return;
+		}
+
+		$order = wc_get_order( $post_id );
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] Could not load order %d in save_post hook', $post_id ) );
+			return;
+		}
+
+		// Get current status
+		$new_status = $order->get_status();
+		$this->debug_log( sprintf( '[ERP7 Sync] save_post: Order %d current status: %s', $post_id, $new_status ) );
+		
+		// Get previous status from meta (we store it)
+		$old_status = erp7sync_get_order_meta( $order, '_erp7sync_previous_status', true );
+		$this->debug_log( sprintf( '[ERP7 Sync] save_post: Order %d previous status: %s', $post_id, $old_status ? $old_status : 'NONE' ) );
+		
+		// If no previous status stored, this might be the first time - skip to avoid false positives
+		if ( empty( $old_status ) ) {
+			// Store current status for next time - use update_meta_data without save to avoid infinite loop
+			$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+			// Schedule save for later to avoid triggering hooks
+			add_action( 'shutdown', function() use ( $order ) {
+				if ( $order && is_a( $order, 'WC_Order' ) ) {
+					$order->save();
+				}
+			}, 999 );
+			$this->debug_log( sprintf( '[ERP7 Sync] save_post: Order %d - no previous status, storing current status for next time', $post_id ) );
+			return;
+		}
+
+		// Check if status actually changed
+		if ( $old_status === $new_status ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] save_post: Order %d - status unchanged (%s)', $post_id, $new_status ) );
+			return; // No change
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== SAVE_POST STATUS CHANGE DETECTED (FALLBACK) ==========' ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, Old Status: %s, New Status: %s', $post_id, $old_status, $new_status ) );
+
+		// Update stored status - use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+
+		// Call the main status change handler
+		$this->sync_order_status_change( $post_id, $old_status, $new_status );
+	}
+
+	/**
+	 * Fallback hook for woocommerce_update_order to catch status changes.
+	 *
+	 * @param int      $order_id Order ID.
+	 * @param WC_Order $order Order object.
+	 */
+	public function check_status_change_on_update( $order_id, $order ) {
+		// Only process in admin
+		if ( ! is_admin() ) {
+			return;
+		}
+
+		// Prevent infinite loop
+		static $processing_update = array();
+		if ( isset( $processing_update[ $order_id ] ) ) {
+			return;
+		}
+		$processing_update[ $order_id ] = true;
+
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== woocommerce_update_order HOOK FIRED ==========' ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d', $order_id ) );
+		
+		// Write to test log
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] UPDATE HOOK: Order %d, Status: %s\n", current_time( 'mysql' ), $order_id, $order->get_status() ), FILE_APPEND );
+
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			unset( $processing_update[ $order_id ] );
+			return;
+		}
+
+		$new_status = $order->get_status();
+		$old_status = $order->get_meta( '_erp7sync_previous_status', true );
+
+		if ( empty( $old_status ) || $old_status === $new_status ) {
+			// Store current status for next time - use update_meta_data without save
+			$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+			// Schedule save for later to avoid triggering hooks
+			add_action( 'shutdown', function() use ( $order ) {
+				if ( $order && is_a( $order, 'WC_Order' ) ) {
+					$order->save();
+				}
+			}, 999 );
+			unset( $processing_update[ $order_id ] );
+			return;
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] UPDATE HOOK: Status change detected %s -> %s', $old_status, $new_status ) );
+		// Use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+		
+		unset( $processing_update[ $order_id ] );
+		$this->sync_order_status_change( $order_id, $old_status, $new_status );
+	}
+
+	/**
+	 * Fallback hook for woocommerce_process_shop_order_meta to catch status changes.
+	 *
+	 * @param int $post_id Post ID.
+	 * @param WP_Post $post Post object.
+	 */
+	public function check_status_change_on_process_meta( $post_id, $post ) {
+		// Only process shop_order post type
+		if ( 'shop_order' !== $post->post_type ) {
+			return;
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== woocommerce_process_shop_order_meta HOOK FIRED ==========' ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d', $post_id ) );
+		
+		// Write to test log
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] PROCESS META HOOK: Order %d\n", current_time( 'mysql' ), $post_id ), FILE_APPEND );
+
+		$order = wc_get_order( $post_id );
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			return;
+		}
+
+		$new_status = $order->get_status();
+		$old_status = erp7sync_get_order_meta( $order, '_erp7sync_previous_status', true );
+
+		if ( empty( $old_status ) || $old_status === $new_status ) {
+			// Store current status for next time - use update_meta_data without save to avoid infinite loop
+			$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+			// Schedule save for later to avoid triggering hooks
+			add_action( 'shutdown', function() use ( $order ) {
+				if ( $order && is_a( $order, 'WC_Order' ) ) {
+					$order->save();
+				}
+			}, 999 );
+			return;
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] PROCESS META HOOK: Status change detected %s -> %s', $old_status, $new_status ) );
+		// Use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+		$this->sync_order_status_change( $post_id, $old_status, $new_status );
+	}
+
+	/**
+	 * Capture status before order save (HPOS and universal).
+	 *
+	 * @param WC_Order $order Order object.
+	 */
+	public function capture_status_before_save( $order ) {
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			return;
+		}
+
+		$order_id = $order->get_id();
+		if ( ! $order_id ) {
+			return; // New order, not saved yet
+		}
+
+		// Skip if order is being synced (to prevent infinite loops)
+		if ( 'yes' === $order->get_meta( '_erp7sync_syncing', true ) ) {
+			return;
+		}
+
+		// Prevent infinite loop - use update_meta_data without save to avoid triggering hooks again
+		static $processing = array();
+		if ( isset( $processing[ $order_id ] ) ) {
+			return;
+		}
+		$processing[ $order_id ] = true;
+
+		// Store current status before save - use update_meta_data directly to avoid triggering save hooks
+		$current_status = $order->get_status();
+		$order->update_meta_data( '_erp7sync_status_before_save', $current_status );
+		// Don't call save() here - it will be saved by WooCommerce
+		$this->debug_log( sprintf( '[ERP7 Sync] BEFORE SAVE: Order %d, Status: %s', $order_id, $current_status ) );
+		
+		unset( $processing[ $order_id ] );
+	}
+
+	/**
+	 * HPOS fallback: Hook into woocommerce_after_order_object_save for HPOS compatibility.
+	 *
+	 * @param WC_Order $order Order object.
+	 */
+	public function check_status_change_hpos( $order ) {
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			return;
+		}
+
+		$order_id = $order->get_id();
+		
+		// Skip if order is being synced (to prevent infinite loops)
+		if ( 'yes' === $order->get_meta( '_erp7sync_syncing', true ) ) {
+			return;
+		}
+		
+		// Prevent duplicate processing - use timestamp to auto-expire after 2 seconds
+		static $processing_hpos = array();
+		$current_time = time();
+		
+		// Clean up old entries (older than 2 seconds)
+		foreach ( $processing_hpos as $oid => $timestamp ) {
+			if ( $current_time - $timestamp > 2 ) {
+				unset( $processing_hpos[ $oid ] );
+			}
+		}
+		
+		// Check if already processing this order
+		if ( isset( $processing_hpos[ $order_id ] ) ) {
+			return;
+		}
+		$processing_hpos[ $order_id ] = $current_time;
+
+		// Early check: If order is already synced, skip immediately without logging
+		$existing_odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
+		if ( ! empty( $existing_odoo_order_id ) ) {
+			// Only log once per order per minute to reduce log spam
+			$log_key = 'erp7sync_hpos_synced_log_' . $order_id;
+			$last_logged = get_transient( $log_key );
+			if ( false === $last_logged ) {
+				$this->logger->debug( sprintf( 'Order %d: Already synced to Odoo (ID: %s), skipping queue in check_status_change_hpos', $order_id, $existing_odoo_order_id ), 'order' );
+				set_transient( $log_key, true, 60 ); // Log max once per minute
+			}
+			unset( $processing_hpos[ $order_id ] );
+			return;
+		}
+
+		$new_status = $order->get_status();
+		$old_status = $order->get_meta( '_erp7sync_status_before_save', true );
+		
+		if ( empty( $old_status ) ) {
+			$old_status = $order->get_meta( '_erp7sync_previous_status', true );
+		}
+
+		if ( empty( $old_status ) || $old_status === $new_status ) {
+			// NEW ORDER / FIRST SAVE CASE:
+			// Orders created in wp-admin often don't have a "status change" event yet, so they never get queued.
+			// If the order is not synced and is already in an allowed export status, queue it now.
+			
+			// Reload order from database to avoid cache/stale data issues
+			$fresh_order = wc_get_order( $order_id );
+			if ( ! $fresh_order || ! is_a( $fresh_order, 'WC_Order' ) ) {
+				unset( $processing_hpos[ $order_id ] );
+				return;
+			}
+			
+			// Double-check synced status after reload
+			$existing_odoo_order_id = erp7sync_get_order_meta( $fresh_order, '_erp7sync_order_id', true );
+			$odoo_synced = erp7sync_get_order_meta( $fresh_order, '_erp7sync_synced', true );
+			
+			// Only queue if order is truly not synced (no Odoo ID AND not marked as synced)
+			if ( empty( $existing_odoo_order_id ) && 'yes' !== $odoo_synced ) {
+				$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+				$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
+				$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
+				$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
+
+				if ( $order_sync_enabled && $order_auto_sync && $auto_sync_orders ) {
+					$allowed_statuses = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
+					if ( ! is_array( $allowed_statuses ) ) {
+						$allowed_statuses = array( 'processing', 'completed' );
+					}
+
+					if ( in_array( $new_status, $allowed_statuses, true ) ) {
+						$this->logger->debug( sprintf( 'Order %d: First save detected with allowed status "%s" and not yet synced. Queuing for export.', $order_id, $new_status ), 'order' );
+						$this->queue_order_for_sync( $order_id );
+					}
+				}
+			}
+
+			// Use update_meta_data without save to avoid infinite loop
+			$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+			$order->delete_meta_data( '_erp7sync_status_before_save' );
+			// Schedule save for later to avoid triggering hooks
+			add_action( 'shutdown', function() use ( $order ) {
+				if ( $order && is_a( $order, 'WC_Order' ) ) {
+					$order->save();
+				}
+			}, 999 );
+			unset( $processing_hpos[ $order_id ] );
+			return;
+		}
+
+		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+			$this->debug_log( sprintf( '[ERP7 Sync] HPOS HOOK: Status change detected %s -> %s', $old_status, $new_status ) );
+		}
+		// Use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		$order->delete_meta_data( '_erp7sync_status_before_save' );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+		
+		unset( $processing_hpos[ $order_id ] );
+		$this->sync_order_status_change( $order_id, $old_status, $new_status );
+	}
+
+	/**
+	 * Universal hook: Check status change after order save.
+	 *
+	 * @param WC_Order $order Order object.
+	 */
+	public function check_status_change_after_save( $order ) {
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			return;
+		}
+
+		$order_id = $order->get_id();
+		if ( ! $order_id ) {
+			return;
+		}
+
+		// Skip if order is being synced (to prevent infinite loops)
+		if ( 'yes' === $order->get_meta( '_erp7sync_syncing', true ) ) {
+			return;
+		}
+
+		// Prevent infinite loop
+		static $processing_after = array();
+		if ( isset( $processing_after[ $order_id ] ) ) {
+			return;
+		}
+		$processing_after[ $order_id ] = true;
+
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== AFTER ORDER SAVE HOOK FIRED ==========' ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d', $order_id ) );
+		
+		// Write to test log
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] AFTER SAVE HOOK: Order %d, Status: %s\n", current_time( 'mysql' ), $order_id, $order->get_status() ), FILE_APPEND );
+
+		$new_status = $order->get_status();
+		$old_status = $order->get_meta( '_erp7sync_status_before_save', true );
+		
+		if ( empty( $old_status ) ) {
+			$old_status = $order->get_meta( '_erp7sync_previous_status', true );
+		}
+
+		if ( empty( $old_status ) || $old_status === $new_status ) {
+			// For first save or no status change, check if order needs to be queued
+			// Reload order from database to avoid cache/stale data issues
+			$fresh_order = wc_get_order( $order_id );
+			if ( $fresh_order && is_a( $fresh_order, 'WC_Order' ) ) {
+				$existing_odoo_order_id = erp7sync_get_order_meta( $fresh_order, '_erp7sync_order_id', true );
+				$odoo_synced = erp7sync_get_order_meta( $fresh_order, '_erp7sync_synced', true );
+				
+				// Only queue if order is truly not synced (no Odoo ID AND not marked as synced)
+				if ( empty( $existing_odoo_order_id ) && 'yes' !== $odoo_synced ) {
+					$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+					$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
+					$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
+					$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
+
+					if ( $order_sync_enabled && $order_auto_sync && $auto_sync_orders ) {
+						$allowed_statuses = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
+						if ( ! is_array( $allowed_statuses ) ) {
+							$allowed_statuses = array( 'processing', 'completed' );
+						}
+
+						if ( in_array( $new_status, $allowed_statuses, true ) ) {
+							$this->logger->info( sprintf( 'Order %d: First save detected in check_status_change_after_save with allowed status "%s" and not yet synced. Queuing for export.', $order_id, $new_status ), 'order' );
+							$this->queue_order_for_sync( $order_id );
+						}
+					}
+				}
+			}
+			
+			// Use update_meta_data without save to avoid infinite loop
+			$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+			$order->delete_meta_data( '_erp7sync_status_before_save' );
+			// Schedule save for later to avoid triggering hooks
+			add_action( 'shutdown', function() use ( $order ) {
+				if ( $order && is_a( $order, 'WC_Order' ) ) {
+					$order->save();
+				}
+			}, 999 );
+			unset( $processing_after[ $order_id ] );
+			return;
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] AFTER SAVE HOOK: Status change detected %s -> %s', $old_status, $new_status ) );
+		// Use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		$order->delete_meta_data( '_erp7sync_status_before_save' );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+		
+		unset( $processing_after[ $order_id ] );
+		$this->sync_order_status_change( $order_id, $old_status, $new_status );
+	}
+
+	/**
+	 * Handle specific status change hooks (woocommerce_order_status_*).
+	 *
+	 * @param int      $order_id Order ID.
+	 * @param WC_Order $order Order object.
+	 */
+	public function handle_specific_status_change( $order_id, $order ) {
+		$current_filter = current_filter();
+		$new_status = str_replace( 'woocommerce_order_status_', '', $current_filter );
+		
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== SPECIFIC STATUS HOOK FIRED: %s ==========', $current_filter ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, New Status: %s', $order_id, $new_status ) );
+		
+		// Write to test log
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] SPECIFIC STATUS HOOK: %s - Order %d -> %s\n", current_time( 'mysql' ), $current_filter, $order_id, $new_status ), FILE_APPEND );
+
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			$order = wc_get_order( $order_id );
+		}
+
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			return;
+		}
+
+		$old_status = erp7sync_get_order_meta( $order, '_erp7sync_previous_status', true );
+		
+		if ( empty( $old_status ) ) {
+			// Try to get from order's current status before the change
+			// This is a fallback - the order might already have the new status
+			$old_status = 'unknown';
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] SPECIFIC STATUS HOOK: %s -> %s', $old_status, $new_status ) );
+		// Use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+		
+		// Call the main status change handler
+		$this->sync_order_status_change( $order_id, $old_status, $new_status );
+	}
+
+	/**
+	 * Handle status transition hooks (woocommerce_order_status_*_to_*).
+	 *
+	 * @param int      $order_id Order ID.
+	 * @param WC_Order $order Order object.
+	 */
+	public function handle_status_transition( $order_id, $order ) {
+		$current_filter = current_filter();
+		// Extract old and new status from hook name: woocommerce_order_status_OLD_to_NEW
+		$parts = explode( '_to_', str_replace( 'woocommerce_order_status_', '', $current_filter ) );
+		$old_status = isset( $parts[0] ) ? $parts[0] : 'unknown';
+		$new_status = isset( $parts[1] ) ? $parts[1] : 'unknown';
+		
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== STATUS TRANSITION HOOK FIRED: %s ==========', $current_filter ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, Old Status: %s, New Status: %s', $order_id, $old_status, $new_status ) );
+		
+		// Write to test log
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] TRANSITION HOOK: %s - Order %d, %s -> %s\n", current_time( 'mysql' ), $current_filter, $order_id, $old_status, $new_status ), FILE_APPEND );
+
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			$order = wc_get_order( $order_id );
+		}
+
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			return;
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] TRANSITION HOOK: %s -> %s', $old_status, $new_status ) );
+		// Use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+		
+		// Call the main status change handler
+		$this->sync_order_status_change( $order_id, $old_status, $new_status );
+	}
+
+	/**
+	 * Handle AJAX status change (wp_ajax_woocommerce_mark_order_status).
+	 * This fires when status is changed via admin UI using AJAX.
+	 */
+	public function handle_ajax_status_change() {
+		// Check nonce
+		if ( ! isset( $_REQUEST['_wpnonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_REQUEST['_wpnonce'] ) ), 'woocommerce-mark-order-status' ) ) {
+			return; // Let WooCommerce handle the nonce check
+		}
+
+		$order_id = isset( $_REQUEST['order_id'] ) ? absint( $_REQUEST['order_id'] ) : 0;
+		$new_status = isset( $_REQUEST['status'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['status'] ) ) : '';
+
+		if ( ! $order_id || ! $new_status ) {
+			return;
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] ========== AJAX STATUS CHANGE HOOK FIRED ==========' ) );
+		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, New Status: %s', $order_id, $new_status ) );
+		
+		// Write to test log
+		$test_log_file = $this->get_test_log_file();
+		@file_put_contents( $test_log_file, sprintf( "[%s] AJAX HOOK: Order %d -> %s\n", current_time( 'mysql' ), $order_id, $new_status ), FILE_APPEND );
+
+		$order = wc_get_order( $order_id );
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			return;
+		}
+
+		$old_status = erp7sync_get_order_meta( $order, '_erp7sync_previous_status', true );
+		if ( empty( $old_status ) ) {
+			$old_status = $order->get_status();
+		}
+
+		if ( $old_status === $new_status ) {
+			return;
+		}
+
+		$this->debug_log( sprintf( '[ERP7 Sync] AJAX HOOK: Status change detected %s -> %s', $old_status, $new_status ) );
+		// Use update_meta_data without save to avoid infinite loop
+		$order->update_meta_data( '_erp7sync_previous_status', $new_status );
+		// Schedule save for later to avoid triggering hooks
+		add_action( 'shutdown', function() use ( $order ) {
+			if ( $order && is_a( $order, 'WC_Order' ) ) {
+				$order->save();
+			}
+		}, 999 );
+		
+		// Use a delayed action to ensure order is saved first
+		add_action( 'shutdown', function() use ( $order_id, $old_status, $new_status ) {
+			$this->sync_order_status_change( $order_id, $old_status, $new_status );
+		}, 999 );
+	}
+
+	/**
+	 * Sync order refund to Odoo.
+	 *
+	 * @param int $order_id Order ID.
+	 * @param int $refund_id Refund ID.
+	 */
+	public function sync_order_refund( $order_id, $refund_id ) {
+		$this->logger->info( "Order refund created for order {$order_id}, refund {$refund_id}", 'order' );
+
+		// Check if refund sync is enabled.
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$order_refund_sync_enabled = ( $unified_settings['order_refund_sync_enabled'] ?? 'no' ) === 'yes';
+
+		if ( ! $order_refund_sync_enabled ) {
+			$this->logger->info( "Refund sync is disabled, skipping refund {$refund_id} for order {$order_id}", 'order' );
+			return;
+		}
+
+		try {
+			$order = wc_get_order( $order_id );
+			$refund = wc_get_order( $refund_id );
+
+			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+				$this->logger->error( "Invalid order ID: {$order_id}", 'order' );
+				return;
+			}
+
+			if ( ! $refund || ! is_a( $refund, 'WC_Order_Refund' ) ) {
+				$this->logger->error( "Invalid refund ID: {$refund_id}", 'order' );
+				return;
+			}
+
+			// Check if order is synced to Odoo.
+			$odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
+			if ( empty( $odoo_order_id ) ) {
+				$this->logger->info( "Order {$order_id} not synced to Odoo yet, skipping refund sync", 'order' );
+				return;
+			}
+
+			// Prepare refund data.
+			$refund_data = array(
+				'woo_order_id' => $order_id,
+				'woo_refund_id' => $refund_id,
+				'odoo_order_id' => $odoo_order_id,
+				'amount' => erp7sync_format_price( abs( $refund->get_amount() ) ),
+				'reason' => sanitize_text_field( $refund->get_reason() ),
+				'refunded_by' => absint( $refund->get_refunded_by() ),
+				'date_created' => $this->format_odoo_datetime( $refund->get_date_created() ),
+				'line_items' => array(),
+			);
+
+			// Get refund line items.
+			foreach ( $refund->get_items() as $item ) {
+				if ( ! is_a( $item, 'WC_Order_Item_Product' ) ) {
+					continue;
+				}
+
+				$product = $item->get_product();
+				$refund_data['line_items'][] = array(
+					'product_id' => absint( $item->get_product_id() ),
+					'variation_id' => absint( $item->get_variation_id() ),
+					'name' => sanitize_text_field( $item->get_name() ),
+					'quantity' => absint( $item->get_quantity() ),
+					'total' => erp7sync_format_price( abs( $item->get_total() ) ),
+					'subtotal' => erp7sync_format_price( abs( $item->get_subtotal() ) ),
+				);
+			}
+
+			// Send refund to connector server via API.
+			$result = $this->api->sync_refund( $refund_data );
+
+			if ( is_wp_error( $result ) ) {
+				$error_msg = $result->get_error_message();
+				$this->logger->error( "Refund {$refund_id} sync failed for order {$order_id}: {$error_msg}", 'order' );
+				erp7sync_update_order_meta( $refund, '_erp7sync_refund_sync_error', sanitize_text_field( $error_msg ) );
+			} elseif ( isset( $result['success'] ) && $result['success'] ) {
+				$odoo_refund_id = isset( $result['data']['odoo_refund_id'] ) ? $result['data']['odoo_refund_id'] : 'unknown';
+				erp7sync_update_order_meta( $refund, '_erp7sync_refund_id', sanitize_text_field( $odoo_refund_id ) );
+				erp7sync_update_order_meta( $refund, '_erp7sync_refund_synced', 'yes' );
+				erp7sync_update_order_meta( $refund, '_erp7sync_refund_synced_date', current_time( 'mysql' ) );
+				$this->logger->info( "Refund {$refund_id} synced successfully to Odoo (Odoo Refund ID: {$odoo_refund_id})", 'order' );
+			} else {
+				$error_msg = isset( $result['message'] ) ? $result['message'] : 'Unknown error';
+				$this->logger->error( "Refund {$refund_id} sync failed for order {$order_id}: {$error_msg}", 'order' );
+				erp7sync_update_order_meta( $refund, '_erp7sync_refund_sync_error', sanitize_text_field( $error_msg ) );
+			}
+		} catch ( Exception $e ) {
+			$this->logger->error( "Exception syncing refund {$refund_id} for order {$order_id}: " . $e->getMessage(), 'order' );
+		}
+	}
+
+	/**
+	 * Format datetime for Odoo.
+	 *
+	 * @param WC_DateTime|null $date Date object.
+	 * @return string Formatted date string.
+	 */
+	private function format_odoo_datetime( $date ) {
+		if ( $date instanceof WC_DateTime ) {
+			return $date->date_i18n( 'Y-m-d H:i:s' );
+		}
+		return gmdate( 'Y-m-d H:i:s' );
+	}
+
+	/**
+	 * Batch sync multiple orders.
+	 *
+	 * @param array $order_ids Array of order IDs.
+	 * @return array Sync results with success, failed, skipped counts and errors.
+	 */
+	public function batch_sync_orders( $order_ids ) {
+		if ( empty( $order_ids ) || ! is_array( $order_ids ) ) {
+			$this->logger->error( 'Invalid order IDs provided for batch sync', 'order' );
+			return array(
+				'success' => 0,
+				'failed' => 0,
+				'skipped' => 0,
+				'errors' => array(),
+			);
+		}
+
+		$results = array(
+			'success' => 0,
+			'failed' => 0,
+			'skipped' => 0,
+			'errors' => array(),
+		);
+
+		foreach ( $order_ids as $order_id ) {
+			if ( ! is_numeric( $order_id ) || $order_id <= 0 ) {
+				$results['skipped']++;
+				$this->logger->warning( "Skipped invalid order ID: {$order_id}", 'order' );
+				continue;
+			}
+
+			$sync_result = $this->sync_order( $order_id );
+
+			if ( true === $sync_result ) {
+				$results['success']++;
+			} else {
+				$results['failed']++;
+				$order = wc_get_order( $order_id );
+				$error = $order ? erp7sync_get_order_meta( $order, '_erp7sync_sync_error', true ) : '';
+				if ( empty( $error ) ) {
+					$error = 'Unknown error';
+				}
+				$results['errors'][] = array(
+					'order_id' => $order_id,
+					'error' => $error,
+				);
+			}
+		}
+
+		$this->logger->info(
+			sprintf(
+				'Batch sync completed: %d success, %d failed, %d skipped',
+				$results['success'],
+				$results['failed'],
+				$results['skipped']
+			),
+			'order'
+		);
+
+		return $results;
+	}
+
+	/**
+	 * Sync recent orders
+	 *
+	 * @param int $days Number of days to look back.
+	 * @return array Sync results
+	 */
+	public function sync_recent_orders( $days = 30 ) {
+		try {
+			$days = absint( $days );
+			if ( $days <= 0 ) {
+				$days = 30;
+			}
+
+			$args = array(
+				'limit' => -1,
+				'date_created' => '>' . ( time() - ( $days * DAY_IN_SECONDS ) ),
+			);
+
+			$orders = wc_get_orders( $args );
+
+			if ( empty( $orders ) ) {
+				$this->logger->info( sprintf( 'No orders found in the last %d days', $days ), 'order' );
+				/* translators: %d: Number of days */
+				return array(
+					'success' => 0,
+					'failed' => 0,
+					'skipped' => 0,
+					'errors' => array(),
+					'message' => sprintf(
+						/* translators: %d: Number of days */
+						__( 'No orders found in the last %d days', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$days
+					),
+				);
+			}
+
+			$order_ids = array_map(
+				function ( $order ) {
+					return $order->get_id();
+				},
+				$orders
+			);
+
+			$this->logger->info( sprintf( 'Starting sync of %d orders from last %d days', count( $order_ids ), $days ), 'order' );
+
+			return $this->batch_sync_orders( $order_ids );
+		} catch ( Exception $e ) {
+			$this->logger->error( 'Failed to sync recent orders: ' . $e->getMessage(), 'order' );
+			return array(
+				'success' => 0,
+				'failed' => 0,
+				'skipped' => 0,
+				'errors' => array( array( 'error' => $e->getMessage() ) ),
+			);
+		}
+	}
+}

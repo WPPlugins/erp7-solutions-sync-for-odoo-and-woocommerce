@@ -1,0 +1,338 @@
+/**
+ * Pricing tab — two-card layout
+ */
+
+.erp7sync-pricing-wrap {
+	max-width: 960px;
+	margin: 0;
+}
+
+.erp7sync-pricing-wrap > h1 {
+	display: none;
+}
+
+.erp7sync-pricing-header {
+	margin: 4px 0 24px;
+}
+
+.erp7sync-pricing-header h1 {
+	margin: 0 0 6px;
+	font-size: 23px;
+	font-weight: 600;
+	color: #1d2327;
+	line-height: 1.3;
+}
+
+.erp7sync-pricing-subtitle {
+	margin: 0;
+	font-size: 14px;
+	color: #646970;
+	line-height: 1.5;
+	max-width: 640px;
+}
+
+.erp7sync-pricing-layout {
+	display: flex;
+	flex-direction: column;
+	gap: 20px;
+}
+
+/* Alerts */
+.erp7sync-pricing-alert {
+	border-radius: 10px;
+	padding: 14px 18px;
+	margin-bottom: 16px;
+	border: 1px solid transparent;
+}
+
+.erp7sync-pricing-alert strong {
+	display: block;
+	margin-bottom: 4px;
+	font-size: 13px;
+}
+
+.erp7sync-pricing-alert p {
+	margin: 0;
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.erp7sync-pricing-alert--error {
+	background: #fcf0f1;
+	border-color: #f0b7bb;
+	color: #8a2424;
+}
+
+.erp7sync-pricing-alert--info {
+	background: #eef6fc;
+	border-color: #9ec2e8;
+	color: #135e96;
+}
+
+.erp7sync-pricing-alert--warning {
+	background: #fcf9e8;
+	border-color: #f0d58c;
+	color: #8a6116;
+}
+
+/* Two-card grid */
+.erp7sync-tier-cards {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 20px;
+	align-items: stretch;
+}
+
+@media (max-width: 782px) {
+	.erp7sync-tier-cards {
+		grid-template-columns: 1fr;
+	}
+}
+
+.erp7sync-tier-cards--single {
+	grid-template-columns: minmax(0, 480px);
+	justify-content: center;
+}
+
+.erp7sync-tier-cards--single .erp7sync-card {
+	min-height: 0;
+}
+
+/* Card shell */
+.erp7sync-card {
+	position: relative;
+	box-sizing: border-box;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 12px;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+	padding: 22px 22px 20px;
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	min-height: 420px;
+}
+
+.erp7sync-card__top {
+	min-height: 28px;
+	margin-bottom: 10px;
+}
+
+.erp7sync-card__badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 4px 10px;
+	border-radius: 999px;
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	line-height: 1.2;
+}
+
+.erp7sync-card__badge--active {
+	background: #2e7d32;
+	color: #fff;
+}
+
+.erp7sync-card__badge--premium {
+	background: #2271b1;
+	color: #fff;
+}
+
+.erp7sync-card__header h2 {
+	margin: 0 0 6px;
+	font-size: 18px;
+	font-weight: 600;
+	color: #1d2327;
+	line-height: 1.3;
+}
+
+.erp7sync-card__header p {
+	margin: 0;
+	font-size: 13px;
+	color: #646970;
+	line-height: 1.55;
+}
+
+.erp7sync-card__features {
+	list-style: none;
+	margin: 18px 0 0;
+	padding: 0;
+	flex: 1 1 auto;
+}
+
+.erp7sync-card__features li {
+	display: flex;
+	align-items: flex-start;
+	gap: 10px;
+	padding: 8px 0;
+	font-size: 13px;
+	line-height: 1.45;
+	color: #3c434a;
+}
+
+.erp7sync-card__features li + li {
+	border-top: 1px solid #f0f0f1;
+}
+
+.erp7sync-card__check {
+	flex-shrink: 0;
+	width: 18px;
+	height: 18px;
+	margin-top: 1px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: 50%;
+	background: #e8f5e9;
+	color: #2e7d32;
+	font-size: 11px;
+	font-weight: 700;
+}
+
+.erp7sync-card__check--premium {
+	background: #e8f0fa;
+	color: #2271b1;
+}
+
+.erp7sync-card__footer {
+	margin-top: auto;
+	padding-top: 20px;
+}
+
+.erp7sync-card__footer form {
+	margin: 0;
+}
+
+.erp7sync-card__footer-note {
+	margin: 0;
+	text-align: center;
+	font-size: 13px;
+	font-weight: 500;
+	color: #2e7d32;
+	padding: 11px 14px;
+	border-radius: 8px;
+	background: #f1f8e9;
+	border: 1px solid #c5e1a5;
+}
+
+.erp7sync-card__hint {
+	margin: 0 0 12px;
+	font-size: 12px;
+	color: #646970;
+	line-height: 1.5;
+}
+
+/* Tier variants */
+.erp7sync-card--free {
+	border-color: #aed581;
+	background: linear-gradient(180deg, #f9fcf6 0%, #fff 55%);
+}
+
+.erp7sync-card--free.erp7sync-card--is-active {
+	border-color: #7cb342;
+	border-width: 2px;
+	box-shadow: 0 2px 10px rgba(124, 179, 66, 0.12);
+}
+
+.erp7sync-card--paid {
+	border-color: #c3d9ed;
+	background: linear-gradient(180deg, #f6f9fc 0%, #fff 55%);
+}
+
+.erp7sync-card--paid.erp7sync-card--is-active {
+	border-color: #2271b1;
+	border-width: 2px;
+	box-shadow: 0 2px 10px rgba(34, 113, 177, 0.12);
+}
+
+.erp7sync-card--paid .erp7sync-plan-price {
+	margin-top: 12px;
+	line-height: 1.1;
+}
+
+.erp7sync-plan-price__amount {
+	font-size: 30px;
+	font-weight: 700;
+	color: #2271b1;
+}
+
+.erp7sync-plan-price__period {
+	font-size: 15px;
+	font-weight: 500;
+	color: #646970;
+}
+
+/* Subscription meta on paid card */
+.erp7sync-subscription-stats--compact {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 10px;
+	margin-top: 14px;
+}
+
+@media (max-width: 480px) {
+	.erp7sync-subscription-stats--compact {
+		grid-template-columns: 1fr;
+	}
+}
+
+.erp7sync-stat-card {
+	background: #f6f7f7;
+	border: 1px solid #e8e8e8;
+	border-radius: 8px;
+	padding: 10px 12px;
+}
+
+.erp7sync-stat-card__label {
+	display: block;
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+	color: #646970;
+	margin-bottom: 4px;
+}
+
+.erp7sync-stat-card__value {
+	display: block;
+	font-size: 14px;
+	font-weight: 600;
+	color: #1d2327;
+	line-height: 1.3;
+}
+
+/* Buttons */
+.erp7sync-plan-cta {
+	display: block !important;
+	width: 100% !important;
+	box-sizing: border-box;
+	text-align: center !important;
+	padding: 10px 16px !important;
+	font-size: 14px !important;
+	line-height: 1.4 !important;
+	border-radius: 8px !important;
+}
+
+.erp7sync-plan-cta.button-hero {
+	height: auto !important;
+	min-height: 42px;
+}
+
+.erp7sync-btn-cancel {
+	color: #b32d2e !important;
+	border-color: #b32d2e !important;
+	background: #fff !important;
+}
+
+.erp7sync-btn-cancel:hover,
+.erp7sync-btn-cancel:focus {
+	color: #fff !important;
+	background: #b32d2e !important;
+	border-color: #8a2424 !important;
+}
+
+/* Legacy */
+.odoo-subscription-plans { max-width: none; margin: 0; padding: 0; }
+.odoo-plans-grid { display: contents; }

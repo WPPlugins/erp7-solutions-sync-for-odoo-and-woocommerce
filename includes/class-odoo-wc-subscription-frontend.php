@@ -1,0 +1,167 @@
+<?php
+/**
+ * Subscription Handler Class
+ *
+ * Handles admin pricing tab actions and subscription creation.
+ *
+ * @package ERP7Sync_Integration
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Subscription Frontend Class
+ */
+class ERP7Sync_Subscription_Frontend {
+
+	private $subscription_manager;
+
+	public function __construct() {
+		$this->subscription_manager = new ERP7Sync_Subscription_Manager();
+		add_action( 'admin_post_subscribe', array( $this, 'handle_subscription_signup' ) );
+		add_action( 'admin_post_cancel_subscription', array( $this, 'handle_cancel_subscription' ) );
+	}
+
+	public function get_default_plans() {
+		$connector_plans = function_exists( 'erp7sync_get_connector_pricing_plans' )
+			? erp7sync_get_connector_pricing_plans()
+			: array();
+
+		if ( ! empty( $connector_plans ) ) {
+			return apply_filters( 'erp7sync_subscription_plans', $connector_plans );
+		}
+
+		if ( function_exists( 'erp7sync_should_show_paid_subscription' ) && ! erp7sync_should_show_paid_subscription() ) {
+			return array();
+		}
+
+		$plans = array(
+			'monthly' => array(
+				'name' => __( 'Monthly Plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'slug' => 'monthly',
+				'price' => 15.00,
+				'billing_period' => 'month',
+				'billing_interval' => 1,
+				'tagline' => __( 'Perfect for getting started', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'features_intro' => __( 'What you get:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'features' => array(
+					__( 'WooCommerce and Odoo integration (Products, Inventory, Orders, Invoices)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					__( 'Real-time and scheduled sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					__( 'Automatic stock updates between WooCommerce and Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					__( 'Order and invoice sync without manual work', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					__( 'Email support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					__( 'Easy setup and configuration', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					__( 'Secure and reliable data transfer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					__( 'No long-term commitment - cancel anytime', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				),
+				'audience' => __( 'Best for testing, short-term projects, or small stores', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			),
+		);
+		return apply_filters( 'erp7sync_subscription_plans', $plans );
+	}
+
+	private function get_plan_by_slug( $plan_slug ) {
+		if ( '' === (string) $plan_slug ) {
+			return false;
+		}
+		$plans = $this->get_default_plans();
+		foreach ( $plans as $plan ) {
+			if ( isset( $plan['slug'] ) && $plan_slug === $plan['slug'] ) {
+				return $plan;
+			}
+		}
+		return false;
+	}
+
+	public function handle_subscription_signup() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage subscriptions.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		if ( ! isset( $_POST['odoo_subscribe_nonce'] ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		$nonce = isset( $_POST['odoo_subscribe_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['odoo_subscribe_nonce'] ) ) : '';
+		$plan_slug = isset( $_POST['plan_slug'] ) ? sanitize_text_field( wp_unslash( $_POST['plan_slug'] ) ) : '';
+		if ( ! wp_verify_nonce( $nonce, 'odoo_subscribe_' . $plan_slug ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		$plan = $this->get_plan_by_slug( $plan_slug );
+		if ( ! $plan ) {
+			wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( __( 'Invalid plan selected.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+			exit;
+		}
+		$plan_name = $plan['name'];
+		$plan_price = (float) $plan['price'];
+		$plan_period = $plan['billing_period'];
+		$plan_interval = (int) $plan['billing_interval'];
+		if ( empty( $plan_name ) || $plan_price <= 0 ) {
+			wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( __( 'Invalid plan selected.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+			exit;
+		}
+		$user_id = get_current_user_id();
+		$existing_subscription = $this->subscription_manager->get_user_subscription( $user_id );
+		if ( $existing_subscription ) {
+			$existing_status = $existing_subscription['status'] ?? '';
+			$existing_contract_id = $existing_subscription['contract_id'] ?? '';
+			$existing_plan = $existing_subscription['plan_name'] ?? '';
+			if ( in_array( $existing_status, array( 'active', 'pending', 'paused' ), true ) && $existing_plan === $plan_name ) {
+				wp_safe_redirect( esc_url_raw( add_query_arg( array( 'notice' => 'subscription_exists', 'contract_id' => $existing_contract_id ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+				exit;
+			}
+		}
+		$transient_key = 'erp7sync_subscription_creating_' . $user_id;
+		if ( get_transient( $transient_key ) ) {
+			wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( __( 'A subscription is already being created. Please wait a moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+			exit;
+		}
+		set_transient( $transient_key, true, 30 );
+		$return_url = add_query_arg( array( 'notice' => 'subscription_created' ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) );
+		$result = $this->subscription_manager->create_subscription_for_user( $user_id, $plan_name, $plan_price, $plan_period, $plan_interval, $return_url, $plan_slug );
+		delete_transient( $transient_key );
+		if ( is_wp_error( $result ) ) {
+			wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( $result->get_error_message() ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+			exit;
+		}
+		$confirmation_url = $this->subscription_manager->extract_confirmation_url( $result, 'subscription_create' );
+		if ( $confirmation_url ) {
+			$confirmation_host = wp_parse_url( $confirmation_url, PHP_URL_HOST );
+			if ( $confirmation_host ) {
+				add_filter( 'allowed_redirect_hosts', function( $hosts ) use ( $confirmation_host ) {
+					$hosts[] = $confirmation_host;
+					return $hosts;
+				} );
+			}
+			wp_safe_redirect( $confirmation_url );
+			exit;
+		}
+		wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( __( 'Subscription created but no confirmation URL received.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+		exit;
+	}
+
+	public function handle_cancel_subscription() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage subscriptions.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		if ( ! isset( $_POST['odoo_cancel_subscription_nonce'] ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		$nonce = isset( $_POST['odoo_cancel_subscription_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['odoo_cancel_subscription_nonce'] ) ) : '';
+		if ( ! wp_verify_nonce( $nonce, 'odoo_cancel_subscription' ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		if ( ! is_user_logged_in() ) {
+			wp_safe_redirect( wp_login_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) );
+			exit;
+		}
+		$user_id = get_current_user_id();
+		$result = $this->subscription_manager->cancel_user_subscription( $user_id );
+		if ( is_wp_error( $result ) ) {
+			wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( $result->get_error_message() ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+			exit;
+		}
+		wp_safe_redirect( esc_url_raw( add_query_arg( array( 'notice' => 'cancel_requested' ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+		exit;
+	}
+}
