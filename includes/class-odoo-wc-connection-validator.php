@@ -75,34 +75,41 @@ class ERP7Sync_Connection_Validator {
 		$settings = erp7sync_get_settings();
 
 		$major_version = self::get_major_version( $settings );
-		$has_settings  = ! empty( $settings['api_url'] ) &&
-						! empty( $settings['odoo_url'] ) &&
+		// Require saved Odoo credentials only (connector URL always has a runtime default).
+		$has_settings  = ! empty( $settings['odoo_url'] ) &&
 						! empty( $settings['odoo_database'] ) &&
 						! empty( $settings['odoo_password'] );
 
 		// Legacy backend requires username; JSON-2 (19+) only needs URL/DB/password.
+		// Unknown version (0) still requires username until the merchant picks a version.
 		if ( $major_version < 19 ) {
 			$has_settings = $has_settings && ! empty( $settings['odoo_username'] );
 		}
 
-		// Use cached status; when transient expired, use last-known so UI shows Connected/Failed on load.
+		// Cache stores 1 (ok) or 0 (failed). Transient false = missing/expired → use last-known option.
 		$cached = get_transient( 'erp7sync_connection_status' );
 		if ( false === $cached ) {
-			$cached = get_option( 'erp7sync_connection_status_last', false );
+			$cached = get_option( 'erp7sync_connection_status_last', null );
 		}
-		$is_valid = $has_settings && ( false !== $cached && $cached );
 
-		// Determine status text.
+		$is_valid       = $has_settings && ( 1 === (int) $cached );
+		$last_test_time = (int) get_option( 'erp7sync_last_connection_test', 0 );
+		$has_test       = null !== $cached || $last_test_time > 0;
+
 		if ( ! $has_settings ) {
+			$status_key  = 'not_configured';
 			$status_text = __( 'Not Configured', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 		} elseif ( $is_valid ) {
+			$status_key  = 'connected';
 			$status_text = __( 'Connected', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-		} else {
+		} elseif ( $has_test ) {
+			$status_key  = 'failed';
 			$status_text = __( 'Connection Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		} else {
+			$status_key  = 'not_connected';
+			$status_text = __( 'Not Connected', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 		}
 
-		// Get last test time.
-		$last_test_time = get_option( 'erp7sync_last_connection_test', 0 );
 		$last_test = '';
 		if ( $last_test_time ) {
 			$last_test = human_time_diff( $last_test_time, current_time( 'timestamp' ) ) . ' ' . __( 'ago', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
@@ -110,9 +117,10 @@ class ERP7Sync_Connection_Validator {
 
 		return array(
 			'has_settings' => $has_settings,
-			'is_valid' => $is_valid,
-			'status_text' => $status_text,
-			'last_test' => $last_test,
+			'is_valid'      => $is_valid,
+			'status_key'   => $status_key,
+			'status_text'  => $status_text,
+			'last_test'    => $last_test,
 		);
 	}
 

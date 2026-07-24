@@ -49,6 +49,17 @@ class ERP7Sync_Subscription_Callback {
 			return;
 		}
 
+		// CSRF guard: the checkout return URL carries a stored random token
+		// (erp7sync_cb, minted when the checkout was created) because a WP nonce
+		// cannot survive the external Stripe redirect. Reject requests without it.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Token below is the CSRF check for this external redirect.
+		$return_token = isset( $_GET['erp7sync_cb'] ) ? sanitize_text_field( wp_unslash( $_GET['erp7sync_cb'] ) ) : '';
+		if ( ! $this->subscription_manager->verify_return_token( $return_token ) ) {
+			// Not a checkout return we issued; the periodic status check will
+			// still pick up any genuine subscription change.
+			return;
+		}
+
 		$domain = site_url();
 		$redirect_to = add_query_arg( array( 'page' => 'wc-odoo-settings', 'tab' => 'features' ), admin_url( 'admin.php' ) );
 

@@ -68,6 +68,9 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 			return false;
 		}
 
+		// Refresh the overlap flag's TTL while the export is genuinely progressing.
+		erp7sync_set_order_export_running( true );
+
 		try {
 			$this->logger->debug( "Background processor: Starting export for order {$order_id}", 'order' );
 
@@ -179,7 +182,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 		$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
 		$skipped = $total - $successful - $remaining;
 
-		update_option( 'erp7sync_order_export_running', false );
+		erp7sync_set_order_export_running( false );
 		update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 
 		// Reset successful count for next export.
@@ -204,7 +207,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 	 */
 	public function cancel_process() {
 		delete_option( 'erp7sync_order_export_stop' );
-		update_option( 'erp7sync_order_export_running', false );
+		erp7sync_set_order_export_running( false );
 
 		// Clear ALL batches from queue (not just one)
 		global $wpdb;

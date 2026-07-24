@@ -73,18 +73,23 @@ class ERP7Sync_Order_Sync {
 		// Backward compatibility: also check old auto_sync_orders setting.
 		$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
 
-		if ( $order_sync_enabled && $order_wc_to_odoo_enabled && $order_auto_sync && $auto_sync_orders ) {
+		// Checkout hooks are registered whenever WC→Odoo is enabled — NOT gated on
+		// "Enable Order Sync". "Export on Checkout" must work standalone (sync at
+		// checkout only, no background auto-sync); the per-hook gating happens
+		// inside queue_order_for_sync().
+		if ( $order_wc_to_odoo_enabled ) {
 			// Hook into order completion - use background processing.
 			// IMPORTANT: Use woocommerce_thankyou (fires AFTER order received page loads) to avoid blocking checkout.
 			add_action( 'woocommerce_thankyou', array( $this, 'queue_order_for_sync' ), 10, 1 );
-			
+
 			// Also hook into checkout completion events (some checkouts may not hit thankyou reliably)
-			// NOTE: This only queues the order and is guarded by the "Export on Checkout" setting inside queue_order_for_sync().
 			add_action( 'woocommerce_checkout_order_processed', array( $this, 'queue_order_for_sync' ), 10, 1 );
-			
+
 			// WooCommerce Blocks / Store API checkout (if available in this WC version)
 			add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'queue_order_for_sync' ), 10, 1 );
+		}
 
+		if ( $order_sync_enabled && $order_wc_to_odoo_enabled && $order_auto_sync && $auto_sync_orders ) {
 			// Also hook into order status changes for completed orders.
 			add_action( 'woocommerce_order_status_changed', array( $this, 'sync_order_status_change' ), 10, 3 );
 
@@ -156,29 +161,23 @@ class ERP7Sync_Order_Sync {
 	}
 
 	/**
-	 * Get the path to the status-change test log file in the uploads directory.
-	 *
-	 * Uses the uploads directory instead of WP_CONTENT_DIR because plugin/content
-	 * directories may not be writable and are wiped on upgrade.
-	 *
-	 * @return string Full path to the test log file.
-	 */
-	private function get_test_log_file() {
-		$upload_dir = wp_upload_dir();
-		$base = trailingslashit( $upload_dir['basedir'] ) . 'erp7-solutions-sync-for-odoo-and-woocommerce';
-		if ( ! is_dir( $base ) ) {
-			wp_mkdir_p( $base );
-		}
-		return $base . '/odoo-status-change-test.log';
-	}
-
-	/**
 	 * Queue order for background sync
 	 *
 	 * @param int  $order_id          Order ID.
 	 * @param bool $for_address_update When true, allow already-synced orders to be queued so Odoo invoice/shipping contacts are updated.
 	 */
 	public function queue_order_for_sync( $order_id, $for_address_update = false ) {
+		// The Store API checkout hook (block checkout) passes a WC_Order object;
+		// the classic checkout and thank-you hooks pass an integer ID. Normalize
+		// before the ID is used as an array key / transient name below.
+		if ( is_object( $order_id ) && method_exists( $order_id, 'get_id' ) ) {
+			$order_id = $order_id->get_id();
+		}
+		$order_id = absint( $order_id );
+		if ( ! $order_id ) {
+			return;
+		}
+
 		try {
 			// Prevent duplicate queueing from multiple hooks firing simultaneously (same request).
 			if ( isset( self::$queuing_orders[ $order_id ] ) ) {
@@ -213,27 +212,14 @@ class ERP7Sync_Order_Sync {
 			$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
 			$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
 
-			if ( ! $order_sync_enabled ) {
-				$this->logger->debug( "Order sync is disabled in settings, skipping order {$order_id}", 'order' );
-				unset( self::$queuing_orders[ $order_id ] );
-				return;
-			}
-
 			if ( ! $order_wc_to_odoo_enabled ) {
 				$this->logger->debug( "WooCommerce → Odoo is disabled in Orders settings, skipping order {$order_id}", 'order' );
 				unset( self::$queuing_orders[ $order_id ] );
 				return;
 			}
 
-			if ( ! $order_auto_sync || ! $auto_sync_orders ) {
-				$this->logger->debug( "Auto sync is disabled in settings, skipping order {$order_id}", 'order' );
-				unset( self::$queuing_orders[ $order_id ] );
-				return;
-			}
-
-			// Check if export on checkout is enabled (for checkout-related hooks).
 			$export_on_checkout = ( $unified_settings['order_export_on_checkout'] ?? 'no' ) === 'yes';
-			$current_hook = current_filter();
+			$current_hook       = current_filter();
 
 			$checkout_hooks = array(
 				'woocommerce_thankyou',
@@ -241,10 +227,26 @@ class ERP7Sync_Order_Sync {
 				'woocommerce_store_api_checkout_order_processed',
 			);
 
-			if ( in_array( $current_hook, $checkout_hooks, true ) && ! $export_on_checkout ) {
-				$this->logger->debug( "Export on checkout is disabled, skipping order {$order_id}", 'order' );
-				unset( self::$queuing_orders[ $order_id ] );
-				return;
+			if ( in_array( $current_hook, $checkout_hooks, true ) ) {
+				// Checkout path: governed solely by "Export on Checkout" — it must
+				// work even when background auto-sync is disabled.
+				if ( ! $export_on_checkout ) {
+					$this->logger->debug( "Export on checkout is disabled, skipping order {$order_id}", 'order' );
+					unset( self::$queuing_orders[ $order_id ] );
+					return;
+				}
+			} else {
+				// Non-checkout paths (status changes, saves): require auto-sync.
+				if ( ! $order_sync_enabled ) {
+					$this->logger->debug( "Order sync is disabled in settings, skipping order {$order_id}", 'order' );
+					unset( self::$queuing_orders[ $order_id ] );
+					return;
+				}
+				if ( ! $order_auto_sync || ! $auto_sync_orders ) {
+					$this->logger->debug( "Auto sync is disabled in settings, skipping order {$order_id}", 'order' );
+					unset( self::$queuing_orders[ $order_id ] );
+					return;
+				}
 			}
 
 			// Basic validation.
@@ -369,7 +371,9 @@ class ERP7Sync_Order_Sync {
 			// Remove from queuing tracking after successful queue
 			unset( self::$queuing_orders[ $order_id ] );
 
-		} catch ( Exception $e ) {
+		} catch ( Throwable $e ) {
+			// Throwable (not just Exception): this runs inside the customer's
+			// checkout request — a TypeError here must never break a purchase.
 			$this->logger->error( "Failed to queue order {$order_id} for sync: " . $e->getMessage(), 'order' );
 			// Remove from queuing tracking on error
 			unset( self::$queuing_orders[ $order_id ] );
@@ -684,9 +688,6 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, Old Status: %s, New Status: %s', $order_id, $old_status, $new_status ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Hook fired at: %s', current_time( 'mysql' ) ) );
 		
-		// Also write to a test file to ensure we catch it
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] HOOK FIRED: Order %d, %s -> %s\n", current_time( 'mysql' ), $order_id, $old_status, $new_status ), FILE_APPEND );
 		
 		$this->logger->info( "========== ORDER STATUS CHANGE HOOK FIRED ==========", 'order' );
 		$this->logger->info( "Order status changed for order {$order_id}: {$old_status} -> {$new_status}", 'order' );
@@ -931,9 +932,6 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== ADMIN STATUS CHANGE HOOK FIRED (woocommerce_order_edit_status) ==========' ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, New Status: %s', $order_id, $new_status ) );
 		
-		// Write to test log
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] ADMIN HOOK FIRED: Order %d -> %s\n", current_time( 'mysql' ), $order_id, $new_status ), FILE_APPEND );
 		
 		$order = wc_get_order( $order_id );
 		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
@@ -994,9 +992,6 @@ class ERP7Sync_Order_Sync {
 		// Log that this hook fired
 		$this->debug_log( sprintf( '[ERP7 Sync] save_post_shop_order hook fired for post %d, update: %s', $post_id, $update ? 'yes' : 'no' ) );
 		
-		// Write to test log
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] SAVE_POST HOOK: Order %d, Update: %s\n", current_time( 'mysql' ), $post_id, $update ? 'yes' : 'no' ), FILE_APPEND );
 
 		// Only process updates, not new posts
 		if ( ! $update ) {
@@ -1086,9 +1081,6 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== woocommerce_update_order HOOK FIRED ==========' ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d', $order_id ) );
 		
-		// Write to test log
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] UPDATE HOOK: Order %d, Status: %s\n", current_time( 'mysql' ), $order_id, $order->get_status() ), FILE_APPEND );
 
 		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
 			unset( $processing_update[ $order_id ] );
@@ -1140,9 +1132,6 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== woocommerce_process_shop_order_meta HOOK FIRED ==========' ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d', $post_id ) );
 		
-		// Write to test log
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] PROCESS META HOOK: Order %d\n", current_time( 'mysql' ), $post_id ), FILE_APPEND );
 
 		$order = wc_get_order( $post_id );
 		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
@@ -1363,9 +1352,6 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== AFTER ORDER SAVE HOOK FIRED ==========' ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d', $order_id ) );
 		
-		// Write to test log
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] AFTER SAVE HOOK: Order %d, Status: %s\n", current_time( 'mysql' ), $order_id, $order->get_status() ), FILE_APPEND );
 
 		$new_status = $order->get_status();
 		$old_status = $order->get_meta( '_erp7sync_status_before_save', true );
@@ -1444,9 +1430,6 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== SPECIFIC STATUS HOOK FIRED: %s ==========', $current_filter ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, New Status: %s', $order_id, $new_status ) );
 		
-		// Write to test log
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] SPECIFIC STATUS HOOK: %s - Order %d -> %s\n", current_time( 'mysql' ), $current_filter, $order_id, $new_status ), FILE_APPEND );
 
 		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
 			$order = wc_get_order( $order_id );
@@ -1494,9 +1477,6 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== STATUS TRANSITION HOOK FIRED: %s ==========', $current_filter ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, Old Status: %s, New Status: %s', $order_id, $old_status, $new_status ) );
 		
-		// Write to test log
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] TRANSITION HOOK: %s - Order %d, %s -> %s\n", current_time( 'mysql' ), $current_filter, $order_id, $old_status, $new_status ), FILE_APPEND );
 
 		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
 			$order = wc_get_order( $order_id );
@@ -1530,6 +1510,11 @@ class ERP7Sync_Order_Sync {
 			return; // Let WooCommerce handle the nonce check
 		}
 
+		// Match WooCommerce's own capability requirement for marking order status.
+		if ( ! current_user_can( 'edit_shop_orders' ) ) {
+			return;
+		}
+
 		$order_id = isset( $_REQUEST['order_id'] ) ? absint( $_REQUEST['order_id'] ) : 0;
 		$new_status = isset( $_REQUEST['status'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['status'] ) ) : '';
 
@@ -1540,9 +1525,6 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== AJAX STATUS CHANGE HOOK FIRED ==========' ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Order ID: %d, New Status: %s', $order_id, $new_status ) );
 		
-		// Write to test log
-		$test_log_file = $this->get_test_log_file();
-		@file_put_contents( $test_log_file, sprintf( "[%s] AJAX HOOK: Order %d -> %s\n", current_time( 'mysql' ), $order_id, $new_status ), FILE_APPEND );
 
 		$order = wc_get_order( $order_id );
 		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
@@ -1753,14 +1735,26 @@ class ERP7Sync_Order_Sync {
 				$days = 30;
 			}
 
-			$args = array(
-				'limit' => -1,
-				'date_created' => '>' . ( time() - ( $days * DAY_IN_SECONDS ) ),
-			);
+			// Collect IDs in pages instead of loading every order object at once.
+			$per_page  = 500;
+			$page      = 1;
+			$order_ids = array();
 
-			$orders = wc_get_orders( $args );
+			do {
+				$batch_ids = wc_get_orders(
+					array(
+						'limit'        => $per_page,
+						'page'         => $page,
+						'date_created' => '>' . ( time() - ( $days * DAY_IN_SECONDS ) ),
+						'return'       => 'ids',
+					)
+				);
 
-			if ( empty( $orders ) ) {
+				$order_ids = array_merge( $order_ids, $batch_ids );
+				$page++;
+			} while ( count( $batch_ids ) === $per_page );
+
+			if ( empty( $order_ids ) ) {
 				$this->logger->info( sprintf( 'No orders found in the last %d days', $days ), 'order' );
 				/* translators: %d: Number of days */
 				return array(
@@ -1775,13 +1769,6 @@ class ERP7Sync_Order_Sync {
 					),
 				);
 			}
-
-			$order_ids = array_map(
-				function ( $order ) {
-					return $order->get_id();
-				},
-				$orders
-			);
 
 			$this->logger->info( sprintf( 'Starting sync of %d orders from last %d days', count( $order_ids ), $days ), 'order' );
 

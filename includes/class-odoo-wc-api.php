@@ -211,6 +211,33 @@ class ERP7Sync_API {
 	 *
 	 * @return ERP7Sync_API_Base Backend instance.
 	 */
+	/**
+	 * Forward calls for methods this facade does not wrap to the backend.
+	 *
+	 * The Pro add-on's backend (ERP7Sync_API_JSON2_Pro) adds catalog methods
+	 * (e.g. get_product_template_ids_for_import) that callers invoke through
+	 * this facade; without forwarding, those calls fatal with
+	 * "Call to undefined method ERP7Sync_API::...".
+	 *
+	 * @param string $name Method name.
+	 * @param array  $args Arguments.
+	 * @return mixed|WP_Error WP_Error when the backend lacks the method too.
+	 */
+	public function __call( $name, $args ) {
+		$backend = $this->get_backend();
+		if ( $backend && method_exists( $backend, $name ) ) {
+			return call_user_func_array( array( $backend, $name ), $args );
+		}
+		return new WP_Error(
+			'unknown_api_method',
+			sprintf(
+				/* translators: %s: method name */
+				__( 'API method "%s" is not available on the active backend.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$name
+			)
+		);
+	}
+
 	public function get_backend() {
 		if ( null !== $this->backend_instance ) {
 			return $this->backend_instance;

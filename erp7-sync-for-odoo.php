@@ -2,9 +2,9 @@
 /**
  * Plugin Name: ERP7 Solutions Sync for Odoo and WooCommerce
  * Plugin URI: https://odooconnector.cloud
- * Description: Sync WooCommerce products, orders, customers, and inventory with Odoo ERP through the OdooConnector cloud service. Supports all Odoo versions via a single unified API.
- * Version: 1.0.0
- * Author: ERP7 Solutions
+ * Description: Sync WooCommerce orders with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Product, customer, and inventory sync available via the Pro add-on.
+ * Version: 2.1.1
+ * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Requires at least: 5.8
  * Tested up to: 7.0
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '1.0.0' );
+define( 'ERP7SYNC_VERSION', '2.1.1' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -98,7 +98,7 @@ add_action(
 				'admin_notices',
 				static function () {
 					echo '<div class="notice notice-warning"><p>';
-					echo esc_html__( 'ERP7 Sync: deactivate the other Odoo Connector plugin (odoo-woocommerce) to avoid duplicate hooks and conflicting behavior.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					echo esc_html__( 'Odoo Connector By ERP7: deactivate the other Odoo Connector plugin (odoo-woocommerce) to avoid duplicate hooks and conflicting behavior.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 					echo '</p></div>';
 				}
 			);
@@ -162,13 +162,6 @@ class ERP7Sync_Integration {
 	 * @var ERP7Sync_Cron
 	 */
 	public $cron;
-
-	/**
-	 * Batch processor handler
-	 *
-	 * @var ERP7Sync_Batch_Processor
-	 */
-	public $batch_processor;
 
 	/**
 	 * Logger handler
@@ -246,6 +239,7 @@ class ERP7Sync_Integration {
 		add_action( 'admin_enqueue_scripts', array( $this, 'admin_scripts' ) );
 		add_action( 'admin_notices', array( $this, 'admin_notices' ) );
 		add_filter( 'plugin_action_links_' . ERP7SYNC_PLUGIN_BASENAME, array( $this, 'plugin_action_links' ) );
+		add_filter( 'plugin_row_meta', array( $this, 'plugin_row_meta' ), 10, 2 );
 
 		// Ensure API queue dispatcher is scheduled on any request (front + admin), not only when connection cache is valid.
 		add_action( 'wp_loaded', array( $this, 'ensure_api_queue_dispatcher_scheduled' ), 99 );
@@ -270,32 +264,16 @@ class ERP7Sync_Integration {
 		// Enqueue scripts for order edit page
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_order_edit_scripts' ) );
 
-		// Order sync webhook (must run on rest_api_init for non-admin requests; Settings is only loaded in admin).
-		add_action( 'rest_api_init', array( $this, 'register_order_sync_webhook_route' ) );
+		// REST webhook routes are registered early via erp7sync_register_rest_routes() on plugins_loaded.
 	}
 
 	/**
-	 * Register REST route for order-sync webhook so it works when middleware calls from outside (non-admin).
+	 * Register REST route for order-sync webhook (kept for BC; routes register via erp7sync_register_rest_routes).
 	 */
 	public function register_order_sync_webhook_route() {
-		register_rest_route(
-			'odoo-connector/v1',
-			'/order-sync-callback',
-			array(
-				'methods'             => 'POST',
-				'permission_callback' => '__return_true',
-				'callback'            => array( $this, 'handle_order_sync_webhook_request' ),
-			)
-		);
-		register_rest_route(
-			'odoo-connector/v1',
-			'/webhook',
-			array(
-				'methods'             => 'POST',
-				'permission_callback' => '__return_true',
-				'callback'            => array( $this, 'handle_order_sync_webhook_request' ),
-			)
-		);
+		if ( function_exists( 'erp7sync_register_rest_routes' ) ) {
+			erp7sync_register_rest_routes();
+		}
 	}
 
 	/**
@@ -346,9 +324,6 @@ class ERP7Sync_Integration {
 				if ( class_exists( 'ERP7Sync_Settings' ) ) {
 					$this->settings = new ERP7Sync_Settings();
 				}
-				if ( class_exists( 'ERP7Sync_Batch_Processor' ) ) {
-					//$this->batch_processor = new ERP7Sync_Batch_Processor();
-				}
 				if ( class_exists( 'ERP7Sync_Dashboard' ) ) {
 					$this->dashboard = new ERP7Sync_Dashboard();
 				}
@@ -368,9 +343,13 @@ class ERP7Sync_Integration {
 				// Cron: sync classes always initialize; the middleware API itself
 				// enforces subscription status on each request.
 				$this->init_sync_classes();
-			} elseif ( $this->api && $this->logger && class_exists( 'ERP7Sync_Cron' ) && ! $this->cron ) {
-				// Front-end / REST: load Cron so erp7sync_process_api_queue_all can be scheduled and run without wp-admin.
-				$this->cron = new ERP7Sync_Cron();
+			} elseif ( $this->api && $this->logger && ! $this->cron ) {
+				// Front-end / REST: full sync classes must load here too — the checkout
+				// hooks (woocommerce_thankyou / woocommerce_checkout_order_processed /
+				// Store API) only ever fire on customer-facing requests, never in admin.
+				// Also covers my-account address changes (customer sync) and ensures the
+				// api-queue dispatcher cron is registered.
+				$this->init_sync_classes();
 			} elseif ( defined( 'WP_DEBUG' ) && WP_DEBUG && ( ! $this->api || ! $this->logger ) && $this->logger ) {
 				$this->logger->warning(
 					sprintf(
@@ -508,20 +487,11 @@ class ERP7Sync_Integration {
 	public function admin_scripts( $hook ) {
 		if ( false !== strpos( $hook, 'wc-odoo' ) ) {
 			wp_enqueue_style( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/css/admin.css', array(), ERP7SYNC_VERSION );
-			wp_enqueue_script( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/js/admin.js', array( 'jquery' ), ERP7SYNC_VERSION, true );
-			wp_localize_script(
-				'erp7sync-admin',
-				'erp7sync_ajax',
-				array(
-					'ajax_url' => admin_url( 'admin-ajax.php' ),
-					'nonce' => wp_create_nonce( 'erp7sync_nonce' ),
-					'strings' => array(
-						'sync_started' => __( 'Sync started...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-						'sync_completed' => __( 'Sync completed successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-						'sync_error' => __( 'Sync failed. Please check the logs.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-					),
-				)
-			);
+			$admin_js = ERP7SYNC_PLUGIN_DIR . 'assets/js/admin.js';
+			$admin_js_ver = ERP7SYNC_VERSION . '.' . (string) filemtime( $admin_js );
+			wp_enqueue_script( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/js/admin.js', array( 'jquery' ), $admin_js_ver, true );
+			// The erp7sync_ajax localization for this handle lives in
+			// ERP7Sync_Settings::enqueue_scripts() — single definition, all keys.
 		}
 	}
 
@@ -545,6 +515,22 @@ class ERP7Sync_Integration {
 	public function plugin_action_links( $links ) {
 		$settings_link = '<a href="' . admin_url( 'admin.php?page=wc-odoo-settings' ) . '">' . __( 'Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
 		array_unshift( $links, $settings_link );
+		return $links;
+	}
+
+	/**
+	 * Add Website and Support links to the plugin row meta.
+	 *
+	 * @param  array  $links Plugin row meta links.
+	 * @param  string $file  Plugin basename being rendered.
+	 * @return array
+	 */
+	public function plugin_row_meta( $links, $file ) {
+		if ( ERP7SYNC_PLUGIN_BASENAME !== $file ) {
+			return $links;
+		}
+		$links[] = '<a href="https://odooconnector.cloud" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Website', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
+		$links[] = '<a href="https://odooconnector.cloud/support" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
 		return $links;
 	}
 
@@ -804,54 +790,54 @@ class ERP7Sync_Integration {
 			( in_array( $status_key, $order_invoice_create_for, true ) || in_array( $current_status, $order_invoice_create_for, true ) );
 
 		?>
-		<div class="odoo-order-info" style="padding: 10px 0;">
+		<div class="odoo-order-info erp7sync-metabox">
 			<?php if ( ! empty( $odoo_order_id ) ) : ?>
-				<p style="margin: 10px 0; padding: 10px; background: #f0f6fc; border-left: 4px solid #2271b1; border-radius: 3px;">
-					<strong style="display: block; margin-bottom: 5px; color: #1d2327;">
+				<p class="erp7sync-note">
+					<strong class="erp7sync-note-label">
 						<?php esc_html_e( 'Odoo Order ID:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</strong>
-					<span style="font-size: 18px; font-weight: bold; color: #2271b1; font-family: monospace;">
+					<span class="erp7sync-id">
 						<?php echo esc_html( $odoo_order_id ); ?>
 					</span>
 				</p>
 			<?php else : ?>
-				<p style="margin: 10px 0; padding: 10px; background: #fcf0f1; border-left: 4px solid #d63638; border-radius: 3px;">
-					<span class="dashicons dashicons-warning" style="color: #d63638; vertical-align: middle;"></span>
-					<strong style="color: #1d2327;">
+				<p class="erp7sync-note erp7sync-note--error">
+					<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+					<strong class="erp7sync-dark-label">
 						<?php esc_html_e( 'Odoo Order ID:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</strong>
-					<span style="color: #646970; margin-left: 5px;">
+					<span class="erp7sync-muted erp7sync-muted--indent">
 						<?php esc_html_e( 'Not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</span>
 				</p>
 			<?php endif; ?>
 
 			<?php if ( ! empty( $odoo_invoice_id ) ) : ?>
-				<p style="margin: 10px 0; padding: 10px; background: #f0f9ff; border-left: 4px solid #00a32a; border-radius: 3px;">
-					<strong style="display: block; margin-bottom: 5px; color: #1d2327;">
+				<p class="erp7sync-note erp7sync-note--success">
+					<strong class="erp7sync-note-label">
 						<?php esc_html_e( 'Odoo Invoice ID:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</strong>
-					<span style="font-size: 16px; font-weight: bold; color: #00a32a; font-family: monospace;">
+					<span class="erp7sync-id erp7sync-id--invoice">
 						<?php echo esc_html( $odoo_invoice_id ); ?>
 					</span>
 				</p>
 			<?php elseif ( $can_create_invoice ) : ?>
-				<p style="margin: 10px 0;">
+				<p class="erp7sync-plain-row">
 					<button type="button" id="wc-odoo-create-invoice-btn" class="button button-primary" data-order-id="<?php echo esc_attr( $order_id ); ?>">
-						<span class="dashicons dashicons-media-document" style="vertical-align: middle; margin-top: 3px;"></span>
+						<span class="dashicons dashicons-media-document erp7sync-icon-inline" aria-hidden="true"></span>
 						<?php esc_html_e( 'Create Invoice in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
-					<span id="wc-odoo-invoice-message" style="display: none; margin-left: 10px;"></span>
+					<span id="wc-odoo-invoice-message" class="erp7sync-inline-message"></span>
 				</p>
 			<?php endif; ?>
 
 			<?php if ( ! empty( $refund_credit_note_ids ) ) : ?>
-				<p style="margin: 10px 0; padding: 10px; background: #f7f7ff; border-left: 4px solid #6b5cff; border-radius: 3px;">
-					<strong style="display: block; margin-bottom: 5px; color: #1d2327;">
+				<p class="erp7sync-note erp7sync-note--refund">
+					<strong class="erp7sync-note-label">
 						<?php esc_html_e( 'Refund(s):', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</strong>
 					<?php foreach ( $refund_credit_note_ids as $refund_info ) : ?>
-						<span style="display: block; font-size: 14px; font-weight: 600; color: #6b5cff; font-family: monospace;">
+						<span class="erp7sync-id erp7sync-id--refund">
 							<?php
 							$refund_label = sprintf( 'Refund #%d', $refund_info['refund_id'] );
 							if ( ! empty( $refund_info['credit_note_id'] ) ) {
@@ -867,29 +853,29 @@ class ERP7Sync_Integration {
 			<?php endif; ?>
 
 			<?php if ( 'yes' === $odoo_synced ) : ?>
-				<p style="margin: 10px 0; display: flex; align-items: center; gap: 5px;">
-					<span class="dashicons dashicons-yes-alt" style="color: #00a32a;"></span>
-					<span style="color: #00a32a; font-weight: 600;">
+				<p class="erp7sync-status-row erp7sync-status-row--synced">
+					<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
+					<span class="erp7sync-status-label">
 						<?php esc_html_e( 'Synced to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</span>
 					<?php if ( $odoo_synced_date ) : ?>
-						<br><small style="color: #646970; margin-left: 24px;">
+						<small class="erp7sync-status-date">
 							<?php /* translators: %s: date and time the product was synced to Odoo. */ ?>
 							<?php echo esc_html( sprintf( __( 'Synced on: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_synced_date ) ); ?>
 						</small>
 					<?php endif; ?>
 				</p>
 			<?php elseif ( 'yes' === $odoo_imported ) : ?>
-				<p style="margin: 10px 0; display: flex; align-items: center; gap: 5px;">
-					<span class="dashicons dashicons-download" style="color: #2271b1;"></span>
-					<span style="color: #2271b1; font-weight: 600;">
+				<p class="erp7sync-status-row erp7sync-status-row--imported">
+					<span class="dashicons dashicons-download" aria-hidden="true"></span>
+					<span class="erp7sync-status-label">
 						<?php esc_html_e( 'Imported from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</span>
 				</p>
 			<?php else : ?>
-				<p style="margin: 10px 0; display: flex; align-items: center; gap: 5px;">
-					<span class="dashicons dashicons-update" style="color: #646970;"></span>
-					<span style="color: #646970;">
+				<p class="erp7sync-status-row">
+					<span class="dashicons dashicons-update" aria-hidden="true"></span>
+					<span class="erp7sync-status-label">
 						<?php esc_html_e( 'Not synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</span>
 				</p>
@@ -922,46 +908,31 @@ class ERP7Sync_Integration {
 			return;
 		}
 
-		wp_add_inline_script( 'jquery', "
-		jQuery(document).ready(function($) {
-			$('#wc-odoo-create-invoice-btn').on('click', function(e) {
-				e.preventDefault();
-				var btn = $(this);
-				var orderId = btn.data('order-id');
-				var messageEl = $('#wc-odoo-invoice-message');
-				
-				btn.prop('disabled', true).text('Creating Invoice...');
-				messageEl.hide();
-				
-				$.ajax({
-					url: ajaxurl,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_create_invoice',
-						order_id: orderId,
-						nonce: '" . wp_create_nonce( 'erp7sync_create_invoice' ) . "'
-					},
-					success: function(response) {
-						if (response.success) {
-							btn.removeClass('button-primary').addClass('button-secondary').prop('disabled', true).html('<span class=\"dashicons dashicons-yes-alt\" style=\"vertical-align: middle; margin-top: 3px;\"></span> Invoice Created');
-							messageEl.css('color', '#00a32a').empty().append($('<strong>').text('✓ ' + response.data.message)).show();
-							// Reload page after 2 seconds to show invoice ID
-							setTimeout(function() {
-								location.reload();
-							}, 2000);
-						} else {
-							btn.prop('disabled', false).html('<span class=\"dashicons dashicons-media-document\" style=\"vertical-align: middle; margin-top: 3px;\"></span> Create Invoice in Odoo');
-							messageEl.css('color', '#d63638').empty().append($('<strong>').text('✗ ' + (response.data && response.data.message ? response.data.message : 'Error creating invoice'))).show();
-						}
-					},
-					error: function() {
-						btn.prop('disabled', false).html('<span class=\"dashicons dashicons-media-document\" style=\"vertical-align: middle; margin-top: 3px;\"></span> Create Invoice in Odoo');
-						messageEl.css('color', '#d63638').empty().append($('<strong>').text('✗ Error: Could not connect to server')).show();
-					}
-				});
-			});
-		});
-		" );
+		// Metabox/header styles (.erp7sync-*) live in admin.css.
+		wp_enqueue_style( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/css/admin.css', array(), ERP7SYNC_VERSION );
+
+		$invoice_js = ERP7SYNC_PLUGIN_DIR . 'assets/js/invoice-metabox.js';
+		wp_enqueue_script(
+			'erp7sync-invoice-metabox',
+			ERP7SYNC_PLUGIN_URL . 'assets/js/invoice-metabox.js',
+			array( 'jquery' ),
+			ERP7SYNC_VERSION . '.' . (string) filemtime( $invoice_js ),
+			true
+		);
+		wp_localize_script(
+			'erp7sync-invoice-metabox',
+			'erp7syncInvoice',
+			array(
+				'nonce'   => wp_create_nonce( 'erp7sync_create_invoice' ),
+				'strings' => array(
+					'creating'       => __( 'Creating Invoice...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'created'        => __( 'Invoice Created', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'create'         => __( 'Create Invoice in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'error_creating' => __( 'Error creating invoice', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'connect_error'  => __( 'Error: Could not connect to server', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				),
+			)
+		);
 	}
 
 	/**
@@ -985,20 +956,20 @@ class ERP7Sync_Integration {
 		
 		if ( ! empty( $odoo_order_id ) ) {
 			?>
-			<div style="margin: 15px 0; padding: 12px; background: #f0f6fc; border: 1px solid #c3c4c7; border-radius: 4px;">
-				<strong style="color: #1d2327; font-size: 14px;">
+			<div class="erp7sync-order-header">
+				<strong class="erp7sync-dark-label">
 					<?php esc_html_e( 'Odoo Order ID:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 				</strong>
-				<span style="font-size: 16px; font-weight: bold; color: #2271b1; margin-left: 8px; font-family: monospace;">
+				<span class="erp7sync-id erp7sync-id--header">
 					<?php echo esc_html( $odoo_order_id ); ?>
 				</span>
 				<?php if ( ! empty( $refund_credit_note_ids ) ) : ?>
-					<div style="margin-top: 8px;">
-						<strong style="color: #1d2327; font-size: 13px;">
+					<div class="erp7sync-order-header-refunds">
+						<strong class="erp7sync-dark-label">
 							<?php esc_html_e( 'Refund(s):', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 						</strong>
 						<?php foreach ( $refund_credit_note_ids as $refund_info ) : ?>
-							<span style="display: block; font-size: 13px; font-weight: 600; color: #6b5cff; font-family: monospace;">
+							<span class="erp7sync-id erp7sync-id--refund erp7sync-id--small">
 								<?php
 								$refund_label = sprintf( 'Refund #%d', $refund_info['refund_id'] );
 								if ( ! empty( $refund_info['credit_note_id'] ) ) {

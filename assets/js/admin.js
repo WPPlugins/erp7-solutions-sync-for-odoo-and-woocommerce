@@ -57,10 +57,11 @@
             const odooUrl = $('#erp7sync_odoo_url').val() || '';
             const database = $('#erp7sync_database').val() || '';
             const username = $('#erp7sync_username').val() || '';
-            const password = $('#erp7sync_password').val() || '';
+            // The password field renders empty when a credential is already saved (data-saved="1").
+            const password = $('#erp7sync_password').val() || ($('#erp7sync_password').data('saved') == 1 ? 'saved' : '');
 
             if (!apiUrl || !odooUrl || !database || !username || !password) {
-                alert('Please configure your API connection settings first. Go to the API Settings tab and fill in all required fields.');
+                this.notify(erp7sync_ajax.strings.configure_first, 'error');
                 // Redirect to API settings tab
                 if (typeof erp7sync_settings_tabs !== 'undefined') {
                     erp7sync_settings_tabs.showTab('api');
@@ -77,16 +78,31 @@
         showMessage: function($container, message, type) {
             const icon = type === 'success' ? 'yes-alt' : (type === 'error' ? 'dismiss' : 'info');
             const $wrapper = $('<div>').addClass('wc-odoo-message ' + type);
-            $('<span>').addClass('dashicons dashicons-' + icon).appendTo($wrapper);
+            $('<span>').addClass('dashicons dashicons-' + icon).attr('aria-hidden', 'true').appendTo($wrapper);
             $('<div>').text(message).appendTo($wrapper);
 
+            // Announce updates to assistive tech.
+            $container.attr({ 'role': 'status', 'aria-live': 'polite' });
             $container.empty().append($wrapper).show();
-            
+
             if (type === 'success') {
                 setTimeout(function() {
                     $container.fadeOut();
                 }, 5000);
             }
+        },
+
+        /**
+         * Show a message in a page-level toast region (replaces alert()).
+         */
+        notify: function(message, type) {
+            let $region = $('#erp7sync-toast-region');
+            if (!$region.length) {
+                $region = $('<div>', { id: 'erp7sync-toast-region' });
+                $('.wrap').first().prepend($region);
+            }
+            this.showMessage($region, message, type || 'info');
+            $region.get(0).scrollIntoView({ block: 'nearest' });
         },
 
         /**
@@ -111,8 +127,9 @@
                     password: $('#erp7sync_password').val() || '',
                 };
                 
-                // Validate
-                if (!formData.api_url || !formData.odoo_url || !formData.database || !formData.username || !formData.password) {
+                // Validate. A blank password is OK when one is already saved (server falls back to it).
+                const hasSavedPassword = $('#erp7sync_password').data('saved') == 1;
+                if (!formData.api_url || !formData.odoo_url || !formData.database || !formData.username || (!formData.password && !hasSavedPassword)) {
                     self.showMessage($result, erp7sync_ajax.strings.error + ' Please fill in all required fields.', 'error');
                     return;
                 }
@@ -141,13 +158,13 @@
                             let errorMessage = response.data.message || erp7sync_ajax.strings.connection_failed;
 
                             if (response.data.message && response.data.message.includes('401')) {
-                                errorMessage = 'Authentication failed. Please check your Odoo username, password, and database name.';
+                                errorMessage = erp7sync_ajax.strings.auth_failed;
                             } else if (response.data.message && response.data.message.includes('404')) {
-                                errorMessage = 'API endpoint not found. Please check your API URL.';
+                                errorMessage = erp7sync_ajax.strings.endpoint_not_found;
                             } else if (response.data.message && response.data.message.includes('connection')) {
-                                errorMessage = 'Cannot connect to the API server. Please check the API URL and your internet connection.';
+                                errorMessage = erp7sync_ajax.strings.cannot_connect;
                             } else if (response.data.message && response.data.message.includes('database')) {
-                                errorMessage = 'Database connection failed. Please check your Odoo database name.';
+                                errorMessage = erp7sync_ajax.strings.db_connection_failed;
                             }
 
                             self.showMessage($result, errorMessage, 'error');
@@ -160,13 +177,13 @@
 
                         // Provide specific error messages based on HTTP status
                         if (xhr.status === 0) {
-                            errorMessage = 'Cannot connect to the API server. Please check the API URL and your internet connection.';
+                            errorMessage = erp7sync_ajax.strings.cannot_connect;
                         } else if (xhr.status === 401) {
-                            errorMessage = 'Authentication failed. Please check your Odoo credentials.';
+                            errorMessage = erp7sync_ajax.strings.auth_failed;
                         } else if (xhr.status === 404) {
-                            errorMessage = 'API endpoint not found. Please check your API URL configuration.';
+                            errorMessage = erp7sync_ajax.strings.endpoint_not_found;
                         } else if (xhr.status >= 500) {
-                            errorMessage = 'Server error. The API server encountered an error. Please try again later.';
+                            errorMessage = erp7sync_ajax.strings.server_error;
                         }
 
                         self.showMessage($result, errorMessage, 'error');
@@ -191,43 +208,7 @@
             // Manual Order Export
             $('#manual-export-orders').on('click', function(e) {
                 e.preventDefault();
-                self.performSync($(this), 'erp7sync_export_orders', 'Exporting orders...');
-            });
-        },
-                success: function(response) {
-                    if (response.success) {
-                        $progressFill.css('width', '100%');
-                        $progressText.text('Import completed successfully!');
-                        $progressMessage.empty().append(
-                            $('<div class="wc-odoo-message success"><span class="dashicons dashicons-yes-alt"></span></div>')
-                                .append(document.createTextNode(' ' + (response.data.message || 'Products imported successfully')))
-                        );
-                    } else {
-                        $progressFill.css('width', '100%');
-                        $progressFill.css('background-color', '#dc3232');
-                        $progressText.text('Import failed');
-                        $progressMessage.empty().append(
-                            $('<div class="wc-odoo-message error"><span class="dashicons dashicons-dismiss"></span></div>')
-                                .append(document.createTextNode(' ' + (response.data.message || 'Import failed')))
-                        );
-                    }
-                },
-                error: function(xhr, status, error) {
-                    $progressFill.css('width', '100%');
-                    $progressFill.css('background-color', '#dc3232');
-                    $progressText.text('Import failed');
-                    $progressMessage.empty().append(
-                        $('<div class="wc-odoo-message error"><span class="dashicons dashicons-dismiss"></span></div>')
-                            .append(document.createTextNode(' Error: ' + error))
-                    );
-                },
-                complete: function() {
-                    $button.prop('disabled', false);
-                    // Hide progress after 5 seconds
-                    setTimeout(function() {
-                        $progressContainer.fadeOut();
-                    }, 5000);
-                }
+                self.performSync($(this), 'erp7sync_export_orders', erp7sync_ajax.strings.exporting_orders);
             });
         },
 
@@ -308,7 +289,7 @@
             $('#clear-all-cache-btn').on('click', function(e) {
                 e.preventDefault();
                 
-                if (!confirm('Are you sure you want to clear all cached data? This will require re-fetching data from Odoo.')) {
+                if (!confirm(erp7sync_ajax.strings.confirm_clear_cache)) {
                     return;
                 }
                 
@@ -500,28 +481,32 @@
                             window.URL.revokeObjectURL(url);
                             document.body.removeChild(a);
                         } else {
-                            alert(response.data.message || 'Failed to download logs');
+                            self.notify(response.data.message || erp7sync_ajax.strings.download_logs_failed, 'error');
                         }
                     },
                     error: function(xhr, status, error) {
                         self.hideLoading($button, originalHtml);
-                        alert('Error downloading logs: ' + error);
+                        self.notify(erp7sync_ajax.strings.download_logs_error + ' ' + error, 'error');
                     }
                 });
             });
             
-            // Clear logs
+            // Clear logs — button is now a nonce link (server-side clear). Keep handler as no-op safety.
             $('#clear-logs-btn').on('click', function(e) {
-                e.preventDefault();
-                
-                if (!confirm('Are you sure you want to clear all logs? This action cannot be undone.')) {
+                // Allow normal navigation after confirm (confirm is on the anchor onclick).
+                if ($(this).is('a[href]')) {
                     return;
                 }
+                e.preventDefault();
                 
+                if (!confirm(erp7sync_ajax.strings.confirm_clear_logs)) {
+                    return;
+                }
+
                 const $button = $(this);
                 const originalHtml = $button.html();
-                
-                self.showLoading($button, '<span class="dashicons dashicons-trash"></span> Clearing...');
+
+                self.showLoading($button, '<span class="dashicons dashicons-trash" aria-hidden="true"></span> ' + erp7sync_ajax.strings.clearing);
                 
                 $.ajax({
                     url: erp7sync_ajax.ajax_url,
@@ -534,16 +519,18 @@
                         self.hideLoading($button, originalHtml);
                         
                         if (response.success) {
-                            alert(response.data.message);
+                            self.notify(response.data.message, 'success');
                             // Reload page to show empty logs
-                            location.reload();
+                            setTimeout(function() {
+                                location.reload();
+                            }, 1000);
                         } else {
-                            alert(response.data.message || 'Failed to clear logs');
+                            self.notify((response.data && response.data.message) || erp7sync_ajax.strings.clear_logs_failed, 'error');
                         }
                     },
                     error: function(xhr, status, error) {
                         self.hideLoading($button, originalHtml);
-                        alert('Error clearing logs: ' + error);
+                        self.notify(erp7sync_ajax.strings.clear_logs_error + ' ' + error, 'error');
                     }
                 });
             });

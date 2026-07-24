@@ -1,3 +1,12 @@
+= 2.1.1 =
+* Changed - Plugin scope clarified: complete order sync (export, import, invoices, payments, refunds); product/customer/inventory sync moved to the separate Pro add-on
+* Fixed - Order export on checkout: sync classes now load on front-end requests so checkout hooks (classic and block checkout) fire reliably
+* Fixed - Queue cleanup failed on strict-mode MySQL (invalid DATETIME comparison)
+* Fixed - Order import progress counts included deferred webhook rows; totals no longer fluctuate
+* Fixed - Invoice ID extraction handles all Odoo response shapes; refunds fall back to an amount-only credit note line when products are unmapped
+* Improved - Settings screens reorganized into cards; dashboard icon alignment; stale progress panels auto-hide
+* Improved - Subscription state reconciles from the service (stale local subscriptions are purged)
+
 = 1.0.0 =
 * Added - Initial public release as ERP7 Solutions Sync for Odoo and WooCommerce
 * Added - Product, order, customer, and inventory sync through OdooConnector

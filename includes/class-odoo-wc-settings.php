@@ -164,8 +164,8 @@ class ERP7Sync_Settings {
 	public function add_admin_menu() {
 		add_submenu_page(
 			'woocommerce',
-			__( 'ERP7 Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-			__( 'ERP7 Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			__( 'Odoo Connector', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			__( 'Odoo Connector', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'manage_options',
 			'wc-odoo-settings',
 			array( $this, 'settings_page' )
@@ -201,11 +201,13 @@ class ERP7Sync_Settings {
 		);
 
 		// Enqueue admin JS.
+		$admin_js = ERP7SYNC_PLUGIN_DIR . 'assets/js/admin.js';
+		$admin_js_ver = ERP7SYNC_VERSION . '.' . (string) filemtime( $admin_js );
 		wp_enqueue_script(
 			'erp7sync-admin',
 			ERP7SYNC_PLUGIN_URL . 'assets/js/admin.js',
 			array( 'jquery' ),
-			ERP7SYNC_VERSION,
+			$admin_js_ver,
 			true
 		);
 
@@ -216,7 +218,6 @@ class ERP7Sync_Settings {
 				'ajax_url' => admin_url( 'admin-ajax.php' ),
 				'nonce' => wp_create_nonce( 'erp7sync_nonce' ),
 				'rest_nonce' => wp_create_nonce( 'wp_rest' ),
-				'is_pro' => true,
 				'strings' => array(
 					'success' => __( 'Success!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'error' => __( 'Error!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -228,6 +229,20 @@ class ERP7Sync_Settings {
 					'connection_success' => __( 'Connection successful!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'connection_failed' => __( 'Connection failed. Please check your settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'select_company' => __( 'Select a company to load options.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'configure_first' => __( 'Please configure your API connection settings first. Go to the API Settings tab and fill in all required fields.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'auth_failed' => __( 'Authentication failed. Please check your Odoo username, password, and database name.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'endpoint_not_found' => __( 'API endpoint not found. Please check your API URL.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'cannot_connect' => __( 'Cannot connect to the API server. Please check the API URL and your internet connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'db_connection_failed' => __( 'Database connection failed. Please check your Odoo database name.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'server_error' => __( 'Server error. The API server encountered an error. Please try again later.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'exporting_orders' => __( 'Exporting orders...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'confirm_clear_cache' => __( 'Are you sure you want to clear all cached data? This will require re-fetching data from Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'confirm_clear_logs' => __( 'Are you sure you want to clear all logs? This action cannot be undone.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'download_logs_failed' => __( 'Failed to download logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'download_logs_error' => __( 'Error downloading logs:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'clear_logs_failed' => __( 'Failed to clear logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'clear_logs_error' => __( 'Error clearing logs:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'clearing' => __( 'Clearing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 				),
 			)
 		);
@@ -345,8 +360,7 @@ class ERP7Sync_Settings {
 		$connection_status = ERP7Sync_Connection_Validator::get_connection_status();
 		$is_connected = $connection_status['is_valid'] ?? false;
 		$unified_settings = $this->get_unified_settings();
-		$api_url = $unified_settings['api_url'] ?? '';
-		$connection_configured = ! empty( $api_url );
+		$connection_configured = ! empty( $connection_status['has_settings'] );
 
 		$requested_tab = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : null; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only admin tab routing; value sanitized.
 
@@ -441,29 +455,35 @@ class ERP7Sync_Settings {
 		// Determine badge text and styling based on connection status.
 		// Keep text aligned with the connection panel status text.
 		$badge_text = esc_html( $connection_status['status_text'] ?? __( 'Not Configured', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		if ( $connection_status['is_valid'] ) {
-			$badge_icon = 'yes-alt';
+		$status_key = $connection_status['status_key'] ?? '';
+		if ( 'connected' === $status_key || ! empty( $connection_status['is_valid'] ) ) {
+			$badge_icon  = 'yes-alt';
 			$badge_style = 'background: #d4edda; color: #155724; border: 1px solid #c3e6cb;';
-		} elseif ( ! $connection_status['has_settings'] ) {
-			$badge_icon = 'warning';
-			$badge_style = 'background: #fff3cd; color: #856404; border: 1px solid #ffeaa7;';
-		} else {
-			$badge_icon = 'warning';
+		} elseif ( 'failed' === $status_key ) {
+			$badge_icon  = 'warning';
 			$badge_style = 'background: #f8d7da; color: #721c24; border: 1px solid #f5c6cb;';
+		} else {
+			$badge_icon  = 'warning';
+			$badge_style = 'background: #fff3cd; color: #856404; border: 1px solid #ffeaa7;';
 		}
 
 		?>
 		<div class="wrap wc-odoo-settings">
 			<div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px;">
-				<h1 style="margin: 0;"><?php esc_html_e( 'ERP7 Sync for Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h1>
+				<h1 style="margin: 0;"><?php esc_html_e( 'Odoo Connector By ERP7', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h1>
 
+				<?php if ( ! empty( $connection_status['has_settings'] ) ) : ?>
 				<!-- Connection Status Badge -->
 				<span class="wc-odoo-connection-badge" style="display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 4px; font-size: 13px; font-weight: 500; <?php echo esc_attr( $badge_style ); ?>">
 					<span class="wc-odoo-connection-badge-icon dashicons dashicons-<?php echo esc_attr( $badge_icon ); ?>" style="font-size: 18px;"></span>
 					<span class="wc-odoo-connection-badge-text"><?php echo esc_html( $badge_text ); ?></span>
 				</span>
+				<?php endif; ?>
 			</div>
-			
+
+			<?php // WP admin JS relocates div.notice elements to just after this marker; without it they get wedged into the flex header above. ?>
+			<hr class="wp-header-end" />
+
 			<nav class="nav-tab-wrapper">
 				<?php if ( $is_connected ) : ?>
 				<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=dashboard' ) ); ?>"
@@ -614,6 +634,9 @@ class ERP7Sync_Settings {
 				</p>
 			</div>
 
+			<?php // Relocation target for div.notice elements (keeps them out of the header). ?>
+			<hr class="wp-header-end" />
+
 			<?php if ( ! empty( $error ) ) : ?>
 				<div class="erp7sync-pricing-alert erp7sync-pricing-alert--error">
 					<strong><?php esc_html_e( 'Error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
@@ -633,6 +656,21 @@ class ERP7Sync_Settings {
 						<p><?php esc_html_e( 'Your subscription remains active until the prepaid term ends.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 					</div>
 				<?php endif; ?>
+			<?php endif; ?>
+
+			<?php
+			// Fallback for the Stripe checkout return: if the redirect still carries
+			// success=yes, the callback handler did not process it (e.g. a checkout
+			// URL minted before the return-token was introduced) — the admin must
+			// still get an acknowledgement instead of a silent page.
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only display of the Stripe return flag; no state change.
+			$erp7sync_checkout_returned = isset( $_GET['success'] ) && 'yes' === sanitize_text_field( wp_unslash( $_GET['success'] ) );
+			?>
+			<?php if ( $erp7sync_checkout_returned && empty( $notice ) && empty( $error ) ) : ?>
+				<div class="erp7sync-pricing-alert erp7sync-pricing-alert--info">
+					<strong><?php esc_html_e( 'Payment received — thank you!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+					<p><?php esc_html_e( 'Your subscription is being finalized with the payment provider. The status below updates automatically — reload this page in a moment if it still shows the old plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				</div>
 			<?php endif; ?>
 
 			<div class="erp7sync-pricing-layout">
@@ -668,40 +706,117 @@ class ERP7Sync_Settings {
 		$plan_price      = is_array( $subscription ) && isset( $subscription['price'] ) ? (float) $subscription['price'] : ( is_array( $plan ) ? (float) ( $plan['price'] ?? 0 ) : 0 );
 		$billing_period  = is_array( $subscription ) && ! empty( $subscription['billing_period'] ) ? $subscription['billing_period'] : ( is_array( $plan ) ? ( $plan['billing_period'] ?? 'month' ) : 'month' );
 		?>
-		<div class="erp7sync-tier-cards">
-			<article class="erp7sync-card erp7sync-card--free erp7sync-card--is-active">
-				<div class="erp7sync-card__top">
-					<span class="erp7sync-card__badge erp7sync-card__badge--active"><?php esc_html_e( 'Included', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-				</div>
-				<header class="erp7sync-card__header">
-					<h2><?php esc_html_e( 'Plugin features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-					<p><?php esc_html_e( 'Fully available in this WordPress.org plugin — no license or upgrade unlock required.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-				</header>
-				<?php if ( ! empty( $plugin_features ) ) : ?>
-				<ul class="erp7sync-card__features">
-					<?php foreach ( $plugin_features as $feature ) : ?>
-						<li><span class="erp7sync-card__check" aria-hidden="true">✓</span><span><?php echo esc_html( $feature ); ?></span></li>
-					<?php endforeach; ?>
-				</ul>
-				<?php endif; ?>
-				<?php if ( null !== $order_remaining ) : ?>
-					<div class="erp7sync-subscription-stats erp7sync-subscription-stats--compact">
-						<div class="erp7sync-stat-card">
-							<span class="erp7sync-stat-card__label"><?php esc_html_e( 'Est. free order syncs left (OdooConnector service)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-							<span class="erp7sync-stat-card__value"><?php echo esc_html( (string) (int) $order_remaining . ' / ' . (int) $order_limit ); ?></span>
-						</div>
+		<article class="erp7sync-card erp7sync-card--wide">
+			<header class="erp7sync-card__header">
+				<h2><?php esc_html_e( 'Free vs Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+				<p>
+					<?php
+					printf(
+						/* translators: %d: free order syncs per month */
+						esc_html__( 'Free includes order sync — with invoice and payment handling — for up to %d orders per month on the OdooConnector service. Pro unlocks product, inventory & customer sync, unlimited order syncs, and email support. Limits are enforced by the service, not by disabling plugin code.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						(int) $order_limit
+					);
+					?>
+				</p>
+			</header>
+			<?php
+			$feature_groups = function_exists( 'erp7sync_get_feature_groups' ) ? erp7sync_get_feature_groups() : array();
+			$pro_price_label = $plan_price > 0
+				/* translators: 1: price, 2: billing period */
+				? sprintf( __( 'Pro — $%1$s/%2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), number_format( $plan_price, 2 ), $billing_period )
+				: __( 'Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			?>
+			<div class="erp7sync-compare-wrap">
+				<table class="erp7sync-compare-table">
+					<thead>
+						<tr>
+							<th scope="col" class="erp7sync-compare-table__feature"><?php esc_html_e( 'Feature', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<th scope="col"><?php esc_html_e( 'Free', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<th scope="col" class="erp7sync-compare-table__pro"><?php echo esc_html( $pro_price_label ); ?></th>
+						</tr>
+					</thead>
+					<tbody>
+						<?php foreach ( $feature_groups as $group ) : ?>
+							<?php $group_free = ! empty( $group['free'] ); ?>
+							<tr class="erp7sync-compare-table__section">
+								<th colspan="3" scope="colgroup">
+									<span class="dashicons dashicons-<?php echo esc_attr( $group['icon'] ); ?>" aria-hidden="true"></span>
+									<?php echo esc_html( $group['title'] ); ?>
+								</th>
+							</tr>
+							<?php foreach ( $group['items'] as $feature ) : ?>
+								<tr>
+									<th scope="row"><?php echo esc_html( $feature ); ?></th>
+									<td>
+										<?php if ( $group_free ) : ?>
+											<span class="erp7sync-compare-yes" aria-hidden="true">✓</span><span class="screen-reader-text"><?php esc_html_e( 'Included', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+										<?php else : ?>
+											<span class="erp7sync-compare-no" aria-hidden="true">—</span><span class="screen-reader-text"><?php esc_html_e( 'Not included', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+										<?php endif; ?>
+									</td>
+									<td><span class="erp7sync-compare-yes" aria-hidden="true">✓</span><span class="screen-reader-text"><?php esc_html_e( 'Included', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span></td>
+								</tr>
+							<?php endforeach; ?>
+						<?php endforeach; ?>
+						<tr class="erp7sync-compare-table__section">
+							<th colspan="3" scope="colgroup">
+								<span class="dashicons dashicons-cloud" aria-hidden="true"></span>
+								<?php esc_html_e( 'OdooConnector cloud service', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</th>
+						</tr>
+						<tr>
+							<th scope="row"><?php esc_html_e( 'Order syncs per month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<td>
+								<?php
+								/* translators: %d: number of free order syncs per month */
+								echo esc_html( sprintf( __( 'Up to %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), (int) $order_limit ) );
+								?>
+							</td>
+							<td><strong><?php esc_html_e( 'Unlimited', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong></td>
+						</tr>
+						<tr>
+							<th scope="row"><?php esc_html_e( 'Email support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<td><span class="erp7sync-compare-no" aria-hidden="true">—</span><span class="screen-reader-text"><?php esc_html_e( 'Not included', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span></td>
+							<td><span class="erp7sync-compare-yes" aria-hidden="true">✓</span><span class="screen-reader-text"><?php esc_html_e( 'Included', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span></td>
+						</tr>
+						<tr class="erp7sync-compare-table__cta">
+							<th scope="row"><?php esc_html_e( 'Price', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<td><strong><?php esc_html_e( 'Free', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong></td>
+							<td>
+								<?php if ( $has_active_subscription && $is_canceled ) : ?>
+									<span class="sync-status sync-status-muted"><?php esc_html_e( 'Canceled — active until term ends', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<?php elseif ( $has_active_subscription ) : ?>
+									<span class="erp7sync-card__badge erp7sync-card__badge--active"><?php esc_html_e( 'Current plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<?php elseif ( is_array( $plan ) && '' !== $plan_slug ) : ?>
+									<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form">
+										<input type="hidden" name="action" value="subscribe" />
+										<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $plan_slug ); ?>" />
+										<?php wp_nonce_field( 'odoo_subscribe_' . $plan_slug, 'odoo_subscribe_nonce' ); ?>
+										<button type="submit" class="button button-primary erp7sync-plan-cta"><?php esc_html_e( 'Upgrade to Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+									</form>
+								<?php endif; ?>
+							</td>
+						</tr>
+					</tbody>
+				</table>
+			</div>
+			<?php if ( null !== $order_remaining && ! $has_active_subscription ) : ?>
+				<div class="erp7sync-subscription-stats erp7sync-subscription-stats--compact">
+					<div class="erp7sync-stat-card">
+						<span class="erp7sync-stat-card__label"><?php esc_html_e( 'Est. free order syncs left this month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+						<span class="erp7sync-stat-card__value"><?php echo esc_html( (string) (int) $order_remaining . ' / ' . (int) $order_limit ); ?></span>
 					</div>
-				<?php endif; ?>
-			</article>
-		</div>
+				</div>
+			<?php endif; ?>
+		</article>
 
-		<div class="erp7sync-card" style="margin-top: 24px; max-width: 720px;">
+		<div class="erp7sync-card erp7sync-card--service">
 			<header class="erp7sync-card__header">
 				<h2><?php esc_html_e( 'OdooConnector cloud service', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
 				<p><?php esc_html_e( 'Sync runs on OdooConnector servers. The free plan allows limited order syncs per month; paid plans increase service limits. This is billing for the external service, not a plugin feature lock.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 			</header>
 			<?php if ( $plan_price > 0 || $plan_name ) : ?>
-				<div class="erp7sync-plan-price" style="margin: 12px 0;">
+				<div class="erp7sync-plan-price">
 					<?php if ( $plan_price > 0 ) : ?>
 						<span class="erp7sync-plan-price__amount">$<?php echo esc_html( number_format( $plan_price, 2 ) ); ?></span>
 						<span class="erp7sync-plan-price__period">/<?php echo esc_html( $billing_period ); ?></span>
@@ -712,9 +827,31 @@ class ERP7Sync_Settings {
 				</div>
 			<?php endif; ?>
 			<?php if ( $status ) : ?>
-				<p><strong><?php esc_html_e( 'Status:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong> <?php echo esc_html( ucfirst( $status ) ); ?></p>
+				<p>
+					<span class="sync-status <?php echo esc_attr( $is_canceled ? 'sync-status-muted' : ( 'active' === $status ? 'sync-status-success' : 'sync-status-warning' ) ); ?>">
+						<?php echo esc_html( ucfirst( $status ) ); ?>
+					</span>
+				</p>
 			<?php endif; ?>
-			<footer class="erp7sync-card__footer" style="margin-top: 12px;">
+			<?php $erp7sync_entitled_to_pro = $has_active_subscription || 'pending' === $status; ?>
+			<?php if ( $erp7sync_entitled_to_pro && function_exists( 'erp7sync_is_pro_active' ) && ! erp7sync_is_pro_active() ) : ?>
+				<div class="erp7sync-subpanel erp7sync-subpanel--import">
+					<h3><?php esc_html_e( 'Get your Pro plugin', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					<p class="description"><?php esc_html_e( 'Your subscription includes the Pro plugin (product, inventory & customer sync). Download the zip, then install it via Plugins → Add New → Upload Plugin.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					<p>
+						<a class="button button-primary" href="<?php echo esc_url( function_exists( 'erp7sync_get_pro_download_url' ) ? erp7sync_get_pro_download_url() : 'https://odooconnector.cloud/pro-plugin' ); ?>" target="_blank" rel="noopener noreferrer">
+							<span class="dashicons dashicons-download" aria-hidden="true"></span>
+							<?php esc_html_e( 'Download Pro plugin', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<span class="screen-reader-text"><?php esc_html_e( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+						</a>
+					</p>
+				</div>
+			<?php elseif ( $erp7sync_entitled_to_pro && function_exists( 'erp7sync_is_pro_active' ) && erp7sync_is_pro_active() ) : ?>
+				<p>
+					<span class="sync-status sync-status-success"><?php esc_html_e( 'Pro plugin installed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				</p>
+			<?php endif; ?>
+			<footer class="erp7sync-card__footer">
 				<?php if ( $has_active_subscription && $can_cancel ) : ?>
 					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-cancel-subscription-form"
 						data-confirm="<?php echo esc_attr__( 'Cancel your OdooConnector service subscription? Access continues until the end of the billing period.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
@@ -752,7 +889,9 @@ class ERP7Sync_Settings {
 
 				// Check if dev mode is enabled.
 				$dev_mode = isset( $_GET['devmode'] ) && 'true' === $_GET['devmode'];
-				$default_api_url = ERP7SYNC_MIDDLEWARE_URL;
+				$default_api_url = function_exists( 'erp7sync_get_default_api_base_url' )
+					? erp7sync_get_default_api_base_url()
+					: ERP7SYNC_MIDDLEWARE_URL;
 
 				// Get API URL from form submission.
 				$api_url = esc_url_raw( wp_unslash( $_POST['erp7sync_api_url'] ?? '' ) );
@@ -762,7 +901,7 @@ class ERP7Sync_Settings {
 				// - In normal mode: Preserve existing saved URL (hidden input contains saved URL or default).
 				// This ensures custom URLs set in dev mode persist even when dev mode is off.
 				if ( empty( $api_url ) ) {
-					// If empty, use default (should only happen on first save).
+					// If empty, use environment default (local on local sites, production otherwise).
 					$api_url = $default_api_url;
 				}
 
@@ -821,6 +960,47 @@ class ERP7Sync_Settings {
 
 		$unified_settings = $this->get_unified_settings();
 
+		// Warn whenever a saved URL uses plain HTTP: credentials would transit unencrypted.
+		$erp7sync_insecure_urls = array();
+		foreach ( array( 'api_url' => __( 'Connector API URL', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'odoo_url' => __( 'Odoo URL', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) as $erp7sync_url_key => $erp7sync_url_label ) {
+			$erp7sync_url_value = (string) ( $unified_settings[ $erp7sync_url_key ] ?? '' );
+			if ( '' !== $erp7sync_url_value && 'http' === wp_parse_url( $erp7sync_url_value, PHP_URL_SCHEME ) ) {
+				$erp7sync_insecure_urls[] = $erp7sync_url_label;
+			}
+		}
+		if ( ! empty( $erp7sync_insecure_urls ) ) {
+			// Plugin message style, NOT .notice — WP admin JS relocates div.notice
+			// after the first H1, which wedges it into the flex page header.
+			echo '<div class="wc-odoo-message warning" role="status"><span class="dashicons dashicons-warning" aria-hidden="true"></span><div>' . sprintf(
+				/* translators: %s: comma-separated list of setting labels using http:// */
+				esc_html__( 'Insecure connection: %s uses http://. Your Odoo password/API key and store data will be sent unencrypted. Use an https:// URL unless this is a local development site.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				esc_html( implode( ', ', $erp7sync_insecure_urls ) )
+			) . '</div></div>';
+		}
+
+		// First-run onboarding: shown until a connection is configured.
+		$erp7sync_is_configured = ! empty( $unified_settings['odoo_url'] ) && ! empty( $unified_settings['password'] );
+		if ( ! $erp7sync_is_configured ) :
+			?>
+			<div class="wc-odoo-message info erp7sync-onboarding">
+				<div>
+					<h3 class="erp7sync-onboarding-title"><?php esc_html_e( 'Get started in three steps', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					<ol class="erp7sync-onboarding-steps">
+						<li><?php esc_html_e( 'Enter your Odoo URL, database name, and username below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+						<li>
+							<?php esc_html_e( 'Enter your account password (Odoo 16–18) or an API key (Odoo 19+).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<a href="https://www.odoo.com/documentation/latest/developer/reference/external_api.html" target="_blank" rel="noopener noreferrer">
+								<?php esc_html_e( 'How to create an Odoo API key', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+								<span class="screen-reader-text"><?php esc_html_e( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</a>
+						</li>
+						<li><?php esc_html_e( 'Click "Test Connection", then save. After that, configure what to sync on the Configuration tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+					</ol>
+				</div>
+			</div>
+			<?php
+		endif;
+
 		// Connection test should run on this page load (throttled) so status is accurate,
 		// but must not run on every admin request.
 		if ( class_exists( 'ERP7Sync_Connection_Validator' ) ) {
@@ -858,62 +1038,68 @@ class ERP7Sync_Settings {
 
 		?>
 		<?php if ( ! erp7sync_has_active_subscription() ) : ?>
-		<div class="notice notice-info" style="margin: 20px 0;">
+		<div class="notice notice-info">
 			<p><?php echo wp_kses_post( erp7sync_free_tier_info_message() ); ?></p>
 		</div>
 		<?php endif; ?>
-		<!-- Action Header -->
-		<div class="wc-odoo-action-header" style="margin: 20px 0; padding: 20px; background: #fff; border: 1px solid #ccd0d4; border-radius: 4px; box-shadow: 0 1px 1px rgba(0,0,0,.04);">
-			<div style="display: flex; justify-content: space-between; align-items: flex-start;">
-				<div style="flex: 1;">
-					<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
-						<h3 style="margin: 0; color: #23282d; font-size: 16px;">🔧 <?php esc_html_e( 'API Connection', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-						<?php if ( $dev_mode ) : ?>
-						<span style="padding: 4px 8px; background: #ff9800; color: #fff; border-radius: 3px; font-size: 11px; font-weight: bold; text-transform: uppercase;">
-							<?php esc_html_e( 'Dev Mode', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-						</span>
-						<?php endif; ?>
-					</div>
-					<p style="margin: 0; color: #666; font-size: 13px; line-height: 1.4;">
-						<?php esc_html_e( 'Odoo Unified Connector: all requests use the middleware (JSON-2) API. Your connector server adapts to the Odoo version you configure below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-					</p>
-					<p style="margin: 8px 0 0; color: #666; font-size: 12px; line-height: 1.4;">
-						<strong><?php esc_html_e( 'Connector server URL:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-						<code><?php echo esc_html( $display_api_url ); ?></code>
-						<?php if ( function_exists( 'erp7sync_is_local_dev_site' ) && erp7sync_is_local_dev_site() ) : ?>
-							<br><small><?php esc_html_e( 'Local dev: using your connector at localhost:7041 when no custom URL is saved.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></small>
-						<?php elseif ( ! $dev_mode ) : ?>
-							<br><small><?php esc_html_e( 'Add ?devmode=true to this page URL to change the connector server.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></small>
-						<?php endif; ?>
-					</p>
-					<?php if ( class_exists( 'ERP7Sync_Connection_Validator' ) ) : ?>
-						<?php $connection_status = ERP7Sync_Connection_Validator::get_connection_status(); ?>
-						<?php
-						$badge_sync_icon  = ! empty( $connection_status['is_valid'] ) ? 'yes-alt' : 'warning';
-						$badge_sync_style = ! empty( $connection_status['is_valid'] )
-							? 'background: #d4edda; color: #155724; border: 1px solid #c3e6cb;'
-							: ( ! empty( $connection_status['has_settings'] )
-								? 'background: #f8d7da; color: #721c24; border: 1px solid #f5c6cb;'
-								: 'background: #fff3cd; color: #856404; border: 1px solid #ffeaa7;' );
-						?>
-						<p style="display: none;" id="connection-status-data"><?php echo esc_html( wp_json_encode( $connection_status ) ); ?></p>
-						<div style="margin-top: 10px; padding: 8px 12px; background: <?php echo $connection_status['is_valid'] ? '#d4edda' : ( $connection_status['has_settings'] ? '#f8d7da' : '#fff3cd' ); ?>; border: 1px solid <?php echo $connection_status['is_valid'] ? '#c3e6cb' : ( $connection_status['has_settings'] ? '#f5c6cb' : '#ffeaa7' ); ?>; border-radius: 4px;">
-						<strong><?php esc_html_e( 'Connection Status:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong> 
+		<?php
+		$connection_status = class_exists( 'ERP7Sync_Connection_Validator' )
+			? ERP7Sync_Connection_Validator::get_connection_status()
+			: array(
+				'has_settings' => false,
+				'is_valid'     => false,
+				'status_key'   => 'not_configured',
+				'status_text'  => '',
+				'last_test'    => '',
+			);
+		$show_connection_actions = ! empty( $connection_status['has_settings'] );
+		?>
+		<?php if ( $show_connection_actions ) : ?>
+			<?php
+			$status_key      = $connection_status['status_key'] ?? 'not_connected';
+			$badge_sync_icon = ! empty( $connection_status['is_valid'] ) ? 'yes-alt' : 'warning';
+			$status_class    = 'connected' === $status_key ? 'is-connected' : ( 'failed' === $status_key ? 'is-failed' : 'is-pending' );
+			if ( 'connected' === $status_key ) {
+				$badge_sync_style = 'background: #d4edda; color: #155724; border: 1px solid #c3e6cb;';
+			} elseif ( 'failed' === $status_key ) {
+				$badge_sync_style = 'background: #f8d7da; color: #721c24; border: 1px solid #f5c6cb;';
+			} else {
+				$badge_sync_style = 'background: #fff3cd; color: #856404; border: 1px solid #ffeaa7;';
+			}
+			?>
+		<!-- Action Header: shown only after Odoo API credentials are saved -->
+		<div class="wc-odoo-action-header erp7sync-connection-panel">
+			<div class="erp7sync-connection-panel__row">
+				<div class="erp7sync-connection-panel__left">
+					<h3 class="erp7sync-connection-panel__title">
+						<span class="dashicons dashicons-admin-tools" aria-hidden="true"></span>
+						<?php esc_html_e( 'API Connection', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</h3>
+					<?php if ( $dev_mode ) : ?>
+					<span class="erp7sync-connection-panel__dev"><?php esc_html_e( 'Dev Mode', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					<?php endif; ?>
+					<span class="erp7sync-connection-panel__status <?php echo esc_attr( $status_class ); ?>">
+						<span class="dashicons dashicons-<?php echo esc_attr( $badge_sync_icon ); ?>" aria-hidden="true"></span>
 						<?php echo esc_html( $connection_status['status_text'] ); ?>
-						<?php if ( $connection_status['last_test'] ) : ?>
-						<br><small><?php esc_html_e( 'Last tested:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?> <?php echo esc_html( $connection_status['last_test'] ); ?></small>
-						<?php endif; ?>
-					</div>
+					</span>
+					<?php if ( ! empty( $connection_status['last_test'] ) ) : ?>
+					<span class="erp7sync-connection-panel__meta">
+						<?php
+						/* translators: %s: human-readable time ago */
+						echo esc_html( sprintf( __( 'Last tested %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $connection_status['last_test'] ) );
+						?>
+					</span>
+					<?php endif; ?>
+					<p style="display: none;" id="connection-status-data"><?php echo esc_html( wp_json_encode( $connection_status ) ); ?></p>
 					<span id="erp7sync-connection-badge-data" style="display:none;"
 						data-badge-style="<?php echo esc_attr( $badge_sync_style ); ?>"
 						data-badge-icon="<?php echo esc_attr( $badge_sync_icon ); ?>"
 						data-badge-text="<?php echo esc_attr( (string) ( $connection_status['status_text'] ?? '' ) ); ?>"
 					></span>
-					<?php endif; ?>
 				</div>
-				<div style="display: flex; gap: 8px; align-items: center; flex-shrink: 0;">
+				<div class="erp7sync-connection-panel__actions">
 					<button type="button" id="test-connection-btn" class="button button-secondary">
-						<span class="dashicons dashicons-admin-network"></span>
+						<span class="dashicons dashicons-admin-network" aria-hidden="true"></span>
 						<?php esc_html_e( 'Test Connection', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
 					<?php if ( current_user_can( 'manage_options' ) ) : ?>
@@ -921,7 +1107,7 @@ class ERP7Sync_Settings {
 						$clear_db_url = wp_nonce_url(
 							add_query_arg(
 								array(
-									'page' => 'wc-odoo-settings',
+									'page'     => 'wc-odoo-settings',
 									'clear_db' => '1',
 								),
 								admin_url( 'admin.php' )
@@ -929,22 +1115,29 @@ class ERP7Sync_Settings {
 							'clear_odoo_db'
 						);
 						?>
-						<a href="<?php echo esc_url( $clear_db_url ); ?>" 
-						   class="button" 
-						   style="background: #dc3232; border-color: #dc3232; color: #fff; display: inline-flex; align-items: center; gap: 6px;"
+						<a href="<?php echo esc_url( $clear_db_url ); ?>"
+						   class="button erp7sync-connection-panel__delete"
 						   onclick="return confirm('<?php esc_attr_e( 'Are you sure you want to remove the connection and clear ALL plugin data? This will delete all settings, cache, and logs. This action cannot be undone!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');">
-							<span class="dashicons dashicons-dismiss" style="font-size: 16px; line-height: 1; vertical-align: middle;"></span>
+							<span class="dashicons dashicons-trash" aria-hidden="true"></span>
 							<?php esc_html_e( 'Delete Connection', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 						</a>
 					<?php endif; ?>
 				</div>
 			</div>
-			<div id="connection-test-result" style="margin-top: 15px; display: none;"></div>
+			<div id="connection-test-result" class="erp7sync-connection-panel__result" style="display: none;"></div>
 		</div>
+		<?php endif; ?>
 
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' . ( $dev_mode ? '&devmode=true' : '' ) ) ); ?>">
 			<?php wp_nonce_field( 'erp7sync_connection_settings', 'erp7sync_connection_nonce' ); ?>
-			
+
+			<div class="erp7sync-card erp7sync-card--single">
+				<div class="erp7sync-card__header">
+					<span class="dashicons dashicons-admin-plugins" aria-hidden="true"></span>
+					<h2><?php esc_html_e( 'Odoo Connection', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+				</div>
+				<p class="description"><?php esc_html_e( 'Enter your Odoo instance details and credentials, then test the connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+
 			<table class="form-table">
 				<tr>
 					<th scope="row">
@@ -1046,11 +1239,17 @@ class ERP7Sync_Settings {
 						<label for="erp7sync_password"><?php esc_html_e( 'Password / API Key', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<input type="password" id="erp7sync_password" name="erp7sync_password" 
-							   value="<?php echo esc_attr( $unified_settings['password'] ?? get_option( 'erp7sync_password' ) ); ?>" 
+						<?php $erp7sync_has_password = ! empty( $unified_settings['password'] ?? get_option( 'erp7sync_password' ) ); ?>
+						<input type="password" id="erp7sync_password" name="erp7sync_password"
+							   value=""
+							   placeholder="<?php echo $erp7sync_has_password ? esc_attr__( '••••••••  (saved — leave blank to keep)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : ''; ?>"
+							   data-saved="<?php echo $erp7sync_has_password ? '1' : '0'; ?>"
 							   class="regular-text" autocomplete="new-password" />
 						<p class="description">
 							<?php esc_html_e( 'Odoo 16–18: account password. Odoo 19+: required API key from Odoo → Preferences → Account Security → New API Key (login password will fail on Configuration).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php if ( $erp7sync_has_password ) : ?>
+								<br /><?php esc_html_e( 'A credential is saved. Leave this field blank to keep it, or enter a new value to replace it.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php endif; ?>
 						</p>
 					</td>
 				</tr>
@@ -1084,8 +1283,11 @@ class ERP7Sync_Settings {
 					</td>
 				</tr>
 			</table>
-			
-			<?php submit_button( __( 'Save Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>
+
+				<div class="erp7sync-submit-row">
+					<?php submit_button( __( 'Save Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>
+				</div>
+			</div><!-- .erp7sync-card -->
 		</form>
 		<?php
 	}
@@ -2268,17 +2470,21 @@ class ERP7Sync_Settings {
 		?>
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=configuration' ) ); ?>">
 			<?php wp_nonce_field( 'erp7sync_config_settings', 'erp7sync_config_nonce' ); ?>
-			
-			<h2><?php esc_html_e( 'General Configuration', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-			<p class="description"><?php esc_html_e( 'Configure your Odoo company settings and default values for synchronization.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-			
+
+			<div class="erp7sync-card erp7sync-card--single">
+				<div class="erp7sync-card__header">
+					<span class="dashicons dashicons-admin-generic" aria-hidden="true"></span>
+					<h2><?php esc_html_e( 'General Configuration', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+				</div>
+				<p class="description"><?php esc_html_e( 'Configure your Odoo company settings and default values for synchronization.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+
 			<table class="form-table">
 				<tr>
 					<th scope="row">
 						<label for="erp7sync_company"><?php esc_html_e( 'Company', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<div style="display:flex;gap:8px;align-items:center;">
+						<div class="erp7sync-flex-row">
 							<select id="erp7sync_company" name="erp7sync_company" class="regular-text"
 								data-source="companies"
 								data-preloaded="<?php echo ! empty( $company_options ) ? 'true' : 'false'; ?>"
@@ -2299,7 +2505,8 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<button type="button" id="refresh-company-btn" class="button button-secondary">
-								<span class="dashicons dashicons-update"></span>
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<span class="screen-reader-text"><?php esc_html_e( 'Refresh options from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</button>
 						</div>
 						<p class="description">
@@ -2307,13 +2514,12 @@ class ERP7Sync_Settings {
 						</p>
 					</td>
 				</tr>
-
 				<tr>
 					<th scope="row">
 						<label for="erp7sync_warehouse"><?php esc_html_e( 'Warehouse', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<div style="display:flex;gap:8px;align-items:center;">
+						<div class="erp7sync-flex-row">
 							<select id="erp7sync_warehouse" name="erp7sync_warehouse" class="regular-text"
 								data-source="warehouses"
 								data-preloaded="<?php echo ! empty( $warehouse_options ) ? 'true' : 'false'; ?>"
@@ -2336,7 +2542,8 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<button type="button" id="refresh-warehouse-btn" class="button button-secondary">
-								<span class="dashicons dashicons-update"></span>
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<span class="screen-reader-text"><?php esc_html_e( 'Refresh options from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</button>
 						</div>
 						<p class="description">
@@ -2344,13 +2551,12 @@ class ERP7Sync_Settings {
 						</p>
 					</td>
 				</tr>
-
 				<tr>
 					<th scope="row">
 						<label for="erp7sync_price_list"><?php esc_html_e( 'Price List', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<div style="display:flex;gap:8px;align-items:center;">
+						<div class="erp7sync-flex-row">
 							<select id="erp7sync_price_list" name="erp7sync_price_list" class="regular-text"
 								data-source="price_lists"
 								data-preloaded="<?php echo ! empty( $price_list_options ) ? 'true' : 'false'; ?>"
@@ -2373,7 +2579,8 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<button type="button" id="refresh-price-list-btn" class="button button-secondary">
-								<span class="dashicons dashicons-update"></span>
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<span class="screen-reader-text"><?php esc_html_e( 'Refresh options from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</button>
 						</div>
 						<p class="description">
@@ -2381,13 +2588,27 @@ class ERP7Sync_Settings {
 						</p>
 					</td>
 				</tr>
-
+				<tr>
+					<th scope="row">
+						<label for="erp7sync_sku_mapping"><?php esc_html_e( 'Odoo SKU Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+					</th>
+					<td>
+						<select id="erp7sync_sku_mapping" name="erp7sync_sku_mapping" class="regular-text">
+							<option value="default_code" <?php selected( $sku_mapping, 'default_code' ); ?>><?php esc_html_e( 'Internal Reference (default_code)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+							<option value="barcode" <?php selected( $sku_mapping, 'barcode' ); ?>><?php esc_html_e( 'Barcode', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+							<option value="id" <?php selected( $sku_mapping, 'id' ); ?>><?php esc_html_e( 'Product ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+						</select>
+						<p class="description">
+								<?php esc_html_e( 'Map WooCommerce product SKUs to the selected Odoo field.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						</p>
+					</td>
+				</tr>
 				<tr>
 					<th scope="row">
 						<label for="erp7sync_invoice_journal"><?php esc_html_e( 'Select Sale Invoice Journal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<div style="display:flex;gap:8px;align-items:center;">
+						<div class="erp7sync-flex-row">
 							<select id="erp7sync_invoice_journal" name="erp7sync_invoice_journal" class="regular-text"
 								data-source="journals"
 								data-journal-type="sale"
@@ -2411,7 +2632,8 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<button type="button" id="refresh-invoice-journals-btn" class="button button-secondary">
-								<span class="dashicons dashicons-update"></span>
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<span class="screen-reader-text"><?php esc_html_e( 'Refresh options from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</button>
 						</div>
 						<p class="description">
@@ -2419,13 +2641,12 @@ class ERP7Sync_Settings {
 						</p>
 					</td>
 				</tr>
-
 				<tr>
 					<th scope="row">
 						<label for="erp7sync_default_tax"><?php esc_html_e( 'Select Tax Type', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<div style="display:flex;gap:8px;align-items:center;">
+						<div class="erp7sync-flex-row">
 							<select id="erp7sync_default_tax" name="erp7sync_default_tax" class="regular-text"
 								data-source="tax_templates"
 								data-tax-usage="sale"
@@ -2449,7 +2670,8 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<button type="button" id="refresh-taxes-btn" class="button button-secondary">
-								<span class="dashicons dashicons-update"></span>
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<span class="screen-reader-text"><?php esc_html_e( 'Refresh options from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</button>
 						</div>
 						<p class="description">
@@ -2457,13 +2679,12 @@ class ERP7Sync_Settings {
 						</p>
 					</td>
 				</tr>
-
 				<tr>
 					<th scope="row">
 						<label for="erp7sync_shipping_tax"><?php esc_html_e( 'Select Shipping Tax Type', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<div style="display:flex;gap:8px;align-items:center;">
+						<div class="erp7sync-flex-row">
 							<select id="erp7sync_shipping_tax" name="erp7sync_shipping_tax" class="regular-text"
 								data-source="tax_templates"
 								data-tax-usage="sale"
@@ -2487,7 +2708,8 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<button type="button" id="refresh-shipping-taxes-btn" class="button button-secondary">
-								<span class="dashicons dashicons-update"></span>
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<span class="screen-reader-text"><?php esc_html_e( 'Refresh options from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</button>
 						</div>
 						<p class="description">
@@ -2495,41 +2717,23 @@ class ERP7Sync_Settings {
 						</p>
 					</td>
 				</tr>
-
-				<tr>
-					<th scope="row">
-						<label for="erp7sync_sku_mapping"><?php esc_html_e( 'Odoo SKU Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
-					</th>
-					<td>
-						<select id="erp7sync_sku_mapping" name="erp7sync_sku_mapping" class="regular-text">
-							<option value="default_code" <?php selected( $sku_mapping, 'default_code' ); ?>><?php esc_html_e( 'Internal Reference (default_code)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
-							<option value="barcode" <?php selected( $sku_mapping, 'barcode' ); ?>><?php esc_html_e( 'Barcode', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
-							<option value="id" <?php selected( $sku_mapping, 'id' ); ?>><?php esc_html_e( 'Product ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
-						</select>
-						<p class="description">
-								<?php esc_html_e( 'Map WooCommerce product SKUs to the selected Odoo field.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-						</p>
-					</td>
-				</tr>
-
 				<tr>
 					<th scope="row">
 						<label for="erp7sync_use_fiscal_positions"><?php esc_html_e( 'Use Fiscal Positions', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<label style="display:flex;align-items:center;gap:8px;">
+						<label class="erp7sync-check-label">
 							<input type="checkbox" id="erp7sync_use_fiscal_positions" name="erp7sync_use_fiscal_positions" value="1" <?php checked( $use_fiscal_positions ); ?> />
 								<?php esc_html_e( 'Enable fiscal position mapping for invoices.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 						</label>
 					</td>
 				</tr>
-
 				<tr>
 					<th scope="row">
 						<label for="erp7sync_fiscal_position"><?php esc_html_e( 'Select Fiscal Position', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<div style="display:flex;gap:8px;align-items:center;">
+						<div class="erp7sync-flex-row">
 							<select id="erp7sync_fiscal_position" name="erp7sync_fiscal_position" class="regular-text"
 								data-source="fiscal_positions"
 								data-preloaded="<?php echo ! empty( $fiscal_position_options ) ? 'true' : 'false'; ?>"
@@ -2553,7 +2757,8 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<button type="button" id="refresh-fiscal-positions-btn" class="button button-secondary">
-								<span class="dashicons dashicons-update"></span>
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<span class="screen-reader-text"><?php esc_html_e( 'Refresh options from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</button>
 						</div>
 						<p class="description">
@@ -2563,7 +2768,10 @@ class ERP7Sync_Settings {
 				</tr>
 			</table>
 			
-				<?php submit_button(); ?>
+				<div class="erp7sync-submit-row">
+					<?php submit_button(); ?>
+				</div>
+			</div><!-- .erp7sync-card -->
 		</form>
 			<?php
 	}
@@ -3376,6 +3584,29 @@ class ERP7Sync_Settings {
 
 		$logger = new ERP7Sync_Logger();
 
+		// Clear all logs (non-AJAX — same pattern as Test Logger; more reliable than admin-ajax).
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( isset( $_GET['clear_logs'] ) && isset( $_GET['_wpnonce'] ) ) {
+			$nonce = sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) );
+			if ( wp_verify_nonce( $nonce, 'erp7sync_clear_logs' ) && current_user_can( 'manage_options' ) ) {
+				$cleared = $logger->clear_logs();
+				$redirect = remove_query_arg( array( 'clear_logs', '_wpnonce', 'logs_cleared', 'logs_clear_failed' ) );
+				$redirect = add_query_arg( $cleared ? 'logs_cleared' : 'logs_clear_failed', '1', $redirect );
+				wp_safe_redirect( $redirect );
+				exit;
+			}
+		}
+
+		if ( isset( $_GET['logs_cleared'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display-only flag after redirect.
+			echo '<div class="notice notice-success is-dismissible"><p>';
+			echo esc_html__( 'Logs cleared successfully.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			echo '</p></div>';
+		} elseif ( isset( $_GET['logs_clear_failed'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display-only flag after redirect.
+			echo '<div class="notice notice-error is-dismissible"><p>';
+			echo esc_html__( 'Failed to clear logs. Check database permissions for the odoo_logs table.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			echo '</p></div>';
+		}
+
 		// Test logging if requested.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified below
 		if ( isset( $_GET['test_logging'] ) && isset( $_GET['_wpnonce'] ) ) {
@@ -3422,10 +3653,26 @@ class ERP7Sync_Settings {
 						<span class="dashicons dashicons-download"></span>
 					<?php esc_html_e( 'Download Logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
-					<button type="button" class="button" id="clear-logs-btn">
-						<span class="dashicons dashicons-trash"></span>
-					<?php esc_html_e( 'Clear Logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-					</button>
+					<?php
+					$clear_logs_url = wp_nonce_url(
+						add_query_arg(
+							array(
+								'page'       => 'wc-odoo-settings',
+								'tab'        => 'logs',
+								'clear_logs' => '1',
+							),
+							admin_url( 'admin.php' )
+						),
+						'erp7sync_clear_logs'
+					);
+					?>
+					<a href="<?php echo esc_url( $clear_logs_url ); ?>"
+						class="button"
+						id="clear-logs-btn"
+						onclick="return confirm('<?php echo esc_js( __( 'Are you sure you want to clear all logs? This action cannot be undone.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');">
+						<span class="dashicons dashicons-trash" aria-hidden="true"></span>
+						<?php esc_html_e( 'Clear Logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</a>
 					<select id="log-filter-type" class="button" style="height: 32px; padding: 0 10px; margin-left: 10px;">
 						<option value="" <?php selected( $filter_type, '' ); ?>><?php esc_html_e( 'All Types', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="info" <?php selected( $filter_type, 'info' ); ?>><?php esc_html_e( 'Info', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
@@ -3603,53 +3850,70 @@ class ERP7Sync_Settings {
 		$has_issues = ! $connection_status['is_valid'] || ! $connection_status['has_settings'];
 
 		?>
-		<div class="wc-odoo-issues">
-			<h2><?php esc_html_e( 'Issues & Troubleshooting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-			
-				<?php if ( ! $has_issues ) : ?>
-				<div class="wc-odoo-message success">
-					<span class="dashicons dashicons-yes-alt"></span>
+		<div class="wc-odoo-issues erp7sync-card erp7sync-card--single">
+			<div class="erp7sync-card__header">
+				<span class="dashicons dashicons-sos" aria-hidden="true"></span>
+				<h2><?php esc_html_e( 'Issues & Troubleshooting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+			</div>
+			<p class="description"><?php esc_html_e( 'Automatic health checks for your Odoo connection and configuration.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+
+			<?php if ( ! $has_issues ) : ?>
+				<div class="wc-odoo-message wc-odoo-message--block success" role="status">
+					<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
 					<div>
 						<strong><?php esc_html_e( 'No Issues Found', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
 						<p><?php esc_html_e( 'Your Odoo integration is configured properly and working correctly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 					</div>
 				</div>
+				<p>
+					<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=logs' ) ); ?>" class="button">
+						<?php esc_html_e( 'View Sync Logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</a>
+					<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' ) ); ?>" class="button">
+						<?php esc_html_e( 'Test Connection', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</a>
+				</p>
 			<?php else : ?>
-				<div class="wc-odoo-issues-container">
-					<?php if ( ! $connection_status['has_settings'] ) : ?>
-						<div class="wc-odoo-issue-card warning">
-							<h4><?php esc_html_e( '⚠️ Configuration Required', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
-							<p><?php esc_html_e( 'API connection settings are not configured yet.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-							<div class="wc-odoo-issue-solution">
-								<strong><?php esc_html_e( 'Solution:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<?php esc_html_e( 'Go to the API Settings tab and enter your Odoo connection details.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-								<br>
-								<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' ) ); ?>" class="button button-primary" style="margin-top: 10px;">
-									<?php esc_html_e( 'Configure Now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-								</a>
-							</div>
-						</div>
-					<?php endif; ?>
-					
-					<?php if ( $connection_status['has_settings'] && ! $connection_status['is_valid'] ) : ?>
-						<div class="wc-odoo-issue-card">
-							<h4><?php esc_html_e( '🔴 Connection Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
-							<p><?php esc_html_e( 'Unable to connect to Odoo. Please verify your connection settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-							<div class="wc-odoo-issue-solution">
-								<strong><?php esc_html_e( 'Possible Solutions:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<ul style="margin: 10px 0; padding-left: 20px;">
-									<li><?php esc_html_e( 'Verify your Odoo URL is correct and accessible', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
-									<li><?php esc_html_e( 'Check your username and password', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
-									<li><?php esc_html_e( 'Ensure your odoo-connector-server is running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
-									<li><?php esc_html_e( 'Check firewall and network connectivity', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
-								</ul>
-								<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' ) ); ?>" class="button button-primary">
-									<?php esc_html_e( 'Check Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-								</a>
-							</div>
-						</div>
-					<?php endif; ?>
-				</div>
+				<?php if ( ! $connection_status['has_settings'] ) : ?>
+					<div class="erp7sync-note">
+						<strong class="erp7sync-note-label">
+							<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+							<?php esc_html_e( 'Configuration Required', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						</strong>
+						<p><?php esc_html_e( 'API connection settings are not configured yet.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						<p>
+							<strong><?php esc_html_e( 'Solution:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+							<?php esc_html_e( 'Go to the API Settings tab and enter your Odoo connection details.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						</p>
+						<p>
+							<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' ) ); ?>" class="button button-primary">
+								<?php esc_html_e( 'Configure Now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</a>
+						</p>
+					</div>
+				<?php endif; ?>
+
+				<?php if ( $connection_status['has_settings'] && ! $connection_status['is_valid'] ) : ?>
+					<div class="erp7sync-note erp7sync-note--error">
+						<strong class="erp7sync-note-label">
+							<span class="dashicons dashicons-dismiss" aria-hidden="true"></span>
+							<?php esc_html_e( 'Connection Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						</strong>
+						<p><?php esc_html_e( 'Unable to connect to Odoo. Please verify your connection settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						<p><strong><?php esc_html_e( 'Possible Solutions:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong></p>
+						<ul class="erp7sync-issues-list">
+							<li><?php esc_html_e( 'Verify your Odoo URL is correct and accessible', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+							<li><?php esc_html_e( 'Check your username and password', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+							<li><?php esc_html_e( 'Ensure the OdooConnector service is reachable', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+							<li><?php esc_html_e( 'Check firewall and network connectivity', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+						</ul>
+						<p>
+							<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' ) ); ?>" class="button button-primary">
+								<?php esc_html_e( 'Check Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</a>
+						</p>
+					</div>
+				<?php endif; ?>
 			<?php endif; ?>
 		</div>
 			<?php
@@ -3694,7 +3958,6 @@ class ERP7Sync_Settings {
 					'order_status_sync_cancel' => isset( $_POST['erp7sync_order_status_sync_cancel'] ) ? 'yes' : 'no',
 					'order_status_sync_payment' => isset( $_POST['erp7sync_order_status_sync_payment'] ) ? 'yes' : 'no',
 					'order_auto_validate' => isset( $_POST['erp7sync_order_auto_validate'] ) ? 'yes' : 'no',
-					'order_auto_register_payment' => isset( $_POST['erp7sync_order_auto_register_payment'] ) ? 'yes' : 'no',
 					'order_auto_confirm_shipment' => isset( $_POST['erp7sync_order_auto_confirm_shipment'] ) ? 'yes' : 'no',
 					'order_force_invoice_date_to_order_date' => isset( $_POST['erp7sync_order_force_invoice_date_to_order_date'] ) ? 'yes' : 'no',
 					'order_creation_state' => sanitize_text_field( wp_unslash( $_POST['erp7sync_order_creation_state'] ?? 'quotation' ) ),
@@ -3819,7 +4082,6 @@ class ERP7Sync_Settings {
 		$order_status_sync_cancel = ( $unified_settings['order_status_sync_cancel'] ?? 'no' ) === 'yes';
 		$order_status_sync_payment = ( $unified_settings['order_status_sync_payment'] ?? 'no' ) === 'yes';
 		$order_auto_validate = ( $unified_settings['order_auto_validate'] ?? 'no' ) === 'yes';
-		$order_auto_register_payment = ( $unified_settings['order_auto_register_payment'] ?? 'no' ) === 'yes';
 		$order_auto_confirm_shipment = ( $unified_settings['order_auto_confirm_shipment'] ?? 'no' ) === 'yes';
 		$order_force_invoice_date_to_order_date = ( $unified_settings['order_force_invoice_date_to_order_date'] ?? 'no' ) === 'yes';
 		$order_creation_state = $unified_settings['order_creation_state'] ?? 'quotation';
@@ -3855,7 +4117,7 @@ class ERP7Sync_Settings {
 		$warehouse_options = $selected_company ? $this->get_cached_warehouse_options( $selected_company ) : array();
 
 		// Get progress.
-		$is_running = get_option( 'erp7sync_order_export_running', false );
+		$is_running = erp7sync_order_export_running();
 		$total = (int) get_option( 'erp7sync_order_export_count', 0 );
 		$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
 		$completed = $total - $remaining;
@@ -3864,7 +4126,7 @@ class ERP7Sync_Settings {
 		
 		// If export is marked running but nothing remains, consider it completed.
 		if ( $is_running && $total > 0 && $remaining <= 0 ) {
-			update_option( 'erp7sync_order_export_running', false );
+			erp7sync_set_order_export_running( false );
 			if ( empty( $last_sync ) ) {
 				update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 			}
@@ -3885,7 +4147,28 @@ class ERP7Sync_Settings {
 			}
 		}
 
-		// Queue Management: hidden for now; set to true to show when order export/queue has activity (see JS show/hide logic).
+		// Manual order import running state (keep Stop visible after refresh).
+		$order_import_is_running = (bool) get_option( 'erp7sync_order_import_running', false );
+		$order_import_remaining  = (int) get_option( 'erp7sync_order_import_remaining', 0 );
+		$order_import_total      = (int) get_option( 'erp7sync_order_import_count', 0 );
+		$order_import_queue_active = false;
+		if ( class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			$order_import_api_queue = new ERP7Sync_Api_Queue();
+			$order_import_queue_active = (
+				$order_import_api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT ) > 0
+				|| $order_import_api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK ) > 0
+				|| $order_import_api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_PROCESSING ) > 0
+				|| $order_import_api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED ) > 0
+			);
+		}
+		if ( $order_import_is_running && ! $order_import_queue_active && $order_import_remaining <= 0 ) {
+			update_option( 'erp7sync_order_import_running', false );
+			$order_import_is_running = false;
+		} elseif ( ! $order_import_is_running && $order_import_queue_active ) {
+			$order_import_is_running = true;
+		}
+
+		// Queue Management: hidden — export progress is already surfaced by the progress bar above.
 		$queue_management_section_enabled = false;
 		$queue_management_visible = $queue_management_section_enabled && ( $is_running || ( class_exists( 'ERP7Sync_Queue' ) && ERP7Sync_Queue::size( 'orders' ) > 0 ) );
 
@@ -3893,84 +4176,86 @@ class ERP7Sync_Settings {
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=orders' ) ); ?>">
 		<?php wp_nonce_field( 'erp7sync_order_settings', 'erp7sync_order_settings_nonce' ); ?>
 			
-			<!-- Queue Management Section (hidden when $queue_management_section_enabled is false; re-enable for future use) -->
-			<div id="wc-odoo-queue-management-wrap" data-queue-section-enabled="<?php echo $queue_management_section_enabled ? '1' : '0'; ?>" style="margin: 20px 0; <?php echo $queue_management_visible ? '' : 'display: none;'; ?>">
-			<div class="wc-odoo-settings-section" style="padding: 20px; background: linear-gradient(135deg, #f5f5f5 0%, #ffffff 100%); border: 2px solid #646970; border-left: 5px solid #646970; border-radius: 4px; box-shadow: 0 2px 4px rgba(100, 105, 112, 0.1);">
-				<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px;">
-					<span class="dashicons dashicons-list-view" style="font-size: 24px; color: #646970; width: 24px; height: 24px;"></span>
-					<h2 style="margin: 0; color: #646970;"><?php esc_html_e( 'Queue Management', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+			<!-- Queue Management Section (auto-shown while the orders queue/export has activity) -->
+			<div id="wc-odoo-queue-management-wrap" data-queue-section-enabled="<?php echo $queue_management_section_enabled ? '1' : '0'; ?>" style="<?php echo $queue_management_visible ? '' : 'display: none;'; ?>">
+			<div class="wc-odoo-dashboard-section">
+				<div class="erp7sync-card__header">
+					<span class="dashicons dashicons-list-view" aria-hidden="true"></span>
+					<h2><?php esc_html_e( 'Queue Management', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
 				</div>
-				<p style="margin: 0 0 15px 0; color: #666;"><?php esc_html_e( 'Manage and monitor the queue system. Process jobs manually or view batch progress.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-				
-				<div style="display: flex; gap: 10px; margin-bottom: 20px;">
+				<p class="erp7sync-muted"><?php esc_html_e( 'Manage and monitor the queue system. Process jobs manually or view batch progress.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+
+				<div class="erp7sync-flex-row">
 					<button type="button" id="wc-odoo-run-queue-now-btn" class="button button-primary">
-						<span class="dashicons dashicons-controls-play" style="margin-right: 5px; vertical-align: middle;"></span>
+						<span class="dashicons dashicons-controls-play" aria-hidden="true"></span>
 						<?php esc_html_e( 'Run Queue Now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
-					<button type="button" id="wc-odoo-clear-all-queues-btn" class="button button-secondary" style="background-color: #dc3232; color: #fff; border-color: #dc3232;">
+					<button type="button" id="wc-odoo-clear-all-queues-btn" class="button erp7sync-button-danger">
 						<span class="dashicons dashicons-dismiss" aria-hidden="true"></span>
 						<?php esc_html_e( 'Clear All Queues', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
 				</div>
-				
-				<div id="wc-odoo-queue-status" style="margin-top: 15px; padding: 10px; background: #f9f9f9; border-radius: 4px; display: none;">
-					<p id="wc-odoo-queue-status-message" style="margin: 0;"></p>
+
+				<div id="wc-odoo-queue-status" class="erp7sync-subpanel" style="display: none;">
+					<p id="wc-odoo-queue-status-message"></p>
 				</div>
-				
+
 				<!-- Unified Queue Monitoring (Orders tab: only orders queue; product import is not shown here) -->
-				<div id="wc-odoo-unified-queue-monitor" data-queue-filter="orders" style="margin-top: 20px; padding: 15px; background: #f9f9f9; border: 1px solid #ddd; border-radius: 4px;">
-					<h3 style="margin: 0 0 15px 0;"><?php esc_html_e( 'Queue Status & Batch Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-					
+				<div id="wc-odoo-unified-queue-monitor" data-queue-filter="orders" class="erp7sync-subpanel">
+					<h3><?php esc_html_e( 'Queue Status & Batch Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+
 					<!-- Process ID -->
-					<div id="wc-odoo-queue-process-id" style="margin-bottom: 15px; padding: 10px; background: #fff; border: 1px solid #ddd; border-radius: 4px; display: none;">
-						<strong style="display: block; color: #666; font-size: 12px; margin-bottom: 5px;"><?php esc_html_e( 'Process ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong>
-						<span id="wc-odoo-process-id-value" style="font-family: monospace; font-size: 13px; color: #2271b1; cursor: pointer; user-select: all;" title="<?php esc_attr_e( 'Click to copy', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"></span>
-						<button type="button" class="button button-small" id="wc-odoo-copy-process-id" style="margin-left: 10px; font-size: 11px; padding: 2px 8px; height: auto; line-height: 1.5;"><?php esc_html_e( 'Copy', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+					<div id="wc-odoo-queue-process-id" class="erp7sync-choice-tile" style="display: none;">
+						<strong class="erp7sync-muted"><?php esc_html_e( 'Process ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong>
+						<span id="wc-odoo-process-id-value" class="erp7sync-code" title="<?php esc_attr_e( 'Click to copy', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"></span>
+						<button type="button" class="button button-small" id="wc-odoo-copy-process-id"><?php esc_html_e( 'Copy', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
 					</div>
-					
+
 					<!-- Summary Metrics -->
-					<div id="wc-odoo-queue-summary" style="margin-bottom: 15px;">
-						<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin-bottom: 15px;">
-							<div style="padding: 10px; background: #fff; border: 1px solid #ddd; border-radius: 4px;">
-								<strong style="display: block; color: #666; font-size: 12px; margin-bottom: 5px;"><?php esc_html_e( 'Pending Jobs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<span id="wc-odoo-queue-pending" style="font-size: 24px; font-weight: bold; color: #2271b1;">0</span>
+					<div id="wc-odoo-queue-summary">
+						<div class="wc-odoo-stats-container">
+							<div class="wc-odoo-stat-card">
+								<h3 id="wc-odoo-queue-pending">0</h3>
+								<p><?php esc_html_e( 'Pending Jobs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							</div>
-							<div style="padding: 10px; background: #fff; border: 1px solid #ddd; border-radius: 4px;">
-								<strong style="display: block; color: #666; font-size: 12px; margin-bottom: 5px;"><?php esc_html_e( 'Active Batches', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<span id="wc-odoo-queue-active-batches" style="font-size: 24px; font-weight: bold; color: #46b450;">0</span>
+							<div class="wc-odoo-stat-card">
+								<h3 id="wc-odoo-queue-active-batches">0</h3>
+								<p><?php esc_html_e( 'Active Batches', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							</div>
-							<div style="padding: 10px; background: #fff; border: 1px solid #ddd; border-radius: 4px;">
-								<strong style="display: block; color: #666; font-size: 12px; margin-bottom: 5px;"><?php esc_html_e( 'Completed Jobs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<span id="wc-odoo-queue-completed" style="font-size: 24px; font-weight: bold; color: #46b450;">0</span>
+							<div class="wc-odoo-stat-card">
+								<h3 id="wc-odoo-queue-completed">0</h3>
+								<p><?php esc_html_e( 'Completed Jobs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							</div>
-							<div style="padding: 10px; background: #fff; border: 1px solid #ddd; border-radius: 4px;">
-								<strong style="display: block; color: #666; font-size: 12px; margin-bottom: 5px;"><?php esc_html_e( 'Failed Jobs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<span id="wc-odoo-queue-failed" style="font-size: 24px; font-weight: bold; color: #d63638;">0</span>
+							<div class="wc-odoo-stat-card">
+								<h3 id="wc-odoo-queue-failed">0</h3>
+								<p><?php esc_html_e( 'Failed Jobs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							</div>
 						</div>
-						
+
 						<!-- Overall Progress Bar -->
-						<div id="wc-odoo-overall-progress" style="margin-top: 15px; padding: 10px; background: #fff; border: 1px solid #ddd; border-radius: 4px; display: none;">
-							<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-								<strong style="color: #666; font-size: 12px;"><?php esc_html_e( 'Overall Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<span id="wc-odoo-overall-progress-text" style="font-size: 12px; font-weight: bold; color: #2271b1;">0%</span>
-							</div>
-							<div style="background: #f0f0f0; border-radius: 4px; padding: 2px; height: 20px; position: relative;">
-								<div id="wc-odoo-overall-progress-bar" style="background: linear-gradient(90deg, #2271b1 0%, #46b450 100%); height: 100%; border-radius: 2px; width: 0%; transition: width 0.3s ease; display: flex; align-items: center; justify-content: center;">
-									<span id="wc-odoo-overall-progress-inner-text" style="font-size: 11px; font-weight: bold; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.2);"></span>
+						<div id="wc-odoo-overall-progress" class="erp7sync-choice-tile" style="display: none;">
+							<div class="erp7sync-progress-fluid">
+								<div class="erp7sync-flex-row">
+									<strong class="erp7sync-muted"><?php esc_html_e( 'Overall Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+									<span id="wc-odoo-overall-progress-text">0%</span>
+								</div>
+								<div class="wc-odoo-progress-bar erp7sync-progress-fluid">
+									<div id="wc-odoo-overall-progress-bar" class="wc-odoo-progress-fill" style="width: 0%;">
+										<span id="wc-odoo-overall-progress-inner-text" class="erp7sync-progress-inner"></span>
+									</div>
+								</div>
+								<div id="wc-odoo-overall-progress-details" class="wc-odoo-progress-text">
+									<span id="wc-odoo-overall-progress-completed">0</span> / <span id="wc-odoo-overall-progress-total">0</span> <?php esc_html_e( 'jobs processed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 								</div>
 							</div>
-							<div id="wc-odoo-overall-progress-details" style="margin-top: 5px; font-size: 11px; color: #666;">
-								<span id="wc-odoo-overall-progress-completed">0</span> / <span id="wc-odoo-overall-progress-total">0</span> <?php esc_html_e( 'jobs processed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-							</div>
 						</div>
 					</div>
-					
+
 					<!-- Batch Progress Table -->
-					<div style="margin-top: 15px;">
-						<h4 style="margin: 0 0 10px 0; font-size: 14px;"><?php esc_html_e( 'Batch Details', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
-						<div style="overflow-x: auto; overflow-y: auto; max-height: 500px; border: 1px solid #ccd0d4; border-radius: 4px;">
-							<table class="wp-list-table widefat fixed striped" id="wc-odoo-batches-table" style="margin: 0;">
+					<div>
+						<h4><?php esc_html_e( 'Batch Details', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
+						<div class="wc-odoo-table-container erp7sync-table-scroll">
+							<table class="wp-list-table widefat fixed striped" id="wc-odoo-batches-table">
 								<thead>
 									<tr>
 										<th style="width: 200px;"><?php esc_html_e( 'Batch ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
@@ -3986,9 +4271,11 @@ class ERP7Sync_Settings {
 								</thead>
 								<tbody id="wc-odoo-batches-tbody">
 									<tr>
-										<td colspan="8" style="text-align: center; padding: 20px;">
-											<span class="spinner is-active" style="float: none; margin: 0;"></span>
-											<?php esc_html_e( 'Loading batch data...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+										<td colspan="9">
+											<div class="wc-odoo-empty-state">
+												<span class="spinner is-active"></span>
+												<p><?php esc_html_e( 'Loading batch data...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+											</div>
 										</td>
 									</tr>
 								</tbody>
@@ -4004,87 +4291,83 @@ class ERP7Sync_Settings {
 			</div>
 
 			<!-- Two-Column Layout for Order Import/Export Settings -->
-			<div style="display: flex; gap: 20px; margin: 30px 0; flex-wrap: wrap;">
-				
+			<div class="erp7sync-two-col">
+
 				<!-- Left Column: WooCommerce → Odoo (Export) -->
-				<div style="flex: 1; min-width: 400px; padding: 25px; background: #ffffff; border: 2px solid #46b450; border-radius: 12px; box-shadow: 0 4px 6px rgba(70, 180, 80, 0.1);">
-					<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 15px; padding-bottom: 15px; border-bottom: 2px solid #f0f0f0;">
-						<span class="dashicons dashicons-upload" style="font-size: 28px; color: #46b450; width: 28px; height: 28px;"></span>
-						<h2 style="margin: 0; color: #46b450; font-size: 20px;"><?php esc_html_e( 'WooCommerce → Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-					</div>
-					<div style="display: flex; align-items: center; gap: 8px; margin: 0 0 20px 0; padding: 10px; background: rgba(70, 180, 80, 0.08); border-radius: 6px; font-size: 13px;">
-						<span style="color: #333; font-weight: 600;"><?php esc_html_e( 'WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-						<span class="dashicons dashicons-arrow-right-alt" style="font-size: 20px; color: #46b450;"></span>
-						<span style="color: #333; font-weight: 600;"><?php esc_html_e( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				<div class="erp7sync-card erp7sync-card--export">
+					<div class="erp7sync-card__header">
+						<span class="dashicons dashicons-upload" aria-hidden="true"></span>
+						<h2><?php esc_html_e( 'WooCommerce → Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
 					</div>
 					<!-- Master setting: Enable WooCommerce → Odoo -->
-					<table class="form-table" style="margin-bottom: 20px;">
+					<table class="form-table">
 						<tr>
-							<th scope="row" style="padding-left: 0;">
+							<th scope="row">
 								<label for="erp7sync_order_wc_to_odoo_enabled"><?php esc_html_e( 'Enable WooCommerce → Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 							</th>
-							<td style="padding-left: 0;">
-								<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<td>
+								<label class="erp7sync-check-label">
 									<input type="checkbox" id="erp7sync_order_wc_to_odoo_enabled" name="erp7sync_order_wc_to_odoo_enabled" value="1" <?php checked( $order_wc_to_odoo_enabled ); ?>>
-									<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Master switch: allow order export and sync from WooCommerce to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+									<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Master switch: allow order export and sync from WooCommerce to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
 							</td>
 						</tr>
 					</table>
-					<div id="wc-odoo-wc-to-odoo-content" class="wc-odoo-wc-to-odoo-content" style="<?php echo $order_wc_to_odoo_enabled ? '' : 'opacity: 0.6; pointer-events: none;'; ?>">
-					<p class="description" style="color: #666; margin-bottom: 25px; line-height: 1.6;"><?php esc_html_e( 'Configure order export from WooCommerce to Odoo, including invoice handling, payment reconciliation, refunds, and advanced settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-				
+					<div id="wc-odoo-wc-to-odoo-content" class="wc-odoo-wc-to-odoo-content<?php echo $order_wc_to_odoo_enabled ? '' : ' erp7sync-disabled'; ?>">
+					<p class="description"><?php esc_html_e( 'Configure order export from WooCommerce to Odoo, including invoice handling, payment reconciliation, refunds, and advanced settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+
 				<!-- Manual Export Button -->
-				<div style="margin-bottom: 30px; padding: 15px; background: rgba(70, 180, 80, 0.05); border-radius: 4px;">
-					<h3 style="margin: 0 0 10px 0; font-size: 16px;"><?php esc_html_e( 'Manual Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-					<p style="margin: 0 0 15px 0; color: #666; font-size: 13px;"><?php esc_html_e( 'Start a manual order export to Odoo. This will process all unsynced orders in real-time.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-					<button type="button" id="wc-odoo-export-orders-btn" class="button button-primary" style="background-color: #46b450; border-color: #46b450;" <?php echo $is_running ? 'disabled' : ''; ?>>
+				<div class="erp7sync-subpanel erp7sync-subpanel--export">
+					<h3><?php esc_html_e( 'Manual Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					<p class="description"><?php esc_html_e( 'Start a manual order export to Odoo. This will process all unsynced orders in real-time.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					<button type="button" id="wc-odoo-export-orders-btn" class="button button-primary" <?php echo $is_running ? 'disabled' : ''; ?>>
 						<span class="dashicons dashicons-upload" aria-hidden="true"></span>
 						<?php echo $is_running ? esc_html__( 'Export Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : esc_html__( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
-					<button type="button" id="wc-odoo-stop-order-export-btn" class="button" style="background-color: #dc3232; border-color: #dc3232; color: #fff; margin-left: 8px; <?php echo $is_running ? '' : 'display: none;'; ?>">
+					<button type="button" id="wc-odoo-stop-order-export-btn" class="button erp7sync-button-danger" style="<?php echo $is_running ? '' : 'display: none;'; ?>">
 						<span class="dashicons dashicons-dismiss" aria-hidden="true"></span>
 						<?php esc_html_e( 'Stop Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
-					
-					<?php if ( $is_running ) : ?>
-						<div id="wc-odoo-order-export-progress" style="margin-top: 20px; padding: 15px; background: rgba(70, 180, 80, 0.05); border-radius: 4px; border: 1px solid rgba(70, 180, 80, 0.2);">
-							<h3 style="color: #46b450; margin-top: 0;"><?php esc_html_e( 'Export Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-							<div style="background: #f0f0f0; border-radius: 4px; padding: 2px; margin: 10px 0;">
-								<div style="background: linear-gradient(90deg, #46b450 0%, #2271b1 100%); height: 24px; border-radius: 2px; width: <?php echo esc_attr( $progress ); ?>%; transition: width 0.3s;"></div>
-							</div>
-							<p>
-								<strong><?php esc_html_e( 'Status:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<span id="wc-odoo-order-export-status">
-									<?php echo $is_running ? esc_html__( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : esc_html__( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-								</span>
-							</p>
-							<p>
-								<strong><?php esc_html_e( 'Progress:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<span id="wc-odoo-order-export-count"><?php echo esc_html( $completed ); ?></span> / 
-								<span id="wc-odoo-order-export-total"><?php echo esc_html( $total ); ?></span>
-								(<?php echo esc_html( $progress ); ?>%)
-							</p>
-							<?php if ( $last_sync ) : ?>
-							<p>
-								<strong><?php esc_html_e( 'Last Completed:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-								<?php echo esc_html( $last_sync ); ?>
-							</p>
-							<?php endif; ?>
+
+					<div id="wc-odoo-order-export-progress" style="<?php echo $is_running ? '' : 'display: none;'; ?>">
+						<h3><?php esc_html_e( 'Export Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+						<div class="wc-odoo-progress-bar erp7sync-progress-fluid">
+							<div id="wc-odoo-order-export-progress-fill" class="wc-odoo-progress-fill" style="width: <?php echo esc_attr( $progress ); ?>%;"></div>
 						</div>
-					<?php endif; ?>
+						<p>
+							<strong><?php esc_html_e( 'Status:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+							<span id="wc-odoo-order-export-status">
+								<?php echo $is_running ? esc_html__( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : esc_html__( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</span>
+						</p>
+						<p id="wc-odoo-order-export-progress-line">
+							<strong><?php esc_html_e( 'Progress:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+							<span id="wc-odoo-order-export-count"><?php echo esc_html( $completed ); ?></span> /
+							<span id="wc-odoo-order-export-total"><?php echo esc_html( $total ); ?></span>
+							(<?php echo esc_html( $progress ); ?>%)
+						</p>
+						<?php if ( $last_sync ) : ?>
+						<p>
+							<strong><?php esc_html_e( 'Last Completed:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+							<?php echo esc_html( $last_sync ); ?>
+						</p>
+						<?php endif; ?>
+					</div>
 				</div>
-				
+
 				<!-- Export Settings -->
+				<details class="erp7sync-details" open>
+					<summary><?php esc_html_e( 'Basics', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></summary>
+					<div class="erp7sync-details__body">
 				<table class="form-table">
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_order_sync_enabled"><?php esc_html_e( 'Enable Order Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_sync_enabled" name="erp7sync_order_sync_enabled" value="1" <?php checked( $order_sync_enabled ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Automatically export orders from WooCommerce to Odoo as sales orders/quotations in real-time (via webhooks) or scheduled cron jobs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically export orders from WooCommerce to Odoo as sales orders/quotations in real-time (via webhooks) or scheduled cron jobs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</td>
 					</tr>
@@ -4093,9 +4376,9 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_export_on_checkout"><?php esc_html_e( 'Export on Checkout', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_export_on_checkout" name="erp7sync_order_export_on_checkout" value="1" <?php checked( $export_on_checkout ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Automatically export orders to Odoo when customers complete checkout', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically export orders to Odoo when customers complete checkout', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</td>
 					</tr>
@@ -4104,9 +4387,9 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_use_wc_order_number"><?php esc_html_e( 'Set Odoo Order Number Same as WooCommerce Order Number', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_use_wc_order_number" name="erp7sync_order_use_wc_order_number" value="1" <?php checked( $order_use_wc_order_number ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Use the exact WooCommerce order number in Odoo (instead of Odoo\'s sequence)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Use the exact WooCommerce order number in Odoo (instead of Odoo\'s sequence)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 							<div id="erp7sync_order_number_prefix_suffix" style="margin-top: 10px; <?php echo $order_use_wc_order_number ? '' : 'display: none;'; ?>">
 								<p>
@@ -4126,14 +4409,22 @@ class ERP7Sync_Settings {
 							</div>
 						</td>
 					</tr>
+				</table>
+					</div>
+				</details>
+
+				<details class="erp7sync-details" <?php echo ( $order_export_invoice || $order_mark_invoice_paid || $order_auto_register_payment || $order_refund_sync_enabled ) ? 'open' : ''; ?>>
+					<summary><?php esc_html_e( 'Invoicing & Payments', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></summary>
+					<div class="erp7sync-details__body">
+				<table class="form-table">
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_order_export_invoice"><?php esc_html_e( 'Export Invoice', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_export_invoice" name="erp7sync_order_export_invoice" value="1" <?php checked( $order_export_invoice ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Automatically create and export invoices in Odoo for imported WooCommerce orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically create and export invoices in Odoo for imported WooCommerce orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 							<div id="erp7sync_order_invoice_create_for_options" style="margin-top: 10px; <?php echo $order_export_invoice ? '' : 'display: none;'; ?>">
 								<?php
@@ -4141,15 +4432,15 @@ class ERP7Sync_Settings {
 								?>
 								<fieldset>
 									<legend class="screen-reader-text"><?php esc_html_e( 'Create Invoice For Order Statuses', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></legend>
-									<div style="max-height: 200px; overflow-y: auto; border: 1px solid #ddd; padding: 10px; background: #fff;">
+									<div class="erp7sync-scroll-box erp7sync-check-list">
 										<?php foreach ( $order_statuses as $status_key => $status_label ) : ?>
-											<label style="display: block; margin: 5px 0;">
+											<label>
 												<input type="checkbox" name="erp7sync_order_invoice_create_for[]" value="<?php echo esc_attr( $status_key ); ?>" <?php checked( in_array( $status_key, $order_invoice_create_for, true ) ); ?>>
 												<?php echo esc_html( $status_label ); ?>
 											</label>
 										<?php endforeach; ?>
 									</div>
-									<p class="description" style="margin-top: 10px;">
+									<p class="description">
 										<?php esc_html_e( 'Select which WooCommerce order statuses should trigger invoice creation in Odoo. Invoices will only be created for orders with the selected statuses.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									</p>
 								</fieldset>
@@ -4161,9 +4452,9 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_mark_invoice_paid"><?php esc_html_e( 'Mark Invoice as Paid / In Payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_mark_invoice_paid" name="erp7sync_order_mark_invoice_paid" value="1" <?php checked( $order_mark_invoice_paid ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Auto-register payment or mark invoice as paid upon import. Enable payment registration to auto-reconcile; supports mapping WooCommerce payment gateways to Odoo journals', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Auto-register payment or mark invoice as paid upon import. Enable payment registration to auto-reconcile; supports mapping WooCommerce payment gateways to Odoo journals', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 							<div id="erp7sync_order_invoice_paid_for_options" style="margin-top: 10px; <?php echo $order_mark_invoice_paid ? '' : 'display: none;'; ?>">
 								<?php
@@ -4173,15 +4464,15 @@ class ERP7Sync_Settings {
 									<label style="display: block; font-weight: 600; margin-bottom: 8px;">
 										<?php esc_html_e( 'Mark Invoice as Paid on Odoo for these statuses:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									</label>
-									<div style="max-height: 150px; overflow-y: auto; border: 1px solid #ddd; padding: 10px; background: #fff;">
+									<div class="erp7sync-scroll-box erp7sync-scroll-box--short erp7sync-check-list">
 										<?php foreach ( $order_statuses as $status_key => $status_label ) : ?>
-											<label style="display: block; margin: 5px 0;">
+											<label>
 												<input type="checkbox" name="erp7sync_order_invoice_paid_for_statuses[]" value="<?php echo esc_attr( $status_key ); ?>" <?php checked( in_array( $status_key, $order_invoice_paid_for_statuses, true ) ); ?>>
 												<?php echo esc_html( $status_label ); ?>
 											</label>
 										<?php endforeach; ?>
 									</div>
-									<p class="description" style="margin-top: 5px;">
+									<p class="description">
 										<?php esc_html_e( 'Select which WooCommerce order statuses should trigger marking invoices as paid in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									</p>
 								</div>
@@ -4189,15 +4480,15 @@ class ERP7Sync_Settings {
 									<label style="display: block; font-weight: 600; margin-bottom: 8px;">
 										<?php esc_html_e( 'Mark Invoice as In Payment on Odoo for these statuses:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									</label>
-									<div style="max-height: 150px; overflow-y: auto; border: 1px solid #ddd; padding: 10px; background: #fff;">
+									<div class="erp7sync-scroll-box erp7sync-scroll-box--short erp7sync-check-list">
 										<?php foreach ( $order_statuses as $status_key => $status_label ) : ?>
-											<label style="display: block; margin: 5px 0;">
+											<label>
 												<input type="checkbox" name="erp7sync_order_invoice_in_payment_for_statuses[]" value="<?php echo esc_attr( $status_key ); ?>" <?php checked( in_array( $status_key, $order_invoice_in_payment_for_statuses, true ) ); ?>>
 												<?php echo esc_html( $status_label ); ?>
 											</label>
 										<?php endforeach; ?>
 									</div>
-									<p class="description" style="margin-top: 5px;">
+									<p class="description">
 										<?php esc_html_e( 'Select which WooCommerce order statuses should trigger marking invoices as in payment in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									</p>
 								</div>
@@ -4209,9 +4500,9 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_auto_register_payment"><?php esc_html_e( 'Auto-Register Payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_auto_register_payment" name="erp7sync_order_auto_register_payment" value="1" <?php checked( $order_auto_register_payment ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Automatically register payment for all invoices upon creation (regardless of order status). This will create payment records and reconcile invoices in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically register payment for all invoices upon creation (regardless of order status). This will create payment records and reconcile invoices in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</td>
 					</tr>
@@ -4220,86 +4511,32 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_refund_sync_enabled"><?php esc_html_e( 'Enable Refund Order Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_refund_sync_enabled" name="erp7sync_order_refund_sync_enabled" value="1" <?php checked( $order_refund_sync_enabled ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Sync refunds/credit notes from WooCommerce to Odoo (and optionally back). Supports partial/full refunds with automatic credit note creation', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Sync refunds/credit notes from WooCommerce to Odoo (and optionally back). Supports partial/full refunds with automatic credit note creation', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 							<div id="erp7sync_order_refund_options" style="margin-top: 15px; <?php echo $order_refund_sync_enabled ? '' : 'display: none;'; ?>">
 								<label style="display: block; margin-bottom: 10px;">
 									<input type="checkbox" id="erp7sync_order_refund_auto_post" name="erp7sync_order_refund_auto_post" value="1" <?php checked( $order_refund_auto_post ); ?>>
-									<span class="description" style="display: inline; margin-left: 5px;"><?php esc_html_e( 'Automatically post credit notes after creation (change from draft to posted)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+									<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically post credit notes after creation (change from draft to posted)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
 								<label style="display: block;">
 									<input type="checkbox" id="erp7sync_order_refund_auto_reconcile" name="erp7sync_order_refund_auto_reconcile" value="1" <?php checked( $order_refund_auto_reconcile ); ?>>
-									<span class="description" style="display: inline; margin-left: 5px;"><?php esc_html_e( 'Automatically reconcile credit notes with original invoices (requires additional implementation)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+									<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically reconcile credit notes with original invoices (requires additional implementation)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
 							</div>
 						</td>
 					</tr>
 				</table>
-				
+					</div>
+				</details>
+
 				<!-- Advanced Export Settings -->
-				<div style="margin-top: 30px; padding-top: 30px; border-top: 2px solid rgba(70, 180, 80, 0.15);">
-					<h3 style="margin: 0 0 15px 0; font-size: 18px; color: #46b450; font-weight: 600;"><?php esc_html_e( 'Advanced Export Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+				<details class="erp7sync-details">
+					<summary><?php esc_html_e( 'Advanced Mappings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></summary>
+					<div class="erp7sync-details__body">
 					<table class="form-table">
 
-			<?php
-			/*
-			// Workflow Automation Section - Commented out for now
-			<!-- Workflow Automation Section -->
-			<div class="wc-odoo-settings-section" style="margin: 20px 0; padding: 20px; background: #fff; border: 1px solid #ccd0d4; border-radius: 4px;">
-				<h2 style="margin-top: 0;"><?php esc_html_e( 'Workflow Automation for Imported Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-				<p class="description"><?php esc_html_e( 'Automate actions after order import to streamline your workflow.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-				
-				<table class="form-table">
-					<tr>
-						<th scope="row">
-							<label for="erp7sync_order_auto_validate"><?php esc_html_e( 'Auto-Validate/Confirm Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
-						</th>
-						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
-								<input type="checkbox" id="erp7sync_order_auto_validate" name="erp7sync_order_auto_validate" value="1" <?php checked( $order_auto_validate ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Automatically validate/confirm orders in Odoo after import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-							</label>
-						</td>
-					</tr>
-					<tr>
-						<th scope="row">
-							<label for="erp7sync_order_auto_register_payment"><?php esc_html_e( 'Auto-Register Payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
-						</th>
-						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
-								<input type="checkbox" id="erp7sync_order_auto_register_payment" name="erp7sync_order_auto_register_payment" value="1" <?php checked( $order_auto_register_payment ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Automatically register payment for imported orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-							</label>
-						</td>
-					</tr>
-					<tr>
-						<th scope="row">
-							<label for="erp7sync_order_auto_confirm_shipment"><?php esc_html_e( 'Auto-Confirm Shipment/Delivery', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
-						</th>
-						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
-								<input type="checkbox" id="erp7sync_order_auto_confirm_shipment" name="erp7sync_order_auto_confirm_shipment" value="1" <?php checked( $order_auto_confirm_shipment ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Automatically confirm shipment/delivery for imported orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-							</label>
-						</td>
-					</tr>
-					<tr>
-						<th scope="row">
-							<label for="erp7sync_order_force_invoice_date_to_order_date"><?php esc_html_e( 'Force Invoice Date to Order Date', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
-						</th>
-						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
-								<input type="checkbox" id="erp7sync_order_force_invoice_date_to_order_date" name="erp7sync_order_force_invoice_date_to_order_date" value="1" <?php checked( $order_force_invoice_date_to_order_date ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Set invoice date to match the order date instead of the creation date', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-							</label>
-						</td>
-					</tr>
-				</table>
-			</div>
-			*/
-			?>
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_order_creation_state"><?php esc_html_e( 'Odoo Order Creation State', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
@@ -4331,9 +4568,9 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_sync_tax_included"><?php esc_html_e( 'Sync Tax-Included Price', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_sync_tax_included" name="erp7sync_order_sync_tax_included" value="1" <?php checked( $order_sync_tax_included ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Import prices as tax-inclusive (from WooCommerce) or use Odoo\'s tax configuration', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Import prices as tax-inclusive (from WooCommerce) or use Odoo\'s tax configuration', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</td>
 					</tr>
@@ -4342,9 +4579,9 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_sync_payment_method_as_line"><?php esc_html_e( 'Sync Payment Method as Line Item', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_sync_payment_method_as_line" name="erp7sync_order_sync_payment_method_as_line" value="1" <?php checked( $order_sync_payment_method_as_line ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Add payment fees/gateways as separate order lines if applicable', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Add payment fees/gateways as separate order lines if applicable', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</td>
 					</tr>
@@ -4362,9 +4599,9 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_map_discount_to_product_line"><?php esc_html_e( 'Map Discount to Product Line Item', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_map_discount_to_product_line" name="erp7sync_order_map_discount_to_product_line" value="1" <?php checked( $order_map_discount_to_product_line ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Apply discounts directly to product lines or as separate lines', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Apply discounts directly to product lines or as separate lines', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</td>
 					</tr>
@@ -4387,7 +4624,7 @@ class ERP7Sync_Settings {
 						<td>
 							<label style="display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px;">
 								<input type="checkbox" id="erp7sync_order_map_to_single_customer" name="erp7sync_order_map_to_single_customer" value="1" <?php checked( $order_map_to_single_customer ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Enable mapping orders to a single Odoo customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Enable mapping orders to a single Odoo customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 							<div id="erp7sync_order_single_customer_options" style="margin-top: 15px; <?php echo $order_map_to_single_customer ? '' : 'display: none;'; ?>">
 								<p style="margin: 10px 0 8px 0;">
@@ -4410,60 +4647,6 @@ class ERP7Sync_Settings {
 							</div>
 						</td>
 					</tr>
-					<?php
-					// COMMENTED OUT - Map Default Customer Based on Order Tag setting
-					if ( false ) : // This condition is always false, so the code below will never execute
-					?>
-					<tr>
-						<th scope="row">
-							<label for="erp7sync_order_map_customer_by_tag">
-								<?php esc_html_e( 'Map Default Customer Based on Order Tag', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-								<span class="woocommerce-help-tip" data-tip="<?php esc_attr_e( 'Map orders to different Odoo customers based on WooCommerce order tags', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"></span>
-							</label>
-						</th>
-						<td>
-							<label style="display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px;">
-								<input type="checkbox" id="erp7sync_order_map_customer_by_tag" name="erp7sync_order_map_customer_by_tag" value="1" <?php checked( $order_map_customer_by_tag ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Enable customer mapping based on order tags', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-							</label>
-							<div id="erp7sync_order_tag_customer_mappings" style="margin-top: 15px; <?php echo $order_map_customer_by_tag ? '' : 'display: none;'; ?>">
-								<table class="widefat" style="max-width: 600px; margin-top: 10px;">
-									<thead>
-										<tr>
-											<th style="width: 40%;"><?php esc_html_e( 'Order Tag', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
-											<th style="width: 50%;"><?php esc_html_e( 'Customer Email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
-											<th style="width: 10%;"><?php esc_html_e( 'Action', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
-										</tr>
-									</thead>
-									<tbody id="erp7sync_tag_customer_mappings_tbody">
-										<?php if ( ! empty( $order_tag_customer_mappings ) && is_array( $order_tag_customer_mappings ) ) : ?>
-											<?php foreach ( $order_tag_customer_mappings as $index => $mapping ) : ?>
-												<tr class="wc-odoo-tag-mapping-row">
-													<td>
-														<input type="text" name="erp7sync_order_tag_customer_mappings[<?php echo esc_attr( $index ); ?>][tag]" value="<?php echo esc_attr( $mapping['tag'] ?? '' ); ?>" class="regular-text" placeholder="<?php esc_attr_e( 'Enter order tag', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
-													</td>
-													<td>
-														<input type="email" name="erp7sync_order_tag_customer_mappings[<?php echo esc_attr( $index ); ?>][email]" value="<?php echo esc_attr( $mapping['email'] ?? '' ); ?>" class="regular-text" placeholder="<?php esc_attr_e( 'Enter customer email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
-													</td>
-													<td>
-														<button type="button" class="button wc-odoo-remove-tag-mapping" style="color: #a00;">
-															<span class="dashicons dashicons-trash"></span>
-														</button>
-						</td>
-					</tr>
-											<?php endforeach; ?>
-										<?php endif; ?>
-									</tbody>
-								</table>
-								<button type="button" id="erp7sync_add_tag_mapping" class="button" style="margin-top: 10px;">
-									<span class="dashicons dashicons-plus-alt" style="vertical-align: middle;"></span>
-									<?php esc_html_e( 'Add', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-								</button>
-								<p class="description" style="margin-top: 10px;"><?php esc_html_e( 'Add mappings to assign orders with specific tags to corresponding Odoo customer emails', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-							</div>
-						</td>
-					</tr>
-					<?php endif; // End of commented out section ?>
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_order_default_warehouse"><?php esc_html_e( 'Default Warehouse to Sync Order Delivery', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
@@ -4490,69 +4673,85 @@ class ERP7Sync_Settings {
 						</td>
 					</tr>
 					</table>
+					</div>
+				</details>
 					</div><!-- #wc-odoo-wc-to-odoo-content -->
 				</div>
-				</div>
-				
+
 				<!-- Right Column: Odoo → WooCommerce (Import) -->
-				<div style="flex: 1; min-width: 400px; padding: 25px; background: #ffffff; border: 2px solid #2271b1; border-radius: 12px; box-shadow: 0 4px 6px rgba(34, 113, 177, 0.1);">
-					<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 15px; padding-bottom: 15px; border-bottom: 2px solid #f0f0f0;">
-						<span class="dashicons dashicons-download" style="font-size: 28px; color: #2271b1; width: 28px; height: 28px;"></span>
-						<h2 style="margin: 0; color: #2271b1; font-size: 20px;"><?php esc_html_e( 'Odoo → WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-					</div>
-					<div style="display: flex; align-items: center; gap: 8px; margin: 0 0 20px 0; padding: 10px; background: rgba(34, 113, 177, 0.08); border-radius: 6px; font-size: 13px;">
-						<span style="color: #333; font-weight: 600;"><?php esc_html_e( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-						<span class="dashicons dashicons-arrow-right-alt" style="font-size: 20px; color: #2271b1;"></span>
-						<span style="color: #333; font-weight: 600;"><?php esc_html_e( 'WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				<div class="erp7sync-card erp7sync-card--import">
+					<div class="erp7sync-card__header">
+						<span class="dashicons dashicons-download" aria-hidden="true"></span>
+						<h2><?php esc_html_e( 'Odoo → WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
 					</div>
 					<!-- Master setting: Enable Odoo → WooCommerce -->
-					<table class="form-table" style="margin-bottom: 20px;">
+					<table class="form-table">
 						<tr>
-							<th scope="row" style="padding-left: 0;">
+							<th scope="row">
 								<label for="erp7sync_order_odoo_to_wc_enabled"><?php esc_html_e( 'Enable Odoo → WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 							</th>
-							<td style="padding-left: 0;">
-								<label style="display: inline-flex; align-items: center; gap: 8px;">
+							<td>
+								<label class="erp7sync-check-label">
 									<input type="checkbox" id="erp7sync_order_odoo_to_wc_enabled" name="erp7sync_order_odoo_to_wc_enabled" value="1" <?php checked( $order_odoo_to_wc_enabled ); ?>>
-									<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Master switch: allow order import and status sync from Odoo to WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+									<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Master switch: allow order import and status sync from Odoo to WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
 							</td>
 						</tr>
 					</table>
-					<div id="wc-odoo-odoo-to-wc-content" class="wc-odoo-odoo-to-wc-content" style="<?php echo $order_odoo_to_wc_enabled ? '' : 'opacity: 0.6; pointer-events: none;'; ?>">
-					<p class="description" style="color: #666; margin-bottom: 25px; line-height: 1.6;"><?php esc_html_e( 'Configure automatic import of orders from Odoo to WooCommerce on a scheduled basis. Only new orders since the last sync will be imported.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-					
+					<div id="wc-odoo-odoo-to-wc-content" class="wc-odoo-odoo-to-wc-content<?php echo $order_odoo_to_wc_enabled ? '' : ' erp7sync-disabled'; ?>">
+					<p class="description"><?php esc_html_e( 'Configure automatic import of orders from Odoo to WooCommerce on a scheduled basis. Only new orders since the last sync will be imported.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+
 					<!-- Manual Import Button -->
-					<div style="margin-bottom: 30px; padding: 15px; background: rgba(34, 113, 177, 0.05); border-radius: 6px;">
-						<h3 style="margin: 0 0 10px 0; font-size: 16px; color: #2271b1;"><?php esc_html_e( 'Manual Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-						<p style="margin: 0 0 15px 0; color: #666; font-size: 13px;"><?php esc_html_e( 'Import orders from Odoo to WooCommerce. The system will automatically create missing products if needed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-						<button type="button" id="wc-odoo-import-all-orders-btn" class="button button-primary" style="background-color: #2271b1; border-color: #2271b1;">
-							<span class="dashicons dashicons-download" aria-hidden="true"></span>
-							<?php esc_html_e( 'Import All Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-						</button>
-						<button type="button" id="wc-odoo-stop-order-import-btn" class="button" style="display: none; margin-left: 8px;">
-							<span class="dashicons dashicons-no" aria-hidden="true"></span>
-							<?php esc_html_e( 'Stop', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-						</button>
-						<span id="wc-odoo-import-orders-message" style="margin-left: 10px; display: block; margin-top: 10px;"></span>
-						<div id="wc-odoo-import-all-progress" style="display: none; margin-top: 15px;">
-							<div style="background: #f0f0f0; border-radius: 4px; padding: 2px; margin: 10px 0;">
-								<div id="wc-odoo-import-all-progress-bar" style="background: linear-gradient(90deg, #2271b1 0%, #46b450 100%); height: 24px; border-radius: 2px; width: 0%; transition: width 0.3s;"></div>
+					<div class="erp7sync-subpanel erp7sync-subpanel--import">
+						<h3><?php esc_html_e( 'Manual Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+						<p class="description"><?php esc_html_e( 'Import orders from Odoo to WooCommerce. The system will automatically create missing products if needed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						<div class="erp7sync-action-row">
+							<button type="button" id="wc-odoo-import-all-orders-btn" class="button button-primary" <?php echo $order_import_is_running ? 'disabled' : ''; ?>>
+								<span class="dashicons dashicons-<?php echo $order_import_is_running ? 'update' : 'download'; ?>" aria-hidden="true"></span>
+								<?php echo $order_import_is_running ? esc_html__( 'Import Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : esc_html__( 'Import All Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</button>
+							<button type="button" id="wc-odoo-stop-order-import-btn" class="button erp7sync-button-danger" style="<?php echo $order_import_is_running ? '' : 'display: none;'; ?>">
+								<span class="dashicons dashicons-no" aria-hidden="true"></span>
+								<?php esc_html_e( 'Stop', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</button>
+							<span id="wc-odoo-import-orders-message"></span>
+						</div>
+						<div id="wc-odoo-import-all-progress" style="<?php echo $order_import_is_running ? '' : 'display: none;'; ?>">
+							<?php
+							$order_import_done     = max( 0, $order_import_total - $order_import_remaining );
+							$order_import_progress = ( $order_import_total > 0 ) ? round( ( $order_import_done / $order_import_total ) * 100 ) : 0;
+							?>
+							<div class="wc-odoo-progress-bar erp7sync-progress-fluid">
+								<div id="wc-odoo-import-all-progress-bar" class="wc-odoo-progress-fill" style="width: <?php echo esc_attr( $order_import_progress ); ?>%;"></div>
 							</div>
-							<p id="wc-odoo-import-all-status" style="margin: 5px 0;"></p>
+							<p id="wc-odoo-import-all-status">
+								<?php
+								if ( $order_import_is_running ) {
+									printf(
+										/* translators: 1: remaining count, 2: total count */
+										esc_html__( 'Import running… %1$d remaining of %2$d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+										(int) $order_import_remaining,
+										(int) $order_import_total
+									);
+								}
+								?>
+							</p>
 						</div>
 					</div>
 					
 					<!-- Import Settings -->
+					<details class="erp7sync-details" <?php echo $order_import_enabled ? 'open' : ''; ?>>
+						<summary><?php esc_html_e( 'Scheduled Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></summary>
+						<div class="erp7sync-details__body">
 					<table class="form-table">
 						<tr>
 							<th scope="row">
 								<label for="erp7sync_order_import_enabled"><?php esc_html_e( 'Enable Order Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 							</th>
 							<td>
-								<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<label class="erp7sync-check-label">
 									<input type="checkbox" id="erp7sync_order_import_enabled" name="erp7sync_order_import_enabled" value="1" <?php checked( $order_import_enabled ); ?>>
-									<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Automatically import orders from Odoo to WooCommerce on a scheduled basis', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+									<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically import orders from Odoo to WooCommerce on a scheduled basis', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
 							</td>
 						</tr>
@@ -4638,43 +4837,51 @@ class ERP7Sync_Settings {
 							<?php
 						}
 						?>
+					</table>
+					</div>
+				</details>
+
+				<details class="erp7sync-details" <?php echo $order_status_sync_enabled ? 'open' : ''; ?>>
+					<summary><?php esc_html_e( 'Status Sync & Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></summary>
+					<div class="erp7sync-details__body">
+					<table class="form-table">
 						<tr>
 							<th scope="row">
 								<label for="erp7sync_order_status_sync_enabled"><?php esc_html_e( 'Sync Order Status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 							</th>
 							<td>
-								<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<label class="erp7sync-check-label">
 									<input type="checkbox" id="erp7sync_order_status_sync_enabled" name="erp7sync_order_status_sync_enabled" value="1" <?php checked( $order_status_sync_enabled ); ?>>
-									<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Update WooCommerce order status (e.g., fulfillment, payment, cancel) from Odoo actions (hourly cron or real-time via webhooks)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+									<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Update WooCommerce order status (e.g., fulfillment, payment, cancel) from Odoo actions (hourly cron or real-time via webhooks)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
-								<div id="erp7sync_order_status_sync_options" style="margin-top: 15px; padding: 15px; background: #f9f9f9; border: 1px solid #ddd; border-radius: 4px; <?php echo $order_status_sync_enabled ? '' : 'display: none;'; ?>">
+								<div id="erp7sync_order_status_sync_options" class="erp7sync-subpanel" style="<?php echo $order_status_sync_enabled ? '' : 'display: none;'; ?>">
 									<fieldset>
-										<legend style="font-weight: 600; margin-bottom: 10px;"><?php esc_html_e( 'Sync Specific Statuses', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></legend>
-										<p class="description" style="margin-bottom: 15px; color: #666;">
+										<legend><strong><?php esc_html_e( 'Sync Specific Statuses', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong></legend>
+										<p class="description">
 											<?php esc_html_e( 'Select which order status types should be synced from Odoo to WooCommerce. When enabled, the system will check Odoo order status and update WooCommerce accordingly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 										</p>
-										<label style="display: flex; align-items: center; gap: 8px; margin: 10px 0; padding: 8px; background: #fff; border-radius: 3px;">
+										<label class="erp7sync-choice-tile">
 											<input type="checkbox" name="erp7sync_order_status_sync_fulfillment" value="1" <?php checked( $order_status_sync_fulfillment ); ?>>
 											<span>
 												<strong><?php esc_html_e( 'Sync Order Fulfillment Status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
 												<br>
-												<span style="color: #666; font-size: 12px;"><?php esc_html_e( 'Update WooCommerce order status when order is delivered/fulfilled in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+												<span class="erp7sync-muted"><?php esc_html_e( 'Update WooCommerce order status when order is delivered/fulfilled in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 											</span>
 										</label>
-										<label style="display: flex; align-items: center; gap: 8px; margin: 10px 0; padding: 8px; background: #fff; border-radius: 3px;">
+										<label class="erp7sync-choice-tile">
 											<input type="checkbox" name="erp7sync_order_status_sync_cancel" value="1" <?php checked( $order_status_sync_cancel ); ?>>
 											<span>
 												<strong><?php esc_html_e( 'Sync Order Cancel Status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
 												<br>
-												<span style="color: #666; font-size: 12px;"><?php esc_html_e( 'Update WooCommerce order status when order is cancelled in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+												<span class="erp7sync-muted"><?php esc_html_e( 'Update WooCommerce order status when order is cancelled in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 											</span>
 										</label>
-										<label style="display: flex; align-items: center; gap: 8px; margin: 10px 0; padding: 8px; background: #fff; border-radius: 3px;">
+										<label class="erp7sync-choice-tile">
 											<input type="checkbox" name="erp7sync_order_status_sync_payment" value="1" <?php checked( $order_status_sync_payment ); ?>>
 											<span>
 												<strong><?php esc_html_e( 'Sync Order Payment Status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
 												<br>
-												<span style="color: #666; font-size: 12px;"><?php esc_html_e( 'Update WooCommerce order status based on payment status in Odoo invoices', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+												<span class="erp7sync-muted"><?php esc_html_e( 'Update WooCommerce order status based on payment status in Odoo invoices', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 											</span>
 										</label>
 									</fieldset>
@@ -4686,7 +4893,7 @@ class ERP7Sync_Settings {
 								<label><?php esc_html_e( 'Odoo Order Status to WooCommerce Status Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 							</th>
 							<td>
-								<p class="description" style="margin-bottom: 15px;"><?php esc_html_e( 'Map Odoo order states to WooCommerce order statuses when importing orders.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<p class="description"><?php esc_html_e( 'Map Odoo order states to WooCommerce order statuses when importing orders.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 								<div class="wc-odoo-status-mapping-wrap" style="max-width: 680px; width: 100%; overflow-x: auto; margin-top: 10px;">
 								<table class="widefat wc-odoo-status-mapping-table" style="width: 100%; min-width: 520px; table-layout: fixed;">
 									<colgroup>
@@ -4716,7 +4923,7 @@ class ERP7Sync_Settings {
 												<td>
 													<strong><?php echo esc_html( $odoo_label ); ?></strong>
 													<br>
-													<small style="color: #666;">(<?php echo esc_html( $odoo_state ); ?>)</small>
+													<small class="erp7sync-muted">(<?php echo esc_html( $odoo_state ); ?>)</small>
 												</td>
 												<td>
 													<select name="erp7sync_order_status_mapping[<?php echo esc_attr( $odoo_state ); ?>]" style="width: 100%; max-width: 100%; box-sizing: border-box;">
@@ -4733,1091 +4940,101 @@ class ERP7Sync_Settings {
 									</tbody>
 								</table>
 								</div>
-								<p class="description" style="margin-top: 10px;"><?php esc_html_e( 'When importing orders from Odoo, the order status will be set based on this mapping. If no mapping is set for an Odoo state, the order will default to "Pending payment".', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<p class="description"><?php esc_html_e( 'When importing orders from Odoo, the order status will be set based on this mapping. If no mapping is set for an Odoo state, the order will default to "Pending payment".', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							</td>
 						</tr>
 					</table>
+						</div>
+					</details>
 					</div><!-- #wc-odoo-odoo-to-wc-content -->
 				</div>
 			</div>
-			
-			<div style="margin-top: 30px; padding-top: 20px; border-top: 1px solid #ddd; clear: both;">
+
+			<div class="erp7sync-submit-row">
 				<?php submit_button( __( 'Save Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>
 			</div>
 		</form>
 		
-		<?php ob_start(); ?>
-		jQuery(document).ready(function($) {
-			function erp7syncEscapeHtml(str) {
-				var div = document.createElement('div');
-				div.textContent = (str === null || str === undefined) ? '' : String(str);
-				return div.innerHTML;
-			}
-
-			// Conditional field visibility
-			function toggleOrderNumberFields() {
-				if ($('#erp7sync_order_use_wc_order_number').is(':checked')) {
-					$('#erp7sync_order_number_prefix_suffix').slideDown();
-				} else {
-					$('#erp7sync_order_number_prefix_suffix').slideUp();
-				}
-			}
-
-			function toggleInvoiceCreateForFields() {
-				if ($('#erp7sync_order_export_invoice').is(':checked')) {
-					$('#erp7sync_order_invoice_create_for_options').slideDown();
-				} else {
-					$('#erp7sync_order_invoice_create_for_options').slideUp();
-				}
-			}
-
-			function toggleInvoicePaidForFields() {
-				if ($('#erp7sync_order_mark_invoice_paid').is(':checked')) {
-					$('#erp7sync_order_invoice_paid_for_options').slideDown();
-				} else {
-					$('#erp7sync_order_invoice_paid_for_options').slideUp();
-				}
-			}
-
-			function toggleStatusSyncFields() {
-				if ($('#erp7sync_order_status_sync_enabled').is(':checked')) {
-					$('#erp7sync_order_status_sync_options').slideDown();
-				} else {
-					$('#erp7sync_order_status_sync_options').slideUp();
-				}
-			}
-
-			function toggleOrderImportFields() {
-				if ($('#erp7sync_order_import_enabled').is(':checked')) {
-					$('.wc-odoo-order-import-setting-row').slideDown();
-				} else {
-					$('.wc-odoo-order-import-setting-row').slideUp();
-				}
-			}
-
-			function toggleOdooToWcContent() {
-				if ($('#erp7sync_order_odoo_to_wc_enabled').is(':checked')) {
-					$('#wc-odoo-odoo-to-wc-content').css({ opacity: '1', pointerEvents: 'auto' });
-				} else {
-					$('#wc-odoo-odoo-to-wc-content').css({ opacity: '0.6', pointerEvents: 'none' });
-				}
-			}
-			function toggleWcToOdooContent() {
-				if ($('#erp7sync_order_wc_to_odoo_enabled').is(':checked')) {
-					$('#wc-odoo-wc-to-odoo-content').css({ opacity: '1', pointerEvents: 'auto' });
-				} else {
-					$('#wc-odoo-wc-to-odoo-content').css({ opacity: '0.6', pointerEvents: 'none' });
-				}
-			}
-			$('#erp7sync_order_odoo_to_wc_enabled').on('change', toggleOdooToWcContent);
-			$('#erp7sync_order_wc_to_odoo_enabled').on('change', toggleWcToOdooContent);
-
-			// Toggle single customer mapping options
-			function toggleSingleCustomerOptions() {
-				if ($('#erp7sync_order_map_to_single_customer').is(':checked')) {
-					$('#erp7sync_order_single_customer_options').slideDown();
-				} else {
-					$('#erp7sync_order_single_customer_options').slideUp();
-				}
-			}
-
-			// Toggle tag-based customer mapping options - COMMENTED OUT
-			/*
-			function toggleTagCustomerMappingOptions() {
-				if ($('#erp7sync_order_map_customer_by_tag').is(':checked')) {
-					$('#erp7sync_order_tag_customer_mappings').slideDown();
-				} else {
-					$('#erp7sync_order_tag_customer_mappings').slideUp();
-				}
-			}
-
-			// Add new tag mapping row
-			var tagMappingIndex = <?php echo ! empty( $order_tag_customer_mappings ) && is_array( $order_tag_customer_mappings ) ? count( $order_tag_customer_mappings ) : 0; ?>;
-			var tagPlaceholder = <?php echo wp_json_encode( __( 'Enter order tag', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>;
-			var emailPlaceholder = <?php echo wp_json_encode( __( 'Enter customer email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>;
-			$('#erp7sync_add_tag_mapping').on('click', function() {
-				var newRow = '<tr class="wc-odoo-tag-mapping-row">' +
-					'<td><input type="text" name="erp7sync_order_tag_customer_mappings[' + tagMappingIndex + '][tag]" value="" class="regular-text" placeholder="' + tagPlaceholder + '"></td>' +
-					'<td><input type="email" name="erp7sync_order_tag_customer_mappings[' + tagMappingIndex + '][email]" value="" class="regular-text" placeholder="' + emailPlaceholder + '"></td>' +
-					'<td><button type="button" class="button wc-odoo-remove-tag-mapping" style="color: #a00;"><span class="dashicons dashicons-trash"></span></button></td>' +
-					'</tr>';
-				$('#erp7sync_tag_customer_mappings_tbody').append(newRow);
-				tagMappingIndex++;
-			});
-
-			// Remove tag mapping row
-			$(document).on('click', '.wc-odoo-remove-tag-mapping', function() {
-				$(this).closest('tr').fadeOut(300, function() {
-					$(this).remove();
-				});
-			});
-			*/
-
-			// Bind checkbox change events
-			$('#erp7sync_order_map_to_single_customer').on('change', toggleSingleCustomerOptions);
-			// $('#erp7sync_order_map_customer_by_tag').on('change', toggleTagCustomerMappingOptions); // COMMENTED OUT
-
-			// Initialize visibility
-			toggleOrderNumberFields();
-			toggleInvoiceCreateForFields();
-			toggleInvoicePaidForFields();
-			toggleSingleCustomerOptions();
-			// toggleTagCustomerMappingOptions(); // COMMENTED OUT
-			toggleStatusSyncFields();
-			toggleOrderImportFields();
-			toggleOdooToWcContent();
-			toggleWcToOdooContent();
-
-			// Bind change events
-			$('#erp7sync_order_use_wc_order_number').on('change', toggleOrderNumberFields);
-			$('#erp7sync_order_export_invoice').on('change', toggleInvoiceCreateForFields);
-			$('#erp7sync_order_mark_invoice_paid').on('change', toggleInvoicePaidForFields);
-			
-			// Toggle refund options visibility
-			function toggleRefundOptions() {
-				if ($('#erp7sync_order_refund_sync_enabled').is(':checked')) {
-					$('#erp7sync_order_refund_options').show();
-				} else {
-					$('#erp7sync_order_refund_options').hide();
-				}
-			}
-			toggleRefundOptions();
-			$('#erp7sync_order_refund_sync_enabled').on('change', toggleRefundOptions);
-			$('#erp7sync_order_status_sync_enabled').on('change', toggleStatusSyncFields);
-			$('#erp7sync_order_import_enabled').on('change', toggleOrderImportFields);
-
-			// Order Import Button
-			// Run Queue Now button handler
-			var $runQueueNowBtn = $('#wc-odoo-run-queue-now-btn');
-			var $queueStatus = $('#wc-odoo-queue-status');
-			var $queueStatusMessage = $('#wc-odoo-queue-status-message');
-			
-			$runQueueNowBtn.on('click', function() {
-				var $btn = $(this);
-				var originalText = $btn.html();
-				
-				$btn.prop('disabled', true).html('<span class="spinner is-active" style="float: none; margin: 0 5px 0 0;"></span><?php echo esc_js( __( 'Processing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-				$queueStatus.hide();
-				
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_run_queue_now',
-						nonce: erp7sync_ajax.nonce
-					},
-					timeout: 120000, // 2 minutes timeout
-					success: function(response) {
-						if (response.success && response.data) {
-							var data = response.data;
-							var message = '<strong>' + erp7syncEscapeHtml(data.message) + '</strong><br>';
-							message += '<?php echo esc_js( __( 'Orders queue:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?> ' + data.remaining_orders + ' <?php echo esc_js( __( 'remaining', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?><br>';
-							message += '<?php echo esc_js( __( 'Default queue:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?> ' + data.remaining_default + ' <?php echo esc_js( __( 'remaining', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-							
-							$queueStatusMessage.html(message);
-							$queueStatus.css('background-color', '#d4edda').css('border-color', '#c3e6cb').show();
-							
-							// Refresh batch progress
-							loadBatchProgress();
-						} else {
-							var errorMsg = response.data && response.data.message 
-								? response.data.message 
-								: '<?php echo esc_js( __( 'An error occurred', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-							$queueStatusMessage.html('<strong style="color: #d63638;">' + erp7syncEscapeHtml(errorMsg) + '</strong>');
-							$queueStatus.css('background-color', '#f8d7da').css('border-color', '#f5c6cb').show();
-						}
-					},
-					error: function(xhr, status, error) {
-						var errorMsg = '<?php echo esc_js( __( 'Network error occurred', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-						if (status === 'timeout') {
-							errorMsg = '<?php echo esc_js( __( 'Request timed out. Jobs may still be processing.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-						}
-						$queueStatusMessage.html('<strong style="color: #d63638;">' + erp7syncEscapeHtml(errorMsg) + '</strong>');
-						$queueStatus.css('background-color', '#f8d7da').css('border-color', '#f5c6cb').show();
-					},
-					complete: function() {
-						$btn.prop('disabled', false).html(originalText);
-					}
-				});
-			});
-
-			// Initial load (polling will start only when UI is visible and there's active work).
-			updateUnifiedQueueMonitor();
-
-			// Clear All Queues button handler
-			var $clearAllQueuesBtn = $('#wc-odoo-clear-all-queues-btn');
-			$clearAllQueuesBtn.on('click', function() {
-				if (!confirm('<?php echo esc_js( __( 'Are you sure you want to clear all queues and stop all running processes? This action cannot be undone.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>')) {
-					return;
-				}
-				
-				var $btn = $(this);
-				var originalText = $btn.html();
-				$btn.prop('disabled', true).html('<span class="dashicons dashicons-update" style="margin-right: 5px; vertical-align: middle; animation: spin 1s linear infinite;"></span><?php echo esc_js( __( 'Clearing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-				
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_clear_all_queues',
-						nonce: erp7sync_ajax.nonce
-					},
-					success: function(response) {
-						if (response.success) {
-							alert('<?php echo esc_js( __( 'All queues and running processes have been cleared successfully.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-							location.reload();
-						} else {
-							var errorMsg = response.data && response.data.message 
-								? response.data.message 
-								: '<?php echo esc_js( __( 'Failed to clear queues', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-							alert('<?php echo esc_js( __( 'Error: ', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>' + errorMsg);
-							$btn.prop('disabled', false).html(originalText);
-						}
-					},
-					error: function(xhr, status, error) {
-						alert('<?php echo esc_js( __( 'Error clearing queues: ', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>' + error);
-						$btn.prop('disabled', false).html(originalText);
-						console.error('Clear all queues AJAX error:', {xhr: xhr, status: status, error: error});
-					}
-				});
-			});
-
-			// Bulk import all orders handler
-			var $importAllOrdersBtn = $('#wc-odoo-import-all-orders-btn');
-			var $importStopBtn = $('#wc-odoo-stop-order-import-btn');
-			var $importAllProgress = $('#wc-odoo-import-all-progress');
-			var $importAllProgressBar = $('#wc-odoo-import-all-progress-bar');
-			var $importAllStatus = $('#wc-odoo-import-all-status');
-			var $orderImportMessage = $('#wc-odoo-import-orders-message');
-			var bulkImportRunning = false;
-			var bulkImportCancelRequested = false;
-			var bulkImportOffset = 0;
-			var bulkImportStats = {
-				total_imported: 0,
-				total_skipped: 0,
-				total_failed: 0
-			};
-
-			// Check for active import on page load
-			function checkImportStatus() {
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_check_import_status',
-						nonce: erp7sync_ajax.nonce
-					},
-					success: function(response) {
-						if (response.success && response.data && response.data.active) {
-							// Import is active, automatically resume on page load (no alerts)
-							var progress = response.data;
-							bulkImportStats.total_imported = progress.total_imported || 0;
-							bulkImportStats.total_skipped = progress.total_skipped || 0;
-							bulkImportStats.total_failed = progress.total_failed || 0;
-							bulkImportOffset = progress.current_offset || 0;
-							if ($('#wc-odoo-queue-management-wrap').data('queue-section-enabled') === 1) {
-								$('#wc-odoo-queue-management-wrap').show();
-								if (typeof updateUnifiedQueueMonitor === 'function') {
-									updateUnifiedQueueMonitor();
-								}
-							}
-							// Calculate progress percentage
-							var totalProcessed = bulkImportStats.total_imported + bulkImportStats.total_skipped + bulkImportStats.total_failed;
-							var totalCount = progress.total_count || 0;
-							var progressPercent = totalCount > 0 ? Math.min(95, (totalProcessed / totalCount) * 100) : 0;
-							
-							// Show progress UI
-							$importAllProgress.show();
-							$importAllProgressBar.css('width', progressPercent + '%');
-							
-							var statusMsg = '<?php echo esc_js( __( 'Imported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + bulkImportStats.total_imported + 
-								' | <?php echo esc_js( __( 'Skipped', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + bulkImportStats.total_skipped + 
-								' | <?php echo esc_js( __( 'Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + bulkImportStats.total_failed;
-							
-							if (totalCount > 0) {
-								statusMsg += ' | <?php echo esc_js( __( 'Total', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + totalCount;
-							}
-							
-							$importAllStatus.html(statusMsg);
-							
-							// Automatically resume import silently (no alerts, no confirm dialogs)
-							$importAllOrdersBtn.prop('disabled', true).html('<span class="dashicons dashicons-update" style="margin-right: 5px; vertical-align: middle; animation: spin 1s linear infinite;"></span><?php echo esc_js( __( 'Import Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-							bulkImportRunning = true;
-							
-							// Start polling for batch progress
-							if (!batchProgressInterval) {
-								batchProgressInterval = setInterval(pollBatchProgress, 2000);
-							}
-							
-							// Continue from saved offset
-							processBatch();
-						}
-					}
-				});
-			}
-			
-			// Check import status on page load
-			checkImportStatus();
-
-			// Define processBatch function outside click handler so it's accessible from resume button
-			// Poll for batch progress
-			var batchProgressInterval = null;
-			function pollBatchProgress() {
-				if (!bulkImportRunning) {
-					if (batchProgressInterval) {
-						clearInterval(batchProgressInterval);
-						batchProgressInterval = null;
-					}
-					return;
-				}
-
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_get_batch_progress',
-						nonce: erp7sync_ajax.nonce
-					},
-					success: function(response) {
-						if (response.success && response.data) {
-							var data = response.data;
-							
-							// Update progress bar (allow 100% when finished; cap at 99% while work remains)
-							var percent = data.is_finished ? 100 : Math.min(99, data.percent || 0);
-							$importAllProgressBar.css('width', percent + '%');
-							
-							// Update status message
-							var statusMsg = '<?php echo esc_js( __( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + data.completed + 
-								' | <?php echo esc_js( __( 'Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + data.failed + 
-								' | <?php echo esc_js( __( 'Pending', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + data.pending;
-							
-							if (data.total > 0) {
-								statusMsg += ' | <?php echo esc_js( __( 'Total', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + data.total + 
-									' (' + percent + '%)';
-							}
-							
-							$importAllStatus.html(statusMsg);
-							
-							// Check if finished
-							if (data.is_finished) {
-								bulkImportRunning = false;
-								$importAllProgressBar.css('width', '100%');
-								
-								// Clear progress transient
-								$.ajax({
-									url: erp7sync_ajax.ajax_url,
-									type: 'POST',
-									data: {
-										action: 'erp7sync_resume_import',
-										nonce: erp7sync_ajax.nonce,
-										reset: true
-									}
-								});
-								
-								var finalMessage = '<?php echo esc_js( __( 'Bulk import completed!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?> ' +
-									'<?php echo esc_js( __( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + data.completed + ', ' +
-									'<?php echo esc_js( __( 'Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + data.failed;
-								
-								$orderImportMessage.html('<span style="color: #46b450;">✓ ' + finalMessage + '</span>').addClass('notice notice-success');
-								$importAllOrdersBtn.prop('disabled', false).html('<span class="dashicons dashicons-download" aria-hidden="true"></span><?php echo esc_js( __( 'Import All Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-								$importStopBtn.hide();
-								$importAllStatus.html('<?php echo esc_js( __( 'Import completed!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-								
-								if (batchProgressInterval) {
-									clearInterval(batchProgressInterval);
-									batchProgressInterval = null;
-								}
-								
-								// Reload page after 3 seconds
-								setTimeout(function() {
-									location.reload();
-								}, 3000);
-							}
-						}
-					},
-					error: function() {
-						// Silently fail - will retry on next poll
-					}
-				});
-			}
-
-			// Order import: single request (no batches/pagination). Backend fetches all IDs and enqueues to API queue.
-			function processBatch() {
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_import_all_orders',
-						nonce: erp7sync_ajax.nonce
-					},
-					timeout: 300000, // 5 min – backend fetches all order IDs and enqueues in one go
-					success: function(response) {
-						if (response.success && response.data) {
-							var data = response.data;
-							
-							// Check if import is already running - handle silently
-							if (data.already_running) {
-								// Import is already running, just update UI and continue polling
-								$importAllProgress.show();
-								$importAllStatus.html('<?php echo esc_js( __( 'Import is already running. Processing will continue in the background.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-								if ($('#wc-odoo-queue-management-wrap').data('queue-section-enabled') === 1) {
-									$('#wc-odoo-queue-management-wrap').show();
-									if (typeof updateUnifiedQueueMonitor === 'function') {
-										updateUnifiedQueueMonitor();
-									}
-								}
-								// Start polling for batch progress if not already polling
-								if (!batchProgressInterval) {
-									batchProgressInterval = setInterval(pollBatchProgress, 2000); // Poll every 2 seconds
-								}
-								// Don't show alert, just continue
-								return;
-							}
-							
-							// Order import: single request – all orders queued to API queue (no batches, no has_more)
-							if ((data.queued && data.queued > 0) || (data.count && data.count > 0)) {
-								var queuedCount = data.queued || data.count || 0;
-								$importAllProgress.show();
-								$importAllProgressBar.css('width', '2%');
-								$importAllStatus.html('<?php echo esc_js( __( 'Queued', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>: ' + queuedCount + ' <?php echo esc_js( __( 'orders. Processing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-								if ($('#wc-odoo-queue-management-wrap').data('queue-section-enabled') === 1) {
-									$('#wc-odoo-queue-management-wrap').show();
-									if (typeof updateUnifiedQueueMonitor === 'function') {
-										updateUnifiedQueueMonitor();
-									}
-								}
-								if (!batchProgressInterval) {
-									batchProgressInterval = setInterval(pollBatchProgress, 2000);
-								}
-							}
-							if (data.note) {
-								$orderImportMessage.html('<span style="color: #2271b1;">ℹ ' + erp7syncEscapeHtml(data.note) + '</span>');
-							}
-						} else {
-							// Error - only show alert if not "already running"
-							if (!response.data || !response.data.already_running) {
-								bulkImportRunning = false;
-								var errorMsg = response.data && response.data.message 
-									? response.data.message 
-									: '<?php echo esc_js( __( 'Bulk import encountered an error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-								
-								$orderImportMessage.html('<span style="color: #d63638;">⚠ ' + erp7syncEscapeHtml(errorMsg) + '</span>').addClass('notice notice-error');
-								$importAllOrdersBtn.prop('disabled', false).html('<span class="dashicons dashicons-download" aria-hidden="true"></span><?php echo esc_js( __( 'Import All Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-								$importStopBtn.hide();
-								
-								if (batchProgressInterval) {
-									clearInterval(batchProgressInterval);
-									batchProgressInterval = null;
-								}
-							} else {
-								// Already running - just update status silently
-								$importAllProgress.show();
-								$importAllStatus.html('<?php echo esc_js( __( 'Import is already running. Processing will continue in the background.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-								if (!batchProgressInterval) {
-									batchProgressInterval = setInterval(pollBatchProgress, 2000);
-								}
-							}
-						}
-					},
-					error: function(xhr, status, error) {
-						// Handle timeout or network errors
-						// Don't stop the import - progress is saved and can continue
-						var errorMsg = '<?php echo esc_js( __( 'Network error or timeout occurred. Progress has been saved. Continuing in background...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-						
-						if (status === 'timeout') {
-							errorMsg = '<?php echo esc_js( __( 'Request timed out. Progress saved. Continuing in background...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-							// On timeout, check if there are more orders and continue automatically
-							// The progress is saved, so we can resume from the last offset
-							setTimeout(function() {
-								// Check import status and continue if needed
-								if (bulkImportRunning) {
-									// Continue processing after a short delay
-									setTimeout(processBatch, 3000);
-								}
-							}, 2000);
-						}
-						
-						// Show warning but don't stop the import
-						$orderImportMessage.html('<span style="color: #f0b849;">⚠ ' + erp7syncEscapeHtml(errorMsg) + '</span>').addClass('notice notice-warning');
-						
-						// Keep the button disabled and show it's still processing
-						$importAllOrdersBtn.prop('disabled', true).html('<span class="dashicons dashicons-update" style="margin-right: 5px; vertical-align: middle; animation: spin 1s linear infinite;"></span><?php echo esc_js( __( 'Processing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-						$importAllStatus.html('<?php echo esc_js( __( 'Continuing in background. Progress saved.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-						
-						// Keep polling for progress
-						if (!batchProgressInterval) {
-							batchProgressInterval = setInterval(pollBatchProgress, 2000);
-						}
-					}
-				});
-			}
-
-			$importAllOrdersBtn.on('click', function() {
-				if (bulkImportRunning) {
-					return;
-				}
-
-				var $btn = $(this);
-				var originalText = $btn.html();
-				
-				// Check if there's an existing import in progress
-				// If import is already running, just continue silently without confirm dialog
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_check_import_status',
-						nonce: erp7sync_ajax.nonce
-					},
-					async: false,
-					success: function(response) {
-						if (response.success && response.data && response.data.active) {
-							// Import is already running - just continue silently
-							// Don't show confirm dialog, just resume the import
-							bulkImportRunning = true;
-							bulkImportCancelRequested = false;
-							$btn.prop('disabled', true).html('<span class="dashicons dashicons-update" style="margin-right: 5px; vertical-align: middle; animation: spin 1s linear infinite;"></span><?php echo esc_js( __( 'Resuming...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-							$importStopBtn.show().prop('disabled', false);
-							$importAllProgress.show();
-							// Start polling for progress
-							if (!batchProgressInterval) {
-								batchProgressInterval = setInterval(pollBatchProgress, 2000);
-							}
-							// Continue from saved offset
-							processBatch();
-							return false; // Don't proceed with new import
-						}
-					}
-				});
-				
-				// Reset stats
-				bulkImportStats = { total_imported: 0, total_skipped: 0, total_failed: 0 };
-				bulkImportOffset = 0;
-				bulkImportRunning = true;
-				bulkImportCancelRequested = false;
-				
-				// Clear any existing progress polling
-				if (batchProgressInterval) {
-					clearInterval(batchProgressInterval);
-					batchProgressInterval = null;
-				}
-				
-				$btn.prop('disabled', true).html('<span class="dashicons dashicons-update" style="margin-right: 5px; vertical-align: middle; animation: spin 1s linear infinite;"></span><?php echo esc_js( __( 'Importing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-				$importStopBtn.show().prop('disabled', false);
-				$orderImportMessage.html('').removeClass('notice notice-success notice-error');
-				$importAllProgress.show();
-				$importAllProgressBar.css('width', '0%');
-				$importAllStatus.html('<?php echo esc_js( __( 'Starting bulk import...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-				
-				// Start the process
-				processBatch();
-			});
-
-			// Stop order import (cancel stuck or running import)
-			$importStopBtn.on('click', function() {
-				var $stopBtn = $(this);
-				if ($stopBtn.prop('disabled')) return;
-				$stopBtn.prop('disabled', true);
-				bulkImportCancelRequested = true;
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_cancel_order_import',
-						nonce: erp7sync_ajax.nonce
-					},
-					success: function(response) {
-						bulkImportRunning = false;
-						if (batchProgressInterval) {
-							clearInterval(batchProgressInterval);
-							batchProgressInterval = null;
-						}
-						$importAllOrdersBtn.prop('disabled', false).html('<span class="dashicons dashicons-download" aria-hidden="true"></span><?php echo esc_js( __( 'Import All Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-						$importStopBtn.hide().prop('disabled', false);
-						$importAllStatus.html('<?php echo esc_js( __( 'Stopped by user. Pending orders were cancelled.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-						$orderImportMessage.html('<span style="color: #f0b849;">⚠ <?php echo esc_js( __( 'Import stopped. You can start a new import anytime.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></span>').addClass('notice notice-warning');
-						if (typeof updateUnifiedQueueMonitor === 'function') { updateUnifiedQueueMonitor(); }
-					},
-					error: function() {
-						$stopBtn.prop('disabled', false);
-						$orderImportMessage.html('<span style="color: #d63638;"><?php echo esc_js( __( 'Failed to stop import. Try again or check logs.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></span>').addClass('notice notice-error');
-					}
-				});
-			});
-			
-			// Clean up polling interval on page unload (silent - no dialog)
-			// Import continues in background via queue system regardless of page state
-			$(window).on('beforeunload', function() {
-				if (batchProgressInterval) {
-					clearInterval(batchProgressInterval);
-					batchProgressInterval = null;
-				}
-				if (queueStatusInterval) {
-					clearInterval(queueStatusInterval);
-					queueStatusInterval = null;
-				}
-				// Explicitly return undefined to prevent any browser dialog
-				return undefined;
-			});
-
-			// Unified Queue Monitor - Poll queue status and update both summary and table
-			var $unifiedQueueMonitor = $('#wc-odoo-unified-queue-monitor');
-			var queueStatusInterval = null;
-			var queuePollMs = 5500;
-
-			function stopUnifiedQueuePolling() {
-				if (queueStatusInterval) {
-					clearInterval(queueStatusInterval);
-					queueStatusInterval = null;
-				}
-			}
-
-			function startUnifiedQueuePolling() {
-				if (queueStatusInterval) {
-					return;
-				}
-				queueStatusInterval = setInterval(function() {
-					updateUnifiedQueueMonitor();
-				}, queuePollMs);
-			}
-			
-			function updateUnifiedQueueMonitor() {
-				var $monitor = $('#wc-odoo-unified-queue-monitor');
-				if (!$monitor.length) {
-					stopUnifiedQueuePolling();
-					return;
-				}
-
-				// Only poll when the queue UI is visible (Orders tab queue panel).
-				var $wrap = $('#wc-odoo-queue-management-wrap');
-				if (!$wrap.length || !$wrap.is(':visible')) {
-					stopUnifiedQueuePolling();
-					return;
-				}
-
-				var queueFilter = ($monitor && $monitor.length) ? ($monitor.data('queue-filter') || '') : '';
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_get_queue_status',
-						nonce: erp7sync_ajax.nonce,
-						queue_filter: queueFilter
-					},
-					success: function(response) {
-						if (response.success && response.data) {
-							var data = response.data;
-							var batches = data.batches || [];
-							
-							// Calculate totals from batches (completed/failed/active count)
-							var totalCompleted = 0;
-							var totalFailed = 0;
-							var activeBatches = 0;
-							
-							if (batches.length > 0) {
-								batches.forEach(function(batch) {
-									if (parseInt(batch.cancelled) === 0) {
-										totalCompleted += parseInt(batch.completed_jobs) || 0;
-										totalFailed += parseInt(batch.failed_jobs) || 0;
-										if (parseInt(batch.pending_jobs) > 0) {
-											activeBatches++;
-										}
-									}
-								});
-							}
-							
-							// Pending jobs = actual queue size only (jobs in wp_odoo_wc_jobs).
-							// Do NOT add batch.pending_jobs - those are the same jobs; adding both double-counts.
-							var pendingJobs = (parseInt(data.orders_queue_size) || 0) + (parseInt(data.default_queue_size) || 0);
-							
-							// Update summary metrics
-							$('#wc-odoo-queue-pending').text(pendingJobs);
-							$('#wc-odoo-queue-active-batches').text(activeBatches);
-							$('#wc-odoo-queue-completed').text(totalCompleted);
-							$('#wc-odoo-queue-failed').text(totalFailed + (parseInt(data.failed_jobs_count) || 0));
-							
-							// Show/hide process ID
-							if (data.process_id) {
-								$('#wc-odoo-process-id-value').text(data.process_id);
-								$('#wc-odoo-queue-process-id').show();
-							} else {
-								$('#wc-odoo-queue-process-id').hide();
-							}
-
-							// On Orders tab: show when section is enabled and (order queue has jobs, export running, or order batches still processing)
-							if ($wrap.length && $wrap.data('queue-section-enabled') === 1) {
-								var hasOrderActivity = (parseInt(data.orders_queue_size, 10) || 0) > 0 ||
-									(data.order_export_running === true) ||
-									(activeBatches > 0);
-								$wrap[hasOrderActivity ? 'show' : 'hide']();
-
-								// Poll only while there's active work; otherwise stop to avoid spamming admin-ajax.php.
-								if (hasOrderActivity) {
-									startUnifiedQueuePolling();
-								} else {
-									stopUnifiedQueuePolling();
-								}
-							}
-							
-							// Update batch table
-							var tbody = $('#wc-odoo-batches-tbody');
-							if (batches.length === 0) {
-								tbody.html('<tr><td colspan="9" style="text-align: center; padding: 20px; color: #666;"><?php echo esc_js( __( 'No batches found', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></td></tr>');
-								$('#wc-odoo-overall-progress').hide();
-								return;
-							}
-							
-							// Calculate overall progress
-							var overallTotal = 0;
-							var overallCompleted = 0;
-							var overallFailed = 0;
-							
-							batches.forEach(function(batch) {
-								if (parseInt(batch.cancelled) === 0) {
-									overallTotal += parseInt(batch.total_jobs) || 0;
-									overallCompleted += parseInt(batch.completed_jobs) || 0;
-									overallFailed += parseInt(batch.failed_jobs) || 0;
-								}
-							});
-							
-							var overallProcessed = overallCompleted + overallFailed;
-							var overallPercent = overallTotal > 0 ? Math.round((overallProcessed / overallTotal) * 100) : 0;
-							
-							// Update overall progress bar
-							if (overallTotal > 0) {
-								$('#wc-odoo-overall-progress').show();
-								$('#wc-odoo-overall-progress-bar').css('width', overallPercent + '%');
-								$('#wc-odoo-overall-progress-text').text(overallPercent + '%');
-								$('#wc-odoo-overall-progress-inner-text').text(overallPercent >= 10 ? overallPercent + '%' : '');
-								$('#wc-odoo-overall-progress-completed').text(overallProcessed);
-								$('#wc-odoo-overall-progress-total').text(overallTotal);
-							} else {
-								$('#wc-odoo-overall-progress').hide();
-							}
-							
-							var rows = '';
-							batches.forEach(function(batch) {
-								var status = 'pending';
-								var statusClass = '';
-								var statusText = '<?php echo esc_js( __( 'Pending', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-								
-								// Convert cancelled to boolean/int
-								var isCancelled = parseInt(batch.cancelled) === 1 || batch.cancelled === true || batch.cancelled === '1';
-								
-								if (isCancelled) {
-									status = 'cancelled';
-									statusClass = 'color: #666;';
-									statusText = '<?php echo esc_js( __( 'Cancelled', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-								} else if (parseInt(batch.pending_jobs) === 0 && parseInt(batch.total_jobs) > 0) {
-									status = 'completed';
-									statusClass = 'color: #46b450;';
-									statusText = '<?php echo esc_js( __( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-								} else if (parseInt(batch.pending_jobs) < parseInt(batch.total_jobs) && parseInt(batch.pending_jobs) > 0) {
-									status = 'processing';
-									statusClass = 'color: #2271b1;';
-									statusText = '<?php echo esc_js( __( 'Processing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
-								}
-								
-								// Highlight failures in red
-								var rowClass = parseInt(batch.failed_jobs) > 0 ? 'style="background-color: #ffeaea;"' : '';
-								
-								var createdDate = new Date(batch.created_at);
-								var createdFormatted = createdDate.toLocaleString();
-								
-								// Determine queue from batch (default to 'orders')
-								var queueName = 'orders';
-								
-								// Calculate batch progress
-								var batchTotal = parseInt(batch.total_jobs) || 0;
-								var batchCompleted = parseInt(batch.completed_jobs) || 0;
-								var batchFailed = parseInt(batch.failed_jobs) || 0;
-								var batchProcessed = batchCompleted + batchFailed;
-								var batchPercent = batchTotal > 0 ? Math.round((batchProcessed / batchTotal) * 100) : 0;
-								
-								// Full batch ID with copy button
-								var batchIdCell = '<div style="display: flex; align-items: center; gap: 5px;">';
-								batchIdCell += '<code style="font-size: 11px; font-family: monospace; flex: 1; word-break: break-all;">' + batch.id + '</code>';
-								batchIdCell += '<button type="button" class="button button-small wc-odoo-copy-batch-id" data-batch-id="' + batch.id + '" style="font-size: 10px; padding: 2px 6px; height: auto; line-height: 1.4; white-space: nowrap;" title="<?php echo esc_js( __( 'Copy full Batch ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>"><?php echo esc_js( __( 'Copy', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></button>';
-								batchIdCell += '</div>';
-								
-								// Progress bar cell
-								var progressBarColor = status === 'processing' ? '#2271b1' : (status === 'completed' ? '#46b450' : '#666');
-								var progressBarCell = '<div style="padding: 5px 0;">';
-								progressBarCell += '<div style="background: #f0f0f0; border-radius: 3px; padding: 2px; height: 18px; position: relative; margin-bottom: 3px;">';
-								progressBarCell += '<div style="background: ' + progressBarColor + '; height: 100%; border-radius: 2px; width: ' + batchPercent + '%; transition: width 0.3s ease; display: flex; align-items: center; justify-content: center;">';
-								if (batchPercent >= 15) {
-									progressBarCell += '<span style="font-size: 10px; font-weight: bold; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.2);">' + batchPercent + '%</span>';
-								}
-								progressBarCell += '</div></div>';
-								progressBarCell += '<div style="font-size: 10px; color: #666; text-align: center;">' + batchProcessed + ' / ' + batchTotal + '</div>';
-								progressBarCell += '</div>';
-								
-								rows += '<tr ' + rowClass + '>';
-								rows += '<td>' + batchIdCell + '</td>';
-								rows += '<td>' + queueName + '</td>';
-								rows += '<td>' + batch.total_jobs + '</td>';
-								rows += '<td>' + batch.pending_jobs + '</td>';
-								rows += '<td style="color: #46b450;">' + batch.completed_jobs + '</td>';
-								rows += '<td style="color: ' + (parseInt(batch.failed_jobs) > 0 ? '#d63638' : '#666') + ';">' + batch.failed_jobs + '</td>';
-								rows += '<td>' + progressBarCell + '</td>';
-								rows += '<td style="' + statusClass + '">' + statusText + '</td>';
-								rows += '<td style="font-size: 11px;">' + createdFormatted + '</td>';
-								rows += '</tr>';
-							});
-							
-							tbody.html(rows);
-						}
-					},
-					error: function() {
-						// Silently fail - will retry on next poll
-					}
-				});
-			}
-			
-			// Copy process ID handler
-			$(document).on('click', '#wc-odoo-copy-process-id', function() {
-				var processId = $('#wc-odoo-process-id-value').text();
-				if (processId) {
-					var $temp = $('<input>');
-					$('body').append($temp);
-					$temp.val(processId).select();
-					document.execCommand('copy');
-					$temp.remove();
-					$(this).text('<?php echo esc_js( __( 'Copied!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-					var $btn = $(this);
-					setTimeout(function() {
-						$btn.text('<?php echo esc_js( __( 'Copy', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-					}, 2000);
-				}
-			});
-			
-			// Copy batch ID handler
-			$(document).on('click', '.wc-odoo-copy-batch-id', function() {
-				var batchId = $(this).data('batch-id');
-				if (batchId) {
-					var $temp = $('<input>');
-					$('body').append($temp);
-					$temp.val(batchId).select();
-					document.execCommand('copy');
-					$temp.remove();
-					$(this).text('<?php echo esc_js( __( 'Copied!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-					var $btn = $(this);
-					setTimeout(function() {
-						$btn.text('<?php echo esc_js( __( 'Copy', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-					}, 2000);
-				}
-			});
-			
-
-			var $orderExportBtn = $('#wc-odoo-export-orders-btn');
-			var $orderExportStopBtn = $('#wc-odoo-stop-order-export-btn');
-
-			$orderExportBtn.on('click', function() {
-				var $btn = $(this);
-				$btn.prop('disabled', true).html('<span class="dashicons dashicons-upload" aria-hidden="true"></span><?php echo esc_html__( 'Export Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-				$orderExportStopBtn.show();
-				
-				// Show progress container if it exists
-				var $progressContainer = $('#wc-odoo-order-export-progress');
-				if ($progressContainer.length) {
-					$progressContainer.show();
-					$('#wc-odoo-order-export-status').text('<?php esc_html_e( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-				}
-				
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_export_orders',
-						nonce: erp7sync_ajax.nonce
-					},
-					timeout: 60000, // 1 min (export runs in background; handler returns immediately)
-					success: function(response) {
-						if (response.success) {
-							var data = response.data || {};
-							var total = data.total || 0;
-							var isBackground = data.background === true;
-							
-							// Update progress display
-							if ($progressContainer.length) {
-								$('#wc-odoo-order-export-status').text(isBackground ? '<?php esc_html_e( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>' : '<?php esc_html_e( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-								$('#wc-odoo-order-export-count').text(data.successful || 0);
-								$('#wc-odoo-order-export-total').text(total);
-								var progress = total > 0 ? Math.round(((data.successful || 0) / total) * 100) : 0;
-								$('#wc-odoo-order-export-progress > div > div').css('width', progress + '%');
-							}
-							
-							var message = data.message || '<?php esc_html_e( 'Export completed successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
-							alert(message);
-							// Start the background processor immediately (otherwise it can take up to 5 min on local/cron)
-							if (isBackground) {
-								$.post(erp7sync_ajax.ajax_url, { action: 'erp7sync_wake_order_export', nonce: erp7sync_ajax.nonce });
-							}
-							// Reload so progress polling and "Running" state are active
-							setTimeout(function() {
-								location.reload();
-							}, isBackground ? 800 : 1500);
-						} else {
-							var errorMsg = response.data && response.data.message 
-								? response.data.message 
-								: '<?php esc_html_e( 'Export failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
-							if (response.data && response.data.error) {
-								errorMsg += '\n\nError: ' + response.data.error;
-							}
-							alert(errorMsg);
-							$btn.prop('disabled', false).html('<span class="dashicons dashicons-upload" aria-hidden="true"></span><?php echo esc_html__( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-							$orderExportStopBtn.hide();
-							if ($progressContainer.length) {
-								$('#wc-odoo-order-export-status').text('<?php esc_html_e( 'Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-							}
-							console.error('Order export error:', response);
-						}
-					},
-					error: function(xhr, status, error) {
-						var errorMsg = '<?php esc_html_e( 'Error during export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
-						if (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
-							errorMsg = xhr.responseJSON.data.message;
-						} else if (error) {
-							errorMsg += ': ' + error;
-						}
-						if (status === 'timeout') {
-							errorMsg = '<?php esc_html_e( 'Export timed out. The export may still be processing. Please check the logs.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
-						}
-						alert(errorMsg);
-						$btn.prop('disabled', false).html('<span class="dashicons dashicons-upload" aria-hidden="true"></span><?php echo esc_html__( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-						$orderExportStopBtn.hide();
-						if ($progressContainer.length) {
-							$('#wc-odoo-order-export-status').text('<?php esc_html_e( 'Error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-						}
-						console.error('Order export AJAX error:', {xhr: xhr, status: status, error: error});
-					}
-				});
-			});
-
-			// Auto-refresh progress for order export
-		<?php if ( $is_running ) : ?>
-			// Wake processor so it starts within seconds (fallback if first wake after "Start Export" didn't run)
-			setTimeout(function() {
-				$.post(erp7sync_ajax.ajax_url, { action: 'erp7sync_wake_order_export', nonce: erp7sync_ajax.nonce });
-			}, 1500);
-			setInterval(function() {
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_get_sync_progress',
-						nonce: erp7sync_ajax.nonce,
-						type: 'order_export'
-					},
-					success: function(response) {
-						if (response.success && response.data) {
-							$('#wc-odoo-order-export-count').text(response.data.completed);
-							$('#wc-odoo-order-export-total').text(response.data.total);
-							var progress = response.data.total > 0 ? Math.round((response.data.completed / response.data.total) * 100) : 0;
-							$('#wc-odoo-order-export-progress > div > div').css('width', progress + '%');
-							
-							if (!response.data.running) {
-								location.reload();
-							}
-						}
-					}
-				});
-			}, 5500); // Poll every 5-6 seconds
-			<?php endif; ?>
-
-			$orderExportStopBtn.on('click', function() {
-				var $btn = $(this);
-				$btn.prop('disabled', true).text('<?php esc_html_e( 'Stopping...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-				$orderExportBtn.prop('disabled', true);
-				
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_stop_order_export',
-						nonce: erp7sync_ajax.nonce
-					},
-					headers: {
-						'X-WP-Nonce': erp7sync_ajax.nonce
-					},
-					success: function(response) {
-						if (response.success) {
-							location.reload();
-						} else {
-							var errorMsg = response.data && response.data.message 
-								? response.data.message 
-								: '<?php esc_html_e( 'Failed to stop export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
-							alert(errorMsg);
-							$btn.prop('disabled', false).text('<?php esc_html_e( 'Stop Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-							$orderExportBtn.prop('disabled', false);
-							$orderExportStopBtn.hide();
-						}
-					},
-					error: function(xhr, status, error) {
-						var errorMsg = '<?php esc_html_e( 'Error stopping export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
-						if (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
-							errorMsg = xhr.responseJSON.data.message;
-						} else if (error) {
-							errorMsg += ': ' + error;
-						}
-						alert(errorMsg);
-						$btn.prop('disabled', false).text('<?php esc_html_e( 'Stop Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-						$orderExportBtn.prop('disabled', false);
-						$orderExportStopBtn.hide();
-						console.error('Order export stop AJAX error:', {xhr: xhr, status: status, error: error});
-					}
-				});
-			});
-			
-			// Auto-refresh progress for order export (updates only after actual sync completion)
-		<?php if ( $is_running ) : ?>
-			var orderExportProgressInterval = setInterval(function() {
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_get_sync_progress',
-						nonce: erp7sync_ajax.nonce,
-						type: 'order_export'
-					},
-					success: function(response) {
-						if (response.success && response.data) {
-							var completed = parseInt(response.data.completed) || 0;
-							var total = parseInt(response.data.total) || 0;
-							var progress = total > 0 ? Math.round((completed / total) * 100) : 0;
-							
-							// Update UI elements
-							$('#wc-odoo-order-export-count').text(completed);
-							$('#wc-odoo-order-export-total').text(total);
-							$('#wc-odoo-order-export-progress > div > div').css('width', progress + '%');
-							
-							// Update progress text
-							var progressText = completed + ' / ' + total + ' (' + progress + '%)';
-							$('#wc-odoo-order-export-progress p').each(function() {
-								if ($(this).text().indexOf('Progress:') !== -1) {
-									$(this).html('<strong><?php esc_html_e( 'Progress:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong> ' + progressText);
-								}
-							});
-							
-							// Stop interval and reload when complete
-							if (!response.data.running) {
-								clearInterval(orderExportProgressInterval);
-								setTimeout(function() {
-									location.reload();
-								}, 2000);
-							}
-						}
-					},
-					error: function() {
-						// Silently fail - don't spam console
-					}
-				});
-			}, 5500); // Poll every 5-6 seconds
-			<?php endif; ?>
-		});
 		<?php
-		$erp7sync_orders_tab_js = ob_get_clean();
-		wp_add_inline_script( 'erp7sync-admin', $erp7sync_orders_tab_js );
+		// Orders-tab JS lives in assets/js/orders-tab.js (extracted from a former
+		// 1,070-line inline block); dynamic values and strings are localized below.
+		$erp7sync_orders_js_path = ERP7SYNC_PLUGIN_DIR . 'assets/js/orders-tab.js';
+		wp_enqueue_script(
+			'erp7sync-orders-tab',
+			ERP7SYNC_PLUGIN_URL . 'assets/js/orders-tab.js',
+			array( 'jquery', 'erp7sync-admin' ),
+			ERP7SYNC_VERSION . '.' . (string) filemtime( $erp7sync_orders_js_path ),
+			true
+		);
+		wp_localize_script(
+			'erp7sync-orders-tab',
+			'erp7syncOrdersData',
+			array(
+				'isRunning' => (bool) $is_running,
+			)
+		);
+		wp_localize_script(
+			'erp7sync-orders-tab',
+			'erp7syncOrdersI18n',
+		array(
+			'processing' => __( 'Processing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'orders_queue' => __( 'Orders queue:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'remaining' => __( 'remaining', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'default_queue' => __( 'Default queue:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'an_error_occurred' => __( 'An error occurred', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'network_error_occurred' => __( 'Network error occurred', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'request_timed_out_jobs_may_still_be_proc' => __( 'Request timed out. Jobs may still be processing.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'are_you_sure_you_want_to_clear_all_queue' => __( 'Are you sure you want to clear all queues and stop all running processes? This action cannot be undone.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'clearing' => __( 'Clearing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'all_queues_and_running_processes_have_be' => __( 'All queues and running processes have been cleared successfully.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'failed_to_clear_queues' => __( 'Failed to clear queues', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'error' => __( 'Error: ', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'error_clearing_queues' => __( 'Error clearing queues: ', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'imported' => __( 'Imported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'skipped' => __( 'Skipped', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'failed' => __( 'Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'total' => __( 'Total', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'import_running' => __( 'Import Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'completed' => __( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'pending' => __( 'Pending', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'bulk_import_completed' => __( 'Bulk import completed!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'import_all_orders' => __( 'Import All Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'import_completed' => __( 'Import completed!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'import_is_already_running_processing_wil' => __( 'Import is already running. Processing will continue in the background.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'queued' => __( 'Queued', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'orders_processing' => __( 'orders. Processing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'bulk_import_encountered_an_error' => __( 'Bulk import encountered an error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'network_error_or_timeout_occurred_progre' => __( 'Network error or timeout occurred. Progress has been saved. Continuing in background...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'request_timed_out_progress_saved_continu' => __( 'Request timed out. Progress saved. Continuing in background...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'continuing_in_background_progress_saved' => __( 'Continuing in background. Progress saved.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'resuming' => __( 'Resuming...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'importing' => __( 'Importing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'starting_bulk_import' => __( 'Starting bulk import...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'stopped_by_user_pending_orders_were_canc' => __( 'Stopped by user. Pending orders were cancelled.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'import_stopped_you_can_start_a_new_impor' => __( 'Import stopped. You can start a new import anytime.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'failed_to_stop_import_try_again_or_check' => __( 'Failed to stop import. Try again or check logs.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'no_batches_found' => __( 'No batches found', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'cancelled' => __( 'Cancelled', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'processing_2' => __( 'Processing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'copy_full_batch_id' => __( 'Copy full Batch ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'copy' => __( 'Copy', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'copied' => __( 'Copied!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'export_running' => __( 'Export Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'running' => __( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'export_completed_successfully' => __( 'Export completed successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'export_failed' => __( 'Export failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'start_export' => __( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'error_during_export' => __( 'Error during export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'export_timed_out_the_export_may_still_be' => __( 'Export timed out. The export may still be processing. Please check the logs.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'error_2' => __( 'Error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'stopping' => __( 'Stopping...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'failed_to_stop_export' => __( 'Failed to stop export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'stop_export' => __( 'Stop Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'error_stopping_export' => __( 'Error stopping export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'progress' => __( 'Progress:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		)
+		);
+
 	}
 
 	/**
@@ -5994,10 +5211,14 @@ class ERP7Sync_Settings {
 				ERP7Sync_Api_Queue::STATUS_PROCESSING
 			);
 			$awaiting      = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
+			// Rows whose webhook arrived but whose background apply has not run
+			// yet — omitting them made Total shrink mid-run as rows passed
+			// through this status, so the progress numbers jumped around.
+			$deferred      = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
 			$completed     = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_COMPLETED );
 			$failed        = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_FAILED );
-			$total         = (int) ( $pending + $processing + $awaiting + $completed + $failed );
-			$total_pending = $pending + $processing + $awaiting;
+			$total         = (int) ( $pending + $processing + $awaiting + $deferred + $completed + $failed );
+			$total_pending = $pending + $processing + $awaiting + $deferred;
 			$percent       = $total > 0 ? round( ( ( $completed + $failed ) / $total ) * 100 ) : 0;
 
 			$report_order_import = $running || $remaining_opt > 0 || $total > 0;
@@ -6168,8 +5389,19 @@ class ERP7Sync_Settings {
 			);
 			$orders_batch_ids = array();
 			foreach ( $order_jobs as $row ) {
-				$job = @unserialize( $row['payload'] );
-				if ( is_object( $job ) && ! empty( $job->batch_id ) ) {
+				// Restrict instantiable classes to known job types (payloads hold scalars only).
+				$job = @unserialize(
+					$row['payload'],
+					array(
+						'allowed_classes' => array(
+							'ERP7Sync_Import_Single_Order_Job',
+							'ERP7Sync_Import_Single_Product_Job',
+							'Import_Single_Order_Job',
+							'Import_Single_Product_Job',
+						),
+					)
+				);
+				if ( $job instanceof ERP7Sync_Job && ! empty( $job->batch_id ) ) {
 					$orders_batch_ids[ $job->batch_id ] = true;
 				}
 			}
@@ -6216,14 +5448,14 @@ class ERP7Sync_Settings {
 		$api_queue_cron_scheduled = wp_next_scheduled( 'erp7sync_process_api_queue_all' );
 		$api_queue_cron_status = $api_queue_cron_scheduled ? 'scheduled' : 'not_scheduled';
 
-		$order_export_running = (bool) get_option( 'erp7sync_order_export_running', false );
+		$order_export_running = erp7sync_order_export_running();
 		$order_export_total    = (int) get_option( 'erp7sync_order_export_count', 0 );
 		$order_export_remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
 		$order_export_completed = $order_export_total > 0 ? $order_export_total - $order_export_remaining : 0;
 
 		// Auto-clear stuck "running" when export queue is done (e.g. process crashed without complete())
 		if ( $order_export_running && $order_export_total > 0 && $order_export_remaining <= 0 ) {
-			update_option( 'erp7sync_order_export_running', false );
+			erp7sync_set_order_export_running( false );
 			update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 			$order_export_running = false;
 		}
@@ -6911,7 +6143,7 @@ class ERP7Sync_Settings {
 			}
 
 			// Check if already running.
-			if ( get_option( 'erp7sync_order_export_running', false ) ) {
+			if ( erp7sync_order_export_running() ) {
 				$logger->warning( 'Order export: Already running', 'order-export' );
 				wp_send_json_error( array( 'message' => __( 'Export is already running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
@@ -7022,7 +6254,7 @@ class ERP7Sync_Settings {
 			}
 
 			$total = count( $order_ids );
-			update_option( 'erp7sync_order_export_running', true );
+			erp7sync_set_order_export_running( true );
 			update_option( 'erp7sync_order_export_count', $total );
 			update_option( 'erp7sync_order_export_remaining', $total );
 			update_option( 'erp7sync_order_export_successful', 0 );
@@ -7068,7 +6300,7 @@ class ERP7Sync_Settings {
 			} else {
 				$this->log_error( sprintf( 'ERP7 Sync: Order export exception in %s:%d - %s', $error_file, $error_line, $error_msg ) );
 			}
-			update_option( 'erp7sync_order_export_running', false );
+			erp7sync_set_order_export_running( false );
 			wp_send_json_error(
 				array(
 					/* translators: 1: error message, 2: file name, 3: line number */
@@ -7086,7 +6318,7 @@ class ERP7Sync_Settings {
 			} else {
 				$this->log_error( sprintf( 'ERP7 Sync: Order export fatal error in %s:%d - %s', $error_file, $error_line, $error_msg ) );
 			}
-			update_option( 'erp7sync_order_export_running', false );
+			erp7sync_set_order_export_running( false );
 			wp_send_json_error(
 				array(
 					/* translators: 1: error message, 2: file name, 3: line number */
@@ -7104,7 +6336,7 @@ class ERP7Sync_Settings {
 			} else {
 				$this->log_error( sprintf( 'ERP7 Sync: Order export throwable error in %s:%d - %s', $error_file, $error_line, $error_msg ) );
 			}
-			update_option( 'erp7sync_order_export_running', false );
+			erp7sync_set_order_export_running( false );
 			wp_send_json_error(
 				array(
 					/* translators: 1: error message, 2: file name, 3: line number */
@@ -7129,7 +6361,7 @@ class ERP7Sync_Settings {
 			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			return;
 		}
-		if ( ! get_option( 'erp7sync_order_export_running', false ) ) {
+		if ( ! erp7sync_order_export_running() ) {
 			wp_send_json_success( array( 'woke' => false, 'message' => __( 'No export running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			return;
 		}
@@ -7198,7 +6430,7 @@ class ERP7Sync_Settings {
 			wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
 
 			// Reset all status flags
-			update_option( 'erp7sync_order_export_running', false );
+			erp7sync_set_order_export_running( false );
 			update_option( 'erp7sync_order_export_remaining', 0 );
 			update_option( 'erp7sync_order_export_count', 0 );
 			update_option( 'erp7sync_order_export_successful', 0 );
@@ -7288,11 +6520,11 @@ class ERP7Sync_Settings {
 			case 'order_export':
 				$total = (int) get_option( 'erp7sync_order_export_count', 0 );
 				$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
-				$running = get_option( 'erp7sync_order_export_running', false );
+				$running = erp7sync_order_export_running();
 				
 				// Auto-fix stale running flag when there is nothing left to process.
 				if ( $running && $total > 0 && $remaining <= 0 ) {
-					update_option( 'erp7sync_order_export_running', false );
+					erp7sync_set_order_export_running( false );
 					update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 					$running = false;
 				}
@@ -7374,7 +6606,7 @@ class ERP7Sync_Settings {
 			$deleted = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $key_pattern ) );
 			$cleared_items[] = sprintf( 'Order Export: %d batch(es)', $deleted );
 			delete_site_transient( $order_export_identifier . '_process_lock' );
-			delete_option( 'erp7sync_order_export_running' );
+			erp7sync_set_order_export_running( false );
 			delete_option( 'erp7sync_order_export_count' );
 			delete_option( 'erp7sync_order_export_remaining' );
 			delete_option( 'erp7sync_order_export_successful' );
@@ -7816,30 +7048,30 @@ class ERP7Sync_Settings {
 				<tbody>
 					<tr>
 						<td><strong><?php esc_html_e( 'Class exists', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
-						<td><?php echo $class_exists ? '<span style="color: green;">✓ YES</span>' : '<span style="color: red;">✗ NO</span>'; ?></td>
+						<td><?php echo $class_exists ? '<span class="erp7sync-ok">✓ YES</span>' : '<span class="erp7sync-fail">✗ NO</span>'; ?></td>
 					</tr>
 					<tr>
 						<td><strong><?php esc_html_e( 'Plugin instance exists', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
-						<td><?php echo $plugin_instance ? '<span style="color: green;">✓ YES</span>' : '<span style="color: red;">✗ NO</span>'; ?></td>
+						<td><?php echo $plugin_instance ? '<span class="erp7sync-ok">✓ YES</span>' : '<span class="erp7sync-fail">✗ NO</span>'; ?></td>
 					</tr>
 					<tr>
 						<td><strong><?php esc_html_e( 'API exists', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
-						<td><?php echo $api_exists ? '<span style="color: green;">✓ YES</span>' : '<span style="color: red;">✗ NO</span>'; ?></td>
+						<td><?php echo $api_exists ? '<span class="erp7sync-ok">✓ YES</span>' : '<span class="erp7sync-fail">✗ NO</span>'; ?></td>
 					</tr>
 					<tr>
 						<td><strong><?php esc_html_e( 'Logger exists', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
-						<td><?php echo $logger_exists ? '<span style="color: green;">✓ YES</span>' : '<span style="color: red;">✗ NO</span>'; ?></td>
+						<td><?php echo $logger_exists ? '<span class="erp7sync-ok">✓ YES</span>' : '<span class="erp7sync-fail">✗ NO</span>'; ?></td>
 					</tr>
 					<tr>
 						<td><strong><?php esc_html_e( 'Order sync instance exists', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
 						<td>
 							<?php 
 							if ( $instance_exists ) {
-								echo '<span style="color: green;">✓ YES</span>';
+								echo '<span class="erp7sync-ok">✓ YES</span>';
 							} else {
-								echo '<span style="color: red;">✗ NO</span>';
+								echo '<span class="erp7sync-fail">✗ NO</span>';
 								if ( $init_called ) {
-									echo ' <span style="color: orange;">(Attempted to initialize)</span>';
+									echo ' <span class="erp7sync-warn">(Attempted to initialize)</span>';
 								}
 							}
 							?>
@@ -7847,7 +7079,7 @@ class ERP7Sync_Settings {
 					</tr>
 					<tr>
 						<td><strong><?php esc_html_e( 'Hooks registered (static flag)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
-						<td><?php echo $hooks_registered_static ? '<span style="color: green;">✓ YES</span>' : '<span style="color: red;">✗ NO</span>'; ?></td>
+						<td><?php echo $hooks_registered_static ? '<span class="erp7sync-ok">✓ YES</span>' : '<span class="erp7sync-fail">✗ NO</span>'; ?></td>
 					</tr>
 					<tr>
 						<td><strong><?php esc_html_e( 'Invoice Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
@@ -7855,13 +7087,13 @@ class ERP7Sync_Settings {
 							<?php
 							$invoice_enabled = ( $unified_settings['order_export_invoice'] ?? 'no' ) === 'yes';
 							$invoice_statuses = $unified_settings['order_invoice_create_for'] ?? array();
-							echo $invoice_enabled ? '<span style="color: green;">✓ Enabled</span>' : '<span style="color: red;">✗ Disabled</span>';
+							echo $invoice_enabled ? '<span class="erp7sync-ok">✓ Enabled</span>' : '<span class="erp7sync-fail">✗ Disabled</span>';
 							echo '<br>';
 							if ( $invoice_enabled ) {
 								if ( empty( $invoice_statuses ) ) {
-									echo '<span style="color: orange;">⚠ No statuses selected</span>';
+									echo '<span class="erp7sync-warn">⚠ No statuses selected</span>';
 								} else {
-									echo '<span style="color: green;">Statuses: ' . esc_html( implode( ', ', $invoice_statuses ) ) . '</span>';
+									echo '<span class="erp7sync-ok">Statuses: ' . esc_html( implode( ', ', $invoice_statuses ) ) . '</span>';
 								}
 							}
 							?>
@@ -7869,15 +7101,15 @@ class ERP7Sync_Settings {
 					</tr>
 					<tr>
 						<td><strong><?php esc_html_e( 'Our hook found in WordPress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
-						<td><?php echo $our_hook_found ? '<span style="color: green;">✓ YES</span>' : '<span style="color: red;">✗ NO</span>'; ?></td>
+						<td><?php echo $our_hook_found ? '<span class="erp7sync-ok">✓ YES</span>' : '<span class="erp7sync-fail">✗ NO</span>'; ?></td>
 					</tr>
 					<tr>
 						<td><strong><?php esc_html_e( 'Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
 						<td>
 							<ul style="margin: 0;">
-								<li>order_sync_enabled: <?php echo $order_sync_enabled ? '<span style="color: green;">YES</span>' : '<span style="color: red;">NO</span>'; ?></li>
-								<li>order_auto_sync: <?php echo $order_auto_sync ? '<span style="color: green;">YES</span>' : '<span style="color: red;">NO</span>'; ?></li>
-								<li>auto_sync_orders: <?php echo $auto_sync_orders ? '<span style="color: green;">YES</span>' : '<span style="color: red;">NO</span>'; ?></li>
+								<li>order_sync_enabled: <?php echo $order_sync_enabled ? '<span class="erp7sync-ok">YES</span>' : '<span class="erp7sync-fail">NO</span>'; ?></li>
+								<li>order_auto_sync: <?php echo $order_auto_sync ? '<span class="erp7sync-ok">YES</span>' : '<span class="erp7sync-fail">NO</span>'; ?></li>
+								<li>auto_sync_orders: <?php echo $auto_sync_orders ? '<span class="erp7sync-ok">YES</span>' : '<span class="erp7sync-fail">NO</span>'; ?></li>
 							</ul>
 						</td>
 					</tr>
@@ -7887,13 +7119,13 @@ class ERP7Sync_Settings {
 							<?php
 							$invoice_enabled = ( $unified_settings['order_export_invoice'] ?? 'no' ) === 'yes';
 							$invoice_statuses = $unified_settings['order_invoice_create_for'] ?? array();
-							echo $invoice_enabled ? '<span style="color: green;">✓ Enabled</span>' : '<span style="color: red;">✗ Disabled</span>';
+							echo $invoice_enabled ? '<span class="erp7sync-ok">✓ Enabled</span>' : '<span class="erp7sync-fail">✗ Disabled</span>';
 							echo '<br>';
 							if ( $invoice_enabled ) {
 								if ( empty( $invoice_statuses ) ) {
-									echo '<span style="color: orange;">⚠ No statuses selected</span>';
+									echo '<span class="erp7sync-warn">⚠ No statuses selected</span>';
 								} else {
-									echo '<span style="color: green;">Statuses: ' . esc_html( implode( ', ', $invoice_statuses ) ) . '</span>';
+									echo '<span class="erp7sync-ok">Statuses: ' . esc_html( implode( ', ', $invoice_statuses ) ) . '</span>';
 								}
 							}
 							?>
@@ -7903,7 +7135,7 @@ class ERP7Sync_Settings {
 						<td><strong><?php esc_html_e( 'All hooks on woocommerce_order_status_changed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
 						<td>
 							<?php if ( empty( $all_hooks ) ) : ?>
-								<span style="color: red;"><?php esc_html_e( 'NONE FOUND!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="erp7sync-fail"><?php esc_html_e( 'NONE FOUND!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							<?php else : ?>
 								<ul style="margin: 0;">
 									<?php foreach ( $all_hooks as $hook ) : ?>
@@ -7944,37 +7176,8 @@ class ERP7Sync_Settings {
 					<tr>
 						<td><strong><?php esc_html_e( 'Fallback hooks', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
 						<td>
-							woocommerce_order_edit_status: <?php echo $admin_hook_registered ? '<span style="color: green;">✓ Registered</span>' : '<span style="color: orange;">⚠ Not found</span>'; ?><br>
-							save_post_shop_order: <?php echo $save_post_hook_registered ? '<span style="color: green;">✓ Registered</span>' : '<span style="color: orange;">⚠ Not found</span>'; ?>
-						</td>
-					</tr>
-					<tr>
-						<td><strong><?php esc_html_e( 'Test log file', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>:</strong></td>
-						<td>
-							<?php
-							$upload_dir = wp_upload_dir();
-							$base = trailingslashit( $upload_dir['basedir'] ) . 'erp7-solutions-sync-for-odoo-and-woocommerce';
-							$test_log_file = $base . '/odoo-status-change-test.log';
-							if ( file_exists( $test_log_file ) ) {
-								$log_content = @file_get_contents( $test_log_file );
-								$log_lines = ! empty( $log_content ) ? explode( "\n", trim( $log_content ) ) : array();
-								$recent_lines = array_slice( array_filter( $log_lines ), -5 ); // Last 5 non-empty lines
-								if ( ! empty( $recent_lines ) ) {
-									echo '<span style="color: green;">✓ File exists</span><br>';
-									echo '<small>Last entries:<br>';
-									foreach ( $recent_lines as $line ) {
-										if ( ! empty( trim( $line ) ) ) {
-											echo esc_html( $line ) . '<br>';
-										}
-									}
-									echo '</small>';
-								} else {
-									echo '<span style="color: orange;">⚠ File exists but empty (hook may not be firing)</span>';
-								}
-							} else {
-								echo '<span style="color: red;">✗ File not found (hook may not be firing)</span>';
-							}
-							?>
+							woocommerce_order_edit_status: <?php echo $admin_hook_registered ? '<span class="erp7sync-ok">✓ Registered</span>' : '<span class="erp7sync-warn">⚠ Not found</span>'; ?><br>
+							save_post_shop_order: <?php echo $save_post_hook_registered ? '<span class="erp7sync-ok">✓ Registered</span>' : '<span class="erp7sync-warn">⚠ Not found</span>'; ?>
 						</td>
 					</tr>
 				</tbody>

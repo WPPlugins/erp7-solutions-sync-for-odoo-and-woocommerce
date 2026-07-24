@@ -360,25 +360,27 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		if ( is_wp_error( $response ) ) {
 			$error_message = $response->get_error_message();
-			
-			// Retry on timeout errors (max 2 retries)
-			if ( false !== strpos( $error_message, 'Timeout' ) && $retry_count < 2 ) {
+
+			// Retry transport errors (timeouts, connection resets, DNS hiccups) with
+			// exponential backoff: 1s, 2s, 4s.
+			if ( $retry_count < 3 ) {
+				$delay = min( 2 ** $retry_count, 8 );
 				$this->logger->warning(
 					sprintf(
-						'JSON-2 request timeout for %s/%s. Retrying... (attempt %d/2)',
+						'JSON-2 request failed for %s/%s (%s). Retrying in %ds (attempt %d/3)',
 						$model,
 						$method,
+						$error_message,
+						$delay,
 						$retry_count + 1
 					),
 					'api'
 				);
-				
-				// Wait 2 seconds before retry
-				sleep( 2 );
-				
+				sleep( $delay );
+
 				return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
 			}
-			
+
 			$this->logger->error( 'JSON-2 request failed: ' . $error_message, 'api' );
 			return $response;
 		}
@@ -411,6 +413,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( is_wp_error( $auth_result ) ) {
 				return $auth_result;
 			}
+			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+		}
+
+		// Retry transient upstream errors with exponential backoff before giving up.
+		if ( in_array( $status_code, array( 500, 502, 503, 504 ), true ) && $retry_count < 3 ) {
+			$delay = min( 2 ** $retry_count, 8 );
+			$this->logger->warning(
+				sprintf( 'JSON-2 got %d for %s/%s. Retrying in %ds (attempt %d/3)', $status_code, $model, $method, $delay, $retry_count + 1 ),
+				'api'
+			);
+			sleep( $delay );
 			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
 		}
 
@@ -952,7 +965,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param bool  $skip_name_update If true, don't update name for existing customers (preserve Odoo name).
 	 * @return array|WP_Error
 	 */
-	private function sync_single_customer_json2( $customer_data, $skip_name_update = false ) {
+	protected function sync_single_customer_json2( $customer_data, $skip_name_update = false ) {
 		if ( empty( $customer_data['email'] ) ) {
 			return new WP_Error( 'missing_email', __( 'Customer email is required for Odoo sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
@@ -2602,10 +2615,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $invoice_result;
 		}
 		
-		// Extract invoice ID from result
-		// call_method with create returns the ID directly or in an array
+		// Extract invoice ID from result. Depending on the Odoo version / JSON-2
+		// endpoint, create returns: a bare ID, [ID], a record {id: N, ...}, or a
+		// record list [{id: N, ...}].
+		$invoice_id = null;
 		if ( is_array( $invoice_result ) && ! empty( $invoice_result ) ) {
-			$invoice_id = isset( $invoice_result[0] ) ? $invoice_result[0] : $invoice_result;
+			if ( isset( $invoice_result[0] ) ) {
+				$first      = $invoice_result[0];
+				$invoice_id = ( is_array( $first ) && isset( $first['id'] ) ) ? $first['id'] : $first;
+			} elseif ( isset( $invoice_result['id'] ) ) {
+				$invoice_id = $invoice_result['id'];
+			}
 		} else {
 			$invoice_id = $invoice_result;
 		}
@@ -3157,9 +3177,24 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// Partial refund - create lines for refunded items
 			foreach ( $refund_line_items as $refund_item ) {
 				$product_id = $this->get_odoo_product_id( $refund_item['product_id'], $refund_item['variation_id'] ?? 0 );
-				
+
 				if ( ! $product_id ) {
-					$this->logger->warning( sprintf( 'Order %d: Product %d not found in Odoo, skipping refund line', $order_id, $refund_item['product_id'] ), 'api' );
+					// No Odoo mapping on the WC product (e.g. it was resolved
+					// server-side during order sync). Do NOT drop the refund —
+					// build a product-less credit note line; Odoo accepts
+					// account.move.line with just name/quantity/price.
+					$this->logger->warning( sprintf( 'Order %d: Product %d has no Odoo mapping; creating credit note line without product link', $order_id, $refund_item['product_id'] ), 'api' );
+					$fallback_qty   = abs( floatval( $refund_item['quantity'] ?? 1 ) );
+					$fallback_total = abs( floatval( $refund_item['total'] ?? $refund_item['subtotal'] ?? 0 ) );
+					$credit_note_lines[] = array(
+						0,
+						0,
+						array(
+							'name'       => sprintf( 'Refund: %s', $refund_item['name'] ?? __( 'Item', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+							'quantity'   => max( $fallback_qty, 1 ),
+							'price_unit' => $fallback_total / max( $fallback_qty, 1 ),
+						),
+					);
 					continue;
 				}
 
@@ -3276,6 +3311,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						}
 					}
 				}
+			}
+		}
+
+		// Last-resort safety net: an amount-only refund (no line items and no
+		// readable invoice lines) still becomes a single-line credit note for
+		// the refunded amount, rather than failing outright.
+		if ( empty( $credit_note_lines ) ) {
+			$refund_amount = abs( floatval( $refund_data['amount'] ?? 0 ) );
+			if ( $refund_amount > 0 ) {
+				$this->logger->warning( sprintf( 'Order %d: No line details for refund %d; creating a single-line credit note for the refund amount', $order_id, $refund_id ), 'api' );
+				$credit_note_lines[] = array(
+					0,
+					0,
+					array(
+						/* translators: %d: WooCommerce order ID */
+						'name'       => sprintf( __( 'Refund for order #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ),
+						'quantity'   => 1,
+						'price_unit' => $refund_amount,
+					),
+				);
 			}
 		}
 
@@ -6633,4 +6688,5 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// No mapping applies
 		return false;
 	}
+
 }

@@ -25,7 +25,8 @@ class ERP7Sync_Subscription_Manager {
 	}
 
 	public function create_subscription_for_user( $user_id, $plan_name, $price, $billing_period = 'month', $billing_interval = 1, $return_url = '', $plan_id = '' ) {
-		$admin_url = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+		// erp7sync_cb authenticates the post-checkout browser redirect (see handle_callback()).
+		$admin_url = add_query_arg( 'erp7sync_cb', $this->get_return_token(), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) );
 		if ( empty( $return_url ) ) {
 			$return_url = add_query_arg( array( 'notice' => 'subscription_created' ), $admin_url );
 		}
@@ -168,8 +169,17 @@ class ERP7Sync_Subscription_Manager {
 			$this->record_subscription_verification( $domain, $this->get_verification_status( $data ) );
 			return $data;
 		}
-		// When middleware fails or returns empty, fall back to local DB so the settings gate
-		// and validator can still see an active subscription (e.g. from callback or previous sync).
+		// The connector answered but reported no subscription. That answer is
+		// authoritative (it serves canceled-but-still-paid subscriptions too),
+		// so purge stale local records instead of resurrecting them — otherwise
+		// a leftover dev/test row keeps showing a phantom subscription forever.
+		if ( ! is_wp_error( $response ) && is_array( $response ) ) {
+			$this->purge_local_subscription_state( $domain, $user_id );
+			return false;
+		}
+
+		// Middleware unreachable (network error): fall back to local DB so a
+		// transient outage does not downgrade a paying site mid-session.
 		$this->ensure_subscription_table();
 		global $wpdb;
 		$table = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
@@ -185,6 +195,50 @@ class ERP7Sync_Subscription_Manager {
 			return $subscription;
 		}
 		return false;
+	}
+
+	/**
+	 * Remove locally cached/stored subscription state for this site.
+	 *
+	 * Called when the connector authoritatively reports no subscription for the
+	 * domain. Recent 'pending' rows are preserved so the checkout → webhook race
+	 * window (subscription created but not yet finalized server-side) survives.
+	 *
+	 * @param string $domain  Domain used for the middleware lookup.
+	 * @param int    $user_id Optional user whose contract meta to clear.
+	 */
+	public function purge_local_subscription_state( $domain, $user_id = 0 ) {
+		delete_transient( 'erp7sync_subscription_' . md5( $domain ) );
+
+		$this->ensure_subscription_table();
+		global $wpdb;
+		$table = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Authoritative purge of stale local subscription rows.
+		$wpdb->query(
+			"DELETE FROM `{$table}` WHERE NOT ( status = 'pending' AND updated_at > ( NOW() - INTERVAL 1 HOUR ) )"
+		);
+
+		// Per-contract snapshot options written by the checkout callback.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Cleanup of stale per-contract snapshot options.
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name NOT LIKE %s",
+				$wpdb->esc_like( 'erp7sync_subscription_' ) . '%',
+				$wpdb->esc_like( '_transient' ) . '%'
+			)
+		);
+
+		if ( $user_id > 0 ) {
+			delete_user_meta( $user_id, 'erp7sync_contract_id' );
+		}
+
+		$this->clear_subscription_cache();
+
+		if ( class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
+			$validator = ERP7Sync_SaaS_Validator::get_instance();
+			$validator->clear_domain_cache( $domain );
+		}
 	}
 
 	/**
@@ -579,6 +633,46 @@ class ERP7Sync_Subscription_Manager {
 		if ( ! $table_exists && function_exists( 'erp7sync_create_tables' ) ) {
 			erp7sync_create_tables();
 		}
+	}
+
+	/**
+	 * Get (minting if needed) the token that authenticates the browser's return
+	 * from Stripe Checkout to the admin callback.
+	 *
+	 * A WP nonce cannot be used here: the return URL is handed to the external
+	 * checkout and stays valid for up to 7 days, beyond nonce lifetime.
+	 *
+	 * @return string Token to append to the checkout return URL.
+	 */
+	public function get_return_token() {
+		$stored = get_option( 'erp7sync_subscription_return_token', array() );
+		if ( is_array( $stored ) && ! empty( $stored['token'] ) && ! empty( $stored['expires'] ) && time() < (int) $stored['expires'] ) {
+			return (string) $stored['token'];
+		}
+		$token = wp_generate_password( 32, false, false );
+		update_option(
+			'erp7sync_subscription_return_token',
+			array(
+				'token'   => $token,
+				'expires' => time() + 7 * DAY_IN_SECONDS,
+			),
+			false
+		);
+		return $token;
+	}
+
+	/**
+	 * Verify a checkout-return token from the callback request.
+	 *
+	 * @param string $token Token from the request.
+	 * @return bool Whether the token matches the stored, unexpired token.
+	 */
+	public function verify_return_token( $token ) {
+		$stored = get_option( 'erp7sync_subscription_return_token', array() );
+		if ( ! is_array( $stored ) || empty( $stored['token'] ) || empty( $stored['expires'] ) || time() >= (int) $stored['expires'] ) {
+			return false;
+		}
+		return is_string( $token ) && '' !== $token && hash_equals( (string) $stored['token'], $token );
 	}
 
 	public function get_checkout_url( $contract_id, $user_id = 0 ) {

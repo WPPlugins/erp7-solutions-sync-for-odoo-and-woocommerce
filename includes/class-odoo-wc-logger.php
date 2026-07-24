@@ -271,6 +271,7 @@ class ERP7Sync_Logger {
 	 * Clear logs older than X days
 	 *
 	 * @param int $days Days to keep.
+	 * @return int|false Number of rows deleted, or false on error.
 	 */
 	public function clear_old_logs( $days = 30 ) {
 		global $wpdb;
@@ -278,7 +279,7 @@ class ERP7Sync_Logger {
 		$date = gmdate( 'Y-m-d H:i:s', strtotime( "-{$days} days" ) );
 
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
-		$wpdb->query(
+		return $wpdb->query(
 			$wpdb->prepare(
 				"DELETE FROM {$this->table_name} WHERE log_time < %s",
 				$date
@@ -311,39 +312,50 @@ class ERP7Sync_Logger {
 
 	/**
 	 * Clear all logs
+	 *
+	 * @return bool True when cleared (or table missing); false on DB error.
 	 */
 	public function clear_all_logs() {
 		global $wpdb;
 
-		// Check if table exists.
+		$table = erp7sync_db_table( 'odoo_logs' );
+
+		// Underscores are wildcards in LIKE — use esc_like so the real table is found.
 		$table_exists = $wpdb->get_var(
 			$wpdb->prepare(
 				'SHOW TABLES LIKE %s',
-				$this->table_name
+				$wpdb->esc_like( $table )
 			)
 		);
 
 		if ( ! $table_exists ) {
-			// Table doesn't exist, nothing to clear.
 			return true;
 		}
 
-		// Use DELETE instead of TRUNCATE for better compatibility.
-		// TRUNCATE might fail if user doesn't have DROP privilege.
-		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
-		$result = $wpdb->query( "DELETE FROM {$this->table_name}" );
+		// Prefer DELETE (works without DROP privilege). Backticks avoid reserved-name issues.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from erp7sync_db_table().
+		$result = $wpdb->query( "DELETE FROM `{$table}`" );
 
-		// Check for errors.
-		if ( $wpdb->last_error ) {
-			// Log error to WooCommerce logger as fallback.
+		if ( false === $result && $wpdb->last_error ) {
+			// Fallback for locked/large tables or privilege quirks.
+			$wpdb->last_error = '';
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from erp7sync_db_table().
+			$result = $wpdb->query( "TRUNCATE TABLE `{$table}`" );
+		}
+
+		if ( false === $result && $wpdb->last_error ) {
 			if ( class_exists( 'WC_Logger' ) ) {
 				$wc_logger = wc_get_logger();
-				$wc_logger->error( "Failed to clear logs from {$this->table_name}: {$wpdb->last_error}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$wc_logger->error(
+					"Failed to clear logs from {$table}: {$wpdb->last_error}",
+					array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+				);
 			}
 			return false;
 		}
 
-		return false !== $result;
+		// 0 rows deleted is still success.
+		return true;
 	}
 
 	/**

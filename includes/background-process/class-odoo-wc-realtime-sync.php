@@ -23,6 +23,12 @@ if ( ! class_exists( 'WP_Background_Process' ) ) {
 /**
  * Real-Time Sync Background Process Class
  */
+
+if ( class_exists( 'ERP7Sync_Realtime_Sync' ) ) {
+	// Another copy (e.g. the Pro add-on's) already loaded — skip redeclaration.
+	return;
+}
+
 class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 
 	/**

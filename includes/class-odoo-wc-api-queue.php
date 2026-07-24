@@ -224,13 +224,14 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
-	 * Store webhook product payload and defer WooCommerce import to background worker.
+	 * Store webhook payload and defer WooCommerce apply to background worker.
 	 *
-	 * @param int   $id           Row ID.
-	 * @param array $product_data Product payload from middleware.
+	 * @param int    $id           Row ID.
+	 * @param array  $webhook_data Payload from middleware (product or order data).
+	 * @param string $payload_key  Key under payload to store data (`product_data` or `order_data`).
 	 * @return bool
 	 */
-	public function mark_webhook_received( $id, array $product_data ) {
+	public function mark_webhook_received( $id, array $webhook_data, $payload_key = 'product_data' ) {
 		global $wpdb;
 
 		$row = $wpdb->get_row( $wpdb->prepare( "SELECT id, payload FROM {$this->table} WHERE id = %d", $id ), ARRAY_A );
@@ -242,7 +243,11 @@ class ERP7Sync_Api_Queue {
 		if ( ! is_array( $payload ) ) {
 			$payload = array();
 		}
-		$payload['product_data'] = $product_data;
+		$key = sanitize_key( (string) $payload_key );
+		if ( '' === $key ) {
+			$key = 'product_data';
+		}
+		$payload[ $key ] = $webhook_data;
 
 		return false !== $wpdb->update(
 			$this->table,
@@ -353,6 +358,71 @@ class ERP7Sync_Api_Queue {
 			}
 		}
 		return $row;
+	}
+
+	/**
+	 * Find an active order_import row by Odoo sale.order id (race: webhook before middleware_job_id saved).
+	 *
+	 * @param int $odoo_order_id Odoo sale.order ID.
+	 * @return array|null
+	 */
+	public function get_active_order_import_by_odoo_id( $odoo_order_id ) {
+		global $wpdb;
+		$odoo_order_id = absint( $odoo_order_id );
+		if ( $odoo_order_id <= 0 ) {
+			return null;
+		}
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT id, type, payload, status, middleware_job_id FROM {$this->table}
+				WHERE type = %s AND status IN (%s, %s, %s, %s)
+				ORDER BY id DESC
+				LIMIT 50",
+				self::TYPE_ORDER_IMPORT,
+				self::STATUS_PENDING,
+				self::STATUS_PROCESSING,
+				self::STATUS_AWAITING_WEBHOOK,
+				self::STATUS_WEBHOOK_RECEIVED
+			),
+			ARRAY_A
+		);
+		if ( empty( $rows ) ) {
+			return null;
+		}
+		foreach ( $rows as $row ) {
+			$payload = json_decode( (string) $row['payload'], true );
+			if ( ! is_array( $payload ) ) {
+				continue;
+			}
+			$row_odoo_id = isset( $payload['odoo_order_id'] ) ? absint( $payload['odoo_order_id'] ) : 0;
+			if ( $row_odoo_id === $odoo_order_id ) {
+				$row['payload'] = $payload;
+				return $row;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Attach middleware job id without changing status (race recovery).
+	 *
+	 * @param int    $id     Row ID.
+	 * @param string $job_id Middleware job ID.
+	 * @return bool
+	 */
+	public function set_middleware_job_id( $id, $job_id ) {
+		global $wpdb;
+		$job_id = sanitize_text_field( (string) $job_id );
+		if ( '' === $job_id ) {
+			return false;
+		}
+		return false !== $wpdb->update(
+			$this->table,
+			array( 'middleware_job_id' => $job_id ),
+			array( 'id' => absint( $id ) ),
+			array( '%s' ),
+			array( '%d' )
+		);
 	}
 
 	/**
@@ -643,7 +713,7 @@ class ERP7Sync_Api_Queue {
 				WHERE status IN (%s, %s)
 				AND (
 					( processed_at IS NOT NULL AND processed_at < %s )
-					OR ( ( processed_at IS NULL OR processed_at = '' ) AND created_at < %s )
+					OR ( processed_at IS NULL AND created_at < %s )
 				)",
 				self::STATUS_COMPLETED,
 				self::STATUS_FAILED,

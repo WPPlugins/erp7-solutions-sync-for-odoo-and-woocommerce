@@ -46,6 +46,8 @@ class ERP7Sync_Cron {
 		add_action( 'erp7sync_cleanup_queue', array( $this, 'cleanup_old_queue_records' ) );
 		// API queue cleanup cron (wp_odoo_api_queue)
 		add_action( 'erp7sync_cleanup_api_queue', array( $this, 'cleanup_old_api_queue_records' ) );
+		// Log pruning cron (odoo_logs grows unbounded otherwise)
+		add_action( 'erp7sync_cleanup_logs', array( $this, 'cleanup_old_logs' ) );
 
 		// Add custom cron intervals.
 		add_filter( 'cron_schedules', array( $this, 'add_cron_intervals' ) );
@@ -335,7 +337,7 @@ class ERP7Sync_Cron {
 		$stop = (bool) get_option( 'erp7sync_order_export_stop', false );
 		if ( $stop ) {
 			$api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
-			update_option( 'erp7sync_order_export_running', false );
+			erp7sync_set_order_export_running( false );
 			delete_option( 'erp7sync_order_export_stop' );
 			return false;
 		}
@@ -343,10 +345,10 @@ class ERP7Sync_Cron {
 		if ( empty( $rows ) ) {
 			$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
 			$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
-			if ( 0 === $pending && 0 === $awaiting && get_option( 'erp7sync_order_export_running', false ) ) {
+			if ( 0 === $pending && 0 === $awaiting && erp7sync_order_export_running() ) {
 				$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
 				if ( 0 === $remaining ) {
-					update_option( 'erp7sync_order_export_running', false );
+					erp7sync_set_order_export_running( false );
 					update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 					$success = (int) get_option( 'erp7sync_order_export_successful', 0 );
 					$this->logger->info( sprintf( '[Order Export] API queue empty. Completed: %d successful', $success ), 'order-export' );
@@ -467,20 +469,64 @@ class ERP7Sync_Cron {
 		// Keep a sane cap for a single cron tick.
 		$batch_size = max( 1, min( 100, $batch_size ) );
 
+		// Apply deferred webhook payloads first (fast webhook ACK → background WC create).
+		$deferred_rows = $api_queue->reserve_webhook_received( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, $batch_size );
+		foreach ( $deferred_rows as $row ) {
+			$odoo_order_id = isset( $row['payload']['odoo_order_id'] ) ? absint( $row['payload']['odoo_order_id'] ) : 0;
+			$order_data    = ( isset( $row['payload']['order_data'] ) && is_array( $row['payload']['order_data'] ) )
+				? $row['payload']['order_data']
+				: null;
+			if ( ! $odoo_order_id || ! $order_data ) {
+				$api_queue->mark_failed( $row['id'], __( 'Invalid deferred order import payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$this->decrement_order_import_remaining();
+				continue;
+			}
+			$apply_result = function_exists( 'erp7sync_apply_order_import_data' )
+				? erp7sync_apply_order_import_data( $odoo_order_id, $order_data )
+				: $this->apply_order_import_data( $odoo_order_id, $order_data );
+			if ( is_wp_error( $apply_result ) ) {
+				$api_queue->mark_failed( $row['id'], $apply_result->get_error_message() );
+				$this->logger->error(
+					sprintf(
+						'Order import deferred apply: order %d failed - %s',
+						$odoo_order_id,
+						$apply_result->get_error_message()
+					),
+					'order-import'
+				);
+			} else {
+				$api_queue->mark_completed( $row['id'] );
+				update_option( 'erp7sync_order_import_last_sync_date', current_time( 'mysql' ) );
+				update_option( 'erp7sync_order_import_last_sync_order_id', $odoo_order_id );
+				$this->logger->info( sprintf( 'Order import deferred apply: order %d imported', $odoo_order_id ), 'order-import' );
+			}
+			$this->decrement_order_import_remaining();
+		}
+
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, $batch_size );
-		if ( empty( $rows ) ) {
-			$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
-			$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
-			// If the queue table is empty (nothing pending/awaiting), the run must be finished.
+		if ( empty( $rows ) && empty( $deferred_rows ) ) {
+			$pending   = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+			$awaiting  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
+			$deferred  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+			// If the queue table is empty (nothing pending/awaiting/deferred), the run must be finished.
 			// Sometimes `erp7sync_order_import_remaining` can get out of sync (e.g. cleanup ran or rows were deleted),
 			// which would otherwise keep the UI in "Running" forever.
-			if ( 0 === $pending && 0 === $awaiting && get_option( 'erp7sync_order_import_running', false ) ) {
+			if ( 0 === $pending && 0 === $awaiting && 0 === $deferred && get_option( 'erp7sync_order_import_running', false ) ) {
 				update_option( 'erp7sync_order_import_remaining', 0 );
 				update_option( 'erp7sync_order_import_running', false );
 				update_option( 'erp7sync_order_import_completed_at', current_time( 'mysql' ) );
 				$this->logger->info( '[Order Import] API queue empty. Marking completed (forced remaining=0).', 'order-import' );
 			}
 			return false;
+		}
+
+		if ( empty( $rows ) ) {
+			$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+			$deferred = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+			if ( $reschedule && ( $pending > 0 || $deferred > 0 ) ) {
+				$this->schedule_api_queue_all( 5 );
+			}
+			return ( $pending > 0 || $deferred > 0 );
 		}
 
 		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
@@ -549,11 +595,12 @@ class ERP7Sync_Cron {
 			}
 		}
 
-		$pending = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
-		if ( $reschedule && $pending > 0 ) {
+		$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+		$deferred = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+		if ( $reschedule && ( $pending > 0 || $deferred > 0 ) ) {
 			$this->schedule_api_queue_all( 5 );
 		}
-		return $pending > 0;
+		return ( $pending > 0 || $deferred > 0 );
 	}
 
 	/**
@@ -738,6 +785,12 @@ class ERP7Sync_Cron {
 			$this->logger->info( 'API queue cleanup cron scheduled (every 2 hours)', 'queue' );
 		}
 
+		// Schedule log pruning (daily) - deletes odoo_logs rows older than 30 days
+		if ( ! wp_next_scheduled( 'erp7sync_cleanup_logs' ) ) {
+			wp_schedule_event( time(), 'daily', 'erp7sync_cleanup_logs' );
+			$this->logger->info( 'Log pruning cron scheduled (daily)', 'cron' );
+		}
+
 		// Auto-recovery: Check if cron has failed (only if queue classes exist)
 		if ( class_exists( 'ERP7Sync_Queue' ) ) {
 			$this->check_cron_health();
@@ -836,7 +889,7 @@ class ERP7Sync_Cron {
 		}
 
 		// Check if process is already running.
-		if ( get_option( 'erp7sync_order_export_running', false ) ) {
+		if ( erp7sync_order_export_running() ) {
 			$this->logger->info( 'Order export already running, skipping', 'cron' );
 			return;
 		}
@@ -878,7 +931,7 @@ class ERP7Sync_Cron {
 		$processor->save()->dispatch();
 
 		// Update status.
-		update_option( 'erp7sync_order_export_running', true );
+		erp7sync_set_order_export_running( true );
 		update_option( 'erp7sync_order_export_count', count( $order_ids ) );
 		update_option( 'erp7sync_order_export_remaining', count( $order_ids ) );
 
@@ -1125,21 +1178,60 @@ class ERP7Sync_Cron {
 			$deleted_count += $deleted_jobs;
 		}
 
-		// Delete stuck reserved jobs (jobs that were reserved but never completed - likely crashed)
-		// These are jobs reserved more than the cutoff time ago
-		$deleted_stuck = $wpdb->query(
+		// Recover stuck reserved jobs (worker crashed or timed out mid-job) instead of
+		// silently deleting them: release for retry, or dead-letter after too many attempts.
+		// Cutoff uses current_time() to match the local-time timestamps the queue writes.
+		$failed_table = esc_sql( erp7sync_db_table( 'odoo_wc_failed_jobs' ) );
+		$stale_cutoff = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - ( 30 * MINUTE_IN_SECONDS ) );
+		$stale_jobs   = $wpdb->get_results(
 			$wpdb->prepare(
-				"DELETE FROM `{$jobs_table}` WHERE reserved_at IS NOT NULL AND reserved_at < %s",
-				$cutoff_date
-			)
+				"SELECT id, job_class, payload, queue, attempts FROM `{$jobs_table}` WHERE reserved_at IS NOT NULL AND reserved_at < %s",
+				$stale_cutoff
+			),
+			ARRAY_A
 		);
-		if ( $deleted_stuck !== false ) {
-			$deleted_count += $deleted_stuck;
-			$deleted_jobs += $deleted_stuck;
+
+		$released      = 0;
+		$dead_lettered = 0;
+		foreach ( $stale_jobs as $stale_job ) {
+			if ( (int) $stale_job['attempts'] >= 3 ) {
+				$wpdb->insert(
+					$failed_table,
+					array(
+						'job_class' => $stale_job['job_class'],
+						'payload'   => $stale_job['payload'],
+						'queue'     => $stale_job['queue'],
+						'exception' => 'Abandoned: reservation stale for over 30 minutes (worker crash or timeout).',
+						'failed_at' => current_time( 'mysql' ),
+					),
+					array( '%s', '%s', '%s', '%s', '%s' )
+				);
+				$wpdb->delete( $jobs_table, array( 'id' => (int) $stale_job['id'] ), array( '%d' ) );
+				$dead_lettered++;
+			} else {
+				$wpdb->update(
+					$jobs_table,
+					array(
+						'reserved_at'  => null,
+						'available_at' => current_time( 'mysql' ),
+						'attempts'     => (int) $stale_job['attempts'] + 1,
+					),
+					array( 'id' => (int) $stale_job['id'] ),
+					array( '%s', '%s', '%d' ),
+					array( '%d' )
+				);
+				$released++;
+			}
+		}
+
+		if ( $released > 0 || $dead_lettered > 0 ) {
+			$this->logger->warning(
+				sprintf( 'Queue recovery: released %d stale reserved jobs for retry, dead-lettered %d to failed jobs', $released, $dead_lettered ),
+				'queue'
+			);
 		}
 
 		// Delete failed jobs older than cutoff
-		$failed_table = esc_sql( erp7sync_db_table( 'odoo_wc_failed_jobs' ) );
 		$deleted_failed = $wpdb->query(
 			$wpdb->prepare(
 				"DELETE FROM `{$failed_table}` WHERE failed_at < %s",
@@ -1150,12 +1242,16 @@ class ERP7Sync_Cron {
 			$deleted_count += $deleted_failed;
 		}
 
-		// Delete completed batches older than cutoff (only if all jobs are completed/failed)
+		// Delete completed batches older than cutoff (only if all jobs are completed/failed),
+		// plus any batch older than 24 hours regardless — reaped jobs can leave counters
+		// stuck above zero, and those rows would otherwise linger forever.
 		$batches_table = esc_sql( erp7sync_db_table( 'odoo_wc_batches' ) );
+		$batch_hard_cutoff = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - DAY_IN_SECONDS );
 		$deleted_batches = $wpdb->query(
 			$wpdb->prepare(
-				"DELETE FROM `{$batches_table}` WHERE pending_jobs = 0 AND created_at < %s",
-				$cutoff_date
+				"DELETE FROM `{$batches_table}` WHERE ( pending_jobs = 0 AND created_at < %s ) OR created_at < %s",
+				$cutoff_date,
+				$batch_hard_cutoff
 			)
 		);
 		if ( $deleted_batches !== false ) {
@@ -1182,6 +1278,18 @@ class ERP7Sync_Cron {
 		}
 
 		// phpcs:enable
+	}
+
+	/**
+	 * Prune old rows from the odoo_logs table (daily cron).
+	 *
+	 * @return void
+	 */
+	public function cleanup_old_logs() {
+		$deleted = $this->logger->clear_old_logs( 30 );
+		if ( $deleted ) {
+			$this->logger->info( sprintf( 'Log pruning: deleted %d log entries older than 30 days', (int) $deleted ), 'cron' );
+		}
 	}
 
 	/**

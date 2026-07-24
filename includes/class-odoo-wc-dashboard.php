@@ -166,10 +166,24 @@ class ERP7Sync_Dashboard {
 	 * @return array Array of recent log entries.
 	 */
 	private function get_recent_sync_history() {
-		$logger = new ERP7Sync_Logger();
-		// Filter to show only order-related logs
-		$logs_data = $logger->get_logs( 1, 10, '', 'order' );
-		return ! empty( $logs_data['logs'] ) ? $logs_data['logs'] : array();
+		global $wpdb;
+		$table = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
+
+		// Order activity spans several log contexts ('order' for export,
+		// 'order-import' for imports, plus order lines under 'queue'); a strict
+		// context='order' filter left this table empty while syncs were clearly
+		// happening. Skip debug rows — they are noise at dashboard altitude.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Read-only dashboard query on the plugin's own escaped log table.
+		$logs = $wpdb->get_results(
+			"SELECT log_time, log_type, log_context, log_message
+			FROM `{$table}`
+			WHERE log_context IN ( 'order', 'order-import', 'order-export' )
+			AND log_type != 'debug'
+			ORDER BY log_time DESC
+			LIMIT 10"
+		);
+
+		return is_array( $logs ) ? $logs : array();
 	}
 
 	/**

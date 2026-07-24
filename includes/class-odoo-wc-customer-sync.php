@@ -14,6 +14,12 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * Handles synchronization of WooCommerce customers to Odoo.
  */
+
+if ( class_exists( 'ERP7Sync_Customer_Sync' ) ) {
+	// Another copy (e.g. the Pro add-on's) already loaded — skip redeclaration.
+	return;
+}
+
 class ERP7Sync_Customer_Sync {
 
 	/**
@@ -240,14 +246,26 @@ class ERP7Sync_Customer_Sync {
 	 */
 	public function sync_all_customers() {
 		try {
-			$args = array(
-				'role' => 'customer',
-				'number' => -1,
-			);
+			// Collect IDs in pages instead of loading every user object at once.
+			$per_page     = 500;
+			$paged        = 1;
+			$customer_ids = array();
 
-			$customers = get_users( $args );
+			do {
+				$batch_ids = get_users(
+					array(
+						'role'   => 'customer',
+						'number' => $per_page,
+						'paged'  => $paged,
+						'fields' => 'ID',
+					)
+				);
 
-			if ( empty( $customers ) ) {
+				$customer_ids = array_merge( $customer_ids, array_map( 'intval', $batch_ids ) );
+				$paged++;
+			} while ( count( $batch_ids ) === $per_page );
+
+			if ( empty( $customer_ids ) ) {
 				$this->logger->warning( 'No customers found to sync', 'customer' );
 				return array(
 					'success' => 0,
@@ -257,13 +275,6 @@ class ERP7Sync_Customer_Sync {
 					'message' => __( 'No customers found to sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 				);
 			}
-
-			$customer_ids = array_map(
-				function ( $customer ) {
-					return $customer->ID;
-				},
-				$customers
-			);
 
 			$this->logger->info( sprintf( 'Starting sync of %d customers', count( $customer_ids ) ), 'customer' );
 

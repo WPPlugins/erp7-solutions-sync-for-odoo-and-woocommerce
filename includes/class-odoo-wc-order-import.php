@@ -91,9 +91,9 @@ class ERP7Sync_Order_Import {
 			$wc_order->set_billing_address_1( isset( $billing['address_1'] ) ? sanitize_text_field( $billing['address_1'] ) : '' );
 			$wc_order->set_billing_address_2( isset( $billing['address_2'] ) ? sanitize_text_field( $billing['address_2'] ) : '' );
 			$wc_order->set_billing_city( isset( $billing['city'] ) ? sanitize_text_field( $billing['city'] ) : '' );
-			$wc_order->set_billing_state( isset( $billing['state'] ) ? sanitize_text_field( $billing['state'] ) : '' );
-			$wc_order->set_billing_postcode( isset( $billing['postcode'] ) ? sanitize_text_field( $billing['postcode'] ) : '' );
 			$wc_order->set_billing_country( $this->resolve_country_code( isset( $billing['country'] ) ? $billing['country'] : '' ) );
+			$wc_order->set_billing_state( $this->resolve_state_code( isset( $billing['state'] ) ? $billing['state'] : '', $wc_order->get_billing_country() ) );
+			$wc_order->set_billing_postcode( isset( $billing['postcode'] ) ? sanitize_text_field( $billing['postcode'] ) : '' );
 			$wc_order->set_billing_email( isset( $billing['email'] ) ? sanitize_email( $billing['email'] ) : '' );
 			$wc_order->set_billing_phone( isset( $billing['phone'] ) ? sanitize_text_field( $billing['phone'] ) : '' );
 
@@ -104,9 +104,9 @@ class ERP7Sync_Order_Import {
 			$wc_order->set_shipping_address_1( isset( $shipping['address_1'] ) ? sanitize_text_field( $shipping['address_1'] ) : '' );
 			$wc_order->set_shipping_address_2( isset( $shipping['address_2'] ) ? sanitize_text_field( $shipping['address_2'] ) : '' );
 			$wc_order->set_shipping_city( isset( $shipping['city'] ) ? sanitize_text_field( $shipping['city'] ) : '' );
-			$wc_order->set_shipping_state( isset( $shipping['state'] ) ? sanitize_text_field( $shipping['state'] ) : '' );
-			$wc_order->set_shipping_postcode( isset( $shipping['postcode'] ) ? sanitize_text_field( $shipping['postcode'] ) : '' );
 			$wc_order->set_shipping_country( $this->resolve_country_code( isset( $shipping['country'] ) ? $shipping['country'] : '' ) );
+			$wc_order->set_shipping_state( $this->resolve_state_code( isset( $shipping['state'] ) ? $shipping['state'] : '', $wc_order->get_shipping_country() ) );
+			$wc_order->set_shipping_postcode( isset( $shipping['postcode'] ) ? sanitize_text_field( $shipping['postcode'] ) : '' );
 			$wc_order->set_shipping_phone( isset( $shipping['phone'] ) ? sanitize_text_field( $shipping['phone'] ) : '' );
 
 			// Line items: resolve product (existing or create from line if missing in WC).
@@ -389,20 +389,67 @@ class ERP7Sync_Order_Import {
 		if ( is_array( $country ) ) {
 			$name = isset( $country[1] ) ? $country[1] : ( isset( $country[0] ) ? $country[0] : '' );
 			if ( is_string( $name ) && strlen( $name ) === 2 ) {
-				return $name;
+				return strtoupper( $name );
 			}
-			if ( function_exists( 'WC' ) && WC()->countries ) {
+			if ( is_string( $name ) && function_exists( 'WC' ) && WC()->countries ) {
 				$countries = WC()->countries->get_countries();
 				$code      = array_search( $name, $countries, true );
 				if ( false !== $code ) {
-					return $code;
+					return (string) $code;
 				}
 			}
 			return '';
 		}
 		if ( is_string( $country ) && strlen( $country ) >= 2 ) {
-			return strlen( $country ) === 2 ? $country : substr( $country, 0, 2 );
+			return strlen( $country ) === 2 ? strtoupper( $country ) : substr( $country, 0, 2 );
 		}
 		return '';
+	}
+
+	/**
+	 * Resolve state/province code from order_for_wc (may be [id, "Alabama (US)"] or string).
+	 *
+	 * @param mixed  $state        State value from order_for_wc.
+	 * @param string $country_code Two-letter country code.
+	 * @return string State code or sanitized label.
+	 */
+	private function resolve_state_code( $state, $country_code = '' ) {
+		$label = '';
+		if ( is_array( $state ) ) {
+			$label = isset( $state[1] ) ? (string) $state[1] : ( isset( $state[0] ) ? (string) $state[0] : '' );
+		} elseif ( is_string( $state ) || is_numeric( $state ) ) {
+			$label = (string) $state;
+		}
+		$label = trim( $label );
+		if ( '' === $label ) {
+			return '';
+		}
+		// Already a short code (e.g. AL, CA).
+		if ( strlen( $label ) <= 3 && preg_match( '/^[A-Za-z0-9]+$/', $label ) ) {
+			return strtoupper( $label );
+		}
+		// Odoo-style "Alabama (US)" → try match WC states for country.
+		$name = $label;
+		if ( preg_match( '/^(.+?)\s*\(([A-Z]{2})\)\s*$/', $label, $m ) ) {
+			$name = trim( $m[1] );
+			if ( '' === $country_code && ! empty( $m[2] ) ) {
+				$country_code = $m[2];
+			}
+		}
+		if ( $country_code && function_exists( 'WC' ) && WC()->countries ) {
+			$states = WC()->countries->get_states( $country_code );
+			if ( is_array( $states ) && ! empty( $states ) ) {
+				$code = array_search( $name, $states, true );
+				if ( false !== $code ) {
+					return (string) $code;
+				}
+				foreach ( $states as $scode => $sname ) {
+					if ( 0 === strcasecmp( (string) $sname, $name ) ) {
+						return (string) $scode;
+					}
+				}
+			}
+		}
+		return sanitize_text_field( $label );
 	}
 }

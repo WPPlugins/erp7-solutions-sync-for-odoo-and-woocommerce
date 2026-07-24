@@ -10,6 +10,9 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 }
 
 // Load helpers and purge all data.
+if ( ! function_exists( 'erp7sync_db_table' ) ) {
+	require_once __DIR__ . '/includes/helpers.php';
+}
 if ( ! function_exists( 'erp7sync_delete_plugin_data' ) ) {
 	require_once __DIR__ . '/includes/functions.php';
 }

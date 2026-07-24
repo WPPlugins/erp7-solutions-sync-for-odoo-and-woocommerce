@@ -23,6 +23,12 @@ if ( ! class_exists( 'WP_Background_Process' ) ) {
 /**
  * Customer Export Background Process Class
  */
+
+if ( class_exists( 'ERP7Sync_Customer_Export' ) ) {
+	// Another copy (e.g. the Pro add-on's) already loaded — skip redeclaration.
+	return;
+}
+
 class ERP7Sync_Customer_Export extends WP_Background_Process {
 
 	/**

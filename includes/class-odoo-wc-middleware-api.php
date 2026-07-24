@@ -156,6 +156,15 @@ class ERP7Sync_Middleware_API {
 			return new WP_Error( 'missing_middleware_url', __( 'Middleware URL is not configured.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
+		// Circuit breaker: after repeated connector outages, fail fast for a cooldown
+		// period instead of stalling every request on a dead middleware.
+		if ( get_transient( 'erp7sync_middleware_circuit_open' ) ) {
+			return new WP_Error(
+				'middleware_circuit_open',
+				__( 'Connector service is temporarily unreachable; skipping request until the cooldown expires.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			);
+		}
+
 		$url = $base_url . $path;
 		$url = add_query_arg( $params, $url );
 
@@ -168,6 +177,7 @@ class ERP7Sync_Middleware_API {
 		);
 
 		if ( is_wp_error( $response ) ) {
+			$this->record_circuit_failure();
 			$this->logger->error( 'Middleware API request failed: ' . $response->get_error_message(), 'billing' );
 			return $response;
 		}
@@ -175,6 +185,13 @@ class ERP7Sync_Middleware_API {
 		$status_code = wp_remote_retrieve_response_code( $response );
 		$body = wp_remote_retrieve_body( $response );
 		$data = json_decode( $body, true );
+
+		if ( $status_code >= 500 ) {
+			$this->record_circuit_failure();
+		} else {
+			// Any response below 500 proves the middleware is alive.
+			delete_transient( 'erp7sync_middleware_failures' );
+		}
 
 		if ( $status_code >= 400 ) {
 			$message = is_array( $data ) && isset( $data['message'] ) ? $data['message'] : __( 'Middleware API request failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
@@ -196,5 +213,20 @@ class ERP7Sync_Middleware_API {
 		}
 
 		return $data;
+	}
+
+	/**
+	 * Count a connector outage (transport error or 5xx); open the circuit for a
+	 * 5-minute cooldown after 5 consecutive failures within 10 minutes.
+	 */
+	private function record_circuit_failure() {
+		$failures = (int) get_transient( 'erp7sync_middleware_failures' ) + 1;
+		if ( $failures >= 5 ) {
+			set_transient( 'erp7sync_middleware_circuit_open', 1, 5 * MINUTE_IN_SECONDS );
+			delete_transient( 'erp7sync_middleware_failures' );
+			$this->logger->warning( 'Middleware circuit breaker opened after 5 consecutive failures; skipping connector requests for 5 minutes.', 'billing' );
+			return;
+		}
+		set_transient( 'erp7sync_middleware_failures', $failures, 10 * MINUTE_IN_SECONDS );
 	}
 }

@@ -14,6 +14,12 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * Handles synchronization of WooCommerce products to and from Odoo.
  */
+
+if ( class_exists( 'ERP7Sync_Product_Sync' ) ) {
+	// Another copy (e.g. the Pro add-on's) already loaded — skip redeclaration.
+	return;
+}
+
 class ERP7Sync_Product_Sync {
 
 	/**
@@ -291,14 +297,26 @@ class ERP7Sync_Product_Sync {
 	 */
 	public function sync_all_products() {
 		try {
-			$args = array(
-				'status' => 'publish',
-				'limit' => -1,
-			);
+			// Collect IDs in pages instead of loading every product object at once.
+			$per_page    = 500;
+			$page        = 1;
+			$product_ids = array();
 
-			$products = wc_get_products( $args );
+			do {
+				$batch_ids = wc_get_products(
+					array(
+						'status' => 'publish',
+						'limit'  => $per_page,
+						'page'   => $page,
+						'return' => 'ids',
+					)
+				);
 
-			if ( empty( $products ) ) {
+				$product_ids = array_merge( $product_ids, $batch_ids );
+				$page++;
+			} while ( count( $batch_ids ) === $per_page );
+
+			if ( empty( $product_ids ) ) {
 				$this->logger->warning( 'No products found to sync', 'product' );
 				return array(
 					'success' => 0,
@@ -308,13 +326,6 @@ class ERP7Sync_Product_Sync {
 					'message' => __( 'No products found to sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 				);
 			}
-
-			$product_ids = array_map(
-				function ( $product ) {
-					return $product->get_id();
-				},
-				$products
-			);
 
 			$this->logger->info( sprintf( 'Starting sync of %d products', count( $product_ids ) ), 'product' );
 
@@ -398,21 +409,30 @@ class ERP7Sync_Product_Sync {
 				|| ( $has_attribute_lines && $variations_count > 0 )
 				|| $variations_count > 1;
 
+			$sku_was_generated = false;
+
 			// If SKU is missing and this is called from order import, generate a SKU automatically
 			if ( ! $is_variable && empty( $sku ) ) {
 				if ( 'order_import' === $context ) {
-					// Generate SKU from Odoo ID for order import context
+					// Deterministic SKU from the Odoo ID so re-imports resolve to the same
+					// product instead of minting a new SKU (and product) every run.
 					$product_name = isset( $odoo_product_data['name'] ) ? sanitize_text_field( $odoo_product_data['name'] ) : 'Unknown';
 					$generated_sku = 'ODOO-' . $odoo_id;
-					
-					// Check if generated SKU already exists
+
+					// If another WooCommerce product already carries this SKU it is almost
+					// certainly this Odoo product from a previous import — keep the SKU so
+					// the match below finds it. Only disambiguate (deterministically) when
+					// the holder maps to a different Odoo product.
 					$existing_by_sku = wc_get_product_id_by_sku( $generated_sku );
 					if ( $existing_by_sku ) {
-						// If SKU exists, append timestamp to make it unique
-						$generated_sku = 'ODOO-' . $odoo_id . '-' . time();
+						$holder_odoo_id = absint( get_post_meta( $existing_by_sku, '_odoo_product_id', true ) );
+						if ( $holder_odoo_id && $holder_odoo_id !== $odoo_id ) {
+							$generated_sku = 'ODOO-' . $odoo_id . '-X' . $existing_by_sku;
+						}
 					}
-					
+
 					$sku = $generated_sku;
+					$sku_was_generated = true;
 					$odoo_product_data[ $sku_field ] = $sku;
 					
 					$this->logger->info(
@@ -449,11 +469,15 @@ class ERP7Sync_Product_Sync {
 							// Generate SKU for variation during order import
 							$variation_id = isset( $variation_data['id'] ) ? absint( $variation_data['id'] ) : 0;
 							if ( $variation_id > 0 ) {
+								// Deterministic SKU (see parent-product comment above): reuse on
+								// re-import; disambiguate only against a different Odoo variation.
 								$generated_sku = 'ODOO-VAR-' . $variation_id;
-								// Check if generated SKU already exists
 								$existing_by_sku = wc_get_product_id_by_sku( $generated_sku );
 								if ( $existing_by_sku ) {
-									$generated_sku = 'ODOO-VAR-' . $variation_id . '-' . time();
+									$holder_variation_id = absint( get_post_meta( $existing_by_sku, '_odoo_variation_id', true ) );
+									if ( $holder_variation_id && $holder_variation_id !== $variation_id ) {
+										$generated_sku = 'ODOO-VAR-' . $variation_id . '-X' . $existing_by_sku;
+									}
 								}
 								$variations[ $index ][ $sku_field ] = $generated_sku;
 								$this->logger->info(
@@ -558,7 +582,12 @@ class ERP7Sync_Product_Sync {
 			$product->set_name( $product_name );
 
 			if ( ! empty( $sku ) && ( ! $existing_product_id || $update_products ) ) {
-				$product->set_sku( $sku );
+				// Never replace an existing product's real SKU with an auto-generated one
+				// (matched-by-Odoo-ID products may carry a merchant-assigned SKU).
+				$current_sku = $existing_product_id ? (string) $product->get_sku() : '';
+				if ( ! ( $sku_was_generated && '' !== $current_sku && $current_sku !== $sku ) ) {
+					$product->set_sku( $sku );
+				}
 			}
 
 			// Update price if setting allows.

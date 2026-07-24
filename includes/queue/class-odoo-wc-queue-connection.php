@@ -103,8 +103,19 @@ class ERP7Sync_Queue_Connection {
 			$job_class = 'ERP7Sync_Import_Single_Product_Job';
 		}
 		if ( class_exists( $job_class ) ) {
-			$job_instance = unserialize( $job['payload'] );
-			if ( $job_instance ) {
+			// Restrict instantiable classes to known job types (payloads hold scalars only).
+			$job_instance = unserialize(
+				$job['payload'],
+				array(
+					'allowed_classes' => array(
+						'ERP7Sync_Import_Single_Order_Job',
+						'ERP7Sync_Import_Single_Product_Job',
+						'Import_Single_Order_Job',
+						'Import_Single_Product_Job',
+					),
+				)
+			);
+			if ( $job_instance instanceof ERP7Sync_Job ) {
 				$job_instance->job_id = (int) $job['id'];
 				$job_instance->attempts = (int) $job['attempts'];
 				return array(

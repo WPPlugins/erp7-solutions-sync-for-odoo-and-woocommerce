@@ -184,13 +184,42 @@ function erp7sync_update_product_meta( $product, $key, $value ) {
 }
 
 /**
- * Format price for Odoo
+ * Whether an order export run is currently marked in progress.
+ *
+ * Backed by a TTL transient so a crashed export cannot wedge the flag on
+ * forever (the old non-expiring option required a manual reset).
+ *
+ * @return bool
+ */
+function erp7sync_order_export_running() {
+	return (bool) get_transient( 'erp7sync_order_export_running' );
+}
+
+/**
+ * Mark an order export run as started/finished.
+ *
+ * Call with true again from long-running work to refresh the TTL.
+ *
+ * @param bool $running Whether an export is in progress.
+ */
+function erp7sync_set_order_export_running( $running ) {
+	if ( $running ) {
+		set_transient( 'erp7sync_order_export_running', 1, 30 * MINUTE_IN_SECONDS );
+	} else {
+		delete_transient( 'erp7sync_order_export_running' );
+	}
+}
+
+/**
+ * Format price for Odoo using the store currency's decimal precision
+ * (0 for JPY, 3 for KWD/BHD, etc.).
  *
  * @param float|string $price Price to format.
  * @return float Formatted price.
  */
 function erp7sync_format_price( $price ) {
-	return floatval( number_format( (float) $price, 2, '.', '' ) );
+	$decimals = function_exists( 'wc_get_price_decimals' ) ? wc_get_price_decimals() : 2;
+	return floatval( number_format( (float) $price, $decimals, '.', '' ) );
 }
 
 /**
@@ -431,14 +460,91 @@ function erp7sync_get_free_features() {
  *
  * @return string[]
  */
+/**
+ * URL where subscribers download the Pro plugin zip (hosted on the main site).
+ *
+ * @return string
+ */
+function erp7sync_get_pro_download_url() {
+	return apply_filters( 'erp7sync_pro_download_url', 'https://odooconnector.cloud/pro-plugin' );
+}
+
+/**
+ * Full plugin feature set grouped by area, for the Features tab showcase.
+ * Everything listed ships in the WordPress.org plugin with no feature lock.
+ *
+ * @return array<string, array{icon: string, title: string, items: string[]}>
+ */
+function erp7sync_get_feature_groups() {
+	$groups = array(
+		'products' => array(
+			'icon'  => 'products',
+			'free'  => false,
+			'title' => __( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'items' => array(
+				__( 'Product import & export with variations', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Stock & price synchronization', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'SKU mapping with automatic generation', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Product images and descriptions', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Real-time updates via webhooks', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			),
+		),
+		'orders' => array(
+			'icon'  => 'cart',
+			'free'  => true,
+			'title' => __( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'items' => array(
+				__( 'Two-way order sync (WooCommerce ↔ Odoo)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Export on checkout or on a schedule', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Scheduled order import from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Order status mapping & status sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Keep WooCommerce order numbers in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Background queue with batch progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			),
+		),
+		'invoicing' => array(
+			'icon'  => 'media-spreadsheet',
+			'free'  => true,
+			'title' => __( 'Invoicing & Payments', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'items' => array(
+				__( 'Invoice creation by order status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Mark invoices paid or in payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Automatic payment registration', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Payment gateway → journal mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Refund sync with credit notes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			),
+		),
+		'customers' => array(
+			'icon'  => 'groups',
+			'free'  => false,
+			'title' => __( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'items' => array(
+				__( 'Customer export (WooCommerce → Odoo)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Real-time customer export on account changes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Guest order support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Default customer mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			),
+		),
+		'platform' => array(
+			'icon'  => 'admin-tools',
+			'free'  => true,
+			'title' => __( 'Platform', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'items' => array(
+				__( 'HPOS (High-Performance Order Storage) compatible', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Multi-company, warehouse & fiscal positions', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Authenticated webhook callbacks', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Sync logs & connection monitoring', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				__( 'Supports Odoo 16–19', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			),
+		),
+	);
+	return apply_filters( 'erp7sync_feature_groups', $groups );
+}
+
 function erp7sync_get_free_feature_labels() {
 	$labels = array(
 		__( 'API connection & connection test', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-		__( 'Product import & export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-		__( 'Inventory & price sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-		__( 'Order import & export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-		__( 'Customer sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-		__( 'Real-time product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Order import & export (with invoicing)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		__( 'Scheduled automation & logging', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 	);
 	return apply_filters( 'erp7sync_free_feature_labels', $labels );
@@ -548,8 +654,10 @@ function erp7sync_increment_order_sync_count() {
  * @return bool
  */
 function erp7sync_can_use_feature( $feature ) {
-	unset( $feature );
-	return true;
+	// This plugin ships no feature lock (default true). The Pro add-on filters
+	// this to mirror the OdooConnector service's plan entitlement in the UI,
+	// so users see a clear "requires a plan" panel instead of raw API errors.
+	return (bool) apply_filters( 'erp7sync_can_use_feature', true, (string) $feature );
 }
 
 /**
@@ -586,13 +694,13 @@ function erp7sync_free_tier_info_message() {
 	if ( null === $remaining ) {
 		return sprintf(
 			/* translators: %s: Features tab link */
-			__( 'All plugin features are available. Manage OdooConnector service billing on the %s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			__( 'Manage your OdooConnector service plan on the %s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
 		);
 	}
 	return sprintf(
 		/* translators: 1: estimated remaining, 2: monthly service limit, 3: Features tab link */
-		__( 'All plugin features are included. OdooConnector free plan allows about %1$d of %2$d order syncs this month (enforced by the service, not disabled in this plugin). See %3$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'OdooConnector free plan: order sync (with invoicing) — about %1$d of %2$d order syncs left this month. Product, inventory & customer sync require a Pro plan (limits enforced by the service, not disabled in this plugin). See %3$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		(int) $remaining,
 		(int) $limit,
 		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
@@ -676,9 +784,18 @@ function erp7sync_subscription_required_message( $middleware_url = '' ) {
  * @return void
  */
 function erp7sync_ajax_deny_unless_feature( $feature ) {
-	unset( $feature );
-	// Guideline 5: no plugin-side feature locks.
-	return;
+	// No lock in this plugin's own code (erp7sync_can_use_feature defaults to
+	// true); the Pro add-on filters the check to mirror service entitlement.
+	if ( erp7sync_can_use_feature( $feature ) ) {
+		return;
+	}
+	wp_send_json_error(
+		array(
+			'message' => __( 'This feature requires an active OdooConnector plan. See the Features tab to subscribe.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'code'    => 'subscription_required',
+		),
+		403
+	);
 }
 
 /**
