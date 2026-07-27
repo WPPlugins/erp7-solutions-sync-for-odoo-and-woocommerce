@@ -1,3 +1,6 @@
+= 2.1.2 =
+* Changed - Pro download and Support links now point at the service domain (wp.odooconnector.cloud)
+
 = 2.1.1 =
 * Changed - Plugin scope clarified: complete order sync (export, import, invoices, payments, refunds); product/customer/inventory sync moved to the separate Pro add-on
 * Fixed - Order export on checkout: sync classes now load on front-end requests so checkout hooks (classic and block checkout) fire reliably

@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, integration, sync
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.1.1
+Stable tag: 2.1.2
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -90,11 +90,10 @@ The service adapts to your Odoo version through a single unified API. Support fo
 
 Yes, this plugin is fully compatible with WooCommerce High-Performance Order Storage (HPOS).
 
-= Can I point the plugin at my own connector instance? =
-
-Yes. The middleware URL is configurable, so you are not locked to the hosted service. Either define `ERP7SYNC_MIDDLEWARE_URL` in `wp-config.php` before the plugin loads, or open the connection tab with `&devmode=true` appended to the settings page URL and enter a custom API URL. If the connector becomes unreachable, the plugin fails fast (a built-in circuit breaker pauses connector requests for a few minutes after repeated failures) instead of stalling your site.
-
 == Changelog ==
+
+= 2.1.2 =
+* Changed - Pro download and Support links now point at the service domain (wp.odooconnector.cloud)
 
 = 2.1.1 =
 * Changed - Plugin scope clarified: this plugin focuses on complete order sync (export, import, invoices, payments, refunds); product/customer/inventory sync moved to the separate Pro add-on

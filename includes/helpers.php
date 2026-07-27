@@ -466,7 +466,7 @@ function erp7sync_get_free_features() {
  * @return string
  */
 function erp7sync_get_pro_download_url() {
-	return apply_filters( 'erp7sync_pro_download_url', 'https://odooconnector.cloud/pro-plugin' );
+	return apply_filters( 'erp7sync_pro_download_url', 'https://wp.odooconnector.cloud/pro-plugin' );
 }
 
 /**

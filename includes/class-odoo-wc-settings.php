@@ -839,7 +839,7 @@ class ERP7Sync_Settings {
 					<h3><?php esc_html_e( 'Get your Pro plugin', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
 					<p class="description"><?php esc_html_e( 'Your subscription includes the Pro plugin (product, inventory & customer sync). Download the zip, then install it via Plugins → Add New → Upload Plugin.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 					<p>
-						<a class="button button-primary" href="<?php echo esc_url( function_exists( 'erp7sync_get_pro_download_url' ) ? erp7sync_get_pro_download_url() : 'https://odooconnector.cloud/pro-plugin' ); ?>" target="_blank" rel="noopener noreferrer">
+						<a class="button button-primary" href="<?php echo esc_url( function_exists( 'erp7sync_get_pro_download_url' ) ? erp7sync_get_pro_download_url() : 'https://wp.odooconnector.cloud/pro-plugin' ); ?>" target="_blank" rel="noopener noreferrer">
 							<span class="dashicons dashicons-download" aria-hidden="true"></span>
 							<?php esc_html_e( 'Download Pro plugin', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 							<span class="screen-reader-text"><?php esc_html_e( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
