@@ -227,7 +227,9 @@ class ERP7Sync_Order_Sync {
 				'woocommerce_store_api_checkout_order_processed',
 			);
 
-			if ( in_array( $current_hook, $checkout_hooks, true ) ) {
+			$is_checkout_hook = in_array( $current_hook, $checkout_hooks, true );
+
+			if ( $is_checkout_hook ) {
 				// Checkout path: governed solely by "Export on Checkout" — it must
 				// work even when background auto-sync is disabled.
 				if ( ! $export_on_checkout ) {
@@ -258,15 +260,19 @@ class ERP7Sync_Order_Sync {
 			}
 
 			// Check order status against allowed statuses (skip for address-only update on already-synced orders).
+			// Checkout hooks have their own user-facing status list ("Checkout Export
+			// Statuses" on the Orders tab); other paths keep the general export list.
 			$order_status = $order->get_status();
-			$allowed_statuses = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
+			$allowed_statuses = $is_checkout_hook
+				? get_option( 'erp7sync_checkout_export_statuses', array( 'processing', 'completed' ) )
+				: get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
 
 			if ( ! is_array( $allowed_statuses ) ) {
 				$allowed_statuses = array( 'processing', 'completed' );
 			}
 
 			if ( ! $for_address_update && ! in_array( $order_status, $allowed_statuses, true ) ) {
-				$this->logger->debug( "Order {$order_id} status '{$order_status}' is not in allowed export statuses: " . implode( ', ', $allowed_statuses ), 'order' );
+				$this->logger->debug( "Order {$order_id} status '{$order_status}' is not in allowed " . ( $is_checkout_hook ? 'checkout ' : '' ) . 'export statuses: ' . implode( ', ', $allowed_statuses ), 'order' );
 				unset( self::$queuing_orders[ $order_id ] );
 				return;
 			}
@@ -477,11 +483,22 @@ class ERP7Sync_Order_Sync {
 
 			// Basic order validation - similar to reference plugin approach.
 
-			// Skip sync for orders that are still pending or failed - let them stabilize first.
-			if ( in_array( $order_status, array( 'pending', 'failed', 'cancelled' ), true ) ) {
-				$this->logger->debug( "Order {$order_id} has status '{$order_status}', skipping sync", 'order' );
-				delete_transient( $sync_lock_key );
-				return true;
+			// Skip sync for orders that are still pending or failed — let them stabilize
+			// first — UNLESS the merchant explicitly allowed that status in the
+			// Checkout Export Statuses or Export Order Statuses settings. Their
+			// selection must win over this safety default (e.g. exporting Pending
+			// payment orders for bank-transfer stores).
+			$erp7sync_unstable_statuses = array( 'pending', 'failed', 'cancelled' );
+			if ( in_array( $order_status, $erp7sync_unstable_statuses, true ) ) {
+				$erp7sync_user_allowed_statuses = array_merge(
+					(array) get_option( 'erp7sync_checkout_export_statuses', array() ),
+					(array) get_option( 'erp7sync_export_order_status', array() )
+				);
+				if ( ! in_array( $order_status, $erp7sync_user_allowed_statuses, true ) ) {
+					$this->logger->debug( "Order {$order_id} has status '{$order_status}', skipping sync (not in allowed export statuses)", 'order' );
+					delete_transient( $sync_lock_key );
+					return true;
+				}
 			}
 
 			// Check if order is excluded from sync.

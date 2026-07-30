@@ -550,6 +550,70 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
+	 * Fail rows stuck in awaiting_webhook longer than the given age. Webhooks
+	 * normally arrive within seconds; a row still waiting after several minutes
+	 * means the middleware job died or its callback could not be delivered —
+	 * leaving it active blocks the run from ever reaching "completed".
+	 *
+	 * @param string $type          Request type.
+	 * @param int    $stale_minutes Age threshold in minutes (default 5).
+	 * @return int Number of rows marked failed.
+	 */
+	public function fail_stale_awaiting_webhook( $type, $stale_minutes = 5 ) {
+		global $wpdb;
+		$this->ensure_table_exists();
+		$type = sanitize_text_field( (string) $type );
+		if ( '' === $type ) {
+			return 0;
+		}
+		$stale_minutes = max( 1, absint( $stale_minutes ) );
+		$cutoff        = gmdate( 'Y-m-d H:i:s', strtotime( current_time( 'mysql' ) ) - ( $stale_minutes * MINUTE_IN_SECONDS ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$affected = $wpdb->query( $wpdb->prepare(
+			"UPDATE {$this->table}
+			SET status = %s, error_message = %s, processed_at = %s
+			WHERE type = %s AND status = %s
+			AND COALESCE(processed_at, reserved_at, created_at) < %s",
+			self::STATUS_FAILED,
+			__( 'Timed out waiting for the middleware webhook.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			current_time( 'mysql' ),
+			$type,
+			self::STATUS_AWAITING_WEBHOOK,
+			$cutoff
+		) );
+		return false === $affected ? 0 : (int) $affected;
+	}
+
+	/**
+	 * Latest activity timestamp across a type's ACTIVE rows (pending/processing/
+	 * awaiting_webhook/webhook_received). Used to detect dead runs: active rows
+	 * whose newest touch is old mean the run stalled (e.g. webhooks never arrived).
+	 *
+	 * @param string $type Request type.
+	 * @return int Unix timestamp in WP local time (rows use current_time), or 0 when no active rows.
+	 */
+	public function get_last_activity_timestamp( $type ) {
+		global $wpdb;
+		$this->ensure_table_exists();
+		$type = sanitize_text_field( (string) $type );
+		if ( '' === $type ) {
+			return 0;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$latest = $wpdb->get_var( $wpdb->prepare(
+			"SELECT MAX(GREATEST(created_at, COALESCE(reserved_at, created_at), COALESCE(processed_at, created_at)))
+			FROM {$this->table}
+			WHERE type = %s AND status IN (%s, %s, %s, %s)",
+			$type,
+			self::STATUS_PENDING,
+			self::STATUS_PROCESSING,
+			self::STATUS_AWAITING_WEBHOOK,
+			self::STATUS_WEBHOOK_RECEIVED
+		) );
+		return $latest ? (int) strtotime( $latest ) : 0;
+	}
+
+	/**
 	 * Delete pending and processing rows for a type (e.g. on "Stop Export").
 	 *
 	 * @param string $type Request type.

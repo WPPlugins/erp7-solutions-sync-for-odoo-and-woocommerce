@@ -208,7 +208,7 @@ class ERP7Sync_Order_Import {
 				}
 			}
 
-			$logger->info( sprintf( 'Order import (order_for_wc): Odoo order %d created as WC order %d', $odoo_order_id, $wc_order_id ), 'order-import' );
+			$logger->success( sprintf( 'Order imported from Odoo: sale order %d → WooCommerce order #%s.', $odoo_order_id, $wc_order_id ), 'order-import' );
 			return array( 'wc_order_id' => $wc_order_id, 'imported' => true );
 		} catch ( Exception $e ) {
 			/* translators: %s: exception error message */

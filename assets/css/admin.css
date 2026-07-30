@@ -150,6 +150,44 @@
     font-size: 12px;
 }
 
+.erp7sync-connection-panel__version {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-weight: 600;
+}
+
+/* Bordered box of inline status checkboxes (Checkout Export Statuses etc.) */
+.erp7sync-status-checkbox-box {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 20px;
+    max-width: 640px;
+    padding: 14px 16px;
+    border: 1px solid #dcdcde;
+    border-radius: 4px;
+    background: #fff;
+}
+
+.erp7sync-status-checkbox-box .erp7sync-check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    white-space: nowrap;
+}
+
+.erp7sync-status-checkbox-box input[type="checkbox"] {
+    margin: 0;
+}
+
+.erp7sync-connection-panel__version .dashicons {
+    width: 14px;
+    height: 14px;
+    font-size: 14px;
+    line-height: 1;
+}
+
 .erp7sync-connection-panel__actions {
     display: flex;
     align-items: center;
@@ -988,5 +1026,79 @@
     
     .tablenav.bottom .alignleft {
         display: none;
+    }
+}
+
+/* Logs tab: readable time + technical-detail toggle */
+.erp7sync-log-time span {
+    display: block;
+    font-weight: 600;
+}
+
+.erp7sync-log-time small {
+    display: block;
+    color: #646970;
+    margin-top: 2px;
+}
+
+.erp7sync-log-message {
+    line-height: 1.5;
+}
+
+.erp7sync-log-raw {
+    margin-top: 6px;
+}
+
+.erp7sync-log-raw summary {
+    cursor: pointer;
+    color: #2271b1;
+    font-size: 12px;
+}
+
+.erp7sync-log-raw code {
+    display: block;
+    margin-top: 4px;
+    padding: 8px 10px;
+    background: #f6f7f7;
+    border: 1px solid #dcdcde;
+    border-radius: 4px;
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+/* Features tab upgrade highlight (free plan): purple label + pulsing Upgrade pill. */
+.nav-tab.erp7sync-nav-tab-upgrade {
+    color: #714B67;
+    font-weight: 600;
+}
+
+.nav-tab.erp7sync-nav-tab-upgrade:hover,
+.nav-tab.erp7sync-nav-tab-upgrade:focus {
+    color: #5d3d55;
+}
+
+.erp7sync-nav-upgrade-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: #714B67;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.7;
+    vertical-align: 1px;
+    animation: erp7sync-upgrade-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes erp7sync-upgrade-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(113, 75, 103, 0.45); }
+    55% { box-shadow: 0 0 0 7px rgba(113, 75, 103, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .erp7sync-nav-upgrade-badge {
+        animation: none;
     }
 }

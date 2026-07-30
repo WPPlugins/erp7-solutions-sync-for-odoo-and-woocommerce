@@ -3,7 +3,7 @@
  * Plugin Name: ERP7 Solutions Sync for Odoo and WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Product, customer, and inventory sync available via the Pro add-on.
- * Version: 2.1.2
+ * Version: 2.1.3
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Requires at least: 5.8
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.1.2' );
+define( 'ERP7SYNC_VERSION', '2.1.3' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );

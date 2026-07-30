@@ -108,7 +108,9 @@ class ERP7Sync_Middleware_API {
 	 * @return array|WP_Error Decoded middleware response.
 	 */
 	public function get_pricing_plans() {
-		return $this->get( '/pricing/plans', array() );
+		// Send the site domain so the connector can filter plans by billing
+		// mode (live stores only see plans with a live-mode Stripe price).
+		return $this->get( '/pricing/plans', array( 'domain' => get_site_url() ) );
 	}
 
 	/**
@@ -137,6 +139,23 @@ class ERP7Sync_Middleware_API {
 			'domain' => $domain,
 			'admin_url' => $admin_url,
 			'redirect_url' => $redirect_url,
+		);
+
+		return $this->create_or_update_subscription( $params );
+	}
+
+	/**
+	 * Reactivate a canceled-at-period-end subscription via middleware.
+	 *
+	 * @param string $contract_id Contract ID.
+	 * @param string $domain Site domain or URL.
+	 * @return array|WP_Error
+	 */
+	public function reactivate_subscription( $contract_id, $domain ) {
+		$params = array(
+			'contract_id'   => $contract_id,
+			'is_reactivate' => 'yes',
+			'domain'        => $domain,
 		);
 
 		return $this->create_or_update_subscription( $params );

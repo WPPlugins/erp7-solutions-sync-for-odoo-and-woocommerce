@@ -127,9 +127,12 @@
                     password: $('#erp7sync_password').val() || '',
                 };
                 
-                // Validate. A blank password is OK when one is already saved (server falls back to it).
+                // Validate. A blank password is OK when one is already saved (server
+                // falls back to it). Username is optional here: Odoo 19+ works with
+                // an API key only, and the version is auto-detected server-side —
+                // 16-18 sites missing a username get a clear error from the service.
                 const hasSavedPassword = $('#erp7sync_password').data('saved') == 1;
-                if (!formData.api_url || !formData.odoo_url || !formData.database || !formData.username || (!formData.password && !hasSavedPassword)) {
+                if (!formData.api_url || !formData.odoo_url || !formData.database || (!formData.password && !hasSavedPassword)) {
                     self.showMessage($result, erp7sync_ajax.strings.error + ' Please fill in all required fields.', 'error');
                     return;
                 }
@@ -150,11 +153,11 @@
 
                         if (response.success) {
                             self.showMessage($result, response.data.message || erp7sync_ajax.strings.connection_success, 'success');
-                            // Reload page after 2 seconds to update connection status
-                            setTimeout(function() {
-                                location.reload();
-                            }, 2000);
+                            // Update the page in place (no reload): unlock nav tabs,
+                            // flip the connection panel/badge, show the Odoo version.
+                            self.applyConnectionState(true, response.data);
                         } else {
+                            self.applyConnectionState(false, response.data || {});
                             let errorMessage = response.data.message || erp7sync_ajax.strings.connection_failed;
 
                             if (response.data.message && response.data.message.includes('401')) {
@@ -190,6 +193,74 @@
                     }
                 });
             });
+        },
+
+        /**
+         * Reflect a connection test result across the page without a reload:
+         * nav tabs, connection panel pill, header badge, Odoo version chip.
+         *
+         * @param {boolean} connected Whether the test succeeded.
+         * @param {Object}  data      AJAX response data (status_text, odoo_version, last_test).
+         */
+        applyConnectionState: function(connected, data) {
+            data = data || {};
+
+            // 1. Nav tabs: a successful connection unlocks the gated tabs.
+            if (connected) {
+                $('.nav-tab-disabled').removeClass('nav-tab-disabled');
+            }
+
+            // 2. Connection panel status pill.
+            const $pill = $('.erp7sync-connection-panel__status');
+            if ($pill.length) {
+                $pill.removeClass('is-connected is-failed is-pending')
+                    .addClass(connected ? 'is-connected' : 'is-failed');
+                $pill.find('.dashicons')
+                    .attr('class', 'dashicons dashicons-' + (connected ? 'yes-alt' : 'warning'));
+                if (data.status_text) {
+                    // Replace the pill's text node while keeping the icon span.
+                    $pill.contents().filter(function() { return this.nodeType === 3; }).remove();
+                    $pill.append(document.createTextNode(' ' + data.status_text));
+                }
+            }
+
+            // 3. "Last tested" meta.
+            if (data.last_test) {
+                const $lastTest = $('#erp7sync-panel-last-test');
+                if ($lastTest.length) {
+                    $lastTest.text(data.last_test);
+                } else if ($pill.length) {
+                    $('<span class="erp7sync-connection-panel__meta" id="erp7sync-panel-last-test"></span>')
+                        .text(data.last_test)
+                        .insertAfter($pill);
+                }
+            }
+
+            // 4. Odoo version chip in the panel.
+            if (connected && data.odoo_version) {
+                const $chip = $('#erp7sync-panel-odoo-version');
+                if ($chip.length) {
+                    $chip.find('.erp7sync-connection-panel__version-text').text('Odoo ' + data.odoo_version);
+                    $chip.show();
+                }
+            }
+
+            // 5. Global header badge (same DOM writes as erp7sync-settings-connection.js).
+            const badge = document.querySelector('.wc-odoo-connection-badge');
+            if (badge) {
+                const style = connected
+                    ? 'background: #d4edda; color: #155724; border: 1px solid #c3e6cb;'
+                    : 'background: #f8d7da; color: #721c24; border: 1px solid #f5c6cb;';
+                badge.setAttribute('style', 'display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 4px; font-size: 13px; font-weight: 500; ' + style);
+                const icon = badge.querySelector('.wc-odoo-connection-badge-icon');
+                if (icon) {
+                    icon.className = 'wc-odoo-connection-badge-icon dashicons dashicons-' + (connected ? 'yes-alt' : 'warning');
+                }
+                const text = badge.querySelector('.wc-odoo-connection-badge-text');
+                if (text && data.status_text) {
+                    text.textContent = data.status_text;
+                }
+            }
         },
 
         /**
@@ -654,37 +725,37 @@
 
             $('#refresh-invoice-journals-btn').on('click', function(e) {
                 e.preventDefault();
-                self.loadSelectOptions($('#erp7sync_invoice_journal'), true);
+                self.loadSelectOptions($('#erp7sync_invoice_journal'), true, true);
             });
 
             $('#refresh-company-btn').on('click', function(e) {
                 e.preventDefault();
-                self.loadSelectOptions($('#erp7sync_company'), true);
+                self.loadSelectOptions($('#erp7sync_company'), true, true);
             });
 
             $('#refresh-warehouse-btn').on('click', function(e) {
                 e.preventDefault();
-                self.loadSelectOptions($('#erp7sync_warehouse'), true);
+                self.loadSelectOptions($('#erp7sync_warehouse'), true, true);
             });
 
             $('#refresh-price-list-btn').on('click', function(e) {
                 e.preventDefault();
-                self.loadSelectOptions($('#erp7sync_price_list'), true);
+                self.loadSelectOptions($('#erp7sync_price_list'), true, true);
             });
 
             $('#refresh-fiscal-positions-btn').on('click', function(e) {
                 e.preventDefault();
-                self.loadSelectOptions($('#erp7sync_fiscal_position'), true);
+                self.loadSelectOptions($('#erp7sync_fiscal_position'), true, true);
             });
 
             $('#refresh-taxes-btn').on('click', function(e) {
                 e.preventDefault();
-                self.loadSelectOptions($('#erp7sync_default_tax'), true);
+                self.loadSelectOptions($('#erp7sync_default_tax'), true, true);
             });
 
             $('#refresh-shipping-taxes-btn').on('click', function(e) {
                 e.preventDefault();
-                self.loadSelectOptions($('#erp7sync_shipping_tax'), true);
+                self.loadSelectOptions($('#erp7sync_shipping_tax'), true, true);
             });
 
             $('#erp7sync_company').on('change', function() {
@@ -711,7 +782,7 @@
             $('#erp7sync_use_fiscal_positions').on('change', function() {
                 self.toggleFiscalPosition();
                 if (self.isFiscalPositionsEnabled()) {
-                    self.loadSelectOptions($('#erp7sync_fiscal_position'), true);
+                    self.loadSelectOptions($('#erp7sync_fiscal_position'), true, true);
                 }
             });
         },
@@ -730,7 +801,10 @@
             return $toggle.length ? $toggle.is(':checked') : false;
         },
 
-        loadSelectOptions: function($select, forceRefresh = false) {
+        // forceRefresh: bypass the in-page JS cache. serverRefresh: also tell the
+        // server to re-fetch from Odoo and rebuild its stored cache (used by the
+        // per-field refresh buttons; company-change reloads keep the server cache).
+        loadSelectOptions: function($select, forceRefresh = false, serverRefresh = false) {
             const self = this;
             const source = $select.data('source');
 
@@ -793,6 +867,10 @@
                 action: action,
                 nonce: erp7sync_ajax.nonce,
             };
+
+            if (serverRefresh) {
+                ajaxData.force_refresh = '1';
+            }
 
             if (requiresCompany) {
                 ajaxData.company_id = companyId;
@@ -1250,6 +1328,27 @@
     // Initialize when document is ready
     $(document).ready(function() {
         OdooAdmin.init();
+
+        // Safety net: collapse duplicate identical admin notices. WordPress's
+        // notice-relocation script clones notices when a screen ends up with
+        // more than one `.wp-header-end` marker (e.g. one from this plugin's
+        // header and one injected by another admin component), which showed the
+        // same "Settings saved" banner twice. Keep the first of each text.
+        // Delayed so it runs AFTER WP core has finished relocating notices.
+        setTimeout(function() {
+            const seenNoticeTexts = {};
+            $('div.notice').each(function() {
+                const text = $(this).text().replace(/\s+/g, ' ').trim();
+                if (!text) {
+                    return;
+                }
+                if (seenNoticeTexts[text]) {
+                    $(this).remove();
+                } else {
+                    seenNoticeTexts[text] = true;
+                }
+            });
+        }, 100);
     });
 
     // Expose for Pro add-on scripts.

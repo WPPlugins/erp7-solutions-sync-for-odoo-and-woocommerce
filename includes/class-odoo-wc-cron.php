@@ -515,7 +515,13 @@ class ERP7Sync_Cron {
 				update_option( 'erp7sync_order_import_remaining', 0 );
 				update_option( 'erp7sync_order_import_running', false );
 				update_option( 'erp7sync_order_import_completed_at', current_time( 'mysql' ) );
-				$this->logger->info( '[Order Import] API queue empty. Marking completed (forced remaining=0).', 'order-import' );
+				$imported_count = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_COMPLETED );
+				$failed_count   = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_FAILED );
+				if ( method_exists( $this->logger, 'success' ) && 0 === $failed_count ) {
+					$this->logger->success( sprintf( 'Order import completed: %d imported, %d failed.', $imported_count, $failed_count ), 'order-import' );
+				} else {
+					$this->logger->warning( sprintf( 'Order import completed: %d imported, %d failed.', $imported_count, $failed_count ), 'order-import' );
+				}
 			}
 			return false;
 		}
@@ -725,8 +731,36 @@ class ERP7Sync_Cron {
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		do_action( 'erp7sync_schedule_pro_cron_events', $interval, $unified_settings );
 
-		if ( ! wp_next_scheduled( 'erp7sync_sync_orders' ) ) {
-			wp_schedule_event( time(), $interval, 'erp7sync_sync_orders' );
+		// Scheduled order export sweep: user-facing "Scheduled Export" group on the
+		// Orders tab. Enabled by default; frequency setting wins over the legacy
+		// global sync_interval. Reschedule when the frequency changed.
+		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'yes' ) === 'yes';
+		$order_wc_to_odoo_enabled  = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		if ( $order_export_cron_enabled && $order_wc_to_odoo_enabled ) {
+			$order_export_frequency = $unified_settings['order_export_frequency'] ?? $interval;
+			$export_next            = wp_next_scheduled( 'erp7sync_sync_orders' );
+			$export_schedule        = false;
+			if ( $export_next ) {
+				$crons = _get_cron_array();
+				if ( $crons ) {
+					foreach ( $crons as $timestamp => $cron ) {
+						if ( isset( $cron['erp7sync_sync_orders'] ) ) {
+							$hook_data = reset( $cron['erp7sync_sync_orders'] );
+							if ( isset( $hook_data['schedule'] ) ) {
+								$export_schedule = $hook_data['schedule'];
+							}
+							break;
+						}
+					}
+				}
+			}
+			if ( ! $export_next || $export_schedule !== $order_export_frequency ) {
+				wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
+				wp_schedule_event( time(), $order_export_frequency, 'erp7sync_sync_orders' );
+				$this->logger->info( sprintf( 'Scheduled order export cron with frequency: %s', $order_export_frequency ), 'cron' );
+			}
+		} else {
+			wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
 		}
 
 		// Schedule order import from Odoo if master (Odoo → WC) and order import are enabled.
@@ -883,8 +917,9 @@ class ERP7Sync_Cron {
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
 		$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
+		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'yes' ) === 'yes';
 
-		if ( ! $order_sync_enabled || ! $order_auto_sync ) {
+		if ( ! $order_sync_enabled || ! $order_auto_sync || ! $order_export_cron_enabled ) {
 			return;
 		}
 

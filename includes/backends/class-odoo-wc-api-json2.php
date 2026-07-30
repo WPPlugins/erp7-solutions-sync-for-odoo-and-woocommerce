@@ -1581,7 +1581,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 
 			if ( ! $product_id ) {
-				$this->logger->error( sprintf( 'Order %d: Item "%s" - Could not find product in WooCommerce or Odoo (product_id: %d, SKU: %s). Skipping item.', $order_id, $item_name, $woo_product_id, $item_sku ? $item_sku : 'N/A' ), 'api' );
+				// Last resort: create the product in Odoo so the order arrives complete
+				// (free-plan stores have no product sync; the catalog fills in lazily).
+				$product_id = $this->create_missing_product_for_order_item( $item, $product, $order_id );
+			}
+
+			if ( ! $product_id ) {
+				$this->logger->error( sprintf( 'Order %d: Item "%s" - Could not find or create product in Odoo (product_id: %d, SKU: %s). Skipping item.', $order_id, $item_name, $woo_product_id, $item_sku ? $item_sku : 'N/A' ), 'api' );
 				continue;
 			}
 
@@ -2155,9 +2161,21 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		erp7sync_update_order_meta( $order, '_erp7sync_synced_date', current_time( 'mysql' ) );
 		erp7sync_update_order_meta( $order, '_erp7sync_order_id', $created_order_id );
 
+		// The one guaranteed choke point every successful export passes through —
+		// log it here so the Logs tab and Dashboard history always show exports,
+		// regardless of which path (checkout, status change, manual, scheduled)
+		// triggered the sync.
+		$this->logger->success(
+			sprintf( 'Order #%s exported to Odoo as sale order %s.', $order->get_order_number(), $created_order_id ),
+			'order-export'
+		);
+
 		return array(
 			'success'       => true,
 			'odoo_order_id' => $created_order_id,
+			// Callers (ERP7Sync_Order_Sync::sync_order) read data.odoo_order_id;
+			// provide both shapes so their success handling gets the real ID.
+			'data'          => array( 'odoo_order_id' => $created_order_id ),
 		);
 	}
 
@@ -3597,6 +3615,88 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param WC_Product            $product Product object.
 	 * @return int|null
 	 */
+	/**
+	 * Create a minimal Odoo product for an order line whose product has no match
+	 * in Odoo (free-plan stores never run product sync). The product is created
+	 * as a plain good WITHOUT inventory tracking (no is_storable), so Odoo does
+	 * not start managing stock for it. The new product.product id is written
+	 * back to WooCommerce meta so later orders reuse it instead of duplicating.
+	 *
+	 * @param WC_Order_Item_Product $item     Order line item.
+	 * @param WC_Product|false      $product  WooCommerce product (may be deleted/false).
+	 * @param int                   $order_id Order ID (for logging).
+	 * @return int|null New product.product ID, or null on failure.
+	 */
+	protected function create_missing_product_for_order_item( $item, $product, $order_id ) {
+		$item_name = $item->get_name();
+		if ( '' === trim( (string) $item_name ) ) {
+			return null;
+		}
+
+		// SKU from product or item meta (deleted products keep it in meta).
+		$sku = '';
+		if ( $product && method_exists( $product, 'get_sku' ) ) {
+			$sku = (string) $product->get_sku();
+		}
+		if ( '' === $sku ) {
+			$sku = (string) $item->get_meta( '_sku' );
+		}
+
+		// Price: prefer the product's regular price; fall back to the line unit price.
+		$price    = 0.0;
+		$quantity = max( 1, (float) $item->get_quantity() );
+		if ( $product && method_exists( $product, 'get_regular_price' ) && '' !== (string) $product->get_regular_price() ) {
+			$price = (float) $product->get_regular_price();
+		}
+		if ( $price <= 0 ) {
+			$price = (float) $item->get_subtotal() / $quantity;
+		}
+
+		$vals = array(
+			'name'       => sanitize_text_field( $item_name ),
+			'list_price' => round( max( 0, $price ), 2 ),
+			'sale_ok'    => true,
+		);
+		// Respect the configured SKU mapping field (default_code or barcode).
+		if ( '' !== $sku ) {
+			$sku_field          = ( 'barcode' === erp7sync_get_setting( 'sku_mapping', 'default_code' ) ) ? 'barcode' : 'default_code';
+			$vals[ $sku_field ] = sanitize_text_field( $sku );
+		}
+
+		$new_id = $this->create_record( 'product.product', $vals );
+		if ( is_wp_error( $new_id ) || ! is_numeric( $new_id ) || (int) $new_id <= 0 ) {
+			$this->logger->error( sprintf(
+				'Order %d: Failed to auto-create Odoo product for "%s"%s: %s',
+				$order_id,
+				$item_name,
+				$sku ? ' (SKU ' . $sku . ')' : '',
+				is_wp_error( $new_id ) ? $new_id->get_error_message() : 'unexpected response'
+			), 'api' );
+			return null;
+		}
+		$new_id = (int) $new_id;
+
+		// Write the mapping back so the next order resolves instantly (variation
+		// meta wins in find_odoo_product_id_for_item, and product.product is the
+		// id sale.order.line needs).
+		$woo_variation_id = absint( $item->get_variation_id() );
+		$woo_product_id   = absint( $item->get_product_id() );
+		$meta_target      = $woo_variation_id ? $woo_variation_id : $woo_product_id;
+		if ( $meta_target > 0 ) {
+			update_post_meta( $meta_target, '_odoo_variation_id', $new_id );
+		}
+
+		$this->logger->info( sprintf(
+			'Order %d: Auto-created Odoo product %d for "%s"%s (no inventory tracking). Pro product sync can enrich it later.',
+			$order_id,
+			$new_id,
+			$item_name,
+			$sku ? ' (SKU ' . $sku . ')' : ''
+		), 'api' );
+
+		return $new_id;
+	}
+
 	private function find_odoo_product_id_for_item( $item, $product ) {
 		$woo_product_id   = absint( $item->get_product_id() );
 		$woo_variation_id = absint( $item->get_variation_id() );

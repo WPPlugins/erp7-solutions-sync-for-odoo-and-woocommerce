@@ -22,6 +22,7 @@ class ERP7Sync_Subscription_Frontend {
 		$this->subscription_manager = new ERP7Sync_Subscription_Manager();
 		add_action( 'admin_post_subscribe', array( $this, 'handle_subscription_signup' ) );
 		add_action( 'admin_post_cancel_subscription', array( $this, 'handle_cancel_subscription' ) );
+		add_action( 'admin_post_reactivate_subscription', array( $this, 'handle_reactivate_subscription' ) );
 	}
 
 	public function get_default_plans() {
@@ -162,6 +163,28 @@ class ERP7Sync_Subscription_Frontend {
 			exit;
 		}
 		wp_safe_redirect( esc_url_raw( add_query_arg( array( 'notice' => 'cancel_requested' ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+		exit;
+	}
+
+	public function handle_reactivate_subscription() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage subscriptions.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		$nonce = isset( $_POST['odoo_reactivate_subscription_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['odoo_reactivate_subscription_nonce'] ) ) : '';
+		if ( ! wp_verify_nonce( $nonce, 'odoo_reactivate_subscription' ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		if ( ! is_user_logged_in() ) {
+			wp_safe_redirect( wp_login_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) );
+			exit;
+		}
+		$user_id = get_current_user_id();
+		$result  = $this->subscription_manager->reactivate_user_subscription( $user_id );
+		if ( is_wp_error( $result ) ) {
+			wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( $result->get_error_message() ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+			exit;
+		}
+		wp_safe_redirect( esc_url_raw( add_query_arg( array( 'notice' => 'reactivated' ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
 		exit;
 	}
 }

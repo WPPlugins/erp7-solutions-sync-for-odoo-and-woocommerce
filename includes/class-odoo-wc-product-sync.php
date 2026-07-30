@@ -363,7 +363,6 @@ class ERP7Sync_Product_Sync {
 			$include_images = erp7sync_get_setting( 'product_import_include_images', 'yes' ) === 'yes';
 			$include_other_data = erp7sync_get_setting( 'product_import_include_other_data', 'yes' ) === 'yes';
 			$exclude_categories = get_option( 'erp7sync_product_import_exclude_categories', array() );
-			$exclude_pos = erp7sync_get_setting( 'product_import_exclude_pos', 'no' ) === 'yes';
 
 			// Category from callback payload (preferred), fallback to legacy categ_id field.
 			$odoo_category_details = isset( $odoo_product_data['categ_id_details'] ) && is_array( $odoo_product_data['categ_id_details'] )

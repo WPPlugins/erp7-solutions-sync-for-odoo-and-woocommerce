@@ -48,21 +48,27 @@ class ERP7Sync_Logger {
 			$log_level = 'info';
 		}
 
-		// Define log level priorities.
+		// Define log level priorities ('success' ranks like 'info').
 		$levels = array(
-			'debug' => 0,
-			'info' => 1,
+			'debug'   => 0,
+			'info'    => 1,
+			'success' => 1,
 			'warning' => 2,
-			'error' => 3,
+			'error'   => 3,
 		);
+		if ( ! isset( $levels[ $type ] ) ) {
+			$type = 'info';
+		}
 
 		// Only log if type priority is >= setting priority.
 		if ( $levels[ $type ] < $levels[ $log_level ] ) {
 			return;
 		}
 
-		// Persist to DB: always warning and error; when log_level is 'debug', also persist info and debug so Logs tab shows activity.
-		$persist_to_db = in_array( $type, array( 'warning', 'error' ), true )
+		// Persist to DB: success/warning/error always — customers must see key
+		// outcomes (e.g. "Order exported") at the default log level, not only
+		// problems. Plain info/debug rows persist only when log_level is 'debug'.
+		$persist_to_db = in_array( $type, array( 'success', 'warning', 'error' ), true )
 			|| ( 'debug' === $log_level && in_array( $type, array( 'info', 'debug' ), true ) );
 		if ( ! $persist_to_db ) {
 			return;
@@ -149,6 +155,17 @@ class ERP7Sync_Logger {
 	 */
 	public function info( $message, $context = '' ) {
 		$this->log( $message, 'info', $context );
+	}
+
+	/**
+	 * Log success message (green badge in the Logs tab; the "Success" filter
+	 * option matches these rows).
+	 *
+	 * @param string $message Log message.
+	 * @param string $context Log context.
+	 */
+	public function success( $message, $context = '' ) {
+		$this->log( $message, 'success', $context );
 	}
 
 	/**

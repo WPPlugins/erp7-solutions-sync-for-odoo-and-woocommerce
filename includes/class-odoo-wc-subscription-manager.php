@@ -394,6 +394,58 @@ class ERP7Sync_Subscription_Manager {
 	}
 
 	/**
+	 * Reactivate the user's canceled-at-period-end subscription (undo cancel).
+	 *
+	 * @param int $user_id User ID.
+	 * @return true|WP_Error
+	 */
+	public function reactivate_user_subscription( $user_id ) {
+		$contract_id      = '';
+		$preferred_domain = '';
+
+		$live_subscription = $this->fetch_live_middleware_subscription();
+		if ( is_array( $live_subscription ) ) {
+			$contract_id      = ! empty( $live_subscription['contract_id'] ) ? sanitize_text_field( $live_subscription['contract_id'] ) : '';
+			$preferred_domain = ! empty( $live_subscription['billing_domain'] ) ? $live_subscription['billing_domain'] : '';
+		}
+		if ( empty( $contract_id ) ) {
+			$contract_id = $this->resolve_contract_id_for_user( $user_id );
+		}
+		if ( empty( $contract_id ) ) {
+			return new WP_Error( 'no_subscription', __( 'No subscription found to reactivate.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$domains    = $this->get_billing_domain_candidates( $preferred_domain );
+		$last_error = null;
+
+		foreach ( $domains as $domain ) {
+			$result = $this->middleware_api->reactivate_subscription( $contract_id, $domain );
+			if ( ! is_wp_error( $result ) ) {
+				// Reflect the reactivation locally right away (the connector is authoritative;
+				// the next status sync would fix this anyway, but the UI should not lag).
+				global $wpdb;
+				$table = erp7sync_db_table( 'odoo_subscriptions' );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$wpdb->query( $wpdb->prepare(
+					"UPDATE `{$table}` SET status = 'active', end_date = NULL, updated_at = NOW() WHERE contract_id = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin-owned escaped table name.
+					$contract_id
+				) );
+				$this->clear_subscription_cache();
+				return true;
+			}
+			$last_error = $result;
+			if ( ! $this->is_subscription_not_found_error( $result ) ) {
+				return $result;
+			}
+		}
+
+		return $last_error ? $last_error : new WP_Error(
+			'reactivate_failed',
+			__( 'Unable to reactivate subscription. Please contact support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+		);
+	}
+
+	/**
 	 * Fetch the live subscription record from middleware across domain variants.
 	 *
 	 * @return array|false Subscription data with billing_domain key, or false.

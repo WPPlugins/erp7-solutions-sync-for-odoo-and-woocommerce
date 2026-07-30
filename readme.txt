@@ -4,31 +4,65 @@ Tags: odoo, woocommerce, erp, integration, sync
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.1.2
+Stable tag: 2.1.3
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
-Sync WooCommerce orders with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service.
+Orders, invoices, payments & refunds flow from WooCommerce into Odoo automatically. Set up in minutes — no CSVs, no double data entry.
 
 == Description ==
 
-ERP7 Solutions Sync for Odoo and WooCommerce connects your WooCommerce store to your Odoo ERP system through the OdooConnector cloud service, with a focus on complete, reliable order synchronization.
+**Stop copying orders into Odoo by hand.** Every order your customers place is typed, checked, and re-typed — or it just flows into Odoo on its own, seconds after checkout, with the customer, the products, the invoice, and the payment already in place. This plugin makes it the second one.
 
-= What this plugin includes =
+ERP7 Solutions Sync for Odoo and WooCommerce connects your store to your Odoo ERP through the OdooConnector cloud service. Set it up once, and your WooCommerce checkout becomes a direct feed into Odoo's sales, invoicing, and accounting — no CSV exports, no double data entry, no missed orders at month-end.
 
-* Odoo connection setup and validation
-* Order export (WooCommerce → Odoo): automatic on checkout and on status change, plus manual export
-* Order import (Odoo → WooCommerce)
-* Invoice handling: create Odoo invoices from orders, mark paid / register payments
-* Refund sync: WooCommerce refunds become Odoo credit notes
-* Dashboard, logging, and HPOS-compatible order handling
-* Secure webhook callbacks for sync status
+**Compatible with Odoo 16, 17, 18, and 19+** · classic and block (Gutenberg) checkout · WooCommerce HPOS · works with your existing Odoo products via SKU matching.
+
+= ⚡ Orders flow in automatically =
+
+* **Export on checkout** — the order is in Odoo before your customer sees the thank-you page, and you choose exactly which statuses qualify (Processing for paid orders, On hold for bank transfer / COD…)
+* Export on status change and one-click manual export, for full control
+* **Your numbering, your rules** — keep WooCommerce order numbers in Odoo (with optional prefix/suffix), create orders as quotations or confirmed sales orders, assign a default warehouse and sales team
+* Discounts, coupons, and shipping land on Odoo order lines the way your accountant expects
+* Flexible customer handling: real customer records, guest orders, or map everything to a single Odoo customer
+
+= 💳 Invoicing that runs itself =
+
+* Odoo invoices created automatically at the order statuses you choose
+* Payments registered and invoices marked paid — with per-payment-gateway journal mapping, so Stripe money and COD money land in the right books
+* Refund in WooCommerce → credit note in Odoo. Done.
+
+= 🔄 Two-way, when you need it =
+
+* Import Odoo sales orders into WooCommerce, scheduled or on demand
+* Imported orders arrive as WooCommerce guests — no surprise user accounts on your store
+
+= 🛡 Built for stores that can't afford sync surprises =
+
+* Background queue with automatic retries — a slow Odoo server never blocks your checkout
+* Secure, authenticated webhook callbacks for every sync result
+* **Human-readable logs**: plain-language messages ("Odoo returned a temporary error — retrying automatically"), with the technical details one click away when you want them
+* Dashboard with sync statistics and order history at a glance
+* **Live-chat support built into the settings pages** — real help, also on the free plan
 
 Every feature listed above is fully functional in this plugin — there is no license unlock, trialware gate, or disabled code path.
 
-= Pro add-on (separate plugin) =
+= 🚀 Ready in minutes =
 
-Product synchronization, customer synchronization, and inventory sync are provided by a separate commercial add-on plugin, ERP7 Sync for Odoo Pro, distributed from https://odooconnector.cloud (not from WordPress.org). The Features tab in this plugin shows a plain comparison of what this plugin does versus what the add-on adds.
+1. Install and activate the plugin
+2. Enter your Odoo URL and credentials, click Test Connection
+3. Place a test order — watch it appear in Odoo
+
+= Go further with Pro =
+
+When you're ready to run your **entire catalog** through Odoo, the **ERP7 Sync for Odoo Pro** add-on (a separate commercial plugin, distributed from https://odooconnector.cloud — not from WordPress.org) adds:
+
+* **Product sync in both directions** — variations, attributes, categories, and images
+* **Inventory and price sync**, scheduled or on demand, per warehouse — your stock levels stay true everywhere
+* **Customer export to Odoo**, including real-time export the moment an account changes
+* **Unlimited order syncs** on the service
+
+The Features tab in this plugin shows a plain, honest comparison of what this plugin does versus what the add-on adds.
 
 = Trademark notice =
 
@@ -50,19 +84,23 @@ This plugin relies on **OdooConnector** (https://odooconnector.cloud), a cloud m
 
 Subscription billing for the service is processed by Stripe.
 
-**Data sent to the service:**
+**What the service needs from your store — and why:**
 
-* Your site URL — sent automatically, as soon as the plugin is active, to check your subscription status
-* Your Odoo connection details — Odoo URL, database name, username, and password — sent and stored by the service once you enter them and test/save the connection
-* A webhook secret — shared with the service on login/register so sync completion callbacks can be authenticated
-* Your WordPress admin email — sent once you subscribe, used for billing and service notifications
-* The WooCommerce data being synchronized (orders and their customer details) — sent once you connect and sync
+The service only receives what is necessary to run the synchronization you set up. Everything travels over an encrypted (HTTPS) connection and is used solely to provide the service, as described in the privacy policy below.
 
-By activating the plugin you consent to your site URL being sent for subscription-status checks; by configuring the connection you consent to your Odoo credentials and WooCommerce data being transmitted to and processed by the OdooConnector service.
+* **Your site URL** — identifies your store to the service and checks your plan status. This is the only thing sent before you configure anything.
+* **Your Odoo connection details** (Odoo URL, database name, username, password) — this is how the service connects to *your* Odoo on your behalf to perform syncs. Sent and stored only after you enter them and save/test the connection.
+* **A webhook secret** — a random key generated by your store that protects you: it ensures only genuine sync results from the service are accepted by your site.
+* **Your WordPress admin email** — only if you subscribe to a paid plan, and only for billing receipts and service notifications.
+* **The order data you choose to sync** (orders and their customer details) — this is the plugin doing its job; nothing is sent until you connect and start syncing.
+
+In short: no data leaves your store until you act — activating sends only your site URL, and everything else follows from steps you take yourself (saving the connection, subscribing, syncing). By taking those steps you consent to the corresponding data being processed by the OdooConnector service.
 
 * Service website: https://odooconnector.cloud
 * Terms of Use: https://odooconnector.cloud/terms
 * Privacy policy: https://odooconnector.cloud/privacy
+
+**Support chat (Zoho SalesIQ):** on this plugin's own settings pages (WooCommerce → ERP7 Sync) only, a live-chat support widget is loaded from Zoho SalesIQ (https://www.zoho.com/salesiq/) so you can contact us. The widget script is served by Zoho and may set cookies and process the chat messages you send, per Zoho's privacy policy (https://www.zoho.com/privacy.html). It does not load anywhere else in your admin or on your store front end.
 
 == Installation ==
 
@@ -76,21 +114,43 @@ By activating the plugin you consent to your site URL being sent for subscriptio
 
 = Does this plugin require a paid service? =
 
-Not for typical use. The OdooConnector free plan covers order sync — including invoicing, payment, and refund handling — for up to 10 orders per month (enforced by the service, not by the plugin). Unlimited order sync requires a paid OdooConnector plan. Billing is handled via Stripe on the Features tab when you subscribe.
+Yes, plugin requires a paid service after 10 orders. Paid version also includes product, customer, inventory sync options.
 
 = Are any features locked behind a paid upgrade in the plugin? =
 
-No. Everything this plugin ships is fully functional with no license check or feature gate. Product, customer, and inventory sync are not hidden features of this plugin — they are provided by a separate Pro add-on plugin sold on odooconnector.cloud. The Features tab shows the comparison openly.
+No — everything this plugin ships is fully functional, with no license check or feature gate. Here is what each plan of the OdooConnector service provides:
+
+**Free:**
+
+* Order export to Odoo — automatic on checkout, on status change, and manual (up to 10 order syncs per month)
+* Order import from Odoo
+* Invoice creation, payment registration, and refund sync (credit notes)
+* Dashboard, sync logs, and live-chat support
+
+**Paid (with the Pro add-on plugin):**
+
+* Everything in Free, with unlimited order syncs
+* Product sync in both directions — variations, attributes, categories, images
+* Inventory and price sync (scheduled and on-demand)
+* Customer export to Odoo, including real-time export on account changes
+* Scheduled automation with background processing
+* Email support
+
+The paid features are delivered by a separate Pro add-on plugin from odooconnector.cloud; the Features tab in this plugin shows the full comparison.
 
 = Which Odoo versions are supported? =
 
-The service adapts to your Odoo version through a single unified API. Support for Odoo 16–18-specific features (e.g. Connector Server, API key) is planned for a future version.
+Odoo 16 and later are supported. For Odoo 16–18 the service communicates with your Odoo instance over XML-RPC; for Odoo 19 and later it uses Odoo's modern JSON-2 API. Your Odoo version is detected automatically when you connect — there is nothing to select or configure, and the detected version is shown in the API Connection bar.
 
 = Is HPOS supported? =
 
 Yes, this plugin is fully compatible with WooCommerce High-Performance Order Storage (HPOS).
 
 == Changelog ==
+
+= 2.1.3 =
+* Fixed - Various bug fixes and stability improvements
+* Improved - Settings, logs, and subscription user interface
 
 = 2.1.2 =
 * Changed - Pro download and Support links now point at the service domain (wp.odooconnector.cloud)
@@ -113,6 +173,9 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 * Dashboard, logging, HPOS-compatible order handling
 
 == Upgrade Notice ==
+
+= 2.1.3 =
+Bug fixes and user-interface improvements.
 
 = 2.1.1 =
 Order-sync fixes (checkout export now reliable) and clarified plugin scope. Re-save connection after install so the connector receives your webhook secret.

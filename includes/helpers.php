@@ -684,6 +684,178 @@ function erp7sync_premium_subscription_message() {
 }
 
 /**
+ * Human-friendly label for a log context slug.
+ *
+ * @param string $context Context slug (e.g. 'product-import').
+ * @return string
+ */
+function erp7sync_humanize_log_context( $context ) {
+	$map = array(
+		'api'             => __( 'Odoo API', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'order'           => __( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'order_sync'      => __( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'order-import'    => __( 'Order import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'order-export'    => __( 'Order export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product'         => __( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product-import'  => __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product-export'  => __( 'Product export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customer'        => __( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customer-export' => __( 'Customer export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customer-import' => __( 'Customer import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'inventory'       => __( 'Inventory', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'connection'      => __( 'Connection', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'billing'         => __( 'Billing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'subscription'    => __( 'Subscription', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'queue'           => __( 'Sync queue', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'cache'           => __( 'Cache', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'cron'            => __( 'Scheduler', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'bootstrap'       => __( 'Plugin startup', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	$context = (string) $context;
+	if ( isset( $map[ $context ] ) ) {
+		return $map[ $context ];
+	}
+	return ucwords( str_replace( array( '-', '_' ), ' ', $context ) );
+}
+
+/**
+ * Translate a technical log message into a plain-language summary.
+ *
+ * Returns the friendly text plus the original message when a rewrite happened
+ * (so the UI can keep the technical detail available), or the original text
+ * unchanged when no pattern matched.
+ *
+ * @param string $message Raw log message.
+ * @return array { text: string, raw: string|null }
+ */
+function erp7sync_humanize_log_message( $message ) {
+	$message  = (string) $message;
+	$patterns = array(
+		array(
+			'/^JSON-2 got (\d+) for ([\w\.]+)\/(\w+)\. Retrying in \d+s \(attempt (\d+)\/(\d+)\)/',
+			/* translators: 1: HTTP status, 2: Odoo action description, 3: attempt, 4: max attempts */
+			__( 'Odoo returned a temporary error (HTTP %1$s) during "%2$s" — retrying automatically (attempt %3$s of %4$s).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array( 1, 'action:2:3', 4, 5 ),
+		),
+		array(
+			'/^JSON-2 error (\d+) for ([\w\.]+)\/(\w+):/',
+			/* translators: 1: HTTP status, 2: Odoo action description */
+			__( 'Odoo rejected a request (HTTP %1$s) during "%2$s". The order/record may still have synced — check the related entry above.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array( 1, 'action:2:3' ),
+		),
+		array(
+			'/cURL error 7: Failed to connect/',
+			__( 'Could not reach the OdooConnector service — it appears to be offline or unreachable from this server.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array(),
+		),
+		array(
+			'/cURL error 28|Operation timed out/',
+			__( 'The OdooConnector service took too long to respond (timeout). It may be busy — the operation will be retried.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array(),
+		),
+		array(
+			'/^Registration failed:/',
+			__( 'Could not sign this store in to the OdooConnector service. Check the connection settings and that the service is reachable.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array(),
+		),
+		array(
+			'/quota_exceeded|used the free allowance/',
+			__( 'The free plan\'s monthly order-sync allowance is used up. Further orders will sync next month, or upgrade on the Features tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array(),
+		),
+		array(
+			'/subscription_required/',
+			__( 'This feature needs an active paid plan — the service declined the request. See the Features tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array(),
+		),
+		array(
+			'/^Webhook callback: unsupported queue type/',
+			__( 'A sync result arrived for a feature that is not installed (usually the Pro add-on is missing or inactive).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array(),
+		),
+	);
+
+	// Odoo model/method → readable action phrases.
+	$action_names = array(
+		'sale.order/create'            => __( 'creating the order in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'sale.order/write'             => __( 'updating the order in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'sale.order.line/search_read'  => __( 'reading order lines from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'account.move/create'          => __( 'creating the invoice in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'account.move/action_post'     => __( 'posting the invoice in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'res.partner/create'           => __( 'creating the customer in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'res.partner/write'            => __( 'updating the customer in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product.product/create'       => __( 'creating the product in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product.product/search_read'  => __( 'looking up products in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product.template/search_read' => __( 'looking up products in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+
+	foreach ( $patterns as $entry ) {
+		list( $regex, $template, $arg_spec ) = $entry;
+		if ( ! preg_match( $regex, $message, $m ) ) {
+			continue;
+		}
+		$args = array();
+		foreach ( $arg_spec as $spec ) {
+			if ( is_int( $spec ) ) {
+				$args[] = $m[ $spec ] ?? '';
+			} elseif ( 0 === strpos( (string) $spec, 'action:' ) ) {
+				$parts  = explode( ':', (string) $spec );
+				$key    = ( $m[ (int) $parts[1] ] ?? '' ) . '/' . ( $m[ (int) $parts[2] ] ?? '' );
+				$args[] = $action_names[ $key ] ?? $key;
+			}
+		}
+		$text = $args ? vsprintf( $template, $args ) : $template;
+		return array(
+			'text' => $text,
+			'raw'  => $message,
+		);
+	}
+
+	return array(
+		'text' => $message,
+		'raw'  => null,
+	);
+}
+
+/**
+ * Enqueue the Zoho SalesIQ support chat widget on the plugin's admin settings
+ * pages (all customers, free and Pro, can reach support).
+ *
+ * Loads ONLY on the plugin's own settings screen and is disclosed in the
+ * readme "External services" section (wordpress.org requirement for remote
+ * scripts). The handle matches the one older Pro builds used, so having both
+ * plugins active never loads the widget twice.
+ *
+ * @param string $hook Current admin page hook (unused; page checked directly).
+ * @return void
+ */
+function erp7sync_enqueue_zoho_salesiq_admin( $hook ) {
+	unset( $hook );
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only admin page check.
+	$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+	if ( 'wc-odoo-settings' !== $page ) {
+		return;
+	}
+
+	$widget_url = apply_filters(
+		'erp7sync_salesiq_widget_url',
+		'https://salesiq.zohopublic.in/widget?wc=siqbd0fb293ea018cb26292edffe2d11b48117525ffc989124701cf21f602bc5c74'
+	);
+	if ( empty( $widget_url ) ) {
+		return;
+	}
+
+	wp_enqueue_script(
+		'erp7sync-pro-zoho-salesiq', // Same handle as legacy Pro builds: prevents double-loading.
+		esc_url_raw( $widget_url ),
+		array(),
+		null, // External widget; Zoho controls versioning.
+		true
+	);
+}
+add_action( 'admin_enqueue_scripts', 'erp7sync_enqueue_zoho_salesiq_admin', 20 );
+
+/**
  * Info message about OdooConnector service allowance (not a plugin lock).
  *
  * @return string

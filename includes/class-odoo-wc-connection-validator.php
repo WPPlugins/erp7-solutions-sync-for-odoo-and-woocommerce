@@ -81,8 +81,10 @@ class ERP7Sync_Connection_Validator {
 						! empty( $settings['odoo_password'] );
 
 		// Legacy backend requires username; JSON-2 (19+) only needs URL/DB/password.
-		// Unknown version (0) still requires username until the merchant picks a version.
-		if ( $major_version < 19 ) {
+		// Unknown version (0, pre-detection) is treated leniently: the connector
+		// auto-detects the version on first contact and returns a clear error if a
+		// 16-18 site is missing the username.
+		if ( $major_version > 0 && $major_version < 19 ) {
 			$has_settings = $has_settings && ! empty( $settings['odoo_username'] );
 		}
 

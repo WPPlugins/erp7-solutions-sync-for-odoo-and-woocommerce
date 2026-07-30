@@ -188,14 +188,17 @@ abstract class ERP7Sync_API_Base {
 			return new WP_Error( 'missing_required_fields', __( 'Cannot register: missing Odoo URL, database, username or password.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		$version_raw = erp7sync_get_setting( 'version', get_option( 'erp7sync_version', '14' ) );
-		$version_raw = $version_raw ? $version_raw : '14';
+		// Version is auto-detected. Seed the register payload with the previously
+		// DETECTED value when we have one; otherwise send empty — the connector
+		// detects the real version from Odoo itself (common version() probe) and
+		// its detection is authoritative.
+		$version_raw = get_option( 'erp7sync_version', get_option( 'erp7sync_odoo_version', '' ) );
 		if ( preg_match( '/^\d+$/', (string) $version_raw ) ) {
 			$odoo_server_version = $version_raw . '.0';
 		} elseif ( preg_match( '/^\d+\.\d+$/', (string) $version_raw ) ) {
 			$odoo_server_version = $version_raw;
 		} else {
-			$odoo_server_version = '15.0';
+			$odoo_server_version = '';
 		}
 
 		$data = array(

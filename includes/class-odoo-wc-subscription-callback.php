@@ -129,14 +129,73 @@ class ERP7Sync_Subscription_Callback {
 		}
 
 		if ( 'active' === $status ) {
-			set_transient( 'erp7sync_subscription_callback_notice', __( 'Subscription updated successfully.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), MINUTE_IN_SECONDS );
+			set_transient(
+				'erp7sync_subscription_callback_notice',
+				__( 'Subscription activated — your OdooConnector plan is live and Pro features are now enabled for this store.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				MINUTE_IN_SECONDS
+			);
 			set_transient( 'erp7sync_subscription_callback_notice_type', 'success', MINUTE_IN_SECONDS );
+			$this->maybe_send_activation_email( $contract_id_from_response, $response );
 		} else {
 			set_transient( 'erp7sync_subscription_callback_notice', __( 'Payment received. Your subscription is being finalized.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), MINUTE_IN_SECONDS );
 			set_transient( 'erp7sync_subscription_callback_notice_type', 'info', MINUTE_IN_SECONDS );
 		}
 		wp_safe_redirect( $redirect_to );
 		exit;
+	}
+
+	/**
+	 * Email the site admin once per contract when a subscription becomes active.
+	 *
+	 * Guarded by an option so repeated callbacks / status re-syncs for the same
+	 * contract don't re-send. Uses wp_mail (site mail configuration).
+	 *
+	 * @param string $contract_id Contract ID the activation belongs to.
+	 * @param array  $response    Normalized subscription data from the connector.
+	 * @return void
+	 */
+	private function maybe_send_activation_email( $contract_id, $response ) {
+		if ( empty( $contract_id ) ) {
+			return;
+		}
+		$sent_flag = 'erp7sync_activation_mail_' . md5( (string) $contract_id );
+		if ( get_option( $sent_flag ) ) {
+			return;
+		}
+
+		$admin_email = sanitize_email( get_option( 'admin_email' ) );
+		if ( empty( $admin_email ) ) {
+			return;
+		}
+
+		$plan_name      = ! empty( $response['plan_name'] ) ? sanitize_text_field( (string) $response['plan_name'] ) : __( 'OdooConnector plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		$price          = isset( $response['price'] ) ? (float) $response['price'] : 0;
+		$billing_period = ! empty( $response['billing_period'] ) ? sanitize_text_field( (string) $response['billing_period'] ) : 'month';
+		$features_url   = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+
+		/* translators: %s: site name */
+		$subject = sprintf( __( '[%s] OdooConnector subscription activated', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ) );
+
+		$lines   = array();
+		$lines[] = __( 'Good news — your OdooConnector service subscription is now active.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		$lines[] = '';
+		/* translators: %s: plan name */
+		$lines[] = sprintf( __( 'Plan: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $plan_name );
+		if ( $price > 0 ) {
+			/* translators: 1: price, 2: billing period */
+			$lines[] = sprintf( __( 'Price: $%1$s / %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), number_format( $price, 2 ), $billing_period );
+		}
+		/* translators: %s: site URL */
+		$lines[] = sprintf( __( 'Store: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), site_url() );
+		$lines[] = '';
+		$lines[] = __( 'Product, inventory, and customer sync are now enabled, along with unlimited order syncs.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		/* translators: %s: Features tab URL */
+		$lines[] = sprintf( __( 'Manage your subscription: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $features_url );
+
+		$mail_sent = wp_mail( $admin_email, $subject, implode( "\n", $lines ) );
+		if ( $mail_sent ) {
+			update_option( $sent_flag, time(), false );
+		}
 	}
 
 	public function maybe_show_notice() {

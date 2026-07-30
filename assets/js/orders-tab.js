@@ -46,6 +46,14 @@
 				}
 			}
 
+			function toggleOrderExportCronFields() {
+				if ($('#erp7sync_order_export_cron_enabled').is(':checked')) {
+					$('.wc-odoo-order-export-setting-row').slideDown();
+				} else {
+					$('.wc-odoo-order-export-setting-row').slideUp();
+				}
+			}
+
 			function toggleOdooToWcContent() {
 				$('#wc-odoo-odoo-to-wc-content').toggleClass('erp7sync-disabled', !$('#erp7sync_order_odoo_to_wc_enabled').is(':checked'));
 			}
@@ -74,6 +82,7 @@
 			toggleSingleCustomerOptions();
 			toggleStatusSyncFields();
 			toggleOrderImportFields();
+			toggleOrderExportCronFields();
 			toggleOdooToWcContent();
 			toggleWcToOdooContent();
 
@@ -82,6 +91,17 @@
 			$('#erp7sync_order_export_invoice').on('change', toggleInvoiceCreateForFields);
 			$('#erp7sync_order_mark_invoice_paid').on('change', toggleInvoicePaidForFields);
 			
+			// Checkout export statuses only apply while Export on Checkout is enabled
+			function toggleCheckoutStatusRow() {
+				if ($('#erp7sync_order_export_on_checkout').is(':checked')) {
+					$('#erp7sync_checkout_statuses_row').show();
+				} else {
+					$('#erp7sync_checkout_statuses_row').hide();
+				}
+			}
+			toggleCheckoutStatusRow();
+			$('#erp7sync_order_export_on_checkout').on('change', toggleCheckoutStatusRow);
+
 			// Toggle refund options visibility
 			function toggleRefundOptions() {
 				if ($('#erp7sync_order_refund_sync_enabled').is(':checked')) {
@@ -94,6 +114,7 @@
 			$('#erp7sync_order_refund_sync_enabled').on('change', toggleRefundOptions);
 			$('#erp7sync_order_status_sync_enabled').on('change', toggleStatusSyncFields);
 			$('#erp7sync_order_import_enabled').on('change', toggleOrderImportFields);
+			$('#erp7sync_order_export_cron_enabled').on('change', toggleOrderExportCronFields);
 
 			// Order Import Button
 			// Run Queue Now button handler

@@ -142,7 +142,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 					$sync_error = erp7sync_get_order_meta( $order_after, '_erp7sync_sync_error', true );
 					
 					if ( in_array( $order_status, array( 'pending', 'failed', 'cancelled' ), true ) ) {
-						$skip_reason = sprintf( 'Order status is "%s" (pending/failed/cancelled orders are skipped)', $order_status );
+						$skip_reason = sprintf( 'Order status is "%s" — not enabled in the export status settings (Orders tab)', $order_status );
 					} elseif ( ! empty( $sync_error ) ) {
 						$skip_reason = sprintf( 'Sync error: %s', $sync_error );
 					} elseif ( $result === false ) {
@@ -185,12 +185,25 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 		erp7sync_set_order_export_running( false );
 		update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 
+		// Persist this run's result BEFORE resetting counters, so the Orders tab
+		// (Scheduled Export → Last Sync Information) can show run totals.
+		update_option(
+			'erp7sync_order_export_last_result',
+			array(
+				'total'        => $total,
+				'successful'   => $successful,
+				'skipped'      => max( 0, $skipped ),
+				'completed_at' => current_time( 'mysql' ),
+			),
+			false
+		);
+
 		// Reset successful count for next export.
 		update_option( 'erp7sync_order_export_successful', 0 );
 
-		$this->logger->info(
+		$this->logger->success(
 			sprintf(
-				'[Order Export] Completed: %d orders exported successfully, %d skipped/failed out of %d total',
+				'Order export completed: %d exported, %d skipped or failed (of %d total).',
 				$successful,
 				$skipped,
 				$total
