@@ -1,10 +1,10 @@
-=== ERP7 Solutions Sync for Odoo and WooCommerce ===
+=== Odoo Integration for WooCommerce ===
 Contributors: smgom
 Tags: odoo, woocommerce, erp, integration, sync
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.1.3
+Stable tag: 2.1.4
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -14,7 +14,7 @@ Orders, invoices, payments & refunds flow from WooCommerce into Odoo automatical
 
 **Stop copying orders into Odoo by hand.** Every order your customers place is typed, checked, and re-typed — or it just flows into Odoo on its own, seconds after checkout, with the customer, the products, the invoice, and the payment already in place. This plugin makes it the second one.
 
-ERP7 Solutions Sync for Odoo and WooCommerce connects your store to your Odoo ERP through the OdooConnector cloud service. Set it up once, and your WooCommerce checkout becomes a direct feed into Odoo's sales, invoicing, and accounting — no CSV exports, no double data entry, no missed orders at month-end.
+Odoo Integration for WooCommerce connects your store to your Odoo ERP through the OdooConnector cloud service. Set it up once, and your WooCommerce checkout becomes a direct feed into Odoo's sales, invoicing, and accounting — no CSV exports, no double data entry, no missed orders at month-end.
 
 **Compatible with Odoo 16, 17, 18, and 19+** · classic and block (Gutenberg) checkout · WooCommerce HPOS · works with your existing Odoo products via SKU matching.
 
@@ -147,6 +147,15 @@ Odoo 16 and later are supported. For Odoo 16–18 the service communicates with 
 Yes, this plugin is fully compatible with WooCommerce High-Performance Order Storage (HPOS).
 
 == Changelog ==
+
+= 2.1.4 =
+* Added - Dashboard now lists recent order syncs (successes and failures) with links to the WooCommerce order and the Odoo sale order
+* Added - Odoo order and invoice IDs on the order screen link directly to the record in Odoo
+* Added - Odoo server version is detected automatically — the manual version selection was removed
+* Improved - Configuration refresh buttons fetch fresh data from Odoo instead of the stored cache
+* Improved - Order export and import write clear success entries and per-run summaries to the logs
+* Improved - Scheduled order export settings with per-run result totals
+* Fixed - Subscription state display when the service ends a subscription
 
 = 2.1.3 =
 * Fixed - Various bug fixes and stability improvements

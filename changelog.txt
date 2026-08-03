@@ -1,3 +1,12 @@
+= 2.1.4 =
+* Added - Dashboard now lists recent order syncs (successes and failures) with links to the WooCommerce order and the Odoo sale order
+* Added - Odoo order and invoice IDs on the order screen link directly to the record in Odoo
+* Added - Odoo server version is detected automatically — the manual version selection was removed
+* Improved - Configuration refresh buttons fetch fresh data from Odoo instead of the stored cache
+* Improved - Order export and import write clear success entries and per-run summaries to the logs
+* Improved - Scheduled order export settings with per-run result totals
+* Fixed - Subscription state display when the service ends a subscription
+
 = 2.1.3 =
 * Fixed - Various bug fixes and stability improvements
 * Improved - Settings, logs, and subscription user interface

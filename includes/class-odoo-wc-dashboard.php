@@ -30,7 +30,7 @@ class ERP7Sync_Dashboard {
 		}
 		
 		$stats = $this->get_stats();
-		$recent_syncs = $this->get_recent_sync_history();
+		$recent_syncs = $this->get_recent_order_syncs();
 		?>
 		<div class="wc-odoo-dashboard">
 			<!-- Statistics Cards -->
@@ -62,29 +62,70 @@ class ERP7Sync_Dashboard {
 				</div>
 			</div>
 
-			<!-- Order Sync History -->
+			<!-- Recent Order Syncs -->
 			<div class="wc-odoo-table-container">
-				<h3><?php esc_html_e( 'Order Sync History', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-				
+				<h3><?php esc_html_e( 'Recent Order Syncs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+
 				<table class="wp-list-table widefat fixed striped">
 					<thead>
 						<tr>
-							<th style="width: 20%;"><?php esc_html_e( 'Date & Time', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
-							<th style="width: 15%;"><?php esc_html_e( 'Type', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
-							<th style="width: 20%;"><?php esc_html_e( 'Object', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
-							<th style="width: 15%;"><?php esc_html_e( 'Status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
-							<th style="width: 30%;"><?php esc_html_e( 'Message', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<th style="width: 18%;"><?php esc_html_e( 'Date', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<th style="width: 17%;"><?php esc_html_e( 'Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<th style="width: 13%;"><?php esc_html_e( 'Status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<th style="width: 20%;"><?php esc_html_e( 'Odoo Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+							<th style="width: 32%;"><?php esc_html_e( 'Message', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
 						</tr>
 					</thead>
 					<tbody>
 						<?php if ( ! empty( $recent_syncs ) ) : ?>
 							<?php foreach ( $recent_syncs as $sync ) : ?>
+								<?php
+								$erp7sync_row_order = wc_get_order( $sync->order_id );
+								$erp7sync_odoo_url  = ( 'success' === $sync->sync_status && $sync->odoo_id )
+									? erp7sync_get_odoo_record_url( $sync->odoo_id )
+									: '';
+								?>
 								<tr>
-									<td><?php echo esc_html( $sync->log_time ); ?></td>
-									<td><span class="sync-type-badge sync-type-<?php echo esc_attr( $sync->log_context ); ?>"><?php echo esc_html( ucfirst( $sync->log_context ) ); ?></span></td>
-									<td><?php echo esc_html( $this->format_log_context( $sync ) ); ?></td>
-									<td><span class="sync-status sync-status-<?php echo esc_attr( $sync->log_type ); ?>"><?php echo esc_html( ucfirst( $sync->log_type ) ); ?></span></td>
-									<td><?php echo esc_html( $this->truncate_message( $sync->log_message, 80 ) ); ?></td>
+									<td><?php echo esc_html( date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), strtotime( $sync->sync_date ) ) ); ?></td>
+									<td>
+										<?php if ( $erp7sync_row_order ) : ?>
+											<a href="<?php echo esc_url( $erp7sync_row_order->get_edit_order_url() ); ?>">#<?php echo esc_html( $erp7sync_row_order->get_order_number() ); ?></a>
+										<?php else : ?>
+											#<?php echo esc_html( $sync->order_id ); ?>
+										<?php endif; ?>
+									</td>
+									<td>
+										<?php if ( 'success' === $sync->sync_status ) : ?>
+											<span class="sync-status sync-status-success"><?php esc_html_e( 'Synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+										<?php else : ?>
+											<span class="sync-status sync-status-error"><?php esc_html_e( 'Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+										<?php endif; ?>
+									</td>
+									<td>
+										<?php if ( '' !== $erp7sync_odoo_url ) : ?>
+											<a href="<?php echo esc_url( $erp7sync_odoo_url ); ?>" target="_blank" rel="noopener noreferrer">
+												<?php
+												/* translators: %d: Odoo sale order id */
+												echo esc_html( sprintf( __( 'Sale order #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $sync->odoo_id ) );
+												?>
+												<span class="dashicons dashicons-external" aria-hidden="true"></span>
+											</a>
+										<?php elseif ( 'success' === $sync->sync_status && $sync->odoo_id ) : ?>
+											<?php
+											/* translators: %d: Odoo sale order id */
+											echo esc_html( sprintf( __( 'Sale order #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $sync->odoo_id ) );
+											?>
+										<?php else : ?>
+											&mdash;
+										<?php endif; ?>
+									</td>
+									<td>
+										<?php if ( 'error' === $sync->sync_status && '' !== $sync->error_message ) : ?>
+											<span title="<?php echo esc_attr( $sync->error_message ); ?>"><?php echo esc_html( $this->truncate_message( $sync->error_message, 80 ) ); ?></span>
+										<?php else : ?>
+											&mdash;
+										<?php endif; ?>
+									</td>
 								</tr>
 							<?php endforeach; ?>
 						<?php else : ?>
@@ -94,7 +135,7 @@ class ERP7Sync_Dashboard {
 										<div style="display: block; margin-bottom: 20px; line-height: 1;">
 											<span class="dashicons dashicons-info" style="font-size: 48px; opacity: 0.3; display: inline-block; vertical-align: middle; line-height: 1;"></span>
 										</div>
-										<p style="margin: 0; padding: 0; color: #666; display: block; line-height: 1.5;"><?php esc_html_e( 'No sync history available yet. Start syncing to see activity here.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+										<p style="margin: 0; padding: 0; color: #666; display: block; line-height: 1.5;"><?php esc_html_e( 'No order syncs recorded yet. Start syncing to see activity here.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 									</div>
 								</td>
 							</tr>
@@ -122,12 +163,15 @@ class ERP7Sync_Dashboard {
 	private function get_stats() {
 		global $wpdb;
 
+		// Match the canonical key and the legacy alias — current writes use
+		// _erp7sync_synced; orders synced by older versions carry _odoo_synced.
 		if ( erp7sync_is_hpos_enabled() ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$orders_synced = $wpdb->get_var(
 				$wpdb->prepare(
 					"SELECT COUNT(DISTINCT order_id) FROM {$wpdb->prefix}wc_orders_meta
-                    WHERE meta_key = %s AND meta_value = %s",
+                    WHERE meta_key IN ( %s, %s ) AND meta_value = %s",
+					'_erp7sync_synced',
 					'_odoo_synced',
 					'yes'
 				)
@@ -136,10 +180,11 @@ class ERP7Sync_Dashboard {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$orders_synced = $wpdb->get_var(
 				$wpdb->prepare(
-					"SELECT COUNT(*) FROM {$wpdb->postmeta} pm
+					"SELECT COUNT(DISTINCT pm.post_id) FROM {$wpdb->postmeta} pm
                     INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
-                    WHERE pm.meta_key = %s AND pm.meta_value = %s
+                    WHERE pm.meta_key IN ( %s, %s ) AND pm.meta_value = %s
                     AND p.post_type = %s",
+					'_erp7sync_synced',
 					'_odoo_synced',
 					'yes',
 					'shop_order'
@@ -189,46 +234,92 @@ class ERP7Sync_Dashboard {
 	}
 
 	/**
-	 * Get recent sync history from logs.
+	 * Get the most recent order syncs (successes and failures) from order meta.
 	 *
-	 * @return array Array of recent log entries.
+	 * Each row carries structured ids for both link targets: the WC order id
+	 * and the Odoo sale order id (`_erp7sync_order_id`). Canonical and legacy
+	 * (`_odoo_*`) meta keys are both matched so orders synced by older plugin
+	 * versions still appear.
+	 *
+	 * @param int $limit Maximum number of rows.
+	 * @return array Array of objects { order_id, odoo_id, error_message, sync_date, sync_status }.
 	 */
-	private function get_recent_sync_history() {
+	private function get_recent_order_syncs( $limit = 10 ) {
 		global $wpdb;
-		$table = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
 
-		// Order activity spans several log contexts ('order' for export,
-		// 'order-import' for imports, plus order lines under 'queue'); a strict
-		// context='order' filter left this table empty while syncs were clearly
-		// happening. Skip debug rows — they are noise at dashboard altitude.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Read-only dashboard query on the plugin's own escaped log table.
-		$logs = $wpdb->get_results(
-			"SELECT log_time, log_type, log_context, log_message
-			FROM `{$table}`
-			WHERE log_context IN ( 'order', 'order-import', 'order-export' )
-			AND log_type != 'debug'
-			ORDER BY log_time DESC
-			LIMIT 10"
+		// Meta keys, canonical + legacy alias per group.
+		$keys = array(
+			'synced_date' => array( '_erp7sync_synced_date', erp7sync_legacy_meta_key( '_erp7sync_synced_date' ) ),
+			'error_date'  => array( '_erp7sync_sync_error_date', erp7sync_legacy_meta_key( '_erp7sync_sync_error_date' ) ),
+			'odoo_id'     => array( '_erp7sync_order_id', erp7sync_legacy_meta_key( '_erp7sync_order_id' ) ),
+			'error_msg'   => array( '_erp7sync_sync_error', erp7sync_legacy_meta_key( '_erp7sync_sync_error' ) ),
 		);
+		$in = static function ( $group ) use ( $keys ) {
+			return "'" . implode( "', '", array_map( 'esc_sql', $keys[ $group ] ) ) . "'";
+		};
+		$all_keys = "{$in('synced_date')}, {$in('error_date')}, {$in('odoo_id')}, {$in('error_msg')}";
 
-		return is_array( $logs ) ? $logs : array();
-	}
+		$pivots = "
+			MAX(CASE WHEN m.meta_key IN ( {$in('synced_date')} ) THEN m.meta_value END) AS synced_date,
+			MAX(CASE WHEN m.meta_key IN ( {$in('error_date')} ) THEN m.meta_value END) AS error_date,
+			MAX(CASE WHEN m.meta_key IN ( {$in('odoo_id')} ) THEN m.meta_value END) AS odoo_id,
+			MAX(CASE WHEN m.meta_key IN ( {$in('error_msg')} ) THEN m.meta_value END) AS error_message";
+		$order_limit = "
+			HAVING synced_date IS NOT NULL OR error_date IS NOT NULL
+			ORDER BY GREATEST(COALESCE(synced_date, '0000-00-00'), COALESCE(error_date, '0000-00-00')) DESC
+			LIMIT %d";
 
-	/**
-	 * Format log context for display.
-	 *
-	 * @param object $log Log object.
-	 * @return string Formatted context string.
-	 */
-	private function format_log_context( $log ) {
-		$context = ucfirst( $log->log_context );
-
-		// Try to extract ID from message.
-		if ( preg_match( '/#(\d+)/', $log->log_message, $matches ) ) {
-			return $context . ' #' . $matches[1];
+		if ( erp7sync_is_hpos_enabled() ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Read-only dashboard query; key lists are escaped literals from the plugin's own meta-key map.
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT o.id AS order_id, {$pivots}
+					FROM {$wpdb->prefix}wc_orders o
+					INNER JOIN {$wpdb->prefix}wc_orders_meta m ON m.order_id = o.id
+					WHERE o.type = 'shop_order' AND m.meta_key IN ( {$all_keys} )
+					GROUP BY o.id
+					{$order_limit}", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					$limit
+				)
+			);
+		} else {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Read-only dashboard query; key lists are escaped literals from the plugin's own meta-key map.
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT p.ID AS order_id, {$pivots}
+					FROM {$wpdb->posts} p
+					INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID
+					WHERE p.post_type = 'shop_order' AND m.meta_key IN ( {$all_keys} )
+					GROUP BY p.ID
+					{$order_limit}", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					$limit
+				)
+			);
 		}
 
-		return $context;
+		if ( ! is_array( $rows ) ) {
+			return array();
+		}
+
+		$syncs = array();
+		foreach ( $rows as $row ) {
+			$synced_ts = ! empty( $row->synced_date ) ? strtotime( (string) $row->synced_date ) : 0;
+			$error_ts  = ! empty( $row->error_date ) ? strtotime( (string) $row->error_date ) : 0;
+
+			// The most recent event wins: a fresh error outranks an old success
+			// (success clears error meta, but pre-migration rows may hold both).
+			$is_error = $error_ts > 0 && $error_ts >= $synced_ts;
+
+			$syncs[] = (object) array(
+				'order_id'      => (int) $row->order_id,
+				'odoo_id'       => absint( $row->odoo_id ),
+				'error_message' => (string) $row->error_message,
+				'sync_date'     => $is_error ? (string) $row->error_date : (string) $row->synced_date,
+				'sync_status'   => $is_error ? 'error' : 'success',
+			);
+		}
+
+		return $syncs;
 	}
 
 	/**

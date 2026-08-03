@@ -1,9 +1,9 @@
 <?php
 /**
- * Plugin Name: ERP7 Solutions Sync for Odoo and WooCommerce
+ * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Product, customer, and inventory sync available via the Pro add-on.
- * Version: 2.1.3
+ * Version: 2.1.4
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Requires at least: 5.8
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.1.3' );
+define( 'ERP7SYNC_VERSION', '2.1.4' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -515,6 +515,21 @@ class ERP7Sync_Integration {
 	public function plugin_action_links( $links ) {
 		$settings_link = '<a href="' . admin_url( 'admin.php?page=wc-odoo-settings' ) . '">' . __( 'Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
 		array_unshift( $links, $settings_link );
+
+		// "Upgrade To Pro" first, Wordfence-style — only while no paid plan is
+		// active. Uses the CACHED subscription status so plugins.php never
+		// blocks on a remote call (no cache yet = treat as free).
+		$has_active = false;
+		if ( class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
+			$cached     = ERP7Sync_SaaS_Validator::get_instance()->get_cached_subscription_status();
+			$has_active = is_array( $cached ) && ! empty( $cached['has_active'] );
+		}
+		if ( ! $has_active ) {
+			$upgrade_link = '<a href="' . admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) . '" style="color:#00a32a;font-weight:700;">'
+				. __( 'Upgrade To Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
+			array_unshift( $links, $upgrade_link );
+		}
+
 		return $links;
 	}
 
@@ -797,7 +812,17 @@ class ERP7Sync_Integration {
 						<?php esc_html_e( 'Odoo Order ID:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</strong>
 					<span class="erp7sync-id">
-						<?php echo esc_html( $odoo_order_id ); ?>
+						<?php
+						$erp7sync_metabox_odoo_url = function_exists( 'erp7sync_get_odoo_record_url' ) ? erp7sync_get_odoo_record_url( $odoo_order_id ) : '';
+						if ( '' !== $erp7sync_metabox_odoo_url ) :
+							?>
+							<a href="<?php echo esc_url( $erp7sync_metabox_odoo_url ); ?>" target="_blank" rel="noopener noreferrer" title="<?php esc_attr_e( 'Open this sale order in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+								<?php echo esc_html( $odoo_order_id ); ?>
+								<span class="dashicons dashicons-external" aria-hidden="true"></span>
+							</a>
+						<?php else : ?>
+							<?php echo esc_html( $odoo_order_id ); ?>
+						<?php endif; ?>
 					</span>
 				</p>
 			<?php else : ?>
@@ -818,7 +843,17 @@ class ERP7Sync_Integration {
 						<?php esc_html_e( 'Odoo Invoice ID:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</strong>
 					<span class="erp7sync-id erp7sync-id--invoice">
-						<?php echo esc_html( $odoo_invoice_id ); ?>
+						<?php
+						$erp7sync_invoice_odoo_url = function_exists( 'erp7sync_get_odoo_record_url' ) ? erp7sync_get_odoo_record_url( $odoo_invoice_id, 'account.move' ) : '';
+						if ( '' !== $erp7sync_invoice_odoo_url ) :
+							?>
+							<a href="<?php echo esc_url( $erp7sync_invoice_odoo_url ); ?>" target="_blank" rel="noopener noreferrer" title="<?php esc_attr_e( 'Open this invoice in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+								<?php echo esc_html( $odoo_invoice_id ); ?>
+								<span class="dashicons dashicons-external" aria-hidden="true"></span>
+							</a>
+						<?php else : ?>
+							<?php echo esc_html( $odoo_invoice_id ); ?>
+						<?php endif; ?>
 					</span>
 				</p>
 			<?php elseif ( $can_create_invoice ) : ?>
@@ -961,7 +996,17 @@ class ERP7Sync_Integration {
 					<?php esc_html_e( 'Odoo Order ID:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 				</strong>
 				<span class="erp7sync-id erp7sync-id--header">
-					<?php echo esc_html( $odoo_order_id ); ?>
+					<?php
+					$erp7sync_odoo_order_url = function_exists( 'erp7sync_get_odoo_record_url' ) ? erp7sync_get_odoo_record_url( $odoo_order_id ) : '';
+					if ( '' !== $erp7sync_odoo_order_url ) :
+						?>
+						<a href="<?php echo esc_url( $erp7sync_odoo_order_url ); ?>" target="_blank" rel="noopener noreferrer" title="<?php esc_attr_e( 'Open this sale order in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+							<?php echo esc_html( $odoo_order_id ); ?>
+							<span class="dashicons dashicons-external" aria-hidden="true"></span>
+						</a>
+					<?php else : ?>
+						<?php echo esc_html( $odoo_order_id ); ?>
+					<?php endif; ?>
 				</span>
 				<?php if ( ! empty( $refund_credit_note_ids ) ) : ?>
 					<div class="erp7sync-order-header-refunds">

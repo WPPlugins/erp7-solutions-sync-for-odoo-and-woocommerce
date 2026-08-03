@@ -1003,3 +1003,44 @@ function erp7sync_is_service_quota_error( $error ) {
 		|| false !== strpos( $haystack, 'order sync quota' )
 		|| false !== strpos( $haystack, 'lite order sync' );
 }
+
+/**
+ * Build a link to a record in the Odoo web UI.
+ *
+ * Odoo 17+ uses the new-style /odoo/{app}/{id} URLs for sale orders; older
+ * versions (and unknown versions) use the /web#id= form URL, which modern
+ * Odoo still redirects correctly.
+ *
+ * @param int    $record_id Odoo record id.
+ * @param string $model     Odoo model, e.g. 'sale.order'.
+ * @return string URL, or '' when the Odoo URL is not configured or the id is invalid.
+ */
+function erp7sync_get_odoo_record_url( $record_id, $model = 'sale.order' ) {
+	$record_id = absint( $record_id );
+	$base      = untrailingslashit( trim( (string) erp7sync_get_setting( 'odoo_url' ) ) );
+
+	if ( ! $record_id || '' === $base ) {
+		return '';
+	}
+
+	$version_raw = (string) erp7sync_get_setting( 'version' );
+	if ( '' === $version_raw ) {
+		$version_raw = (string) get_option( 'erp7sync_version', get_option( 'erp7sync_odoo_version', '' ) );
+	}
+	$version = (float) $version_raw;
+
+	if ( $version >= 17 && 'sale.order' === $model ) {
+		$url = $base . '/odoo/sales/' . $record_id;
+	} else {
+		$url = $base . '/web#id=' . $record_id . '&model=' . rawurlencode( $model ) . '&view_type=form';
+	}
+
+	/**
+	 * Filter the Odoo web UI URL for a record.
+	 *
+	 * @param string $url       Built URL.
+	 * @param int    $record_id Odoo record id.
+	 * @param string $model     Odoo model.
+	 */
+	return apply_filters( 'erp7sync_odoo_record_url', $url, $record_id, $model );
+}

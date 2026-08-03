@@ -397,3 +397,11 @@
 	font-size: 14px;
 }
 
+
+/* External-link icon inside dashboard table links (Odoo order links). */
+.wc-odoo-table-container .dashicons-external {
+    font-size: 14px;
+    width: 14px;
+    height: 14px;
+    vertical-align: text-bottom;
+}

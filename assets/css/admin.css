@@ -325,6 +325,30 @@
     font-family: monospace;
 }
 
+/* Odoo record links inside id badges: no admin underline, tight icon alignment. */
+.erp7sync-id a {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    text-decoration: none;
+    box-shadow: none;
+    color: inherit;
+}
+
+.erp7sync-id a:hover,
+.erp7sync-id a:focus {
+    text-decoration: underline;
+    box-shadow: none;
+}
+
+.erp7sync-id a .dashicons-external {
+    font-size: 15px;
+    width: 15px;
+    height: 15px;
+    line-height: 1;
+    text-decoration: none;
+}
+
 .erp7sync-id--invoice {
     font-size: 16px;
     color: #00a32a;
