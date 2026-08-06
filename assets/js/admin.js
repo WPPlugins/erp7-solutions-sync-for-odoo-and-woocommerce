@@ -22,6 +22,48 @@
             this.bindOrderSyncSettings();
             this.bindLogPagination();
             this.initLastSyncTimer();
+            this.bindUpgradeModal();
+            this.bindLimitIntercept();
+            this.scrollActiveTabIntoView();
+            this.bindHelpMenu();
+        },
+
+
+        /**
+         * Header help menu: <details> handles the toggle; this only closes it
+         * when clicking elsewhere or pressing Escape.
+         */
+        bindHelpMenu: function() {
+            const help = document.querySelector('.erp7sync-help');
+            if (!help) {
+                return;
+            }
+            document.addEventListener('click', function(e) {
+                if (help.open && !help.contains(e.target)) {
+                    help.open = false;
+                }
+            });
+            document.addEventListener('keydown', function(e) {
+                if ('Escape' === e.key && help.open) {
+                    help.open = false;
+                }
+            });
+        },
+
+        /**
+         * The tab bar scrolls horizontally — center the active pill so the
+         * current tab is always visible (e.g. Plans at the far end).
+         */
+        scrollActiveTabIntoView: function() {
+            const wrapper = document.querySelector('.wc-odoo-settings .nav-tab-wrapper');
+            const active = wrapper ? wrapper.querySelector('.nav-tab-active') : null;
+            if (!wrapper || !active || wrapper.scrollWidth <= wrapper.clientWidth) {
+                return;
+            }
+            wrapper.scrollLeft = Math.max(
+                0,
+                active.offsetLeft - (wrapper.clientWidth - active.offsetWidth) / 2
+            );
         },
 
         /**
@@ -307,6 +349,18 @@
                     if (response.success) {
                         self.showMessage($progress, response.data.message || erp7sync_ajax.strings.sync_completed, 'success');
                     } else {
+                        // Free-plan quota: the upgrade modal is the primary message.
+                        if (response.data && response.data.code === 'quota_exceeded' && typeof window.erp7syncShowLimitModal === 'function') {
+                            const quotaBuckets = {
+                                erp7sync_export_orders: 'orders',
+                                erp7sync_sync_orders: 'orders',
+                                erp7sync_export_customers: 'customers',
+                                erp7sync_sync_customers: 'customers',
+                                erp7sync_sync_products: 'products'
+                            };
+                            window.erp7syncShowLimitModal(quotaBuckets[action] || 'orders');
+                        }
+
                         // Provide more helpful error messages based on response
                         let errorMessage = response.data.message || erp7sync_ajax.strings.sync_failed;
 
@@ -607,6 +661,13 @@
             });
             
             // Apply log filter
+            $('#erp7sync-logs-per-page').on('change', function() {
+                const url = new URL(window.location.href);
+                url.searchParams.set('per_page', $(this).val());
+                url.searchParams.delete('paged');
+                window.location.href = url.toString();
+            });
+
             $('#apply-log-filter-btn').on('click', function(e) {
                 e.preventDefault();
                 
@@ -1268,6 +1329,148 @@
         /**
          * Initialize real-time last sync timer update
          */
+        /**
+         * Limit-reached intercept: when a free bucket is exhausted, clicking
+         * its import/export action opens the limit modal instead of firing a
+         * request the service is guaranteed to reject. Uses a capture-phase
+         * native listener so it runs before every other click handler.
+         * Fails open when usage is unknown (erp7sync_ajax.usage null).
+         */
+        bindLimitIntercept: function() {
+            const $overlay = $('#erp7sync-limit-modal-overlay');
+            if (!$overlay.length || !window.erp7sync_ajax) {
+                return;
+            }
+            const usage = erp7sync_ajax.usage;
+            const $dialog = $overlay.find('.erp7sync-upgrade-modal');
+            const bucketSelectors = {
+                orders: '#wc-odoo-export-orders-btn, #manual-export-orders, #wc-odoo-import-all-orders-btn',
+                products: '#manual-import-products, #wc-odoo-export-products-btn, #wc-odoo-realtime-sync-products-btn, #wc-odoo-import-products-btn',
+                customers: '#wc-odoo-export-customers-btn, #manual-export-customers'
+            };
+            const bucketLabels = {
+                orders: (erp7sync_ajax.strings && erp7sync_ajax.strings.bucket_order) || 'order',
+                products: (erp7sync_ajax.strings && erp7sync_ajax.strings.bucket_product) || 'product',
+                customers: (erp7sync_ajax.strings && erp7sync_ajax.strings.bucket_customer) || 'customer'
+            };
+            let previousFocus = null;
+
+            const showLimitModal = function(bucket) {
+                const $headline = $dialog.find('.erp7sync-upgrade-modal__headline');
+                const template = $headline.data('template');
+                if (template) {
+                    $headline.text(template.replace('%s', bucketLabels[bucket]));
+                }
+                previousFocus = document.activeElement;
+                $overlay.addClass('open').attr('aria-hidden', 'false');
+                $dialog.trigger('focus');
+            };
+            const closeModal = function() {
+                $overlay.removeClass('open').attr('aria-hidden', 'true');
+                if (previousFocus) {
+                    $(previousFocus).trigger('focus');
+                }
+            };
+
+            // Other scripts (e.g. orders-tab.js) open the modal when the
+            // server rejects a request with quota_exceeded — the localized
+            // usage snapshot can be stale mid-session.
+            window.erp7syncShowLimitModal = showLimitModal;
+
+            $overlay.on('click', function(e) {
+                if (e.target === this) {
+                    closeModal();
+                }
+            });
+            $overlay.on('click', '.erp7sync-upgrade-modal__close, .erp7sync-upgrade-modal__later', closeModal);
+            $(document).on('keydown.erp7syncLimitModal', function(e) {
+                if ('Escape' === e.key && $overlay.hasClass('open')) {
+                    closeModal();
+                }
+            });
+
+            // Click interception needs a usage snapshot; without one we fail
+            // open and let the server be the enforcer.
+            if (!usage) {
+                return;
+            }
+
+            document.addEventListener('click', function(e) {
+                for (const bucket in bucketSelectors) {
+                    if (!Object.prototype.hasOwnProperty.call(bucketSelectors, bucket)) {
+                        continue;
+                    }
+                    const target = e.target.closest(bucketSelectors[bucket]);
+                    if (!target) {
+                        continue;
+                    }
+                    const info = usage[bucket];
+                    if (info && typeof info.remaining === 'number' && info.remaining <= 0) {
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        showLimitModal(bucket);
+                    }
+                    return;
+                }
+            }, true);
+        },
+
+        /**
+         * Upgrade modal (free stores, Products/Orders/Customers tabs).
+         * Server renders the markup only when it should show; JS reveals it
+         * after a short delay and snoozes it for 7 days on any dismissal.
+         */
+        bindUpgradeModal: function() {
+            const $overlay = $('#erp7sync-upgrade-modal-overlay');
+            if (!$overlay.length) {
+                return;
+            }
+            const $dialog = $overlay.find('.erp7sync-upgrade-modal');
+            let previousFocus = null;
+
+            const snooze = function() {
+                $.post(erp7sync_ajax.ajax_url, {
+                    action: 'erp7sync_snooze_upgrade_modal',
+                    nonce: erp7sync_ajax.nonce
+                });
+            };
+            // Casual dismiss (×, overlay, Escape): hide for THIS page only —
+            // the modal returns on the next page load. Only the explicit
+            // "Maybe later" earns the 7-day snooze.
+            const closeOnly = function() {
+                $overlay.removeClass('open').attr('aria-hidden', 'true');
+                if (previousFocus) {
+                    $(previousFocus).trigger('focus');
+                }
+            };
+            const snoozeAndClose = function() {
+                snooze();
+                closeOnly();
+            };
+
+            setTimeout(function() {
+                previousFocus = document.activeElement;
+                $overlay.addClass('open').attr('aria-hidden', 'false');
+                $dialog.trigger('focus');
+            }, 1500);
+
+            $overlay.on('click', function(e) {
+                if (e.target === this) {
+                    closeOnly();
+                }
+            });
+            $overlay.on('click', '.erp7sync-upgrade-modal__close', closeOnly);
+            $overlay.on('click', '.erp7sync-upgrade-modal__later', snoozeAndClose);
+            $overlay.on('click', '.erp7sync-upgrade-modal__cta', function() {
+                snooze(); // Returning from checkout must not re-prompt.
+            });
+            $(document).on('keydown.erp7syncUpgradeModal', function(e) {
+                if ('Escape' === e.key && $overlay.hasClass('open')) {
+                    closeOnly();
+                }
+            });
+        },
+
         initLastSyncTimer: function() {
             const self = this;
             const $lastSyncElement = $('#last-sync-time');

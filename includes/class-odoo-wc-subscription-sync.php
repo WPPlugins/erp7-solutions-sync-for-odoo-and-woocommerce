@@ -44,6 +44,11 @@ class ERP7Sync_Subscription_Sync {
 		$data = $this->subscription_manager->normalize_subscription_data( $response );
 		if ( ! empty( $data ) ) {
 			$this->update_local_subscription( $data );
+			// The banners and meters read a cached usage summary; without this
+			// the DB is updated but the UI keeps showing the old plan.
+			if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+				erp7sync_flush_usage_cache();
+			}
 		}
 	}
 

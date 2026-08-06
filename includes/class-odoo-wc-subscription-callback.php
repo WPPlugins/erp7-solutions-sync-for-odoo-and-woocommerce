@@ -26,6 +26,53 @@ class ERP7Sync_Subscription_Callback {
 		add_action( 'admin_notices', array( $this, 'maybe_show_notice' ) );
 	}
 
+	/**
+	 * Drop every cached "free plan" verdict after a checkout return.
+	 * These caches (usage summary, validator domain/user caches, the normalized
+	 * subscription transient, and the middleware circuit breaker) otherwise keep
+	 * serving pre-checkout state for up to 15 minutes.
+	 *
+	 * @param string $domain Site domain.
+	 * @param int    $user_id Optional user whose validator cache to clear.
+	 * @return void
+	 */
+	private function clear_subscription_state_caches( $domain, $user_id = 0 ) {
+		if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+			erp7sync_flush_usage_cache();
+		}
+		// Payment is done on Stripe's side; the service may take a few seconds
+		// more. Keep re-asking until it reports the upgrade instead of caching
+		// a "free" answer for five minutes.
+		if ( function_exists( 'erp7sync_mark_subscription_recheck' ) ) {
+			erp7sync_mark_subscription_recheck( 3 * MINUTE_IN_SECONDS );
+		}
+		delete_transient( 'erp7sync_subscription_' . md5( $domain ) );
+		delete_transient( 'erp7sync_middleware_circuit_open' );
+		delete_transient( 'erp7sync_middleware_failures' );
+		if ( class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
+			$validator = new ERP7Sync_SaaS_Validator();
+			$validator->clear_domain_cache( $domain );
+			if ( ! empty( $user_id ) ) {
+				$validator->clear_cache( $user_id );
+			}
+		}
+	}
+
+	/**
+	 * Re-check the subscription shortly after a checkout return, so a late
+	 * webhook converges without the admin reloading the page.
+	 *
+	 * @return void
+	 */
+	private function schedule_subscription_recheck() {
+		if ( ! class_exists( 'ERP7Sync_Subscription_Sync' ) ) {
+			return;
+		}
+		foreach ( array( 30, 120 ) as $erp7sync_delay ) {
+			wp_schedule_single_event( time() + $erp7sync_delay, ERP7Sync_Subscription_Sync::CRON_HOOK );
+		}
+	}
+
 	public function handle_callback() {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
@@ -67,16 +114,33 @@ class ERP7Sync_Subscription_Callback {
 		// (contract_id) only becomes known once the checkout.session.completed webhook is
 		// processed, which may race with this browser redirect, so tolerate a not-yet-ready state.
 		$middleware_api = new ERP7Sync_Middleware_API();
-		$raw_response = $middleware_api->get_subscription_status( $domain );
+		// Generous timeout: this call makes the service reconcile the Stripe
+		// checkout session, which costs several Stripe round trips.
+		$raw_response = $middleware_api->get_subscription_status( $domain, 20 );
 		$response = $this->subscription_manager->normalize_subscription_data( $raw_response );
 
 		$contract_id_from_response = ( is_array( $response ) && ! empty( $response['contract_id'] ) ) ? $response['contract_id'] : '';
 		$status = ( is_array( $response ) && ! empty( $response['status'] ) ) ? $response['status'] : '';
 
-		if ( empty( $contract_id_from_response ) ) {
+		// A contract id that is still a Stripe Checkout Session id (cs_...) means the
+		// service has not finished reconciling the payment. Persisting it would create
+		// a phantom pending row that later outranks the real subscription, so treat it
+		// exactly like "not ready yet".
+		$erp7sync_not_ready = ( '' === $contract_id_from_response ) || ( 0 === strpos( (string) $contract_id_from_response, 'cs_' ) );
+
+		if ( $erp7sync_not_ready ) {
 			// Webhook hasn't landed yet; the periodic status check will finalize shortly.
 			set_transient( 'erp7sync_subscription_callback_notice', __( 'Payment received. Your subscription is being finalized — this can take a moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), MINUTE_IN_SECONDS );
 			set_transient( 'erp7sync_subscription_callback_notice_type', 'info', MINUTE_IN_SECONDS );
+			// Payment completed — celebrate on the next page load (the clean
+			// redirect strips query params, so a transient carries the outcome).
+			set_transient( 'erp7sync_checkout_outcome_' . get_current_user_id(), 'success', 2 * MINUTE_IN_SECONDS );
+			// Drop every cached "this store is free" verdict, otherwise the banners
+			// and the Plans tab keep rendering the pre-checkout state until the
+			// transients expire. Also clear the circuit breaker so the retries below
+			// are not short-circuited by the timeout that got us here.
+			$this->clear_subscription_state_caches( $domain );
+			$this->schedule_subscription_recheck();
 			wp_safe_redirect( $redirect_to );
 			exit;
 		}
@@ -101,7 +165,8 @@ class ERP7Sync_Subscription_Callback {
 			update_user_meta( $user_id, 'erp7sync_contract_id', $contract_id_from_response );
 		}
 
-		if ( 'active' === $status && ! empty( $user_id ) ) {
+		if ( ! empty( $user_id ) ) {
+			// The session is reconciled either way — stop offering "complete payment".
 			$this->subscription_manager->clear_checkout_url( $contract_id_from_response, $user_id );
 		}
 		$this->subscription_manager->upsert_subscription_record( array(
@@ -118,15 +183,10 @@ class ERP7Sync_Subscription_Callback {
 		) );
 		$this->subscription_manager->record_subscription_verification( $domain, $this->subscription_manager->get_verification_status( array( 'status' => $response['status'] ?? '', 'end_date' => $response['end_date'] ?? '' ) ) );
 
-		// Bust the cached access decision so the newly active subscription is reflected immediately
-		// (otherwise the "Subscription required" banner can persist until the cache TTL expires).
-		if ( class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
-			$validator = new ERP7Sync_SaaS_Validator();
-			$validator->clear_domain_cache( $domain );
-			if ( ! empty( $user_id ) ) {
-				$validator->clear_cache( $user_id );
-			}
-		}
+		// Bust every cached access decision so the newly active subscription is
+		// reflected immediately (otherwise free-plan banners persist until the
+		// cache TTLs expire).
+		$this->clear_subscription_state_caches( $domain, $user_id );
 
 		if ( 'active' === $status ) {
 			set_transient(
@@ -140,6 +200,8 @@ class ERP7Sync_Subscription_Callback {
 			set_transient( 'erp7sync_subscription_callback_notice', __( 'Payment received. Your subscription is being finalized.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), MINUTE_IN_SECONDS );
 			set_transient( 'erp7sync_subscription_callback_notice_type', 'info', MINUTE_IN_SECONDS );
 		}
+		// Payment completed — celebration modal on the next page load.
+		set_transient( 'erp7sync_checkout_outcome_' . get_current_user_id(), 'success', 2 * MINUTE_IN_SECONDS );
 		wp_safe_redirect( $redirect_to );
 		exit;
 	}

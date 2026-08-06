@@ -323,10 +323,18 @@
 								' | ' + erp7syncOrdersI18n.pending + ': ' + data.pending;
 							
 							if (data.total > 0) {
-								statusMsg += ' | ' + erp7syncOrdersI18n.total + ': ' + data.total + 
+								statusMsg += ' | ' + erp7syncOrdersI18n.total + ': ' + data.total +
 									' (' + percent + '%)';
 							}
-							
+
+							// Free-plan cap: show the original batch size and the upgrade nudge.
+							if (data.quota_skipped > 0 && data.batch_total > 0 && erp7syncOrdersI18n.quota_capped_note) {
+								var quotaSyncing = Math.max(0, data.batch_total - data.quota_skipped);
+								statusMsg += '<br><span class="erp7sync-quota-note erp7sync-quota-note--inline"><span class="dashicons dashicons-info-outline" aria-hidden="true"></span> ' +
+									erp7syncOrdersI18n.quota_capped_note.replace('%1$s', data.batch_total).replace('%2$s', quotaSyncing) +
+									'</span>';
+							}
+
 							$importAllStatus.html(statusMsg);
 							
 							// Check if finished
@@ -429,10 +437,16 @@
 							// Error - only show alert if not "already running"
 							if (!response.data || !response.data.already_running) {
 								bulkImportRunning = false;
-								var errorMsg = response.data && response.data.message 
-									? response.data.message 
+								var errorMsg = response.data && response.data.message
+									? response.data.message
 									: erp7syncOrdersI18n.bulk_import_encountered_an_error;
-								
+
+								// Free-plan quota: the upgrade modal is the primary
+								// message (the localized usage snapshot may be stale).
+								if (response.data && response.data.code === 'quota_exceeded' && typeof window.erp7syncShowLimitModal === 'function') {
+									window.erp7syncShowLimitModal('orders');
+								}
+
 								$orderImportMessage.html('<span style="color: #d63638;">⚠ ' + erp7syncEscapeHtml(errorMsg) + '</span>').addClass('notice notice-error');
 								$importAllOrdersBtn.prop('disabled', false).html('<span class="dashicons dashicons-download" aria-hidden="true"></span>' + erp7syncOrdersI18n.import_all_orders);
 								$importStopBtn.hide();

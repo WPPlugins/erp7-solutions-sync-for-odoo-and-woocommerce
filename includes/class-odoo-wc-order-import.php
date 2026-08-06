@@ -29,12 +29,18 @@ class ERP7Sync_Order_Import {
 	 */
 	public function create_order_from_order_for_wc( $odoo_order_id, $order, $logger ) {
 		try {
-			// Idempotency: skip if already imported.
+			// Idempotency: skip if already imported (either sync-marker family).
 			$args = array(
 				'limit'      => 1,
 				'meta_query' => array(
+					'relation' => 'OR',
 					array(
 						'key'   => '_erp7sync_order_id',
+						'value' => $odoo_order_id,
+						'compare' => '=',
+					),
+					array(
+						'key'   => '_odoo_order_id',
 						'value' => $odoo_order_id,
 						'compare' => '=',
 					),

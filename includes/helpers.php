@@ -211,6 +211,385 @@ function erp7sync_set_order_export_running( $running ) {
 }
 
 /**
+ * Registry of long-running sync flows.
+ *
+ * One entry per user-visible operation. The three realtime variants (product
+ * export, inventory sync, realtime product import) share a single set of
+ * options and are discriminated at read time by erp7sync_realtime_sync_type,
+ * so they collapse into one dynamic entry.
+ *
+ * @return array<string, array>
+ */
+function erp7sync_sync_flows() {
+	return array(
+		'order_export'    => array(
+			'label'      => __( 'Order export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'flag'       => 'erp7sync_order_export_running',
+			'flag_type'  => 'transient',
+			'prefix'     => 'erp7sync_order_export',
+			'queue_type' => 'order_export',
+		),
+		'order_import'    => array(
+			'label'      => __( 'Order import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'flag'       => 'erp7sync_order_import_running',
+			'flag_type'  => 'option',
+			'prefix'     => 'erp7sync_order_import',
+			'queue_type' => 'order_import',
+		),
+		'product_import'  => array(
+			'label'      => __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'flag'       => 'erp7sync_product_import_running',
+			'flag_type'  => 'option',
+			'prefix'     => 'erp7sync_product_import',
+			'queue_type' => 'product_import',
+		),
+		'customer_export' => array(
+			'label'      => __( 'Customer export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'flag'       => 'erp7sync_customer_export_running',
+			'flag_type'  => 'option',
+			'prefix'     => 'erp7sync_customer_export',
+			'queue_type' => 'customer_export',
+		),
+		'realtime_sync'   => array(
+			'label'      => __( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'flag'       => 'erp7sync_realtime_sync_running',
+			'flag_type'  => 'option',
+			'prefix'     => 'erp7sync_realtime_sync',
+			'queue_type' => '', // Depends on erp7sync_realtime_sync_type; resolved at run time.
+		),
+	);
+}
+
+/**
+ * Whether a given flow is currently running.
+ *
+ * @param string $flow Flow key from erp7sync_sync_flows().
+ * @return bool
+ */
+function erp7sync_sync_flow_running( $flow ) {
+	$flows = erp7sync_sync_flows();
+	if ( ! isset( $flows[ $flow ] ) ) {
+		return false;
+	}
+	$config = $flows[ $flow ];
+	return 'transient' === $config['flag_type']
+		? (bool) get_transient( $config['flag'] )
+		: (bool) get_option( $config['flag'], false );
+}
+
+/**
+ * Queue type currently backing the realtime flow.
+ *
+ * @return string One of the ERP7Sync_Api_Queue::TYPE_* values, or ''.
+ */
+function erp7sync_realtime_queue_type() {
+	switch ( (string) get_option( 'erp7sync_realtime_sync_type', '' ) ) {
+		case 'export':
+			return 'product_export';
+		case 'inventory':
+			return 'inventory_sync';
+		case 'products':
+			return 'product_import';
+		default:
+			return '';
+	}
+}
+
+/**
+ * Clear the running flag for flows that have actually finished, and remember
+ * them briefly so the widget can report the outcome.
+ *
+ * A run leaves its flag set until something reconciles it. The per-tab pollers
+ * and cron do that, but neither necessarily fires while the admin sits on an
+ * unrelated screen — so a finished import shows as "in progress" indefinitely.
+ * This is the one place the widget is allowed to mutate state, and only when
+ * there is provably no outstanding work left in the queue.
+ *
+ * @return array<int, array> Flows finalized on this call.
+ */
+function erp7sync_finalize_completed_syncs() {
+	$just_done = array();
+
+	foreach ( erp7sync_sync_flows() as $key => $config ) {
+		if ( ! erp7sync_sync_flow_running( $key ) ) {
+			continue;
+		}
+
+		$queue_type = ( 'realtime_sync' === $key ) ? erp7sync_realtime_queue_type() : $config['queue_type'];
+		if ( ! $queue_type || ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			continue;
+		}
+
+		$queue       = new ERP7Sync_Api_Queue();
+		$outstanding = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_PENDING )
+			+ (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_PROCESSING )
+			+ (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK )
+			+ (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+		if ( $outstanding > 0 ) {
+			continue;
+		}
+
+		$done   = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_COMPLETED );
+		$failed = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_FAILED );
+		if ( 0 === $done + $failed ) {
+			// Nothing queued at all: this flag never had a run behind it, so
+			// there is no outcome worth announcing. Just clear it.
+			if ( 'transient' === $config['flag_type'] ) {
+				delete_transient( $config['flag'] );
+			} else {
+				update_option( $config['flag'], false );
+			}
+			continue;
+		}
+
+		if ( 'transient' === $config['flag_type'] ) {
+			delete_transient( $config['flag'] );
+		} else {
+			update_option( $config['flag'], false );
+		}
+		update_option( $config['prefix'] . '_remaining', 0 );
+		update_option( $config['prefix'] . '_completed_at', current_time( 'mysql' ) );
+
+		$just_done[] = array(
+			'key'    => $key,
+			'label'  => $config['label'],
+			'total'  => $done + $failed,
+			'synced' => $done,
+			'failed' => $failed,
+		);
+	}
+
+	if ( ! empty( $just_done ) ) {
+		set_transient( 'erp7sync_recent_sync_completions', $just_done, MINUTE_IN_SECONDS );
+	}
+
+	return $just_done;
+}
+
+/**
+ * Completions from the last minute, for the widget's "finished" state.
+ *
+ * @return array<int, array>
+ */
+function erp7sync_get_recent_completions() {
+	$recent = get_transient( 'erp7sync_recent_sync_completions' );
+	return is_array( $recent ) ? $recent : array();
+}
+
+/**
+ * Snapshot of every sync currently running, normalized for the UI.
+ *
+ * Read-only by design: unlike the per-tab progress endpoints, this never
+ * flips running flags or touches the queue, because it is polled from every
+ * admin screen.
+ *
+ * @return array<int, array>
+ */
+function erp7sync_get_active_syncs() {
+	$active = array();
+
+	// Quota-skip counters are written by capped free-plan runs and then linger in
+	// the options table. On an unlimited plan they are stale by definition, so
+	// never surface a "free plan limit" note to a paying store. Reads the cached
+	// usage summary only — no remote call on this polled path.
+	$usage     = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	$unlimited = is_array( $usage ) && ! empty( $usage['unlimited'] );
+
+	// Two flows can drive the SAME queue — most often product_import together
+	// with realtime_sync in "products" mode. They read identical counters, so
+	// listing both shows the run twice with the same numbers. Keep one row per
+	// queue and remember the other keys so Stop can halt all of them.
+	$seen_queue_types = array();
+
+	foreach ( erp7sync_sync_flows() as $key => $config ) {
+		if ( ! erp7sync_sync_flow_running( $key ) ) {
+			continue;
+		}
+
+		$label      = $config['label'];
+		$queue_type = $config['queue_type'];
+		if ( 'realtime_sync' === $key ) {
+			$queue_type   = erp7sync_realtime_queue_type();
+			$realtime_map = array(
+				'product_export'  => __( 'Product export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'inventory_sync'  => __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'product_import'  => __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			);
+			if ( isset( $realtime_map[ $queue_type ] ) ) {
+				$label = $realtime_map[ $queue_type ];
+			}
+		}
+
+		// Already listed under another flow driving the same queue: fold this
+		// key into that row rather than repeating it.
+		if ( $queue_type && isset( $seen_queue_types[ $queue_type ] ) ) {
+			$active[ $seen_queue_types[ $queue_type ] ]['keys'][] = $key;
+			continue;
+		}
+
+		$total     = (int) get_option( $config['prefix'] . '_count', 0 );
+		$remaining = (int) get_option( $config['prefix'] . '_remaining', 0 );
+		$failed    = (int) get_option( $config['prefix'] . '_failed', 0 );
+
+		// Queue counts are the source of truth when rows exist — the options
+		// drift when a run is interrupted.
+		if ( $queue_type && class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			$queue = new ERP7Sync_Api_Queue();
+			// count_pending() ignores rows in retry backoff (available_at in the
+			// future); count them by status instead so a backing-off run doesn't
+			// read as finished.
+			$pending    = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_PENDING );
+			$processing = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_PROCESSING );
+			$awaiting   = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
+			$deferred   = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+			$done       = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_COMPLETED );
+			$queue_fail = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_FAILED );
+			$queue_all  = $pending + $processing + $awaiting + $deferred + $done + $queue_fail;
+			if ( $queue_all > 0 ) {
+				$total     = $queue_all;
+				$remaining = $pending + $processing + $awaiting + $deferred;
+				$failed    = $queue_fail;
+			}
+		}
+
+		$completed = max( 0, $total - $remaining );
+		$percent   = $total > 0 ? min( 100, (int) round( ( $completed / $total ) * 100 ) ) : 0;
+
+		if ( $queue_type ) {
+			$seen_queue_types[ $queue_type ] = count( $active );
+		}
+
+		$active[] = array(
+			'key'           => $key,
+			'keys'          => array( $key ),
+			'label'         => $label,
+			'total'         => $total,
+			'completed'     => $completed,
+			'remaining'     => $remaining,
+			'failed'        => $failed,
+			'percent'       => $percent,
+			'batch_total'   => (int) get_option( $config['prefix'] . '_batch_total', 0 ),
+			'quota_skipped' => $unlimited ? 0 : (int) get_option( $config['prefix'] . '_quota_skipped', 0 ),
+		);
+	}
+
+	return $active;
+}
+
+/**
+ * Stop one running sync flow.
+ *
+ * Canonical implementation used by the global progress widget. It closes three
+ * gaps the per-tab stop buttons have:
+ *  - customer export had no stop path at all;
+ *  - the realtime "products" variant deleted no queue rows, so work continued
+ *    after the UI said stopped;
+ *  - every stop cleared erp7sync_process_api_queue_all, the dispatcher shared
+ *    by ALL queue flows, starving any other sync still running.
+ *
+ * @param string $flow Flow key from erp7sync_sync_flows().
+ * @return array{stopped:bool,deleted:int,label:string}
+ */
+function erp7sync_stop_sync_flow( $flow ) {
+	$flows = erp7sync_sync_flows();
+	if ( ! isset( $flows[ $flow ] ) ) {
+		return array(
+			'stopped' => false,
+			'deleted' => 0,
+			'label'   => '',
+		);
+	}
+
+	$config     = $flows[ $flow ];
+	$queue_type = ( 'realtime_sync' === $flow ) ? erp7sync_realtime_queue_type() : $config['queue_type'];
+	$deleted    = 0;
+
+	// Drop queued work for this flow only.
+	if ( $queue_type && class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		$queue   = new ERP7Sync_Api_Queue();
+		$deleted = (int) $queue->delete_pending_by_type( $queue_type );
+	}
+
+	// Cancel the matching WP background process, when the flow uses one.
+	$processors = array(
+		'order_export'    => 'ERP7Sync_Order_Export',
+		'order_import'    => '',
+		'product_import'  => 'ERP7Sync_Product_Import',
+		'customer_export' => 'ERP7Sync_Customer_Export',
+		'realtime_sync'   => 'ERP7Sync_Realtime_Sync',
+	);
+	if ( ! empty( $processors[ $flow ] ) && class_exists( $processors[ $flow ] ) ) {
+		$processor = new $processors[ $flow ]();
+		if ( method_exists( $processor, 'cancel_process' ) ) {
+			$processor->cancel_process();
+		}
+	}
+
+	// Reset the flow's own state.
+	if ( 'transient' === $config['flag_type'] ) {
+		delete_transient( $config['flag'] );
+	} else {
+		update_option( $config['flag'], false );
+	}
+	update_option( $config['prefix'] . '_remaining', 0 );
+	update_option( $config['prefix'] . '_count', 0 );
+	update_option( $config['prefix'] . '_completed_at', current_time( 'mysql' ) );
+
+	// Batch-cap bookkeeping is keyed by queue type for the realtime variants and
+	// by flow prefix elsewhere; clear both so the next run doesn't inherit a
+	// stale "capped at N — free plan limit" message.
+	$stale_prefixes = array_unique( array_filter( array( $config['prefix'], $queue_type ? 'erp7sync_' . $queue_type : '' ) ) );
+	foreach ( $stale_prefixes as $stale_prefix ) {
+		delete_option( $stale_prefix . '_batch_total' );
+		delete_option( $stale_prefix . '_quota_skipped' );
+	}
+
+	// WP_Background_Process leftovers: queued batches, the process lock and the
+	// per-flow cron. Without this a "stopped" run resumes on the next tick.
+	$identifiers = array(
+		'order_export'    => 'wp_odoo_wc_order_export',
+		'product_import'  => 'wp_odoo_wc_product_import',
+		'customer_export' => 'wp_odoo_wc_customer_export',
+		'realtime_sync'   => 'wp_odoo_wc_realtime_sync',
+	);
+	if ( ! empty( $identifiers[ $flow ] ) ) {
+		global $wpdb;
+		$identifier = $identifiers[ $flow ];
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Targeted cleanup of this plugin's background-process rows.
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( $identifier . '_batch_' ) . '%' ) );
+		delete_site_transient( $identifier . '_process_lock' );
+		wp_clear_scheduled_hook( $identifier . '_cron' );
+	}
+
+	// The dispatcher is shared: only leave it cleared when nothing else runs.
+	$others_running = false;
+	foreach ( array_keys( $flows ) as $other ) {
+		if ( $other !== $flow && erp7sync_sync_flow_running( $other ) ) {
+			$others_running = true;
+			break;
+		}
+	}
+	if ( $others_running ) {
+		if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+			wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
+		}
+	} else {
+		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
+	}
+
+	if ( class_exists( 'ERP7Sync_Logger' ) ) {
+		$logger = new ERP7Sync_Logger();
+		$logger->warning( sprintf( 'Sync stopped by admin: %s (%d queued items cancelled).', $config['label'], $deleted ), 'queue' );
+	}
+
+	return array(
+		'stopped' => true,
+		'deleted' => $deleted,
+		'label'   => $config['label'],
+	);
+}
+
+/**
  * Format price for Odoo using the store currency's decimal precision
  * (0 for JPY, 3 for KWD/BHD, etc.).
  *
@@ -479,7 +858,7 @@ function erp7sync_get_feature_groups() {
 	$groups = array(
 		'products' => array(
 			'icon'  => 'products',
-			'free'  => false,
+			'free'  => true,
 			'title' => __( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'items' => array(
 				__( 'Product import & export with variations', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -516,7 +895,7 @@ function erp7sync_get_feature_groups() {
 		),
 		'customers' => array(
 			'icon'  => 'groups',
-			'free'  => false,
+			'free'  => true,
 			'title' => __( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'items' => array(
 				__( 'Customer export (WooCommerce → Odoo)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -679,7 +1058,7 @@ function erp7sync_premium_subscription_message() {
 	return sprintf(
 		/* translators: %s: Features tab link */
 		__( 'Sync could not complete. Check your connection and OdooConnector service plan on the %s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
 	);
 }
 
@@ -760,12 +1139,12 @@ function erp7sync_humanize_log_message( $message ) {
 		),
 		array(
 			'/quota_exceeded|used the free allowance/',
-			__( 'The free plan\'s monthly order-sync allowance is used up. Further orders will sync next month, or upgrade on the Features tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			__( 'The free plan\'s monthly order-sync allowance is used up. Further orders will sync next month, or upgrade on the Plans tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			array(),
 		),
 		array(
 			'/subscription_required/',
-			__( 'This feature needs an active paid plan — the service declined the request. See the Features tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			__( 'This feature needs an active paid plan — the service declined the request. See the Plans tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			array(),
 		),
 		array(
@@ -861,21 +1240,45 @@ add_action( 'admin_enqueue_scripts', 'erp7sync_enqueue_zoho_salesiq_admin', 20 )
  * @return string
  */
 function erp7sync_free_tier_info_message() {
-	$remaining = erp7sync_get_order_sync_remaining_this_month();
-	$limit     = erp7sync_get_lite_order_sync_monthly_limit();
-	if ( null === $remaining ) {
+	// Server-reported per-bucket usage is authoritative; check it FIRST (the
+	// local order counter goes null whenever catalog features are active).
+	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	if ( is_array( $usage ) && ! empty( $usage['unlimited'] ) ) {
 		return sprintf(
 			/* translators: %s: Features tab link */
 			__( 'Manage your OdooConnector service plan on the %s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-			'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+			'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
 		);
 	}
+
+	$remaining = erp7sync_get_order_sync_remaining_this_month();
+	$limit     = erp7sync_get_lite_order_sync_monthly_limit();
+	if ( null === $remaining && ! is_array( $usage ) ) {
+		return sprintf(
+			/* translators: %s: Features tab link */
+			__( 'Manage your OdooConnector service plan on the %s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+		);
+	}
+	if ( is_array( $usage ) && ! empty( $usage['buckets']['orders'] ) ) {
+		$b = $usage['buckets'];
+		return sprintf(
+			/* translators: 1-3: remaining orders/products/customers, 4: monthly limit, 5: Features tab link */
+			__( 'OdooConnector free plan: %1$d orders, %2$d products and %3$d customers left this month (of %4$d each — limits enforced by the service, not disabled in this plugin). See %5$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			(int) ( $b['orders']['remaining'] ?? 0 ),
+			(int) ( $b['products']['remaining'] ?? 0 ),
+			(int) ( $b['customers']['remaining'] ?? 0 ),
+			(int) ( $b['orders']['limit'] ?? 10 ),
+			'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+		);
+	}
+
 	return sprintf(
 		/* translators: 1: estimated remaining, 2: monthly service limit, 3: Features tab link */
-		__( 'OdooConnector free plan: order sync (with invoicing) — about %1$d of %2$d order syncs left this month. Product, inventory & customer sync require a Pro plan (limits enforced by the service, not disabled in this plugin). See %3$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'OdooConnector free plan: about %1$d of %2$d order syncs left this month, plus %2$d products and %2$d customers monthly (limits enforced by the service, not disabled in this plugin). See %3$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		(int) $remaining,
 		(int) $limit,
-		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
 	);
 }
 
@@ -884,12 +1287,19 @@ function erp7sync_free_tier_info_message() {
  *
  * @return string
  */
-function erp7sync_service_quota_exceeded_message() {
+function erp7sync_service_quota_exceeded_message( $bucket = 'orders' ) {
+	$erp7sync_bucket_labels = array(
+		'orders'    => __( 'order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'products'  => __( 'product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customers' => __( 'customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	$erp7sync_bucket_label = isset( $erp7sync_bucket_labels[ $bucket ] ) ? $erp7sync_bucket_labels[ $bucket ] : $erp7sync_bucket_labels['orders'];
 	return sprintf(
-		/* translators: 1: monthly limit, 2: Features tab link */
-		__( 'OdooConnector reports you have used the free allowance of %1$d order syncs for this month. Subscribe on the %2$s tab for a paid service plan, or wait until next month.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		/* translators: 1: monthly limit, 2: Features tab link, 3: bucket label (order/product/customer) */
+		__( 'OdooConnector reports you have used the free allowance of %1$d %3$s syncs for this month. Subscribe on the %2$s tab for a paid service plan, or wait until next month.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		erp7sync_get_lite_order_sync_monthly_limit(),
-		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>',
+		$erp7sync_bucket_label
 	);
 }
 
@@ -945,7 +1355,7 @@ function erp7sync_subscription_required_message( $middleware_url = '' ) {
 		/* translators: 1: connector server URL, 2: Features tab link */
 		__( 'The connector server (%1$s) rejected authentication. Check your connection settings or manage billing on the %2$s tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		$middleware_url ? $middleware_url : __( 'connector server', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
 	);
 }
 
@@ -963,7 +1373,7 @@ function erp7sync_ajax_deny_unless_feature( $feature ) {
 	}
 	wp_send_json_error(
 		array(
-			'message' => __( 'This feature requires an active OdooConnector plan. See the Features tab to subscribe.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'message' => __( 'This feature requires an active OdooConnector plan. See the Plans tab to subscribe.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'code'    => 'subscription_required',
 		),
 		403
@@ -1043,4 +1453,1287 @@ function erp7sync_get_odoo_record_url( $record_id, $model = 'sale.order' ) {
 	 * @param string $model     Odoo model.
 	 */
 	return apply_filters( 'erp7sync_odoo_record_url', $url, $record_id, $model );
+}
+
+/**
+ * Fetch the store's service usage summary (per-bucket free-tier counters).
+ *
+ * Server-authoritative: GET {connector}/usage with the store's API token.
+ * Cached in a transient (5 min; 2 min negative cache) so settings pages don't
+ * hit the service on every load.
+ *
+ * @param bool $force_refresh Skip the cache.
+ * @return array|null Summary array or null when unavailable.
+ */
+function erp7sync_get_usage( $force_refresh = false ) {
+	$cached = get_transient( 'erp7sync_usage_summary' );
+	// Just after a checkout the service may still be finalizing the payment, so
+	// a cached "free" verdict can be a few seconds out of date. During that
+	// short window re-ask on every read until the answer flips to unlimited —
+	// otherwise the store looks free until the cache expires.
+	$erp7sync_awaiting_upgrade = ( ! $force_refresh && false !== $cached && ( ! is_array( $cached ) || empty( $cached['unlimited'] ) ) )
+		? (bool) get_transient( 'erp7sync_subscription_recheck' )
+		: false;
+
+	if ( ! $force_refresh && ! $erp7sync_awaiting_upgrade && false !== $cached ) {
+		return is_array( $cached ) ? $cached : null;
+	}
+
+	$token = get_option( 'erp7sync_api_token', '' );
+	$settings = function_exists( 'erp7sync_get_settings' ) ? erp7sync_get_settings() : array();
+	$api_url = isset( $settings['api_url'] ) ? trailingslashit( (string) $settings['api_url'] ) : '';
+
+	if ( '' === $token || '' === $api_url ) {
+		set_transient( 'erp7sync_usage_summary', 'unavailable', 2 * MINUTE_IN_SECONDS );
+		return null;
+	}
+
+	$erp7sync_usage_fetch = static function ( $token ) use ( $api_url ) {
+		return wp_remote_get(
+			$api_url . 'usage',
+			array(
+				'timeout' => 10,
+				'headers' => array( 'Authorization' => 'Bearer ' . $token ),
+			)
+		);
+	};
+
+	$response = $erp7sync_usage_fetch( $token );
+	$code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+
+	// Expired token (30-min JWTs): re-authenticate once and retry.
+	if ( 401 === $code && class_exists( 'ERP7Sync_API' ) ) {
+		$erp7sync_api = new ERP7Sync_API();
+		if ( method_exists( $erp7sync_api, 'authenticate' ) ) {
+			$erp7sync_api->authenticate();
+			$token = get_option( 'erp7sync_api_token', '' );
+			if ( '' !== $token ) {
+				$response = $erp7sync_usage_fetch( $token );
+				$code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+			}
+		}
+	}
+
+	if ( 200 !== $code ) {
+		set_transient( 'erp7sync_usage_summary', 'unavailable', 2 * MINUTE_IN_SECONDS );
+		return null;
+	}
+
+	$body = json_decode( wp_remote_retrieve_body( $response ), true );
+	$data = is_array( $body ) && isset( $body['data'] ) && is_array( $body['data'] ) ? $body['data'] : null;
+	if ( null === $data || empty( $data['buckets'] ) ) {
+		set_transient( 'erp7sync_usage_summary', 'unavailable', 2 * MINUTE_IN_SECONDS );
+		return null;
+	}
+
+	// The upgrade landed — stop the post-checkout re-check window.
+	if ( ! empty( $data['unlimited'] ) ) {
+		delete_transient( 'erp7sync_subscription_recheck' );
+	}
+
+	set_transient( 'erp7sync_usage_summary', $data, 5 * MINUTE_IN_SECONDS );
+	return $data;
+}
+
+/**
+ * Open a short window in which a cached "free plan" verdict is never trusted.
+ * Called right after a checkout return so the UI flips to paid as soon as the
+ * service finishes finalizing, without the admin reloading the page.
+ *
+ * @param int $seconds How long to keep re-checking.
+ * @return void
+ */
+function erp7sync_mark_subscription_recheck( $seconds = 180 ) {
+	set_transient( 'erp7sync_subscription_recheck', 1, max( 30, (int) $seconds ) );
+}
+
+/**
+ * Drop the cached usage summary (call after syncs or quota errors).
+ */
+function erp7sync_flush_usage_cache() {
+	delete_transient( 'erp7sync_usage_summary' );
+}
+
+/**
+ * Upgrade banner on the plugin's own settings pages (all tabs).
+ * Shows the remaining free allowance per bucket + a subscribe CTA.
+ * Hidden entirely for stores with an unlimited (paid) plan.
+ */
+function erp7sync_render_usage_banner() {
+	// Plugin settings pages only — never site-wide.
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only page check.
+	$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+	if ( 'wc-odoo-settings' !== $page ) {
+		return;
+	}
+	// The Issues and Logs tabs show the richer hero banner instead (see
+	// erp7sync_render_wp_dashboard_banner) — avoid stacking both.
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only tab check.
+	if ( isset( $_GET['tab'] ) && in_array( sanitize_text_field( wp_unslash( $_GET['tab'] ) ), array( 'issues', 'logs', 'cache' ), true ) ) {
+		return;
+	}
+	// The service's own verdict wins (it knows the real plan); local
+	// subscription state is only the fallback when the service is unreachable.
+	$usage = erp7sync_get_usage();
+	if ( is_array( $usage ) ) {
+		if ( ! empty( $usage['unlimited'] ) ) {
+			return;
+		}
+	} elseif ( function_exists( 'erp7sync_has_active_subscription' ) && erp7sync_has_active_subscription() ) {
+		return;
+	}
+
+	$features_url = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+	$chips = array();
+	if ( is_array( $usage ) && ! empty( $usage['buckets'] ) ) {
+		$labels = array(
+			'orders'    => __( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'products'  => __( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'customers' => __( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		);
+		foreach ( $labels as $bucket => $label ) {
+			if ( ! isset( $usage['buckets'][ $bucket ]['remaining'], $usage['buckets'][ $bucket ]['limit'] ) ) {
+				continue;
+			}
+			$remaining = (int) $usage['buckets'][ $bucket ]['remaining'];
+			$limit     = max( 1, (int) $usage['buckets'][ $bucket ]['limit'] );
+			$state     = 0 === $remaining ? 'full' : ( ( $remaining / $limit ) <= 0.3 ? 'warn' : 'ok' );
+			$chips[]   = array(
+				'label'     => $label,
+				'remaining' => $remaining,
+				'limit'     => $limit,
+				'state'     => $state,
+			);
+		}
+	}
+
+	$resets = '';
+	if ( is_array( $usage ) && ! empty( $usage['resets_at'] ) ) {
+		$resets_ts = strtotime( (string) $usage['resets_at'] );
+		if ( $resets_ts ) {
+			$resets = date_i18n( get_option( 'date_format' ), $resets_ts );
+		}
+	}
+
+	// Exceeded state: any bucket fully consumed flips the banner to urgent.
+	$exhausted = array();
+	foreach ( $chips as $chip ) {
+		if ( 'full' === $chip['state'] ) {
+			$exhausted[] = $chip['label'];
+		}
+	}
+	$is_exceeded = ! empty( $exhausted );
+	?>
+	<div class="notice erp7sync-usage-banner<?php echo $is_exceeded ? ' erp7sync-usage-banner--exceeded' : ''; ?>">
+		<div class="erp7sync-usage-banner__main">
+			<span class="erp7sync-usage-banner__icon dashicons <?php echo $is_exceeded ? 'dashicons-warning' : 'dashicons-unlock'; ?>" aria-hidden="true"></span>
+			<div class="erp7sync-usage-banner__text">
+				<strong class="erp7sync-usage-banner__title">
+					<?php
+					if ( $is_exceeded ) {
+						printf(
+							/* translators: %s: comma-separated list of exhausted sync types */
+							esc_html__( 'Free limit reached for %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							esc_html( implode( ', ', $exhausted ) )
+						);
+					} else {
+						esc_html_e( 'You’re on the free plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
+					?>
+				</strong>
+				<?php if ( ! empty( $chips ) ) : ?>
+					<span class="erp7sync-usage-banner__lead"><?php esc_html_e( 'Left this month:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					<span class="erp7sync-usage-banner__chips">
+						<?php foreach ( $chips as $chip ) : ?>
+							<span class="erp7sync-usage-banner__chip erp7sync-usage-banner__chip--<?php echo esc_attr( $chip['state'] ); ?>">
+								<?php echo esc_html( $chip['label'] ); ?>
+								<strong><?php echo esc_html( $chip['remaining'] . '/' . $chip['limit'] ); ?></strong>
+							</span>
+						<?php endforeach; ?>
+					</span>
+					<?php if ( $resets ) : ?>
+						<span class="erp7sync-usage-banner__resets">
+							<?php
+							/* translators: %s: date the free counters reset */
+							echo esc_html( sprintf( __( 'Resets %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $resets ) );
+							?>
+						</span>
+					<?php endif; ?>
+				<?php else : ?>
+					<span class="erp7sync-usage-banner__lead"><?php esc_html_e( '10 orders, 10 products and 10 customers sync free every month.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				<?php endif; ?>
+			</div>
+		</div>
+		<?php $erp7sync_ub_resume = erp7sync_get_pending_checkout_url(); ?>
+		<a href="<?php echo esc_url( '' !== $erp7sync_ub_resume ? $erp7sync_ub_resume : erp7sync_upgrade_cta_href( $features_url ) ); ?>" class="button button-primary erp7sync-usage-banner__cta">
+			<?php
+			echo esc_html(
+				'' !== $erp7sync_ub_resume
+					? __( 'Complete your payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					: erp7sync_upgrade_cta_label( __( 'Upgrade for unlimited sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) )
+			);
+			?>
+		</a>
+	</div>
+	<?php
+}
+add_action( 'admin_notices', 'erp7sync_render_usage_banner' );
+
+/**
+ * Welcome-panel-style upgrade banner on the main WP dashboard (index.php),
+ * shown to admins of free stores. Dismissing hides it for that user (30 days,
+ * user meta) so it never becomes a nag. Styles are inlined because the
+ * plugin's admin CSS is not enqueued on the core dashboard screen.
+ */
+function erp7sync_render_wp_dashboard_banner() {
+	if ( ! function_exists( 'get_current_screen' ) || ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	$erp7sync_screen = get_current_screen();
+	// WP dashboard plus the screens whose content the plugin syncs: products
+	// list, orders list (HPOS and legacy), and the users/customers list.
+	$erp7sync_banner_screens = array( 'dashboard', 'edit-product', 'edit-shop_order', 'woocommerce_page_wc-orders', 'users' );
+	// Also the plugin's own Issues and Logs tabs (the slim usage banner is
+	// suppressed there in favour of this richer panel).
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only tab check.
+	$erp7sync_hero_tab      = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : '';
+	$erp7sync_on_issues_tab = $erp7sync_screen && 'woocommerce_page_wc-odoo-settings' === $erp7sync_screen->id && in_array( $erp7sync_hero_tab, array( 'issues', 'logs', 'cache' ), true );
+	if ( ! $erp7sync_screen || ( ! in_array( $erp7sync_screen->id, $erp7sync_banner_screens, true ) && ! $erp7sync_on_issues_tab ) ) {
+		return;
+	}
+	$erp7sync_dismissed_until = (int) get_user_meta( get_current_user_id(), 'erp7sync_wp_dash_banner_dismissed', true );
+	if ( $erp7sync_dismissed_until > time() ) {
+		return;
+	}
+
+	// Server usage verdict wins; local subscription flag only as fallback.
+	$usage = erp7sync_get_usage();
+	if ( is_array( $usage ) ) {
+		if ( ! empty( $usage['unlimited'] ) ) {
+			return;
+		}
+	} elseif ( erp7sync_has_active_subscription() ) {
+		return;
+	}
+
+	$buckets       = ( is_array( $usage ) && ! empty( $usage['buckets'] ) && is_array( $usage['buckets'] ) ) ? $usage['buckets'] : array();
+	$bucket_labels = array(
+		'orders'    => __( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'products'  => __( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customers' => __( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	$plans_url     = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+	$settings_url  = admin_url( 'admin.php?page=wc-odoo-settings&tab=dashboard' );
+	?>
+	<style>
+		/* The `notice` class makes core JS relocate the panel below the page
+		   heading, inside .wrap — same slot/width as the WP welcome panel.
+		   Override the default notice chrome the class brings along. */
+		.erp7sync-wpdash-banner.notice { position: relative; margin: 20px 0 4px; padding: 0; background: #fff; border: 1px solid #dcc9d7; border-left: 1px solid #dcc9d7; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgba(113, 75, 103, 0.12); }
+		.erp7sync-wpdash-banner__hero { background: linear-gradient(120deg, #5d3d55 0%, #714B67 60%, #86597a 100%); color: #fff; padding: 28px 32px 24px; }
+		.erp7sync-wpdash-banner__hero h2 { margin: 0 0 8px; color: #fff; font-size: 24px; line-height: 1.25; }
+		.erp7sync-wpdash-banner__hero p { margin: 0; color: #ecdfe9; font-size: 14px; max-width: 720px; }
+		.erp7sync-wpdash-banner__chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+		.erp7sync-wpdash-banner__chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 12px; border-radius: 999px; background: rgba(255,255,255,0.14); color: #fff; font-size: 12px; font-weight: 600; }
+		.erp7sync-wpdash-banner__chip.is-full { background: rgba(179, 45, 46, 0.55); }
+		.erp7sync-wpdash-banner__footer { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; background: #fff; padding: 16px 32px; }
+		.erp7sync-wpdash-banner__btn.button-primary { background: #714B67; border-color: #5d3d55; font-weight: 600; }
+		.erp7sync-wpdash-banner__btn.button-primary:hover, .erp7sync-wpdash-banner__btn.button-primary:focus { background: #5d3d55; border-color: #5d3d55; }
+		.erp7sync-wpdash-banner__note { font-size: 12px; color: #787c82; display: inline-flex; align-items: center; gap: 5px; }
+		.erp7sync-wpdash-banner__note .dashicons { color: #714B67; font-size: 15px; width: 15px; height: 15px; }
+		.erp7sync-wpdash-banner__proof { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #50575e; font-weight: 600; text-decoration: none; }
+		.erp7sync-wpdash-banner__proof:hover { color: #714B67; }
+		.erp7sync-wpdash-banner__proof img { width: 22px; height: 22px; border-radius: 5px; display: block; }
+		.erp7sync-wpdash-banner__stars { color: #dba617; letter-spacing: 1px; }
+		.erp7sync-wpdash-banner__dismiss { position: absolute; top: 14px; right: 16px; background: none; border: 0; color: #ecdfe9; cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; padding: 4px; }
+		.erp7sync-wpdash-banner__dismiss:hover { color: #fff; }
+	</style>
+	<div class="notice erp7sync-wpdash-banner" id="erp7sync-wpdash-banner">
+		<button type="button" class="erp7sync-wpdash-banner__dismiss" id="erp7sync-wpdash-dismiss">
+			<span class="dashicons dashicons-no-alt" aria-hidden="true"></span><?php esc_html_e( 'Dismiss', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+		</button>
+		<div class="erp7sync-wpdash-banner__hero">
+			<h2><?php esc_html_e( 'Sync WooCommerce with Odoo — go unlimited with Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+			<p>
+				<?php esc_html_e( 'Your free plan includes 10 order, 10 product and 10 customer syncs each month. Upgrade for unlimited syncs plus inventory & price sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php $erp7sync_wb_trial = erp7sync_get_plan_trial_days(); ?>
+				<?php if ( $erp7sync_wb_trial > 0 ) : ?>
+					<strong>
+						<?php
+						printf(
+							/* translators: %d: number of free-trial days */
+							esc_html__( 'Try Pro free for %d days — first charge after the trial, cancel anytime.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$erp7sync_wb_trial
+						);
+						?>
+					</strong>
+				<?php endif; ?>
+			</p>
+			<?php if ( ! empty( $buckets ) ) : ?>
+				<div class="erp7sync-wpdash-banner__chips">
+					<?php foreach ( $bucket_labels as $erp7sync_wb_key => $erp7sync_wb_label ) : ?>
+						<?php
+						if ( empty( $buckets[ $erp7sync_wb_key ] ) || ! is_array( $buckets[ $erp7sync_wb_key ] ) ) {
+							continue;
+						}
+						$erp7sync_wb_used  = isset( $buckets[ $erp7sync_wb_key ]['used'] ) ? (int) $buckets[ $erp7sync_wb_key ]['used'] : 0;
+						$erp7sync_wb_limit = isset( $buckets[ $erp7sync_wb_key ]['limit'] ) ? (int) $buckets[ $erp7sync_wb_key ]['limit'] : 10;
+						?>
+						<span class="erp7sync-wpdash-banner__chip <?php echo $erp7sync_wb_used >= $erp7sync_wb_limit ? 'is-full' : ''; ?>">
+							<?php echo esc_html( sprintf( '%1$s %2$d/%3$d', $erp7sync_wb_label, $erp7sync_wb_used, $erp7sync_wb_limit ) ); ?>
+						</span>
+					<?php endforeach; ?>
+				</div>
+			<?php endif; ?>
+		</div>
+		<div class="erp7sync-wpdash-banner__footer">
+			<?php $erp7sync_wb_resume = erp7sync_get_pending_checkout_url(); ?>
+			<?php if ( '' !== $erp7sync_wb_resume ) : ?>
+				<a href="<?php echo esc_url( $erp7sync_wb_resume ); ?>" class="button button-primary erp7sync-wpdash-banner__btn"><?php esc_html_e( 'Complete your payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+			<?php else : ?>
+				<a href="<?php echo esc_url( erp7sync_upgrade_cta_href( $plans_url ) ); ?>" class="button button-primary erp7sync-wpdash-banner__btn"><?php echo esc_html( erp7sync_upgrade_cta_label( __( 'Upgrade to Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ); ?></a>
+			<?php endif; ?>
+			<a href="<?php echo esc_url( $settings_url ); ?>" class="button"><?php esc_html_e( 'Open Odoo Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+			<span class="erp7sync-wpdash-banner__note">
+				<span class="dashicons dashicons-lock" aria-hidden="true"></span>
+				<?php esc_html_e( 'Secure checkout via Stripe · Cancel anytime', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</span>
+			<a class="erp7sync-wpdash-banner__proof" href="https://apps.shopify.com/odoo-integrator" target="_blank" rel="noopener noreferrer">
+				<img src="<?php echo esc_url( ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png' ); ?>" alt="" width="22" height="22" />
+				<span class="erp7sync-wpdash-banner__stars" aria-hidden="true">★★★★★</span>
+				<?php esc_html_e( 'From the team behind the 5.0-rated Odoo Integration app on Shopify', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</a>
+		</div>
+	</div>
+	<script>
+	( function() {
+		var btn = document.getElementById( 'erp7sync-wpdash-dismiss' );
+		if ( ! btn ) { return; }
+		btn.addEventListener( 'click', function() {
+			var banner = document.getElementById( 'erp7sync-wpdash-banner' );
+			if ( banner ) { banner.style.display = 'none'; }
+			var data = new FormData();
+			data.append( 'action', 'erp7sync_dismiss_wp_dash_banner' );
+			data.append( 'nonce', '<?php echo esc_js( wp_create_nonce( 'erp7sync_wpdash_banner' ) ); ?>' );
+			fetch( '<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>', { method: 'POST', credentials: 'same-origin', body: data } );
+		} );
+	} )();
+	</script>
+	<?php
+}
+add_action( 'admin_notices', 'erp7sync_render_wp_dashboard_banner' );
+
+/**
+ * Announcement bar (authored in the connector admin) for the plugin dashboard.
+ * Not dismissible by design: the service controls what stores see, and an
+ * announcement disappears only when the admin disables, schedules out or
+ * deletes it in the connector.
+ */
+function erp7sync_render_announcement_bar() {
+	if ( ! function_exists( 'erp7sync_get_announcement' ) ) {
+		return;
+	}
+	$announcement = erp7sync_get_announcement();
+	if ( empty( $announcement['id'] ) ) {
+		return;
+	}
+
+	$icons = array(
+		'info'     => 'megaphone',
+		'success'  => 'yes-alt',
+		'warning'  => 'warning',
+		'critical' => 'dismiss',
+	);
+	$icon = isset( $icons[ $announcement['type'] ] ) ? $icons[ $announcement['type'] ] : 'megaphone';
+	?>
+	<div class="erp7sync-announcement erp7sync-announcement--<?php echo esc_attr( $announcement['type'] ); ?>"
+		id="erp7sync-announcement" data-announcement-id="<?php echo esc_attr( $announcement['id'] ); ?>">
+		<span class="erp7sync-announcement__icon dashicons dashicons-<?php echo esc_attr( $icon ); ?>" aria-hidden="true"></span>
+		<div class="erp7sync-announcement__body">
+			<?php if ( '' !== $announcement['title'] ) : ?>
+				<strong class="erp7sync-announcement__title"><?php echo esc_html( $announcement['title'] ); ?></strong>
+			<?php endif; ?>
+			<span class="erp7sync-announcement__text"><?php echo esc_html( $announcement['message'] ); ?></span>
+		</div>
+		<?php if ( '' !== $announcement['link_url'] ) : ?>
+			<a class="erp7sync-announcement__cta" href="<?php echo esc_url( $announcement['link_url'] ); ?>" target="_blank" rel="noopener noreferrer">
+				<?php
+				echo esc_html( '' !== $announcement['link_label'] ? $announcement['link_label'] : __( 'Learn more', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				?>
+				<span class="dashicons dashicons-external" aria-hidden="true"></span>
+			</a>
+		<?php endif; ?>
+	</div>
+	<?php
+}
+
+/**
+ * Support mailto with a pre-filled subject and the diagnostics we always end
+ * up asking for (site, versions, plan). The admin sees and can edit it all in
+ * their mail client before sending — nothing is transmitted by the plugin.
+ *
+ * @return string
+ */
+function erp7sync_support_email_url() {
+	$email = defined( 'ERP7SYNC_SUPPORT_EMAIL' ) ? ERP7SYNC_SUPPORT_EMAIL : '';
+	if ( '' === $email ) {
+		return '';
+	}
+	$subject = __( 'Odoo Integration for WooCommerce — support request', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	$body    = implode(
+		"\n",
+		array(
+			__( 'Describe the issue here:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'',
+			'',
+			'---',
+			__( 'Diagnostics (edit or remove before sending):', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'Site: ' . site_url(),
+			'Plugin: ' . ( defined( 'ERP7SYNC_VERSION' ) ? ERP7SYNC_VERSION : '' ),
+			'WordPress: ' . get_bloginfo( 'version' ),
+			'WooCommerce: ' . ( defined( 'WC_VERSION' ) ? WC_VERSION : 'n/a' ),
+			'PHP: ' . PHP_VERSION,
+			'Odoo: ' . (string) get_option( 'erp7sync_version', get_option( 'erp7sync_odoo_version', 'unknown' ) ),
+		)
+	);
+	return 'mailto:' . $email . '?subject=' . rawurlencode( $subject ) . '&body=' . rawurlencode( $body );
+}
+
+/**
+ * Persistent "Get help" menu in the settings page header — the one support
+ * surface visible on every tab without nagging. Uses <details> so it works
+ * without JavaScript; admin.js only adds click-outside closing.
+ */
+function erp7sync_render_help_menu() {
+	$erp7sync_call_url = defined( 'ERP7SYNC_SUPPORT_CALL_URL' ) ? ERP7SYNC_SUPPORT_CALL_URL : '';
+	$erp7sync_mail_url = erp7sync_support_email_url();
+	?>
+	<details class="erp7sync-help">
+		<summary class="erp7sync-help__trigger">
+			<span class="dashicons dashicons-sos" aria-hidden="true"></span>
+			<?php esc_html_e( 'Get help', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			<span class="dashicons dashicons-arrow-down-alt2 erp7sync-help__chevron" aria-hidden="true"></span>
+		</summary>
+		<div class="erp7sync-help__menu">
+			<p class="erp7sync-help__intro"><?php esc_html_e( 'Stuck on a sync or setting up Odoo? We answer every message ourselves.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+			<?php if ( '' !== $erp7sync_mail_url ) : ?>
+				<a class="erp7sync-help__item" href="<?php echo esc_url( $erp7sync_mail_url ); ?>">
+					<span class="dashicons dashicons-email-alt" aria-hidden="true"></span>
+					<span>
+						<strong><?php esc_html_e( 'Email support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+						<small><?php echo esc_html( ERP7SYNC_SUPPORT_EMAIL ); ?></small>
+					</span>
+				</a>
+			<?php endif; ?>
+			<?php if ( '' !== $erp7sync_call_url ) : ?>
+				<a class="erp7sync-help__item" href="<?php echo esc_url( $erp7sync_call_url ); ?>" target="_blank" rel="noopener noreferrer">
+					<span class="dashicons dashicons-calendar-alt" aria-hidden="true"></span>
+					<span>
+						<strong><?php esc_html_e( 'Schedule a call', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+						<small><?php esc_html_e( '15 minutes, screen share, free', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></small>
+					</span>
+				</a>
+			<?php endif; ?>
+			<a class="erp7sync-help__item" href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=issues' ) ); ?>">
+				<span class="dashicons dashicons-sos" aria-hidden="true"></span>
+				<span>
+					<strong><?php esc_html_e( 'Run diagnostics', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+					<small><?php esc_html_e( 'Check the connection and common issues', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></small>
+				</span>
+			</a>
+			<a class="erp7sync-help__item" href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=logs' ) ); ?>">
+				<span class="dashicons dashicons-list-view" aria-hidden="true"></span>
+				<span>
+					<strong><?php esc_html_e( 'View sync logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+					<small><?php esc_html_e( 'See exactly what synced and why', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></small>
+				</span>
+			</a>
+		</div>
+	</details>
+	<?php
+}
+
+/**
+ * Quiet support line in the admin footer of the plugin's own pages.
+ *
+ * @param string $text Existing footer text.
+ * @return string
+ */
+function erp7sync_admin_footer_support( $text ) {
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only page check.
+	$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+	if ( 'wc-odoo-settings' !== $page ) {
+		return $text;
+	}
+	$parts = array(
+		'<a href="' . esc_url( erp7sync_support_email_url() ) . '">' . esc_html( ERP7SYNC_SUPPORT_EMAIL ) . '</a>',
+		'<a href="' . esc_url( ERP7SYNC_SUPPORT_CALL_URL ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Schedule a call', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>',
+		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=issues' ) ) . '">' . esc_html__( 'Troubleshooting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>',
+	);
+	return '<span class="erp7sync-footer-support">' . esc_html__( 'Need help?', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . ' ' . implode( ' <span class="erp7sync-footer-support__sep">·</span> ', $parts ) . '</span>';
+}
+add_filter( 'admin_footer_text', 'erp7sync_admin_footer_support' );
+
+/**
+ * Free-trial days offered by the connector's first plan (0 = no trial).
+ * Used to make every upgrade CTA trial-aware from one source of truth.
+ *
+ * @return int
+ */
+function erp7sync_get_plan_trial_days() {
+	$plans = function_exists( 'erp7sync_get_connector_pricing_plans' ) ? erp7sync_get_connector_pricing_plans() : array();
+	$first = ( is_array( $plans ) && ! empty( $plans ) ) ? reset( $plans ) : null;
+	return ( is_array( $first ) && ! empty( $first['trial_days'] ) ) ? absint( $first['trial_days'] ) : 0;
+}
+
+/**
+ * Direct Stripe-checkout URL for the first available plan (nonce-protected
+ * admin-post GET). Trial CTAs use this so one click lands on the payment page.
+ *
+ * @return string
+ */
+function erp7sync_direct_checkout_url() {
+	return wp_nonce_url( admin_url( 'admin-post.php?action=erp7sync_start_checkout' ), 'erp7sync_direct_checkout' );
+}
+
+/**
+ * Upgrade CTA target: resume an unfinished checkout when one exists, start
+ * checkout directly when a trial is offered, otherwise the given fallback
+ * (normally the Plans tab).
+ *
+ * @param string $fallback URL when no trial/pending checkout applies.
+ * @return string
+ */
+function erp7sync_upgrade_cta_href( $fallback ) {
+	$erp7sync_resume = erp7sync_get_pending_checkout_url();
+	if ( '' !== $erp7sync_resume ) {
+		return $erp7sync_resume;
+	}
+	if ( erp7sync_get_plan_trial_days() > 0 ) {
+		return erp7sync_direct_checkout_url();
+	}
+	return $fallback;
+}
+
+/**
+ * Upgrade CTA label: advertises the free trial when the plan has one.
+ *
+ * @param string $fallback Label when no trial is configured.
+ * @return string
+ */
+function erp7sync_upgrade_cta_label( $fallback ) {
+	$erp7sync_days = erp7sync_get_plan_trial_days();
+	if ( $erp7sync_days > 0 ) {
+		/* translators: %d: number of free-trial days */
+		return sprintf( __( 'Start %d-day free trial', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_days );
+	}
+	return $fallback;
+}
+
+/**
+ * Vertical upgrade sidebar for settings tabs (free stores only).
+ * Renders nothing for paid stores — callers can wrap content in
+ * .erp7sync-sidebar-layout unconditionally; the main column stretches
+ * to full width when this aside is absent.
+ */
+function erp7sync_render_upgrade_sidebar() {
+	// Server usage verdict wins; local subscription flag only as fallback.
+	$usage = erp7sync_get_usage();
+	if ( is_array( $usage ) ) {
+		if ( ! empty( $usage['unlimited'] ) ) {
+			return;
+		}
+	} elseif ( erp7sync_has_active_subscription() ) {
+		return;
+	}
+
+	$buckets       = ( is_array( $usage ) && ! empty( $usage['buckets'] ) && is_array( $usage['buckets'] ) ) ? $usage['buckets'] : array();
+	$bucket_labels = array(
+		'orders'    => __( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'products'  => __( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customers' => __( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	$plans_url     = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+	?>
+	<aside class="erp7sync-upgrade-sidebar">
+		<span class="erp7sync-upgrade-sidebar__eyebrow"><?php esc_html_e( 'Free plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+		<h3 class="erp7sync-upgrade-sidebar__title"><?php esc_html_e( 'Go unlimited with Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+		<p class="erp7sync-upgrade-sidebar__sub"><?php esc_html_e( '10 order, product and customer syncs per month on Free. Pro removes every limit.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+		<?php if ( ! empty( $buckets ) ) : ?>
+			<div class="erp7sync-upgrade-sidebar__meters">
+				<?php foreach ( $bucket_labels as $erp7sync_us_key => $erp7sync_us_label ) : ?>
+					<?php
+					if ( empty( $buckets[ $erp7sync_us_key ] ) || ! is_array( $buckets[ $erp7sync_us_key ] ) ) {
+						continue;
+					}
+					$erp7sync_us_used  = isset( $buckets[ $erp7sync_us_key ]['used'] ) ? (int) $buckets[ $erp7sync_us_key ]['used'] : 0;
+					$erp7sync_us_limit = isset( $buckets[ $erp7sync_us_key ]['limit'] ) ? (int) $buckets[ $erp7sync_us_key ]['limit'] : 10;
+					$erp7sync_us_pct   = $erp7sync_us_limit > 0 ? min( 100, round( ( $erp7sync_us_used / $erp7sync_us_limit ) * 100 ) ) : 0;
+					$erp7sync_us_state = $erp7sync_us_used >= $erp7sync_us_limit ? 'is-full' : ( $erp7sync_us_pct >= 70 ? 'is-warn' : '' );
+					?>
+					<div class="erp7sync-upgrade-sidebar__meter">
+						<div class="erp7sync-upgrade-sidebar__meter-head">
+							<span><?php echo esc_html( $erp7sync_us_label ); ?></span>
+							<span><?php echo esc_html( $erp7sync_us_used . '/' . $erp7sync_us_limit ); ?></span>
+						</div>
+						<div class="erp7sync-upgrade-sidebar__meter-track" role="progressbar" aria-valuenow="<?php echo esc_attr( $erp7sync_us_used ); ?>" aria-valuemin="0" aria-valuemax="<?php echo esc_attr( $erp7sync_us_limit ); ?>" aria-label="<?php echo esc_attr( $erp7sync_us_label ); ?>">
+							<div class="erp7sync-upgrade-sidebar__meter-fill <?php echo esc_attr( $erp7sync_us_state ); ?>" style="width: <?php echo esc_attr( $erp7sync_us_pct ); ?>%;"></div>
+						</div>
+					</div>
+				<?php endforeach; ?>
+			</div>
+		<?php endif; ?>
+		<ul class="erp7sync-upgrade-sidebar__perks">
+			<li><span class="dashicons dashicons-yes" aria-hidden="true"></span><?php esc_html_e( 'Unlimited syncs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+			<li><span class="dashicons dashicons-yes" aria-hidden="true"></span><?php esc_html_e( 'Inventory & price sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+			<li><span class="dashicons dashicons-yes" aria-hidden="true"></span><?php esc_html_e( 'Priority support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+		</ul>
+		<a href="<?php echo esc_url( erp7sync_upgrade_cta_href( $plans_url ) ); ?>" class="button button-primary erp7sync-upgrade-sidebar__cta"><?php echo esc_html( erp7sync_upgrade_cta_label( __( 'Upgrade to Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ); ?></a>
+		<span class="erp7sync-upgrade-sidebar__trust">
+			<span class="dashicons dashicons-lock" aria-hidden="true"></span>
+			<?php esc_html_e( 'Secure checkout via Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+		</span>
+		<a class="erp7sync-upgrade-sidebar__proof" href="https://apps.shopify.com/odoo-integrator" target="_blank" rel="noopener noreferrer">
+			<img src="<?php echo esc_url( ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png' ); ?>" alt="" width="20" height="20" />
+			<span aria-hidden="true">★★★★★</span>
+			<?php esc_html_e( '5.0 on Shopify', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+		</a>
+	</aside>
+	<?php
+}
+
+/**
+ * Resume URL for a Stripe checkout the admin started but never finished.
+ * Returns '' unless the local subscription record is still `pending`, a
+ * stored checkout URL exists, and the Stripe session is younger than 24h
+ * (sessions expire after a day — no dead links).
+ *
+ * @return string
+ */
+function erp7sync_get_pending_checkout_url() {
+	$user_id = get_current_user_id();
+	if ( ! $user_id ) {
+		return '';
+	}
+	$contract_id = (string) get_user_meta( $user_id, 'erp7sync_contract_id', true );
+	if ( '' === $contract_id ) {
+		return '';
+	}
+	global $wpdb;
+	$table = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin's own escaped table.
+	$status = $wpdb->get_var( $wpdb->prepare( "SELECT status FROM `{$table}` WHERE contract_id = %s LIMIT 1", $contract_id ) );
+	if ( 'pending' !== $status ) {
+		return '';
+	}
+	$url = get_transient( 'erp7sync_checkout_url_' . $contract_id );
+	if ( empty( $url ) ) {
+		$url = get_user_meta( $user_id, 'erp7sync_pending_checkout_url_' . $contract_id, true );
+	}
+	if ( empty( $url ) ) {
+		return '';
+	}
+	// The transient is minted at checkout start with a 7-day TTL — derive the
+	// session age from its expiry and drop anything past Stripe's 24h window.
+	$expiry = (int) get_option( '_transient_timeout_erp7sync_checkout_url_' . $contract_id, 0 );
+	if ( $expiry > 0 && ( time() - ( $expiry - 7 * DAY_IN_SECONDS ) ) > DAY_IN_SECONDS ) {
+		return '';
+	}
+	return esc_url_raw( $url );
+}
+
+/**
+ * Post-checkout outcome modal on the Plans tab:
+ * - success (payment completed): celebration — everything is already in this
+ *   plugin, so the CTA goes straight to syncing (no Pro download step).
+ * - canceled (Stripe checkout abandoned): consolation with a retry CTA.
+ * The success outcome travels via a one-shot transient set by
+ * ERP7Sync_Subscription_Callback::handle_callback(); cancel is read from the
+ * Stripe return params directly.
+ */
+function erp7sync_render_checkout_outcome_modal() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only page/tab/Stripe-return checks.
+	// Any plugin settings tab: older checkout sessions carry cancel URLs
+	// without a tab param, so a features-only gate misses those returns.
+	$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+	if ( 'wc-odoo-settings' !== $page ) {
+		return;
+	}
+
+	$erp7sync_outcome_key = 'erp7sync_checkout_outcome_' . get_current_user_id();
+	$erp7sync_outcome     = get_transient( $erp7sync_outcome_key );
+	$erp7sync_resume_url  = '';
+	if ( 'success' === $erp7sync_outcome ) {
+		delete_transient( $erp7sync_outcome_key );
+	} elseif ( isset( $_GET['canceled'] ) && 'yes' === sanitize_text_field( wp_unslash( $_GET['canceled'] ) ) ) {
+		$erp7sync_outcome    = 'canceled';
+		$erp7sync_resume_url = erp7sync_get_pending_checkout_url();
+	} else {
+		// No explicit return params — but a checkout started earlier may still
+		// be open (tab closed, browser Back). Nudge to complete the payment.
+		$erp7sync_resume_url = erp7sync_get_pending_checkout_url();
+		if ( '' === $erp7sync_resume_url ) {
+			return;
+		}
+		$erp7sync_outcome = 'incomplete';
+	}
+	// phpcs:enable WordPress.Security.NonceVerification.Recommended
+	$erp7sync_is_success = ( 'success' === $erp7sync_outcome );
+	?>
+	<div class="erp7sync-upgrade-modal-overlay erp7sync-outcome-overlay" id="erp7sync-outcome-modal-overlay" aria-hidden="true">
+		<div class="erp7sync-upgrade-modal erp7sync-outcome-modal <?php echo $erp7sync_is_success ? 'erp7sync-outcome-modal--celebrate' : 'erp7sync-outcome-modal--missed'; ?>" role="dialog" aria-modal="true" aria-labelledby="erp7sync-outcome-headline" tabindex="-1">
+			<button type="button" class="erp7sync-upgrade-modal__close" aria-label="<?php esc_attr_e( 'Close', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">&times;</button>
+			<div class="erp7sync-outcome-modal__emoji" aria-hidden="true"><?php echo $erp7sync_is_success ? '🎉' : '😕'; ?></div>
+			<h2 class="erp7sync-upgrade-modal__headline" id="erp7sync-outcome-headline">
+				<?php
+				if ( $erp7sync_is_success ) {
+					esc_html_e( 'Woohoo! You’ve just unlocked unlimited sync with Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				} elseif ( 'incomplete' === $erp7sync_outcome ) {
+					esc_html_e( 'Complete your payment — unlimited sync is one step away', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				} else {
+					esc_html_e( 'Ohh no — you missed the chance to unlock unlimited sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
+				?>
+			</h2>
+			<p class="erp7sync-upgrade-modal__sub">
+				<?php
+				if ( $erp7sync_is_success ) {
+					esc_html_e( 'Every order, product and customer now syncs without limits — plus inventory & price sync. It’s all live in this plugin, nothing extra to install.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				} elseif ( 'incomplete' === $erp7sync_outcome ) {
+					esc_html_e( 'Your secure Stripe checkout is still open. Finish it to unlock unlimited syncs, inventory & price sync and priority support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				} else {
+					esc_html_e( 'Grow your business with unlimited syncs, inventory & price sync and priority support — your plan is one click away.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
+				?>
+			</p>
+			<?php if ( $erp7sync_is_success ) : ?>
+				<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=orders' ) ); ?>" class="button button-primary erp7sync-upgrade-modal__cta"><?php esc_html_e( 'Start syncing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				<button type="button" class="erp7sync-upgrade-modal__later"><?php esc_html_e( 'Close', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+			<?php elseif ( '' !== $erp7sync_resume_url ) : ?>
+				<a href="<?php echo esc_url( $erp7sync_resume_url ); ?>" class="button button-primary erp7sync-upgrade-modal__cta"><?php esc_html_e( 'Complete payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				<button type="button" class="erp7sync-upgrade-modal__later"><?php esc_html_e( 'Maybe later', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+			<?php else : ?>
+				<button type="button" class="button button-primary erp7sync-upgrade-modal__cta" id="erp7sync-outcome-retry"><?php esc_html_e( 'Get unlimited sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+				<button type="button" class="erp7sync-upgrade-modal__later"><?php esc_html_e( 'Maybe later', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+			<?php endif; ?>
+		</div>
+	</div>
+	<script>
+	( function() {
+		var overlay = document.getElementById( 'erp7sync-outcome-modal-overlay' );
+		if ( ! overlay ) { return; }
+		// The "complete payment" nudge re-renders on every plugin page while a
+		// checkout is pending — snooze per browser session once dismissed.
+		var isIncomplete = <?php echo 'incomplete' === $erp7sync_outcome ? 'true' : 'false'; ?>;
+		if ( isIncomplete && window.sessionStorage && sessionStorage.getItem( 'erp7syncPayLater' ) ) { return; }
+		var close = function() {
+			overlay.classList.remove( 'open' );
+			overlay.setAttribute( 'aria-hidden', 'true' );
+			if ( isIncomplete && window.sessionStorage ) { sessionStorage.setItem( 'erp7syncPayLater', '1' ); }
+		};
+		setTimeout( function() {
+			overlay.classList.add( 'open' );
+			overlay.setAttribute( 'aria-hidden', 'false' );
+			var dialog = overlay.querySelector( '.erp7sync-upgrade-modal' );
+			if ( dialog ) { dialog.focus(); }
+		}, 400 );
+		overlay.addEventListener( 'click', function( e ) {
+			if ( e.target === overlay ) { close(); }
+		} );
+		overlay.querySelectorAll( '.erp7sync-upgrade-modal__close, .erp7sync-upgrade-modal__later' ).forEach( function( el ) {
+			el.addEventListener( 'click', close );
+		} );
+		document.addEventListener( 'keydown', function( e ) {
+			if ( 'Escape' === e.key && overlay.classList.contains( 'open' ) ) { close(); }
+		} );
+		var retry = document.getElementById( 'erp7sync-outcome-retry' );
+		if ( retry ) {
+			retry.addEventListener( 'click', function() {
+				close();
+				var cta = document.querySelector( '.erp7sync-pricing-card--hero .erp7sync-plan-cta' );
+				if ( cta ) {
+					cta.scrollIntoView( { behavior: 'smooth', block: 'center' } );
+					cta.focus();
+				}
+			} );
+		}
+		// Don't re-trigger the cancel modal on refresh.
+		if ( window.history && window.history.replaceState ) {
+			var url = new URL( window.location.href );
+			[ 'canceled', 'success', 'notice', 'session_id' ].forEach( function( p ) { url.searchParams.delete( p ); } );
+			window.history.replaceState( null, '', url.toString() );
+		}
+	} )();
+	</script>
+	<?php
+}
+add_action( 'admin_footer', 'erp7sync_render_checkout_outcome_modal' );
+
+/**
+ * Floating progress widget for running imports/exports, on every admin screen.
+ *
+ * Renders nothing at all unless a sync is running — the only cost on a normal
+ * page load is a handful of autoloaded option reads. Styles and JS are inline
+ * because the plugin's admin assets are not enqueued outside its own pages.
+ */
+function erp7sync_render_sync_widget() {
+	if ( ! current_user_can( 'manage_options' ) || ! function_exists( 'erp7sync_get_active_syncs' ) ) {
+		return;
+	}
+
+	$erp7sync_syncs = erp7sync_get_active_syncs();
+	// Also render for a run that finished moments ago, so its result is
+	// reported even if the page loaded just after it completed.
+	$erp7sync_recent = function_exists( 'erp7sync_get_recent_completions' ) ? erp7sync_get_recent_completions() : array();
+	if ( empty( $erp7sync_syncs ) && empty( $erp7sync_recent ) ) {
+		return;
+	}
+	$erp7sync_settings_url = admin_url( 'admin.php?page=wc-odoo-settings' );
+	?>
+	<style>
+		#erp7sync-sync-widget { position: fixed; right: 20px; bottom: 40px; z-index: 99998; width: 320px; max-width: calc(100vw - 40px); background: #fff; border: 1px solid #dcc9d7; border-top: 3px solid #714B67; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.16); font-size: 13px; color: #1d2327; transition: bottom .2s ease; }
+		/* The support chat launcher sits bottom-right on the plugin's own pages. */
+		#erp7sync-sync-widget.has-chat-launcher { bottom: 110px; }
+		#erp7sync-sync-widget[hidden] { display: none; }
+		.erp7sync-sw__head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #f0f0f1; }
+		.erp7sync-sw__title { font-weight: 600; flex: 1; display: inline-flex; align-items: center; gap: 6px; }
+		.erp7sync-sw__spin { width: 12px; height: 12px; border: 2px solid #dcc9d7; border-top-color: #714B67; border-radius: 50%; animation: erp7sync-sw-spin .9s linear infinite; }
+		@keyframes erp7sync-sw-spin { to { transform: rotate(360deg); } }
+		@media (prefers-reduced-motion: reduce) { .erp7sync-sw__spin { animation: none; } }
+		.erp7sync-sw__toggle { background: none; border: 0; cursor: pointer; color: #787c82; font-size: 16px; line-height: 1; padding: 2px 4px; }
+		.erp7sync-sw__toggle:hover { color: #1d2327; }
+		.erp7sync-sw__body { padding: 4px 12px 10px; max-height: 50vh; overflow-y: auto; }
+		.erp7sync-sw.is-collapsed .erp7sync-sw__body, .erp7sync-sw.is-collapsed .erp7sync-sw__foot { display: none; }
+		.erp7sync-sw__row { padding: 8px 0; border-bottom: 1px solid #f6f7f7; }
+		.erp7sync-sw__row:last-child { border-bottom: 0; }
+		.erp7sync-sw__label { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; margin-bottom: 5px; }
+		.erp7sync-sw__count { font-weight: 400; color: #646970; white-space: nowrap; }
+		.erp7sync-sw__track { height: 7px; background: #e6dfe4; border-radius: 999px; overflow: hidden; }
+		.erp7sync-sw__fill { height: 100%; background: #714B67; border-radius: 999px; transition: width .3s ease; }
+		.erp7sync-sw__fill.is-done { background: #2f8f5b; }
+		#erp7sync-sync-widget.is-done { border-top-color: #2f8f5b; }
+		.erp7sync-sw.is-done .erp7sync-sw__spin { border: 2px solid #2f8f5b; border-radius: 50%; animation: none; }
+		.erp7sync-sw__meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 5px; font-size: 11.5px; color: #646970; }
+		.erp7sync-sw__stop { background: none; border: 0; color: #b32d2e; cursor: pointer; font-size: 11.5px; font-weight: 600; padding: 0; }
+		.erp7sync-sw__stop:hover { text-decoration: underline; }
+		.erp7sync-sw__foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid #f0f0f1; font-size: 11.5px; }
+		.erp7sync-sw__foot a { color: #714B67; font-weight: 600; text-decoration: none; }
+		.erp7sync-sw__stop-all { color: #b32d2e; background: none; border: 0; cursor: pointer; font-weight: 600; font-size: 11.5px; padding: 0; }
+		@media (max-width: 782px) { #erp7sync-sync-widget { right: 10px; bottom: 10px; width: auto; left: 10px; } }
+	</style>
+	<div id="erp7sync-sync-widget" class="erp7sync-sw" role="status" aria-live="polite">
+		<div class="erp7sync-sw__head">
+			<span class="erp7sync-sw__title"><span class="erp7sync-sw__spin" aria-hidden="true"></span> <span id="erp7sync-sw-heading"><?php esc_html_e( 'Sync in progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span></span>
+			<button type="button" class="erp7sync-sw__toggle" id="erp7sync-sw-toggle" aria-label="<?php esc_attr_e( 'Collapse', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">&minus;</button>
+		</div>
+		<div class="erp7sync-sw__body" id="erp7sync-sw-body"></div>
+		<div class="erp7sync-sw__foot">
+			<a href="<?php echo esc_url( $erp7sync_settings_url ); ?>"><?php esc_html_e( 'Open Odoo Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+			<button type="button" class="erp7sync-sw__stop-all" id="erp7sync-sw-stop-all" hidden><?php esc_html_e( 'Stop all', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+		</div>
+	</div>
+	<script>
+	( function() {
+		var el = document.getElementById( 'erp7sync-sync-widget' );
+		if ( ! el ) { return; }
+		var ajaxUrl = <?php echo wp_json_encode( admin_url( 'admin-ajax.php' ) ); ?>;
+		var nonce = <?php echo wp_json_encode( wp_create_nonce( 'erp7sync_nonce' ) ); ?>;
+		var i18n = <?php
+		echo wp_json_encode(
+			array(
+				'one'        => __( 'Sync in progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: %d: number of syncs currently running. */
+				'many'       => __( '%d syncs in progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'stop'       => __( 'Stop', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: %s: name of the sync being stopped, e.g. "Product import". */
+				'confirm'    => __( 'Stop “%s”? Items already synced stay synced; the rest are cancelled.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'confirmAll' => __( 'Stop all running syncs? Items already synced stay synced; the rest are cancelled.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: %d: number of items skipped because the free plan limit was reached. */
+				'skipped'    => __( '%d skipped — free plan limit', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: %d: number of items that failed to sync. */
+				'failed'     => __( '%d failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'done'       => __( 'Sync complete', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: %d: number of syncs that just finished. */
+				'doneMany'   => __( '%d syncs complete', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: 1: items synced successfully, 2: items processed in total. */
+				'doneDetail' => __( '%1$d of %2$d synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			)
+		);
+		?>;
+		var body = document.getElementById( 'erp7sync-sw-body' );
+		var heading = document.getElementById( 'erp7sync-sw-heading' );
+		var stopAll = document.getElementById( 'erp7sync-sw-stop-all' );
+		var timer = null;
+
+		function esc( s ) {
+			var d = document.createElement( 'div' );
+			d.textContent = String( s == null ? '' : s );
+			return d.innerHTML;
+		}
+
+		function post( action, extra ) {
+			var data = new FormData();
+			data.append( 'action', action );
+			data.append( 'nonce', nonce );
+			Object.keys( extra || {} ).forEach( function( k ) { data.append( k, extra[ k ] ); } );
+			return fetch( ajaxUrl, { method: 'POST', credentials: 'same-origin', body: data } ).then( function( r ) { return r.json(); } );
+		}
+
+		function renderDone( done ) {
+			el.hidden = false;
+			el.classList.add( 'is-done' );
+			heading.textContent = done.length > 1 ? i18n.doneMany.replace( '%d', done.length ) : i18n.done;
+			stopAll.hidden = true;
+			body.innerHTML = done.map( function( d ) {
+				var detail = i18n.doneDetail.replace( '%1$d', d.synced ).replace( '%2$d', d.total );
+				if ( d.failed > 0 ) { detail += ' · ' + i18n.failed.replace( '%d', d.failed ); }
+				return '<div class="erp7sync-sw__row">' +
+					'<div class="erp7sync-sw__label"><span>' + esc( d.label ) + '</span>' +
+					'<span class="erp7sync-sw__count">' + d.total + '/' + d.total + '</span></div>' +
+					'<div class="erp7sync-sw__track"><div class="erp7sync-sw__fill is-done" style="width:100%"></div></div>' +
+					'<div class="erp7sync-sw__meta"><span>' + esc( detail ) + '</span></div>' +
+					'</div>';
+			} ).join( '' );
+			// Finished: nothing left to poll for. Let the result sit long enough
+			// to read, then get out of the way.
+			stop();
+			setTimeout( function() { el.hidden = true; }, 10000 );
+		}
+
+		function render( syncs, completed ) {
+			if ( ! syncs.length ) {
+				if ( completed && completed.length ) { renderDone( completed ); return; }
+				el.hidden = true;
+				stop();
+				return;
+			}
+			el.classList.remove( 'is-done' );
+			el.hidden = false;
+			heading.textContent = syncs.length > 1 ? i18n.many.replace( '%d', syncs.length ) : i18n.one;
+			stopAll.hidden = syncs.length < 2;
+			body.innerHTML = syncs.map( function( s ) {
+				var notes = [];
+				if ( s.failed > 0 ) { notes.push( i18n.failed.replace( '%d', s.failed ) ); }
+				if ( s.quota_skipped > 0 ) { notes.push( i18n.skipped.replace( '%d', s.quota_skipped ) ); }
+				return '<div class="erp7sync-sw__row">' +
+					'<div class="erp7sync-sw__label"><span>' + esc( s.label ) + '</span>' +
+					'<span class="erp7sync-sw__count">' + s.completed + '/' + s.total + '</span></div>' +
+					'<div class="erp7sync-sw__track" role="progressbar" aria-valuenow="' + s.completed + '" aria-valuemin="0" aria-valuemax="' + s.total + '">' +
+					'<div class="erp7sync-sw__fill" style="width:' + s.percent + '%"></div></div>' +
+					'<div class="erp7sync-sw__meta"><span>' + esc( notes.join( ' · ' ) ) + '</span>' +
+					'<button type="button" class="erp7sync-sw__stop" data-flow="' + esc( s.key ) + '" data-label="' + esc( s.label ) + '">' + esc( i18n.stop ) + '</button></div>' +
+					'</div>';
+			} ).join( '' );
+		}
+
+		// The support chat loads asynchronously, so re-check as we poll and lift
+		// the card above its launcher when it turns up.
+		function avoidChatLauncher() {
+			var chat = document.querySelector( '.zsiq_floatmain, [id^="zsiq_float"], #zsiqwidget' );
+			el.classList.toggle( 'has-chat-launcher', !! chat );
+		}
+
+		function poll() {
+			avoidChatLauncher();
+			post( 'erp7sync_get_active_syncs' ).then( function( res ) {
+				if ( res && res.success && res.data ) { render( res.data.syncs || [], res.data.completed || [] ); }
+			} ).catch( function() { /* transient failure: try again next tick */ } );
+		}
+
+		function stop() {
+			if ( timer ) { clearInterval( timer ); timer = null; }
+		}
+
+		body.addEventListener( 'click', function( e ) {
+			var btn = e.target.closest( '.erp7sync-sw__stop' );
+			if ( ! btn ) { return; }
+			if ( ! window.confirm( i18n.confirm.replace( '%s', btn.getAttribute( 'data-label' ) ) ) ) { return; }
+			btn.disabled = true;
+			post( 'erp7sync_stop_sync', { flow: btn.getAttribute( 'data-flow' ) } ).then( poll );
+		} );
+
+		stopAll.addEventListener( 'click', function() {
+			if ( ! window.confirm( i18n.confirmAll ) ) { return; }
+			stopAll.disabled = true;
+			post( 'erp7sync_stop_sync', { flow: 'all' } ).then( function() { stopAll.disabled = false; poll(); } );
+		} );
+
+		var toggle = document.getElementById( 'erp7sync-sw-toggle' );
+		if ( window.sessionStorage && sessionStorage.getItem( 'erp7syncSyncWidgetCollapsed' ) === '1' ) {
+			el.classList.add( 'is-collapsed' );
+			toggle.textContent = '+';
+		}
+		toggle.addEventListener( 'click', function() {
+			var collapsed = el.classList.toggle( 'is-collapsed' );
+			toggle.textContent = collapsed ? '+' : '−';
+			if ( window.sessionStorage ) { sessionStorage.setItem( 'erp7syncSyncWidgetCollapsed', collapsed ? '1' : '0' ); }
+		} );
+
+		window.addEventListener( 'beforeunload', stop );
+		poll();
+		timer = setInterval( poll, 3000 );
+	} )();
+	</script>
+	<?php
+}
+add_action( 'admin_footer', 'erp7sync_render_sync_widget' );
+
+/**
+ * AJAX: dismiss the WP-dashboard upgrade banner for 30 days (per user).
+ */
+function erp7sync_ajax_dismiss_wp_dash_banner() {
+	check_ajax_referer( 'erp7sync_wpdash_banner', 'nonce' );
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_send_json_error();
+	}
+	update_user_meta( get_current_user_id(), 'erp7sync_wp_dash_banner_dismissed', time() + 30 * DAY_IN_SECONDS );
+	wp_send_json_success();
+}
+add_action( 'wp_ajax_erp7sync_dismiss_wp_dash_banner', 'erp7sync_ajax_dismiss_wp_dash_banner' );
+
+/**
+ * Upgrade modal for free stores on the working tabs (Products / Orders /
+ * Customers). Centered dialog, shown by JS after a short delay; dismissing
+ * snoozes it for 7 days (user meta) so it never becomes a nag. The headline
+ * turns usage-aware once any free bucket is ≥70% consumed.
+ */
+function erp7sync_render_upgrade_modal() {
+	// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only page/tab check.
+	$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+	$tab  = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : '';
+	// phpcs:enable
+	if ( 'wc-odoo-settings' !== $page || ! in_array( $tab, array( 'products', 'orders', 'customers' ), true ) ) {
+		return;
+	}
+
+	$snooze_until = (int) get_user_meta( get_current_user_id(), 'erp7sync_upgrade_modal_snooze', true );
+	if ( $snooze_until > time() ) {
+		return;
+	}
+
+	// A started-but-unpaid checkout takes priority: the "complete payment"
+	// outcome modal renders instead — never both at once.
+	if ( function_exists( 'erp7sync_get_pending_checkout_url' ) && '' !== erp7sync_get_pending_checkout_url() ) {
+		return;
+	}
+
+	// The service's own verdict wins (same rule as the usage banner); local
+	// subscription state is only the fallback when the service is unreachable.
+	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	if ( is_array( $usage ) ) {
+		if ( ! empty( $usage['unlimited'] ) ) {
+			return;
+		}
+	} elseif ( function_exists( 'erp7sync_has_active_subscription' ) && erp7sync_has_active_subscription() ) {
+		return;
+	}
+
+	// Usage-aware headline: urgency once any bucket is ≥70% consumed.
+	$headline = __( 'Enjoy unlimited monthly sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	$bucket_names = array(
+		'orders'    => __( 'order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'products'  => __( 'product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customers' => __( 'customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	if ( is_array( $usage ) && ! empty( $usage['buckets'] ) ) {
+		$top_ratio = 0;
+		$top_bucket = '';
+		foreach ( $bucket_names as $bucket => $noun ) {
+			if ( ! isset( $usage['buckets'][ $bucket ]['used'], $usage['buckets'][ $bucket ]['limit'] ) ) {
+				continue;
+			}
+			$limit = max( 1, (int) $usage['buckets'][ $bucket ]['limit'] );
+			$ratio = ( (int) $usage['buckets'][ $bucket ]['used'] ) / $limit;
+			if ( $ratio > $top_ratio ) {
+				$top_ratio  = $ratio;
+				$top_bucket = $bucket;
+			}
+		}
+		if ( $top_ratio >= 0.7 && '' !== $top_bucket ) {
+			$headline = sprintf(
+				/* translators: 1: used count, 2: monthly limit, 3: sync type (order/product/customer) */
+				__( 'You’ve used %1$d of %2$d free %3$s syncs this month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				(int) $usage['buckets'][ $top_bucket ]['used'],
+				(int) $usage['buckets'][ $top_bucket ]['limit'],
+				$bucket_names[ $top_bucket ]
+			);
+		}
+	}
+
+	$resets = '';
+	if ( is_array( $usage ) && ! empty( $usage['resets_at'] ) ) {
+		$resets_ts = strtotime( (string) $usage['resets_at'] );
+		if ( $resets_ts ) {
+			$resets = date_i18n( get_option( 'date_format' ), $resets_ts );
+		}
+	}
+
+	$features_url = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+	$app_icon     = ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png';
+	?>
+	<div id="erp7sync-upgrade-modal-overlay" class="erp7sync-upgrade-modal-overlay" aria-hidden="true">
+		<div class="erp7sync-upgrade-modal" role="dialog" aria-modal="true" aria-labelledby="erp7sync-upgrade-modal-title" tabindex="-1">
+			<button type="button" class="erp7sync-upgrade-modal__close" aria-label="<?php esc_attr_e( 'Close', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">&times;</button>
+			<h2 id="erp7sync-upgrade-modal-title" class="erp7sync-upgrade-modal__headline"><?php echo esc_html( $headline ); ?></h2>
+			<p class="erp7sync-upgrade-modal__sub">
+				<?php esc_html_e( 'The free plan includes 10 orders, 10 products and 10 customers synced per month. Upgrade to Pro for unlimited sync of everything, plus inventory & price sync and priority support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php if ( $resets ) : ?>
+					<?php
+					/* translators: %s: date the free counters reset */
+					echo esc_html( sprintf( __( 'Free counters reset on %s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $resets ) );
+					?>
+				<?php endif; ?>
+			</p>
+			<a href="<?php echo esc_url( erp7sync_upgrade_cta_href( $features_url ) ); ?>" class="button button-primary erp7sync-upgrade-modal__cta"><?php echo esc_html( erp7sync_upgrade_cta_label( __( 'Upgrade to Pro — unlimited sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ); ?></a>
+			<button type="button" class="erp7sync-upgrade-modal__later">
+				<?php esc_html_e( 'Maybe later', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<span class="erp7sync-upgrade-modal__tooltip" role="tooltip"><?php esc_html_e( 'Hides this reminder for 7 days', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+			</button>
+			<div class="erp7sync-upgrade-modal__footer">
+				<span class="erp7sync-upgrade-modal__trust">
+					<span class="dashicons dashicons-lock" aria-hidden="true"></span>
+					<?php esc_html_e( 'Secure checkout by Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				</span>
+				<span class="erp7sync-upgrade-modal__proof">
+					<img src="<?php echo esc_url( $app_icon ); ?>" alt="" width="24" height="24" />
+					<span class="erp7sync-upgrade-modal__stars" aria-hidden="true">★★★★★</span>
+					<?php esc_html_e( '5.0 on Shopify', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				</span>
+			</div>
+		</div>
+	</div>
+	<?php
+}
+add_action( 'admin_footer', 'erp7sync_render_upgrade_modal' );
+
+/**
+ * Limit-reached modal (hidden). Rendered on every plugin settings page for
+ * free stores; admin.js shows it when the admin clicks an import/export
+ * action whose free bucket is already exhausted — intercepting the doomed
+ * request with a clear explanation instead of a failed sync.
+ */
+function erp7sync_render_limit_modal() {
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only page check.
+	$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+	if ( 'wc-odoo-settings' !== $page ) {
+		return;
+	}
+	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	if ( ! is_array( $usage ) || ! empty( $usage['unlimited'] ) ) {
+		return; // Unlimited or unknown: JS fails open, no modal needed.
+	}
+
+	$features_url = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+	$resets       = '';
+	if ( ! empty( $usage['resets_at'] ) ) {
+		$resets_ts = strtotime( (string) $usage['resets_at'] );
+		if ( $resets_ts ) {
+			$resets = date_i18n( get_option( 'date_format' ), $resets_ts );
+		}
+	}
+	?>
+	<div id="erp7sync-limit-modal-overlay" class="erp7sync-upgrade-modal-overlay" aria-hidden="true">
+		<div class="erp7sync-upgrade-modal erp7sync-upgrade-modal--limit" role="dialog" aria-modal="true" aria-labelledby="erp7sync-limit-modal-title" tabindex="-1">
+			<button type="button" class="erp7sync-upgrade-modal__close" aria-label="<?php esc_attr_e( 'Close', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">&times;</button>
+			<span class="erp7sync-limit-modal__icon dashicons dashicons-warning" aria-hidden="true"></span>
+			<h2 id="erp7sync-limit-modal-title" class="erp7sync-upgrade-modal__headline" data-template="<?php esc_attr_e( 'Monthly free limit reached for %s syncs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"><?php esc_html_e( 'Monthly free limit reached', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+			<p class="erp7sync-upgrade-modal__sub">
+				<?php esc_html_e( 'You’ve used all 10 free syncs of this type for the month. Upgrade to Pro for unlimited sync of orders, products and customers — or wait for the monthly reset.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php if ( $resets ) : ?>
+					<?php
+					/* translators: %s: date the free counters reset */
+					echo esc_html( sprintf( __( 'Free counters reset on %s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $resets ) );
+					?>
+				<?php endif; ?>
+			</p>
+			<a href="<?php echo esc_url( erp7sync_upgrade_cta_href( $features_url ) ); ?>" class="button button-primary erp7sync-upgrade-modal__cta"><?php echo esc_html( erp7sync_upgrade_cta_label( __( 'Upgrade to Pro — unlimited sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ); ?></a>
+			<button type="button" class="erp7sync-upgrade-modal__later"><?php esc_html_e( 'Not now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+			<div class="erp7sync-upgrade-modal__footer">
+				<span class="erp7sync-upgrade-modal__trust">
+					<span class="dashicons dashicons-lock" aria-hidden="true"></span>
+					<?php esc_html_e( 'Secure checkout by Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				</span>
+				<span class="erp7sync-upgrade-modal__proof">
+					<img src="<?php echo esc_url( ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png' ); ?>" alt="" width="24" height="24" />
+					<span class="erp7sync-upgrade-modal__stars" aria-hidden="true">★★★★★</span>
+					<?php esc_html_e( '5.0 on Shopify', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				</span>
+			</div>
+		</div>
+	</div>
+	<?php
+}
+add_action( 'admin_footer', 'erp7sync_render_limit_modal' );
+
+/**
+ * Quota context note for sync progress panels (free stores only).
+ * Batches larger than the remaining free allowance will partially fail —
+ * this tells the admin up front instead of letting the numbers confuse them.
+ *
+ * @param string $bucket orders|products|customers.
+ */
+function erp7sync_render_quota_progress_note( $bucket ) {
+	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	if ( ! is_array( $usage ) || ! empty( $usage['unlimited'] ) ) {
+		return;
+	}
+	if ( ! isset( $usage['buckets'][ $bucket ]['remaining'], $usage['buckets'][ $bucket ]['limit'] ) ) {
+		return;
+	}
+	$remaining = (int) $usage['buckets'][ $bucket ]['remaining'];
+	$limit     = (int) $usage['buckets'][ $bucket ]['limit'];
+	$nouns     = array(
+		'orders'    => __( 'order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'products'  => __( 'product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customers' => __( 'customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	$noun = isset( $nouns[ $bucket ] ) ? $nouns[ $bucket ] : $nouns['orders'];
+	$features_url = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+	?>
+	<div class="erp7sync-quota-note<?php echo 0 === $remaining ? ' erp7sync-quota-note--exhausted' : ''; ?>">
+		<span class="dashicons <?php echo 0 === $remaining ? 'dashicons-warning' : 'dashicons-info-outline'; ?>" aria-hidden="true"></span>
+		<span>
+			<?php
+			if ( 0 === $remaining ) {
+				printf(
+					/* translators: 1: monthly limit, 2: sync type noun */
+					esc_html__( 'Free plan: you have used all %1$d free %2$s syncs for this month — further items will fail until the monthly reset.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$limit,
+					esc_html( $noun )
+				);
+			} else {
+				printf(
+					/* translators: 1: remaining count, 2: monthly limit, 3: sync type noun */
+					esc_html__( 'Free plan: %1$d of %2$d free %3$s syncs left this month — items beyond that will fail until the monthly reset.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$remaining,
+					$limit,
+					esc_html( $noun )
+				);
+			}
+			?>
+			<a href="<?php echo esc_url( $features_url ); ?>"><?php esc_html_e( 'Upgrade for unlimited sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+		</span>
+	</div>
+	<?php
+}
+
+/**
+ * Remaining free-quota for a bucket, or null when no cap applies
+ * (paid/unlimited plan, or usage unavailable — always fail open).
+ *
+ * @param string $bucket orders|products|customers.
+ * @return int|null
+ */
+function erp7sync_get_quota_remaining( $bucket ) {
+	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	if ( ! is_array( $usage ) || ! empty( $usage['unlimited'] ) ) {
+		return null;
+	}
+	if ( ! isset( $usage['buckets'][ $bucket ]['remaining'] ) ) {
+		return null;
+	}
+	return max( 0, (int) $usage['buckets'][ $bucket ]['remaining'] );
 }

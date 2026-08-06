@@ -185,15 +185,18 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 		erp7sync_set_order_export_running( false );
 		update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 
+		$quota_skipped = (int) get_option( 'erp7sync_order_export_quota_skipped', 0 );
+
 		// Persist this run's result BEFORE resetting counters, so the Orders tab
 		// (Scheduled Export → Last Sync Information) can show run totals.
 		update_option(
 			'erp7sync_order_export_last_result',
 			array(
-				'total'        => $total,
-				'successful'   => $successful,
-				'skipped'      => max( 0, $skipped ),
-				'completed_at' => current_time( 'mysql' ),
+				'total'         => $total,
+				'successful'    => $successful,
+				'skipped'       => max( 0, $skipped ),
+				'quota_skipped' => $quota_skipped,
+				'completed_at'  => current_time( 'mysql' ),
 			),
 			false
 		);
@@ -207,7 +210,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 				$successful,
 				$skipped,
 				$total
-			),
+			) . ( $quota_skipped > 0 ? sprintf( ' %d more orders were not sent — free plan limit.', $quota_skipped ) : '' ),
 			'order-export'
 		);
 

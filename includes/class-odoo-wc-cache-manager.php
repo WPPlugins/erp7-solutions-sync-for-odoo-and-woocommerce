@@ -207,6 +207,11 @@ class ERP7Sync_Cache_Manager {
 				$cache_key = self::CACHE_PREFIX . $cache_type;
 				delete_transient( $cache_key );
 			}
+			// Service-provided content shares the same "refresh everything" intent.
+			if ( function_exists( 'erp7sync_flush_announcement_cache' ) ) {
+				erp7sync_flush_announcement_cache();
+			}
+			delete_transient( 'erp7sync_connector_pricing_plans' );
 			return true;
 		}
 

@@ -21,6 +21,7 @@ class ERP7Sync_Subscription_Frontend {
 	public function __construct() {
 		$this->subscription_manager = new ERP7Sync_Subscription_Manager();
 		add_action( 'admin_post_subscribe', array( $this, 'handle_subscription_signup' ) );
+		add_action( 'admin_post_erp7sync_start_checkout', array( $this, 'handle_direct_checkout' ) );
 		add_action( 'admin_post_cancel_subscription', array( $this, 'handle_cancel_subscription' ) );
 		add_action( 'admin_post_reactivate_subscription', array( $this, 'handle_reactivate_subscription' ) );
 	}
@@ -74,6 +75,32 @@ class ERP7Sync_Subscription_Frontend {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * GET entry point used by banner/modal CTAs: start checkout for the first
+	 * available plan immediately, so "Start free trial" lands on Stripe's
+	 * payment page instead of the Plans tab. Delegates to the regular signup
+	 * handler with a self-minted nonce after verifying its own.
+	 */
+	public function handle_direct_checkout() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage subscriptions.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Verified below.
+		$nonce = isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '';
+		if ( ! wp_verify_nonce( $nonce, 'erp7sync_direct_checkout' ) ) {
+			wp_die( esc_html__( 'Security check failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		$plans = $this->get_default_plans();
+		$slug  = ( is_array( $plans ) && ! empty( $plans ) ) ? (string) array_key_first( $plans ) : '';
+		if ( '' === $slug ) {
+			wp_safe_redirect( esc_url_raw( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) );
+			exit;
+		}
+		$_POST['plan_slug']            = $slug;
+		$_POST['odoo_subscribe_nonce'] = wp_create_nonce( 'odoo_subscribe_' . $slug );
+		$this->handle_subscription_signup();
 	}
 
 	public function handle_subscription_signup() {

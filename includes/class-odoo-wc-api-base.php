@@ -1949,7 +1949,18 @@ abstract class ERP7Sync_API_Base {
 			'api'
 		);
 
-		$ids = $this->search_records( 'product.template', $conditions );
+		// Candidate listing for import is free browsing — mark the bulk read
+		// so the service doesn't classify it as a paid/metered call.
+		if ( method_exists( $this, 'set_intent_header' ) ) {
+			$this->set_intent_header( 'X-ERP7-Import-List' );
+		}
+		try {
+			$ids = $this->search_records( 'product.template', $conditions );
+		} finally {
+			if ( method_exists( $this, 'clear_intent_header' ) ) {
+				$this->clear_intent_header( 'X-ERP7-Import-List' );
+			}
+		}
 
 		if ( is_wp_error( $ids ) ) {
 			$this->logger->error(

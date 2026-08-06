@@ -33,6 +33,12 @@ class ERP7Sync_Dashboard {
 		$recent_syncs = $this->get_recent_order_syncs();
 		?>
 		<div class="wc-odoo-dashboard">
+			<?php
+			// Service news, above the metrics.
+			if ( function_exists( 'erp7sync_render_announcement_bar' ) ) {
+				erp7sync_render_announcement_bar();
+			}
+			?>
 			<!-- Statistics Cards -->
 			<div class="wc-odoo-stats-container">
 				<div class="wc-odoo-stat-card">
@@ -61,6 +67,8 @@ class ERP7Sync_Dashboard {
 					</div>
 				</div>
 			</div>
+
+			<?php $this->render_upgrade_card(); ?>
 
 			<!-- Recent Order Syncs -->
 			<div class="wc-odoo-table-container">
@@ -160,6 +168,101 @@ class ERP7Sync_Dashboard {
 	 *
 	 * @return array Statistics array with products, orders, customers, and last_sync.
 	 */
+	/**
+	 * Upgrade card shown to free stores between the stats and recent syncs:
+	 * usage meters for the three monthly buckets + a CTA to the Plans tab.
+	 */
+	private function render_upgrade_card() {
+		$usage   = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+		$buckets = ( is_array( $usage ) && ! empty( $usage['buckets'] ) && is_array( $usage['buckets'] ) ) ? $usage['buckets'] : array();
+
+		// Server usage verdict wins: a paid store reports unlimited buckets.
+		// Only when usage is unavailable do we fall back to the local
+		// subscription flag (which fails open when the validator is missing).
+		if ( is_array( $usage ) ) {
+			if ( ! empty( $usage['unlimited'] ) ) {
+				return;
+			}
+		} elseif ( function_exists( 'erp7sync_has_active_subscription' ) && erp7sync_has_active_subscription() ) {
+			return;
+		}
+
+		$bucket_labels = array(
+			'orders'    => __( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'products'  => __( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'customers' => __( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		);
+		$plans_url = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+
+		// Any exhausted bucket flips the card into the urgent variant.
+		$erp7sync_exceeded = false;
+		foreach ( $buckets as $erp7sync_check_bucket ) {
+			if ( is_array( $erp7sync_check_bucket ) && isset( $erp7sync_check_bucket['remaining'] ) && 0 === (int) $erp7sync_check_bucket['remaining'] ) {
+				$erp7sync_exceeded = true;
+				break;
+			}
+		}
+		?>
+		<div class="erp7sync-dash-upsell<?php echo $erp7sync_exceeded ? ' erp7sync-dash-upsell--exceeded' : ''; ?>">
+			<div class="erp7sync-dash-upsell__info">
+				<span class="erp7sync-dash-upsell__eyebrow"><?php esc_html_e( 'Free plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				<h3 class="erp7sync-dash-upsell__title">
+					<?php
+					if ( $erp7sync_exceeded ) {
+						esc_html_e( 'Free limit reached — upgrade for unlimited sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					} else {
+						esc_html_e( 'Unlock unlimited syncing', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
+					?>
+				</h3>
+				<p class="erp7sync-dash-upsell__sub"><?php esc_html_e( 'The free plan includes 10 order, 10 product and 10 customer syncs each month. Go Pro for unlimited syncs plus inventory & price sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<ul class="erp7sync-dash-upsell__perks">
+					<li><span class="dashicons dashicons-yes" aria-hidden="true"></span><?php esc_html_e( 'Unlimited orders, products & customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+					<li><span class="dashicons dashicons-yes" aria-hidden="true"></span><?php esc_html_e( 'Inventory & price sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+					<li><span class="dashicons dashicons-yes" aria-hidden="true"></span><?php esc_html_e( 'Priority support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+				</ul>
+			</div>
+			<?php if ( ! empty( $buckets ) ) : ?>
+				<div class="erp7sync-dash-upsell__meters">
+					<?php foreach ( $bucket_labels as $erp7sync_bucket_key => $erp7sync_bucket_label ) : ?>
+						<?php
+						if ( empty( $buckets[ $erp7sync_bucket_key ] ) || ! is_array( $buckets[ $erp7sync_bucket_key ] ) ) {
+							continue;
+						}
+						$erp7sync_b_used  = isset( $buckets[ $erp7sync_bucket_key ]['used'] ) ? (int) $buckets[ $erp7sync_bucket_key ]['used'] : 0;
+						$erp7sync_b_limit = isset( $buckets[ $erp7sync_bucket_key ]['limit'] ) ? (int) $buckets[ $erp7sync_bucket_key ]['limit'] : 10;
+						$erp7sync_b_pct   = $erp7sync_b_limit > 0 ? min( 100, round( ( $erp7sync_b_used / $erp7sync_b_limit ) * 100 ) ) : 0;
+						?>
+						<div class="erp7sync-dash-upsell__meter">
+							<div class="erp7sync-dash-upsell__meter-head">
+								<span><?php echo esc_html( $erp7sync_bucket_label ); ?></span>
+								<span><?php echo esc_html( $erp7sync_b_used . '/' . $erp7sync_b_limit ); ?></span>
+							</div>
+							<div class="erp7sync-dash-upsell__meter-track" role="progressbar" aria-valuenow="<?php echo esc_attr( $erp7sync_b_used ); ?>" aria-valuemin="0" aria-valuemax="<?php echo esc_attr( $erp7sync_b_limit ); ?>" aria-label="<?php echo esc_attr( $erp7sync_bucket_label ); ?>">
+								<div class="erp7sync-dash-upsell__meter-fill <?php echo $erp7sync_b_used >= $erp7sync_b_limit ? 'is-full' : ( $erp7sync_b_pct >= 70 ? 'is-warn' : '' ); ?>" style="width: <?php echo esc_attr( $erp7sync_b_pct ); ?>%;"></div>
+							</div>
+						</div>
+					<?php endforeach; ?>
+					<p class="erp7sync-dash-upsell__meter-note"><?php esc_html_e( 'Used this month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				</div>
+			<?php endif; ?>
+			<div class="erp7sync-dash-upsell__cta">
+				<a href="<?php echo esc_url( function_exists( 'erp7sync_upgrade_cta_href' ) ? erp7sync_upgrade_cta_href( $plans_url ) : $plans_url ); ?>" class="button button-hero erp7sync-dash-upsell__btn"><?php echo esc_html( function_exists( 'erp7sync_upgrade_cta_label' ) ? erp7sync_upgrade_cta_label( __( 'Upgrade to Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) : __( 'Upgrade to Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></a>
+				<span class="erp7sync-dash-upsell__trust">
+					<span class="dashicons dashicons-lock" aria-hidden="true"></span>
+					<?php esc_html_e( 'Secure checkout via Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				</span>
+				<a class="erp7sync-dash-upsell__proof" href="https://apps.shopify.com/odoo-integrator" target="_blank" rel="noopener noreferrer">
+					<img src="<?php echo esc_url( ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png' ); ?>" alt="" width="20" height="20" />
+					<span aria-hidden="true">★★★★★</span>
+					<?php esc_html_e( 'Rated 5.0 on the Shopify App Store', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					<span class="screen-reader-text"><?php esc_html_e( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				</a>
+			</div>
+		</div>
+		<?php
+	}
+
 	private function get_stats() {
 		global $wpdb;
 

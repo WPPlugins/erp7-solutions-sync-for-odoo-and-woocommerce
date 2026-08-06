@@ -103,6 +103,42 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * Intent headers attached to every outgoing connector request while set.
+	 * The service uses them to route free-tier metering correctly:
+	 *  - X-ERP7-Order-Flow: partner/product creates that are part of order
+	 *    export ride free on the order allowance
+	 *  - X-ERP7-Import-Product / X-ERP7-Import-Customer: the per-record
+	 *    import read that consumes one product/customer credit
+	 *  - X-ERP7-Import-List: candidate listing for import (free browsing)
+	 *
+	 * @var array
+	 */
+	protected $intent_headers = array();
+
+	/**
+	 * Set an intent header for subsequent requests (until cleared).
+	 *
+	 * @param string $name  Header name.
+	 * @param string $value Header value.
+	 */
+	public function set_intent_header( $name, $value = '1' ) {
+		$this->intent_headers[ $name ] = (string) $value;
+	}
+
+	/**
+	 * Remove one intent header, or all when no name given.
+	 *
+	 * @param string|null $name Header name or null for all.
+	 */
+	public function clear_intent_header( $name = null ) {
+		if ( null === $name ) {
+			$this->intent_headers = array();
+			return;
+		}
+		unset( $this->intent_headers[ $name ] );
+	}
+
+	/**
 	 * Make API request.
 	 *
 	 * @param string $method HTTP method.
@@ -335,6 +371,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( 1 ==  $queue ) {
 			$headers['X-Queue'] = '1';
 		}
+		if ( ! empty( $this->intent_headers ) ) {
+			$headers = array_merge( $headers, $this->intent_headers );
+		}
 		$body_data = array(
 			'model'  => $model,
 			'method' => $method,
@@ -416,6 +455,22 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
 		}
 
+		// Rate limited (Odoo Online throttles bursts, e.g. during a bulk import).
+		// Back off harder than for 5xx and honor Retry-After when the server sends it.
+		if ( 429 === $status_code && $retry_count < 4 ) {
+			$retry_after = 0;
+			if ( ! is_wp_error( $response ) ) {
+				$retry_after = (int) wp_remote_retrieve_header( $response, 'retry-after' );
+			}
+			$delay = $retry_after > 0 ? min( $retry_after, 30 ) : min( 5 * ( 2 ** $retry_count ), 30 );
+			$this->logger->warning(
+				sprintf( 'JSON-2 rate limited (429) for %s/%s. Waiting %ds before retry (attempt %d/4).', $model, $method, $delay, $retry_count + 1 ),
+				'api'
+			);
+			sleep( $delay );
+			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+		}
+
 		// Retry transient upstream errors with exponential backoff before giving up.
 		if ( in_array( $status_code, array( 500, 502, 503, 504 ), true ) && $retry_count < 3 ) {
 			$delay = min( 2 ** $retry_count, 8 );
@@ -437,6 +492,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( 404 === $status_code ) {
 				$code    = 'endpoint_not_found';
 				$message = __( 'Requested endpoint or model was not found. Verify the Odoo version and model name.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			} elseif ( 429 === $status_code ) {
+				$code    = 'odoo_rate_limited';
+				$message = __( 'Odoo is rate limiting requests. The sync will retry automatically — reduce the batch size if this keeps happening.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 			} elseif ( $status_code >= 500 ) {
 				$code    = 'odoo_server_error';
 				$message = __( 'Odoo server returned an error.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
@@ -1258,7 +1316,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return array|WP_Error Response data or WP_Error on failure.
 	 */
 	public function sync_order( $order ) {
-		return $this->sync_order_json2( $order );
+		// Everything inside order export (incl. partner creates and the
+		// missing-product fallback) rides free on the order allowance — the
+		// service exempts marked requests from product/customer metering.
+		$this->set_intent_header( 'X-ERP7-Order-Flow' );
+		try {
+			return $this->sync_order_json2( $order );
+		} finally {
+			$this->clear_intent_header( 'X-ERP7-Order-Flow' );
+		}
 	}
 
 	/**
@@ -4860,6 +4926,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( $queue == 1 ) {
 			$headers['X-Queue'] = '1';
 		}
+		if ( ! empty( $this->intent_headers ) ) {
+			$headers = array_merge( $headers, $this->intent_headers );
+		}
 
 		$args = array(
 			'method'  => strtoupper( $method ),
@@ -4887,7 +4956,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( function_exists( 'erp7sync_is_service_quota_error' ) && erp7sync_is_service_quota_error( $body ) ) {
 				$error_code = 'quota_exceeded';
 				if ( function_exists( 'erp7sync_service_quota_exceeded_message' ) ) {
-					$message = wp_strip_all_tags( erp7sync_service_quota_exceeded_message() );
+					$erp7sync_quota_bucket = is_array( $body ) && ! empty( $body['bucket'] ) ? (string) $body['bucket'] : 'orders';
+					$message = wp_strip_all_tags( erp7sync_service_quota_exceeded_message( $erp7sync_quota_bucket ) );
+				}
+				if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+					erp7sync_flush_usage_cache();
 				}
 			}
 			return new WP_Error(
@@ -5444,7 +5517,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return array|WP_Error
 	 */
 	public function import_product( $template_id, $warehouses = array(), $quantity_type = 'available' ) {
-		return $this->import_product_internal( $template_id, $warehouses, $quantity_type, 1 );
+		// The per-record import read is the metered event on the free tier —
+		// one imported product = one product credit (server-enforced).
+		$this->set_intent_header( 'X-ERP7-Import-Product', (string) absint( $template_id ) );
+		try {
+			return $this->import_product_internal( $template_id, $warehouses, $quantity_type, 1 );
+		} finally {
+			$this->clear_intent_header( 'X-ERP7-Import-Product' );
+		}
 	}
 
 	/**
@@ -6324,6 +6404,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return new WP_Error( 'invalid_order_id', __( 'Invalid order ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
+		// The per-order import read is the metered event on the free tier —
+		// one imported order = one order credit (server-enforced).
+		$this->set_intent_header( 'X-ERP7-Import-Order', (string) $order_id );
+		try {
+			return $this->import_order_metered( $order_id );
+		} finally {
+			$this->clear_intent_header( 'X-ERP7-Import-Order' );
+		}
+	}
+
+	/**
+	 * Inner body of import_order (wrapped by the metering header).
+	 *
+	 * @param int $order_id Odoo sale order ID.
+	 * @return array|WP_Error
+	 */
+	private function import_order_metered( $order_id ) {
 		$this->logger->info( 'Importing order ID via JSON-2: ' . $order_id, 'api' );
 
 		// Get company context for multi-company support.
@@ -6539,15 +6636,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$call_options['context'] = $company_context;
 		}
 
-		// CRITICAL: $queue=1 so middleware returns a job wrapper + job_id.
-		return $this->call_method(
-			'sale.order',
-			'read',
-			array( array( $order_id ), $read_options['fields'] ),
-			$call_options,
-			1,
-			'order_import'
-		);
+		// The per-order import read is the metered event on the free tier —
+		// the connector carries this intent into the queued job and its worker
+		// counts one order credit when the read executes.
+		$this->set_intent_header( 'X-ERP7-Import-Order', (string) $order_id );
+		try {
+			// CRITICAL: $queue=1 so middleware returns a job wrapper + job_id.
+			return $this->call_method(
+				'sale.order',
+				'read',
+				array( array( $order_id ), $read_options['fields'] ),
+				$call_options,
+				1,
+				'order_import'
+			);
+		} finally {
+			$this->clear_intent_header( 'X-ERP7-Import-Order' );
+		}
 	}
 
 	/**
@@ -6787,6 +6892,1276 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		
 		// No mapping applies
 		return false;
+	}
+
+
+	// -----------------------------------------------------------------------
+	// Catalog methods folded in from the retired Pro add-on
+	// (ERP7Sync_API_JSON2_Pro): product export/import plumbing, attributes,
+	// variants, stock, and image export.
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Build attribute_line_ids for Odoo product template from WooCommerce attributes.
+	 *
+	 * @param array $attributes Array of attribute data from prepare_attributes_data.
+	 * @return array|WP_Error Array of attribute_line_ids in Odoo format or WP_Error on failure.
+	 */
+	private function build_attribute_line_ids( $attributes ) {
+		if ( empty( $attributes ) || ! is_array( $attributes ) ) {
+			return array();
+		}
+
+		$attribute_line_ids = array();
+
+		foreach ( $attributes as $attr ) {
+			$attr_name = isset( $attr['name'] ) ? sanitize_text_field( $attr['name'] ) : '';
+			$attr_options = isset( $attr['options'] ) && is_array( $attr['options'] ) ? $attr['options'] : array();
+
+			if ( empty( $attr_name ) || empty( $attr_options ) ) {
+				$this->logger->warning( sprintf( 'Skipping invalid attribute: name=%s, options=%d', $attr_name, count( $attr_options ) ), 'api' );
+				continue;
+			}
+
+			// Find or create attribute.
+			$attribute_id = $this->find_or_create_attribute( $attr_name );
+			if ( is_wp_error( $attribute_id ) ) {
+				$this->logger->error( sprintf( 'Failed to find/create attribute "%s": %s', $attr_name, $attribute_id->get_error_message() ), 'api' );
+				continue;
+			}
+
+			// Find or create attribute values.
+			$value_ids = array();
+			foreach ( $attr_options as $option_name ) {
+				$option_name = sanitize_text_field( $option_name );
+				if ( empty( $option_name ) ) {
+					continue;
+				}
+
+				$value_id = $this->find_or_create_attribute_value( $attribute_id, $option_name );
+				if ( is_wp_error( $value_id ) ) {
+					$this->logger->error( sprintf( 'Failed to find/create attribute value "%s" for attribute "%s": %s', $option_name, $attr_name, $value_id->get_error_message() ), 'api' );
+					continue;
+				}
+
+				$value_ids[] = absint( $value_id );
+			}
+
+			if ( ! empty( $value_ids ) ) {
+				// Odoo format: [0, 0, {attribute_id: X, value_ids: [[6, 0, [Y, Z]]]}]
+				$attribute_line_ids[] = array(
+					0,
+					0,
+					array(
+						'attribute_id' => absint( $attribute_id ),
+						'value_ids'    => array( array( 6, 0, $value_ids ) ),
+					),
+				);
+				$this->logger->info( sprintf( 'Created attribute line for "%s" (ID: %d) with %d values', $attr_name, $attribute_id, count( $value_ids ) ), 'api' );
+			}
+		}
+
+		return $attribute_line_ids;
+	}
+
+
+	/**
+	 * Find or create product attribute in Odoo.
+	 *
+	 * @param string $attribute_name Attribute name.
+	 * @return int|WP_Error Attribute ID or WP_Error on failure.
+	 */
+	private function find_or_create_attribute( $attribute_name ) {
+		// Search for existing attribute.
+		$search_result = $this->search_read( 'product.attribute', array( array( 'name', '=', $attribute_name ) ), array( 'id' ), 1 );
+
+		if ( is_wp_error( $search_result ) ) {
+			return $search_result;
+		}
+
+		if ( ! empty( $search_result ) && isset( $search_result[0]['id'] ) ) {
+			return absint( $search_result[0]['id'] );
+		}
+
+		// Create new attribute.
+		$attribute_id = $this->create_record(
+			'product.attribute',
+			array(
+				'name'          => sanitize_text_field( $attribute_name ),
+				'create_variant' => 'always',
+			)
+		);
+
+		if ( is_wp_error( $attribute_id ) ) {
+			return $attribute_id;
+		}
+
+		$this->logger->info( sprintf( 'Created new attribute "%s" (ID: %d)', $attribute_name, $attribute_id ), 'api' );
+		return absint( $attribute_id );
+	}
+
+
+	/**
+	 * Find or create product attribute value in Odoo.
+	 *
+	 * @param int    $attribute_id Attribute ID.
+	 * @param string $value_name   Value name.
+	 * @return int|WP_Error Value ID or WP_Error on failure.
+	 */
+	private function find_or_create_attribute_value( $attribute_id, $value_name ) {
+		// Search for existing value.
+		$search_result = $this->search_read(
+			'product.attribute.value',
+			array(
+				array( 'attribute_id', '=', absint( $attribute_id ) ),
+				array( 'name', '=', sanitize_text_field( $value_name ) ),
+			),
+			array( 'id' ),
+			1
+		);
+
+		if ( is_wp_error( $search_result ) ) {
+			return $search_result;
+		}
+
+		if ( ! empty( $search_result ) && isset( $search_result[0]['id'] ) ) {
+			return absint( $search_result[0]['id'] );
+		}
+
+		// Create new value.
+		$value_id = $this->create_record(
+			'product.attribute.value',
+			array(
+				'name'         => sanitize_text_field( $value_name ),
+				'attribute_id' => absint( $attribute_id ),
+			)
+		);
+
+		if ( is_wp_error( $value_id ) ) {
+			return $value_id;
+		}
+
+		$this->logger->info( sprintf( 'Created new attribute value "%s" (ID: %d) for attribute %d', $value_name, $value_id, $attribute_id ), 'api' );
+		return absint( $value_id );
+	}
+
+
+	/**
+	 * Find product.template by SKU.
+	 *
+	 * @param string $sku SKU.
+	 * @return int|null
+	 */
+	private function find_product_template_id_by_sku( $sku ) {
+		if ( empty( $sku ) ) {
+			return null;
+		}
+
+		$sku_field = $this->get_sku_mapping_field();
+		$conditions = array( array( $sku_field, '=', $sku ) );
+
+		// Add company condition if multi-company enabled (OPMC pattern)
+		// Include products for the specific company OR products visible to all companies (company_id = False)
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$multi_company = get_option( '_erp7sync_is_multi_company' );
+			if ( 1 == $multi_company ) {
+				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
+				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
+					// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
+					// This avoids complex OR domain structure that causes parsing errors
+					$company_id = $company_condition['field_value'];
+					$conditions[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+				}
+			}
+		}
+
+		$ids = $this->search_records( 'product.template', $conditions, 1 );
+		if ( is_wp_error( $ids ) || empty( $ids ) ) {
+			return null;
+		}
+
+		return absint( $ids[0] );
+	}
+
+
+	/**
+	 * Find product.product variant by template and SKU.
+	 *
+	 * @param int    $template_id Template ID.
+	 * @param string $sku SKU.
+	 * @return int|null
+	 */
+	private function find_product_variant_id_by_template_and_sku( $template_id, $sku ) {
+		if ( empty( $template_id ) ) {
+			return null;
+		}
+
+		$domain = array( array( 'product_tmpl_id', '=', absint( $template_id ) ) );
+		if ( ! empty( $sku ) ) {
+			$sku_field = $this->get_sku_mapping_field();
+			$domain[] = array( $sku_field, '=', $sku );
+		}
+
+		// Add company condition if multi-company enabled (OPMC pattern)
+		// Include variants for the specific company OR variants visible to all companies (company_id = False)
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$multi_company = get_option( '_erp7sync_is_multi_company' );
+			if ( 1 == $multi_company ) {
+				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
+				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
+					// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
+					// This avoids complex OR domain structure that causes parsing errors
+					$company_id = $company_condition['field_value'];
+					$domain[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+				}
+			}
+		}
+
+		$ids = $this->search_records( 'product.product', $domain, 1 );
+		if ( is_wp_error( $ids ) || empty( $ids ) ) {
+			return null;
+		}
+
+		return absint( $ids[0] );
+	}
+
+
+	/**
+	 * Match variant by attribute combinations (for auto-generated variants).
+	 * 
+	 * This method matches WooCommerce variation attributes to Odoo variants by comparing
+	 * attribute value combinations, not by SKU. This is needed because Odoo auto-generates
+	 * variants from attributes before SKUs are assigned.
+	 *
+	 * @param int   $template_id Odoo template ID.
+	 * @param array $variation_attributes WooCommerce variation attributes (attribute_name => value).
+	 * @param array $product_attributes Product attributes data from prepare_attributes_data.
+	 * @return int|null Matched variant ID or null if not found.
+	 */
+	private function find_variant_by_attributes( $template_id, $variation_attributes, $product_attributes ) {
+		if ( empty( $template_id ) || empty( $variation_attributes ) || empty( $product_attributes ) ) {
+			$this->logger->warning( sprintf( '[Variant] Missing data for attribute matching: template=%d, var_attrs=%d, prod_attrs=%d', $template_id, count( $variation_attributes ), count( $product_attributes ) ), 'api' );
+			return null;
+		}
+
+		$this->logger->info( sprintf( '[Variant] Starting attribute matching for template %d. WC attributes: %s', $template_id, json_encode( $variation_attributes ) ), 'api' );
+
+		// Get all variants for this template.
+		$domain = array( array( 'product_tmpl_id', '=', absint( $template_id ) ) );
+
+		// Add company condition if multi-company enabled (OPMC pattern)
+		// Include variants for the specific company OR variants visible to all companies (company_id = False)
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$multi_company = get_option( '_erp7sync_is_multi_company' );
+			if ( 1 == $multi_company ) {
+				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
+				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
+					// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
+					// This avoids complex OR domain structure that causes parsing errors
+					$company_id = $company_condition['field_value'];
+					$domain[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+				}
+			}
+		}
+
+		$all_variant_ids = $this->search_records( 'product.product', $domain, 100 );
+
+		// After creating a new template, Odoo may not yet expose variants via search; get them from the template.
+		if ( ( is_wp_error( $all_variant_ids ) || empty( $all_variant_ids ) ) && ! empty( $template_id ) ) {
+			$this->logger->info( sprintf( '[Variant] No variants from search for template %d, reading template product_variant_ids', $template_id ), 'api' );
+			$template_read = $this->call_method( 'product.template', 'read', array(
+				array( absint( $template_id ) ),
+				array( 'fields' => array( 'product_variant_ids' ) ),
+			) );
+			if ( ! is_wp_error( $template_read ) && ! empty( $template_read[0]['product_variant_ids'] ) ) {
+				$all_variant_ids = $template_read[0]['product_variant_ids'];
+				$this->logger->info( sprintf( '[Variant] Got %d variant ID(s) from template %d', count( $all_variant_ids ), $template_id ), 'api' );
+			}
+		}
+
+		if ( is_wp_error( $all_variant_ids ) || empty( $all_variant_ids ) ) {
+			$this->logger->warning( sprintf( '[Variant] No variants found for template %d', $template_id ), 'api' );
+			return null;
+		}
+
+		$this->logger->info( sprintf( '[Variant] Found %d variants for template %d', count( $all_variant_ids ), $template_id ), 'api' );
+
+		// Read variants with their attribute value IDs.
+		$variants = $this->search_read(
+			'product.product',
+			array( array( 'id', 'in', $all_variant_ids ) ),
+			array( 'id', 'product_template_attribute_value_ids', 'display_name' ),
+			count( $all_variant_ids )
+		);
+
+		if ( is_wp_error( $variants ) || empty( $variants ) ) {
+			$this->logger->warning( sprintf( '[Variant] Failed to read variants for template %d', $template_id ), 'api' );
+			return null;
+		}
+
+		// CRITICAL FIX: We need to use product.template.attribute.value IDs, NOT product.attribute.value IDs!
+		// Collect all product_template_attribute_value_ids from all variants.
+		$all_template_value_ids = array();
+		foreach ( $variants as $variant ) {
+			$variant_value_ids = isset( $variant['product_template_attribute_value_ids'] ) && is_array( $variant['product_template_attribute_value_ids'] )
+				? $variant['product_template_attribute_value_ids']
+				: array();
+			$all_template_value_ids = array_merge( $all_template_value_ids, $variant_value_ids );
+		}
+		$all_template_value_ids = array_unique( $all_template_value_ids );
+		
+		$this->logger->info( sprintf( '[Variant] Collected %d unique product.template.attribute.value IDs: %s', count( $all_template_value_ids ), implode( ', ', $all_template_value_ids ) ), 'api' );
+
+		// Read product.template.attribute.value records to get their names.
+		$template_value_map = array(); // Maps template value ID => name (lowercase).
+		$template_value_names = array(); // Maps template value ID => original name (for logging).
+		if ( ! empty( $all_template_value_ids ) ) {
+			$template_values = $this->call_method(
+				'product.template.attribute.value',
+				'read',
+				array(
+					array( $all_template_value_ids ),
+					array( 'fields' => array( 'id', 'name', 'attribute_id' ) ),
+				)
+			);
+
+			if ( ! is_wp_error( $template_values ) && ! empty( $template_values ) && is_array( $template_values ) ) {
+				foreach ( $template_values as $tv ) {
+					if ( isset( $tv['id'] ) && isset( $tv['name'] ) ) {
+						$tv_id = absint( $tv['id'] );
+						$tv_name = trim( $tv['name'] );
+						$template_value_map[ $tv_id ] = strtolower( $tv_name );
+						$template_value_names[ $tv_id ] = $tv_name;
+						$this->logger->info( sprintf( '[Variant] Template value ID %d = "%s"', $tv_id, $tv_name ), 'api' );
+					}
+				}
+			} else {
+				$this->logger->warning( sprintf( '[Variant] Failed to read product.template.attribute.value records. Error: %s', is_wp_error( $template_values ) ? $template_values->get_error_message() : 'Unknown' ), 'api' );
+			}
+		}
+
+		// Build expected template value IDs from WooCommerce variation attributes.
+		// Match WooCommerce attribute values to product.template.attribute.value names.
+		$expected_value_ids = array();
+		foreach ( $variation_attributes as $wc_attr_name => $wc_attr_value ) {
+			$wc_attr_name_clean = strtolower( str_replace( 'pa_', '', $wc_attr_name ) );
+			$wc_attr_value_clean = is_string( $wc_attr_value ) ? strtolower( trim( $wc_attr_value ) ) : '';
+			$wc_attr_value_original = is_string( $wc_attr_value ) ? trim( $wc_attr_value ) : '';
+
+			$this->logger->info( sprintf( '[Variant] Mapping WC attr: name="%s" (clean="%s"), value="%s" (clean="%s")', $wc_attr_name, $wc_attr_name_clean, $wc_attr_value_original, $wc_attr_value_clean ), 'api' );
+
+			// Try to get term name from slug if it's a term slug.
+			$term_name = null;
+			foreach ( $product_attributes as $attr_data ) {
+				$attr_slug = isset( $attr_data['slug'] ) ? $attr_data['slug'] : '';
+				$attr_name_clean = isset( $attr_data['name'] ) ? strtolower( $attr_data['name'] ) : '';
+				
+				if ( ! empty( $attr_slug ) && taxonomy_exists( $attr_slug ) && $attr_name_clean === $wc_attr_name_clean ) {
+					// Try to find term by slug.
+					$term = get_term_by( 'slug', $wc_attr_value_original, $attr_slug );
+					if ( $term && ! is_wp_error( $term ) ) {
+						$term_name = $term->name;
+						$this->logger->info( sprintf( '[Variant] Found term name "%s" for slug "%s"', $term_name, $wc_attr_value_original ), 'api' );
+					}
+					break;
+				}
+			}
+
+			// Match against template value names (case-insensitive).
+			$matched_template_value_id = null;
+			$search_values = array();
+			if ( $term_name ) {
+				$search_values[] = strtolower( $term_name );
+				$search_values[] = $term_name;
+			}
+			$search_values[] = $wc_attr_value_clean;
+			$search_values[] = $wc_attr_value_original;
+			$search_values = array_unique( $search_values );
+
+			foreach ( $template_value_map as $template_value_id => $template_value_name ) {
+				foreach ( $search_values as $search_value ) {
+					if ( strtolower( $search_value ) === $template_value_name ) {
+						$matched_template_value_id = $template_value_id;
+						$original_name = isset( $template_value_names[ $template_value_id ] ) ? $template_value_names[ $template_value_id ] : $template_value_name;
+						$this->logger->info( sprintf( '[Variant] ✓ Matched template value ID %d (name="%s") to WC value "%s"', $template_value_id, $original_name, $search_value ), 'api' );
+						break 2;
+					}
+				}
+			}
+
+			if ( $matched_template_value_id ) {
+				$expected_value_ids[] = $matched_template_value_id;
+			} else {
+				$available_names = array();
+				foreach ( $template_value_names as $id => $name ) {
+					$available_names[] = sprintf( '%d:"%s"', $id, $name );
+				}
+				$this->logger->warning( sprintf( '[Variant] Could not match WC attr "%s" = "%s" to any template value. Searched: %s. Available template values: %s', $wc_attr_name_clean, $wc_attr_value_original, implode( ', ', $search_values ), implode( ', ', $available_names ) ), 'api' );
+			}
+		}
+
+		if ( empty( $expected_value_ids ) ) {
+			$this->logger->warning( sprintf( '[Variant] Could not map WooCommerce attributes to Odoo value IDs for template %d. WC attrs: %s', $template_id, json_encode( $variation_attributes ) ), 'api' );
+			return null;
+		}
+
+		$this->logger->info( sprintf( '[Variant] Expected value IDs: %s', implode( ', ', $expected_value_ids ) ), 'api' );
+
+		// Sort for comparison (case-insensitive matching).
+		sort( $expected_value_ids );
+
+		// Match variants by comparing attribute value ID sets.
+		foreach ( $variants as $variant ) {
+			$variant_id = absint( $variant['id'] );
+			$variant_display_name = isset( $variant['display_name'] ) ? $variant['display_name'] : 'Unknown';
+			$variant_value_ids = isset( $variant['product_template_attribute_value_ids'] ) && is_array( $variant['product_template_attribute_value_ids'] )
+				? $variant['product_template_attribute_value_ids']
+				: array();
+
+			if ( empty( $variant_value_ids ) ) {
+				$this->logger->info( sprintf( '[Variant] Variant %d (%s) has no attribute value IDs', $variant_id, $variant_display_name ), 'api' );
+				continue;
+			}
+
+			// Sort for comparison.
+			$variant_value_ids_sorted = array_map( 'absint', $variant_value_ids );
+			sort( $variant_value_ids_sorted );
+
+			$this->logger->info( sprintf( '[Variant] Checking variant %d (%s): value IDs=%s', $variant_id, $variant_display_name, implode( ', ', $variant_value_ids_sorted ) ), 'api' );
+
+			// Compare arrays (both should have same length and same values).
+			if ( count( $expected_value_ids ) === count( $variant_value_ids_sorted ) ) {
+				$match = true;
+				foreach ( $expected_value_ids as $idx => $expected_id ) {
+					if ( ! isset( $variant_value_ids_sorted[ $idx ] ) || absint( $variant_value_ids_sorted[ $idx ] ) !== absint( $expected_id ) ) {
+						$match = false;
+						break;
+					}
+				}
+
+				if ( $match ) {
+					$matched_id = absint( $variant['id'] );
+					$this->logger->info( sprintf( '[Variant] ✓ Matched variant %d (%s) by attributes (value IDs: %s)', $matched_id, $variant_display_name, implode( ',', $expected_value_ids ) ), 'api' );
+					return $matched_id;
+				}
+			}
+		}
+
+		$this->logger->warning( sprintf( '[Variant] No matching variant found. Expected IDs: %s. Checked %d variants.', implode( ', ', $expected_value_ids ), count( $variants ) ), 'api' );
+		return null;
+	}
+
+
+	/**
+	 * Get default stock location ID from warehouse setting.
+	 *
+	 * @return int|false Stock location ID or false on failure.
+	 */
+	private function get_default_stock_location_id() {
+		// Get warehouse from unified settings
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$warehouse_id = $unified_settings['warehouse'] ?? '';
+		
+		$this->logger->info( 
+			sprintf( '[Warehouse] Setting value: %s', $warehouse_id ? $warehouse_id : 'not set' ), 
+			'product' 
+		);
+		
+		if ( empty( $warehouse_id ) ) {
+			$this->logger->info( '[Warehouse] No warehouse setting found, trying to get default warehouse', 'product' );
+			
+			// Try to get first available warehouse.
+			$warehouses_result = $this->get_warehouses();
+			if ( ! is_wp_error( $warehouses_result ) && isset( $warehouses_result['data'] ) && ! empty( $warehouses_result['data'] ) ) {
+				$first_warehouse = $warehouses_result['data'][0];
+				if ( isset( $first_warehouse['stock_location'] ) && isset( $first_warehouse['stock_location']['id'] ) ) {
+					$location_id = absint( $first_warehouse['stock_location']['id'] );
+					$this->logger->info( 
+						sprintf( '[Warehouse] Using default warehouse location ID: %d', $location_id ), 
+						'product' 
+					);
+					return $location_id;
+				}
+			}
+			$this->logger->warning( '[Warehouse] Could not find default warehouse location', 'product' );
+			return false;
+		}
+
+		$this->logger->info( sprintf( '[Warehouse] Fetching location for warehouse ID: %s', $warehouse_id ), 'product' );
+
+		// Get warehouse details to extract stock location.
+		$warehouse_data = $this->search_read( 
+			'stock.warehouse', 
+			array( array( 'id', '=', absint( $warehouse_id ) ) ),
+			array( 'lot_stock_id' ),
+			1
+		);
+
+		if ( is_wp_error( $warehouse_data ) ) {
+			$this->logger->error( 
+				sprintf( '[Warehouse] Error fetching warehouse %d: %s', $warehouse_id, $warehouse_data->get_error_message() ), 
+				'product' 
+			);
+			return false;
+		}
+
+		if ( empty( $warehouse_data ) ) {
+			$this->logger->warning( sprintf( '[Warehouse] Warehouse %d not found in Odoo', $warehouse_id ), 'product' );
+			return false;
+		}
+
+		if ( isset( $warehouse_data[0]['lot_stock_id'] ) ) {
+			$location_id = is_array( $warehouse_data[0]['lot_stock_id'] ) 
+				? absint( $warehouse_data[0]['lot_stock_id'][0] ) 
+				: absint( $warehouse_data[0]['lot_stock_id'] );
+			
+			$this->logger->info( 
+				sprintf( '[Warehouse] Found location ID %d from warehouse %d', $location_id, $warehouse_id ), 
+				'product' 
+			);
+			return $location_id;
+		}
+
+		$this->logger->warning( sprintf( '[Warehouse] Warehouse %d has no lot_stock_id', $warehouse_id ), 'product' );
+		return false;
+	}
+
+
+	/**
+	 * Import inventory data for a product template (stock/price use-cases).
+	 *
+	 * Separate entry-point so inventory-specific middleware request options
+	 * (like headers) can be applied without impacting full product imports.
+	 *
+	 * @param int    $template_id   Product template ID.
+	 * @param array  $warehouses    Array of warehouse IDs (optional).
+	 * @param string $quantity_type 'on_hand' or 'available' (optional, defaults to 'available').
+	 * @return array|WP_Error Product/inventory data or WP_Error on failure.
+	 */
+	public function import_inventory( $template_id, $warehouses = array(), $quantity_type = 'available' ) {
+		$template_id = absint( $template_id );
+		if ( ! $template_id ) {
+			return new WP_Error( 'invalid_template_id', __( 'Invalid product template ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$payload = array(
+			'warehouses'    => is_array( $warehouses ) ? array_values( array_filter( array_map( 'absint', $warehouses ) ) ) : array(),
+			'quantity_type' => is_string( $quantity_type ) ? $quantity_type : 'available',
+		);
+
+		// Use dedicated middleware stock endpoint for inventory.
+		$query    = http_build_query( $payload, '', '&', PHP_QUERY_RFC3986 );
+		$endpoint = '/products/' . $template_id . '/stock' . ( $query ? ( '?' . $query ) : '' );
+		return $this->middleware_request( 'GET', $endpoint, array(), 1 );
+	}
+
+
+	/**
+	 * Export the WooCommerce featured image to the Odoo template as image_1920,
+	 * as a SEPARATE write call after the template create/update.
+	 *
+	 * Settings (Products tab):
+	 * - product_export_images ('yes' default): master toggle for image export.
+	 * - product_export_images_update ('yes' default): also refresh the image on
+	 *   re-exports; when 'no', the image is only set for newly created templates.
+	 *
+	 * Re-uploads are skipped when the same attachment was already exported
+	 * (tracked via _erp7sync_exported_image_id product meta).
+	 *
+	 * @param WC_Product $product              WooCommerce product.
+	 * @param int        $template_id          Odoo product.template ID.
+	 * @param bool       $template_was_created Whether the template was just created.
+	 * @return void
+	 */
+	protected function maybe_export_product_image( $product, $template_id, $template_was_created ) {
+		if ( ! $product || ! $template_id ) {
+			return;
+		}
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		if ( ( $unified_settings['product_export_images'] ?? 'yes' ) !== 'yes' ) {
+			return;
+		}
+		$update_on_reexport = ( $unified_settings['product_export_images_update'] ?? 'yes' ) === 'yes';
+		if ( ! $template_was_created && ! $update_on_reexport ) {
+			return;
+		}
+
+		$attachment_id = (int) $product->get_image_id();
+		if ( $attachment_id <= 0 ) {
+			return; // No featured image.
+		}
+
+		// Skip when this exact attachment was already exported (unless the
+		// template is brand new — a fresh template always needs its image).
+		$exported_meta_key = '_erp7sync_exported_image_id';
+		if ( ! $template_was_created && (int) get_post_meta( $product->get_id(), $exported_meta_key, true ) === $attachment_id ) {
+			return;
+		}
+
+		$file = get_attached_file( $attachment_id );
+		$data = ( $file && file_exists( $file ) ) ? file_get_contents( $file ) : false; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local attachment file.
+		if ( false === $data || '' === $data ) {
+			$image_url = wp_get_attachment_image_url( $attachment_id, 'full' );
+			if ( $image_url ) {
+				$response = wp_remote_get( $image_url, array( 'timeout' => 20 ) );
+				if ( ! is_wp_error( $response ) && 200 === wp_remote_retrieve_response_code( $response ) ) {
+					$data = wp_remote_retrieve_body( $response );
+				}
+			}
+		}
+		if ( empty( $data ) ) {
+			$this->logger->warning( sprintf( '[Image] Could not read featured image (attachment %d) for product %d; skipping image export.', $attachment_id, $product->get_id() ), 'api' );
+			return;
+		}
+
+		$write = $this->update_record( 'product.template', $template_id, array( 'image_1920' => base64_encode( $data ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Odoo expects base64 image payloads.
+		if ( is_wp_error( $write ) ) {
+			$this->logger->warning( sprintf( '[Image] Failed to set image on template %d: %s', $template_id, $write->get_error_message() ), 'api' );
+			return;
+		}
+		update_post_meta( $product->get_id(), $exported_meta_key, $attachment_id );
+		$this->logger->info( sprintf( '[Image] Exported featured image (attachment %d) to template %d.', $attachment_id, $template_id ), 'api' );
+	}
+
+
+	/**
+	 * Sync single product to Odoo (JSON-2 implementation).
+	 *
+	 * @param WC_Product $product Product object.
+	 * @param array      $product_data Prepared product data.
+	 * @return array|WP_Error
+	 */
+	private function sync_single_product_json2( $product, $product_data ) {
+		$sku  = isset( $product_data['sku'] ) ? $product_data['sku'] : '';
+		$name = isset( $product_data['name'] ) ? $product_data['name'] : '';
+
+		if ( empty( $name ) ) {
+			return new WP_Error( 'missing_name', __( 'Product name is required for Odoo sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// Prefer stored Odoo template ID to avoid creating duplicate templates on re-export (and for variable products without template-level SKU).
+		$template_id = null;
+		$stored_template_id = $product ? absint( get_post_meta( $product->get_id(), '_odoo_product_id', true ) ) : 0;
+		if ( $stored_template_id > 0 ) {
+			$exists = $this->search_records( 'product.template', array( array( 'id', '=', $stored_template_id ) ), 1 );
+			if ( ! is_wp_error( $exists ) && ! empty( $exists ) ) {
+				$template_id = $stored_template_id;
+				$this->logger->info( sprintf( 'Using existing Odoo template ID %d (from _odoo_product_id) for product %d', $template_id, $product->get_id() ), 'api' );
+			}
+		}
+		if ( ! $template_id && ! empty( $sku ) ) {
+			$template_id = $this->find_product_template_id_by_sku( $sku );
+		}
+
+		// In Odoo 19, use 'consu' type with is_storable=true for storable products
+		$manage_stock = isset( $product_data['manage_stock'] ) ? $product_data['manage_stock'] : false;
+		$product_type = $product->is_virtual() ? 'service' : 'consu';
+
+		// Get SKU mapping field (default_code or barcode)
+		$sku_field = $this->get_sku_mapping_field();
+
+		$vals = array(
+			'name'         => $name,
+			$sku_field    => $sku,
+			'list_price'   => isset( $product_data['price'] ) ? (float) $product_data['price'] : 0,
+			'type'         => $product_type,
+		);
+
+		// Add company_id if multi-company enabled (OPMC pattern)
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$multi_company = get_option( '_erp7sync_is_multi_company' );
+			if ( 1 == $multi_company ) {
+				$company_id = ERP7Sync_Company_Helper::get_current_company_id();
+				if ( ! empty( $company_id ) ) {
+					$vals['company_id'] = (int) $company_id;
+				}
+			}
+		}
+
+		// Add is_storable flag for Odoo 19+ when product manages stock
+		if ( $manage_stock && $product_type === 'consu' ) {
+			$vals['is_storable'] = true;
+			$this->logger->info( sprintf( '[Stock] Product %d manages stock - setting is_storable=true', $product->get_id() ), 'api' );
+		}
+
+		if ( ! empty( $product_data['description'] ) ) {
+			$vals['description'] = wp_strip_all_tags( $product_data['description'] );
+		}
+		if ( ! empty( $product_data['short_description'] ) ) {
+			$vals['description_sale'] = wp_strip_all_tags( $product_data['short_description'] );
+		}
+
+		// CRITICAL FIX: Add attributes for variable products.
+		if ( isset( $product_data['is_variable'] ) && $product_data['is_variable'] && ! empty( $product_data['attributes'] ) ) {
+			$attribute_line_ids = $this->build_attribute_line_ids( $product_data['attributes'] );
+			if ( is_wp_error( $attribute_line_ids ) ) {
+				$this->logger->error( sprintf( 'Failed to build attribute_line_ids: %s', $attribute_line_ids->get_error_message() ), 'api' );
+			} elseif ( ! empty( $attribute_line_ids ) ) {
+				$vals['attribute_line_ids'] = $attribute_line_ids;
+				$this->logger->info( sprintf( 'Adding %d attribute line(s) to template', count( $attribute_line_ids ) ), 'api' );
+				
+				// Add is_storable for variable products so stock can be managed.
+				if ( $manage_stock ) {
+					$vals['is_storable'] = true;
+				}
+			} else {
+				$this->logger->warning( 'No attribute_line_ids built from attributes data', 'api' );
+			}
+		}
+
+		// Variable products: do NOT use parent price on template — set base 1.0 on CREATE only;
+		// each variant gets its own lst_price (Odoo derives price_extra from it against this base).
+		// Never rewrite the base on UPDATE: variants that fail to match this pass (e.g. missing SKU)
+		// keep their old price_extra, and moving the base would silently change their effective price.
+		if ( isset( $product_data['is_variable'] ) && $product_data['is_variable'] && ! empty( $product_data['variations'] ) ) {
+			if ( $template_id ) {
+				unset( $vals['list_price'] );
+				$this->logger->info( sprintf( '[Template] Variable product %d: existing template %d — leaving template list_price untouched to preserve unmatched variant prices', $product->get_id(), $template_id ), 'api' );
+			} else {
+				$vals['list_price'] = 1.0;
+				$this->logger->info( sprintf( '[Template] Variable product %d: template list_price set to 1.0; variant prices will be set on product.product', $product->get_id() ), 'api' );
+			}
+		}
+
+		$template_was_created = false;
+		if ( $template_id ) {
+			// When UPDATING an existing template, do NOT write attribute_line_ids.
+			// Writing attribute_line_ids on update would ADD new lines in Odoo and create duplicate variants.
+			// Only new templates get attribute_line_ids; existing templates keep their current attributes.
+			if ( isset( $vals['attribute_line_ids'] ) ) {
+				unset( $vals['attribute_line_ids'] );
+				$this->logger->info( sprintf( 'Template %d: skipping attribute_line_ids on update to avoid duplicate variants', $template_id ), 'api' );
+			}
+			$write = $this->update_record( 'product.template', $template_id, $vals );
+			if ( is_wp_error( $write ) ) {
+				return $write;
+			}
+		} else {
+			$template_id = $this->create_record( 'product.template', $vals );
+			if ( is_wp_error( $template_id ) ) {
+				return $template_id;
+			}
+			$template_was_created = true;
+			$this->logger->info( sprintf( 'Created template %d with %d attribute line(s)', $template_id, isset( $vals['attribute_line_ids'] ) ? count( $vals['attribute_line_ids'] ) : 0 ), 'api' );
+		}
+
+		$result = array(
+			'success'     => true,
+			'template_id' => $template_id,
+		);
+
+		// Product image export: separate call (keeps the main payload small and
+		// old Odoo instances safe), governed by the Products-tab settings.
+		$this->maybe_export_product_image( $product, $template_id, $template_was_created );
+
+		// Proof data – variant CREATE (product.product create). For variant use lst_price only; do not set list_price.
+		// Example create payload: array( 'product_tmpl_id' => $template_id, 'lst_price' => 29.99, 'default_code' => 'SKU-001', 'barcode' => '', 'standard_price' => 0 );
+
+		// Handle variable products with variations.
+		if ( isset( $product_data['is_variable'] ) && $product_data['is_variable'] && ! empty( $product_data['variations'] ) ) {
+			$variation_results = array();
+			$this->logger->info( sprintf( '[Variant] Processing %d variations for template %d', count( $product_data['variations'] ), $template_id ), 'api' );
+
+			// Get product attributes for attribute-based matching.
+			$product_attributes = isset( $product_data['attributes'] ) && is_array( $product_data['attributes'] ) ? $product_data['attributes'] : array();
+
+			foreach ( $product_data['variations'] as $variation_data ) {
+				$variation_sku = isset( $variation_data['sku'] ) ? $variation_data['sku'] : '';
+				$woo_variation_id = isset( $variation_data['woo_id'] ) ? absint( $variation_data['woo_id'] ) : 0;
+				$variation_attributes = isset( $variation_data['attributes'] ) && is_array( $variation_data['attributes'] ) ? $variation_data['attributes'] : array();
+				
+				if ( empty( $variation_sku ) ) {
+					$this->logger->warning( sprintf( '[Variant] Skipping variation %d - no SKU', $woo_variation_id ), 'api' );
+					continue;
+				}
+
+				$this->logger->info( sprintf( '[Variant] Looking for variant: template=%d, SKU="%s"', $template_id, $variation_sku ), 'api' );
+				
+				$variation_id = null;
+
+				// Step 0: Use stored Odoo variant ID if it exists and belongs to this template (avoids duplicate variants on re-export).
+				$stored_variant_id = $woo_variation_id ? absint( get_post_meta( $woo_variation_id, '_odoo_variation_id', true ) ) : 0;
+				if ( $stored_variant_id > 0 && $template_id > 0 ) {
+					$variant_check = $this->call_method( 'product.product', 'read', array( array( $stored_variant_id ), array( 'product_tmpl_id' ) ) );
+					if ( ! is_wp_error( $variant_check ) && ! empty( $variant_check ) && isset( $variant_check[0]['product_tmpl_id'] ) ) {
+						$actual_tmpl = is_array( $variant_check[0]['product_tmpl_id'] ) ? absint( $variant_check[0]['product_tmpl_id'][0] ) : absint( $variant_check[0]['product_tmpl_id'] );
+						if ( $actual_tmpl === $template_id ) {
+							$variation_id = $stored_variant_id;
+							$this->logger->info( sprintf( '[Variant] Using existing Odoo variant ID %d (from _odoo_variation_id)', $variation_id ), 'api' );
+						}
+					}
+				}
+				if ( ! $variation_id ) {
+					// Step 1: Try to find variant by SKU first (for existing variants that already have SKU).
+					$variation_id = $this->find_product_variant_id_by_template_and_sku( $template_id, $variation_sku );
+					if ( $variation_id ) {
+						$this->logger->info( sprintf( '[Variant] Found variant %d by SKU', $variation_id ), 'api' );
+					}
+				}
+				if ( ! $variation_id ) {
+					// Step 2: Variants are auto-generated by Odoo from attributes.
+					// Match by attribute combinations instead of SKU.
+					$this->logger->info( sprintf( '[Variant] Not found by SKU, matching by attributes for template %d', $template_id ), 'api' );
+					
+					if ( ! empty( $variation_attributes ) && ! empty( $product_attributes ) ) {
+						$variation_id = $this->find_variant_by_attributes( $template_id, $variation_attributes, $product_attributes );
+						
+						if ( $variation_id ) {
+							$this->logger->info( sprintf( '[Variant] Matched variant %d by attributes', $variation_id ), 'api' );
+						} else {
+							$this->logger->warning( sprintf( '[Variant] Could not match variant by attributes for SKU %s (woo_id: %d)', $variation_sku, $woo_variation_id ), 'api' );
+						}
+					} else {
+						$this->logger->warning( sprintf( '[Variant] Missing attributes for variation %d - cannot match by attributes', $woo_variation_id ), 'api' );
+					}
+				}
+				
+				if ( $variation_id ) {
+					// Step 3: Update matched variant with variation-level price (sale when set, else regular) and SKU.
+					// Proof data – variant UPDATE: for variant set lst_price only; do not set list_price.
+					// Example update payload: array( 'lst_price' => 29.99, 'default_code' => 'SKU-001', 'company_id' => 1 );
+					$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
+					$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
+					$variant_price = ( $sale > 0 ) ? $sale : $regular;
+					$variant_update_data = array(
+						'lst_price' => $variant_price,
+					);
+					
+					// Add company_id if multi-company enabled (OPMC pattern)
+					if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+						$multi_company = get_option( '_erp7sync_is_multi_company' );
+						if ( 1 == $multi_company ) {
+							$company_id = ERP7Sync_Company_Helper::get_current_company_id();
+							if ( ! empty( $company_id ) ) {
+								$variant_update_data['company_id'] = (int) $company_id;
+							}
+						}
+					}
+					
+					// Apply SKU to the configured mapping field (default_code or barcode).
+					$variant_update_data[ $sku_field ] = $variation_sku;
+					
+					$this->logger->info( sprintf( '[Variant] Updating variant %d: SKU "%s", lst_price %.2f (from WC variation %d)', $variation_id, $variation_sku, $variant_price, $woo_variation_id ), 'api' );
+					
+					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
+					
+					if ( is_wp_error( $update_result ) ) {
+						$this->logger->warning( sprintf( '[Variant] Failed to update variant %d: %s', $variation_id, $update_result->get_error_message() ), 'api' );
+					} else {
+						$this->logger->info( sprintf( '[Variant] Updated variant %d with SKU (woo_id: %d, field: %s)', $variation_id, $woo_variation_id, $sku_field ), 'api' );
+						if ( $variant_price > 0 ) {
+							$this->update_variant_pricelist_item( $variation_id, $variant_price );
+						}
+					}
+					
+					$variation_results[] = array(
+						'woo_id'     => $woo_variation_id,
+						'variant_id' => absint( $variation_id ),
+					);
+				} else {
+					$this->logger->warning( sprintf( '[Variant] Could not find or match variant for SKU %s (woo_id: %d)', $variation_sku, $woo_variation_id ), 'api' );
+				}
+			}
+
+			$this->logger->info( sprintf( '[Variant] Found %d/%d variants for template %d', count( $variation_results ), count( $product_data['variations'] ), $template_id ), 'api' );
+
+			// When we just created the template, Odoo variants may not have been findable in the first pass; retry so SKU/price/stock are synced.
+			if ( $template_was_created && count( $variation_results ) < count( $product_data['variations'] ) ) {
+				$this->logger->info( sprintf( '[Variant] New template: retrying variant match for %d unmatched variation(s)', count( $product_data['variations'] ) - count( $variation_results ) ), 'api' );
+				$matched_woo_ids = array();
+				foreach ( $variation_results as $vr ) {
+					if ( isset( $vr['woo_id'] ) ) {
+						$matched_woo_ids[ (int) $vr['woo_id'] ] = true;
+					}
+				}
+				foreach ( $product_data['variations'] as $variation_data ) {
+					$woo_variation_id = isset( $variation_data['woo_id'] ) ? absint( $variation_data['woo_id'] ) : 0;
+					if ( isset( $matched_woo_ids[ $woo_variation_id ] ) ) {
+						continue;
+					}
+					$variation_sku = isset( $variation_data['sku'] ) ? $variation_data['sku'] : '';
+					$variation_attributes = isset( $variation_data['attributes'] ) && is_array( $variation_data['attributes'] ) ? $variation_data['attributes'] : array();
+					if ( empty( $variation_sku ) || empty( $variation_attributes ) || empty( $product_attributes ) ) {
+						continue;
+					}
+					$variation_id = $this->find_variant_by_attributes( $template_id, $variation_attributes, $product_attributes );
+					if ( ! $variation_id ) {
+						continue;
+					}
+					$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
+					$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
+					$variant_price = ( $sale > 0 ) ? $sale : $regular;
+					$variant_update_data = array(
+						'lst_price' => $variant_price,
+						$sku_field => $variation_sku,
+					);
+					if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+						$multi_company = get_option( '_erp7sync_is_multi_company' );
+						if ( 1 == $multi_company ) {
+							$company_id = ERP7Sync_Company_Helper::get_current_company_id();
+							if ( ! empty( $company_id ) ) {
+								$variant_update_data['company_id'] = (int) $company_id;
+							}
+						}
+					}
+					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
+					if ( ! is_wp_error( $update_result ) ) {
+						$this->logger->info( sprintf( '[Variant] Retry: updated variant %d with SKU "%s" and lst_price %.2f', $variation_id, $variation_sku, $variant_price ), 'api' );
+						if ( $variant_price > 0 ) {
+							$this->update_variant_pricelist_item( $variation_id, $variant_price );
+						}
+						$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => absint( $variation_id ) );
+					}
+				}
+				$result['variations'] = $variation_results;
+			}
+
+			// When we have no or only partial variant matches (e.g. attribute matching failed), sync by index so Internal Reference, Sales Price, and stock are set.
+			$need_by_index = $template_was_created && count( $variation_results ) < count( $product_data['variations'] ) && ! empty( $product_data['variations'] );
+			if ( $need_by_index ) {
+				$this->logger->info( sprintf( '[Variant] New template: %d/%d matched; syncing remaining by index', count( $variation_results ), count( $product_data['variations'] ) ), 'api' );
+				$template_read = $this->call_method( 'product.template', 'read', array(
+					array( absint( $template_id ) ),
+					array( 'fields' => array( 'product_variant_ids' ) ),
+				) );
+				if ( ! is_wp_error( $template_read ) && ! empty( $template_read[0]['product_variant_ids'] ) ) {
+					$odoo_variant_ids = $template_read[0]['product_variant_ids'];
+					$matched_odoo_ids = array();
+					foreach ( $variation_results as $vr ) {
+						if ( isset( $vr['variant_id'] ) ) {
+							$matched_odoo_ids[ (int) $vr['variant_id'] ] = true;
+						}
+					}
+					$matched_woo_ids = array();
+					foreach ( $variation_results as $vr ) {
+						if ( isset( $vr['woo_id'] ) ) {
+							$matched_woo_ids[ (int) $vr['woo_id'] ] = true;
+						}
+					}
+					$remaining_odoo_ids = array();
+					foreach ( $odoo_variant_ids as $vid ) {
+						$vid = absint( $vid );
+						if ( ! isset( $matched_odoo_ids[ $vid ] ) ) {
+							$remaining_odoo_ids[] = $vid;
+						}
+					}
+					$remaining_count = count( $remaining_odoo_ids );
+					$unmatched_wc_count = count( $product_data['variations'] ) - count( $matched_woo_ids );
+					if ( $remaining_count >= $unmatched_wc_count ) {
+						$ridx = 0;
+						foreach ( $product_data['variations'] as $variation_data ) {
+							$woo_variation_id = isset( $variation_data['woo_id'] ) ? absint( $variation_data['woo_id'] ) : 0;
+							if ( isset( $matched_woo_ids[ $woo_variation_id ] ) ) {
+								continue;
+							}
+							$odoo_variant_id = isset( $remaining_odoo_ids[ $ridx ] ) ? absint( $remaining_odoo_ids[ $ridx ] ) : 0;
+							if ( ! $odoo_variant_id ) {
+								break;
+							}
+							$ridx++;
+							$variation_sku = isset( $variation_data['sku'] ) ? $variation_data['sku'] : '';
+							$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
+							$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
+							$variation_price = ( $sale > 0 ) ? $sale : $regular;
+							$variant_update_data = array(
+								'lst_price' => $variation_price,
+								$sku_field  => $variation_sku ? $variation_sku : '',
+							);
+							if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+								$multi_company = get_option( '_erp7sync_is_multi_company' );
+								if ( 1 == $multi_company ) {
+									$company_id = ERP7Sync_Company_Helper::get_current_company_id();
+									if ( ! empty( $company_id ) ) {
+										$variant_update_data['company_id'] = (int) $company_id;
+									}
+								}
+							}
+							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
+							if ( ! is_wp_error( $update_result ) ) {
+								$this->logger->info( sprintf( '[Variant] By-index: variant %d → SKU "%s", lst_price %s (woo_id %d)', $odoo_variant_id, $variation_sku, $variation_price, $woo_variation_id ), 'api' );
+								if ( $variation_price > 0 ) {
+									$this->update_variant_pricelist_item( $odoo_variant_id, $variation_price );
+								}
+								$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => $odoo_variant_id );
+							} else {
+								$this->logger->warning( sprintf( '[Variant] By-index: failed to update variant %d: %s', $odoo_variant_id, $update_result->get_error_message() ), 'api' );
+							}
+						}
+						$result['variations'] = $variation_results;
+					} elseif ( empty( $variation_results ) && count( $odoo_variant_ids ) === count( $product_data['variations'] ) ) {
+						// Full by-index when no matches: same count, use direct index.
+						foreach ( $product_data['variations'] as $idx => $variation_data ) {
+							$odoo_variant_id = isset( $odoo_variant_ids[ $idx ] ) ? absint( $odoo_variant_ids[ $idx ] ) : 0;
+							if ( ! $odoo_variant_id ) {
+								continue;
+							}
+							$variation_sku = isset( $variation_data['sku'] ) ? $variation_data['sku'] : '';
+							$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
+							$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
+							$variation_price = ( $sale > 0 ) ? $sale : $regular;
+							$woo_variation_id = isset( $variation_data['woo_id'] ) ? absint( $variation_data['woo_id'] ) : 0;
+							$variant_update_data = array(
+								'lst_price' => $variation_price,
+								$sku_field  => $variation_sku ? $variation_sku : '',
+							);
+							if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+								$multi_company = get_option( '_erp7sync_is_multi_company' );
+								if ( 1 == $multi_company ) {
+									$company_id = ERP7Sync_Company_Helper::get_current_company_id();
+									if ( ! empty( $company_id ) ) {
+										$variant_update_data['company_id'] = (int) $company_id;
+									}
+								}
+							}
+							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
+							if ( ! is_wp_error( $update_result ) ) {
+								$this->logger->info( sprintf( '[Variant] By-index: variant %d → SKU "%s", lst_price %.2f', $odoo_variant_id, $variation_sku, $variation_price ), 'api' );
+								if ( $variation_price > 0 ) {
+									$this->update_variant_pricelist_item( $odoo_variant_id, $variation_price );
+								}
+								$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => $odoo_variant_id );
+							} else {
+								$this->logger->warning( sprintf( '[Variant] By-index: failed to update variant %d: %s', $odoo_variant_id, $update_result->get_error_message() ), 'api' );
+							}
+						}
+						$result['variations'] = $variation_results;
+					} else {
+						$this->logger->warning( sprintf( '[Variant] By-index: Odoo has %d variants (%d remaining), WC has %d unmatched - cannot sync by index', count( $odoo_variant_ids ), $remaining_count, $unmatched_wc_count ), 'api' );
+					}
+				} else {
+					$this->logger->warning( '[Variant] By-index: could not read template product_variant_ids', 'api' );
+				}
+			}
+
+			if ( ! isset( $result['variations'] ) ) {
+				$result['variations'] = $variation_results;
+			}
+		} else {
+			// For simple products, sync main variant as well.
+			// Try to find variant - if template was just created, variant might not exist yet, so search by template only
+			$variant_id = $this->find_product_variant_id_by_template_and_sku( $template_id, $sku );
+			
+			// If variant not found by SKU, try finding by template only (for newly created templates)
+			if ( ! $variant_id && ! empty( $template_id ) ) {
+				$domain = array( array( 'product_tmpl_id', '=', absint( $template_id ) ) );
+
+				// Add company condition if multi-company enabled (OPMC pattern)
+				// Include variants for the specific company OR variants visible to all companies (company_id = False)
+				if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+					$multi_company = get_option( '_erp7sync_is_multi_company' );
+					if ( 1 == $multi_company ) {
+						$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
+						if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
+							// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
+							// This avoids complex OR domain structure that causes parsing errors
+							$company_id = $company_condition['field_value'];
+							$domain[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+						}
+					}
+				}
+
+				$variant_ids = $this->search_records( 'product.product', $domain, 1 );
+				if ( ! is_wp_error( $variant_ids ) && ! empty( $variant_ids ) ) {
+					$variant_id = absint( $variant_ids[0] );
+					$this->logger->info( sprintf( 'Found variant %d for template %d (by template search)', $variant_id, $template_id ), 'api' );
+				}
+			}
+			
+			if ( $variant_id ) {
+				// Update simple product variant with SKU using mapping field; for variant set lst_price only.
+				$simple_price = isset( $product_data['price'] ) ? (float) $product_data['price'] : 0;
+				$variant_update_data = array(
+					'lst_price' => $simple_price,
+					'name'      => $name,
+				);
+				$variant_update_data[ $sku_field ] = $sku;
+				
+				$this->update_record( 'product.product', $variant_id, $variant_update_data );
+				$this->logger->info( sprintf( 'Updated variant %d for product %d', $variant_id, $product->get_id() ), 'api' );
+				if ( $simple_price > 0 ) {
+					$this->update_variant_pricelist_item( $variant_id, $simple_price );
+				}
+			} else {
+				$this->logger->warning( sprintf( 'Could not find variant for template %d, SKU %s', $template_id, $sku ), 'api' );
+			}
+			$result['variant_id'] = $variant_id;
+		}
+
+		// Update stock if product manages stock and stock quantity is provided.
+		$stock_quantity = isset( $product_data['stock_quantity'] ) ? absint( $product_data['stock_quantity'] ) : null;
+		$manage_stock = isset( $product_data['manage_stock'] ) ? $product_data['manage_stock'] : false;
+		$variant_id = isset( $result['variant_id'] ) ? $result['variant_id'] : null;
+		
+		$this->logger->info( 
+			sprintf( 
+				'[Stock] Product %d: manage=%s, qty=%s, variant=%s, template=%s', 
+				$product->get_id(), 
+				$manage_stock ? 'yes' : 'no',
+				$stock_quantity !== null ? $stock_quantity : 'N/A',
+				$variant_id ? $variant_id : ( isset( $result['variations'] ) ? count( $result['variations'] ) . ' vars' : 'none' ),
+				$template_id
+			), 
+			'product' 
+		);
+
+		// Variable products: update stock for each variant (product.product). Every synced variant in $result['variations'] gets its stock updated from WC variation stock_quantity.
+		if ( isset( $result['variations'] ) && ! empty( $result['variations'] ) ) {
+			foreach ( $result['variations'] as $variation_result ) {
+				if ( ! isset( $variation_result['variant_id'] ) || ! $variation_result['variant_id'] ) {
+					continue;
+				}
+				foreach ( $product_data['variations'] as $var_data ) {
+					if ( isset( $var_data['woo_id'] ) && isset( $variation_result['woo_id'] ) && (int) $var_data['woo_id'] === (int) $variation_result['woo_id'] ) {
+						$var_stock = isset( $var_data['stock_quantity'] ) ? absint( $var_data['stock_quantity'] ) : null;
+						$var_manage = isset( $var_data['manage_stock'] ) ? $var_data['manage_stock'] : false;
+						if ( $var_manage && $var_stock !== null ) {
+							$this->update_product_stock( $variation_result['variant_id'], $var_stock, $template_id );
+						} else {
+							// Sync 0 when variation manages stock but qty not set, so Odoo reflects WC
+							if ( $var_manage ) {
+								$this->update_product_stock( $variation_result['variant_id'], 0, $template_id );
+							}
+						}
+						break;
+					}
+				}
+			}
+		} elseif ( $manage_stock && $stock_quantity !== null && $variant_id ) {
+			// Simple products: update stock
+			$this->update_product_stock( $variant_id, $stock_quantity, $template_id );
+		} elseif ( $manage_stock && $stock_quantity !== null && ! $variant_id ) {
+			$this->logger->warning( sprintf( '[Stock] No variant ID for product %d', $product->get_id() ), 'product' );
+		}
+
+		// When a new product was just created in Odoo, ensure price and inventory are synced.
+		if ( $template_was_created ) {
+			$this->logger->info( sprintf( '[New product] Template %d was created in Odoo - ensuring price and inventory are synced', $template_id ), 'product' );
+			// Price is already set in template/variant create and variant update above.
+			// For storable products, ensure Odoo has a stock quant even if WC did not send stock (e.g. manage_stock off or qty 0).
+			if ( $product_type === 'consu' && ( $manage_stock || ! empty( $vals['is_storable'] ) ) ) {
+				if ( isset( $result['variations'] ) && ! empty( $result['variations'] ) ) {
+					foreach ( $result['variations'] as $variation_result ) {
+						if ( empty( $variation_result['variant_id'] ) ) {
+							continue;
+						}
+						$vid = absint( $variation_result['variant_id'] );
+						$qty = 0;
+						foreach ( $product_data['variations'] as $var_data ) {
+							if ( isset( $var_data['woo_id'] ) && isset( $variation_result['woo_id'] ) && (int) $var_data['woo_id'] === (int) $variation_result['woo_id'] ) {
+								$qty = isset( $var_data['stock_quantity'] ) ? absint( $var_data['stock_quantity'] ) : 0;
+								break;
+							}
+						}
+						$this->update_product_stock( $vid, $qty, $template_id );
+					}
+				} elseif ( $variant_id ) {
+					$qty = ( $manage_stock && $stock_quantity !== null ) ? absint( $stock_quantity ) : 0;
+					$this->update_product_stock( $variant_id, $qty, $template_id );
+				}
+			}
+		}
+
+		return $result;
+	}
+
+
+	/**
+	 * Update product stock quantity in Odoo (variant or simple product).
+	 * Uses inventory_quantity + action_apply_inventory (same as SyncShopifyInventoryToOdoo) for Odoo 18/19.
+	 *
+	 * @param int $product_variant_id Odoo product.product variant ID.
+	 * @param int $stock_quantity Stock quantity to set.
+	 * @param int $template_id Product template ID (unused, kept for compatibility).
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	private function update_product_stock( $product_variant_id, $stock_quantity, $template_id = null ) {
+		if ( empty( $product_variant_id ) ) {
+			$this->logger->warning( '[Stock] Variant ID empty, skipping', 'product' );
+			return false;
+		}
+
+		$this->logger->info( sprintf( '[Stock] Updating variant %d to qty %d', $product_variant_id, $stock_quantity ), 'product' );
+
+		$location_id = $this->get_default_stock_location_id();
+		if ( ! $location_id ) {
+			$this->logger->error( '[Stock] No location ID found. Configure warehouse in settings.', 'product' );
+			return new WP_Error( 'no_location', 'Stock location not configured' );
+		}
+
+		$qty = max( 0, absint( $stock_quantity ) );
+
+		// Find existing quant
+		$existing_quants = $this->search_read(
+			'stock.quant',
+			array(
+				array( 'product_id', '=', absint( $product_variant_id ) ),
+				array( 'location_id', '=', absint( $location_id ) ),
+			),
+			array( 'id' ),
+			1
+		);
+
+		if ( is_wp_error( $existing_quants ) ) {
+			$this->logger->error( sprintf( '[Stock] Search error: %s', $existing_quants->get_error_message() ), 'product' );
+			return $existing_quants;
+		}
+
+		$quant_id = ! empty( $existing_quants ) && isset( $existing_quants[0]['id'] )
+			? absint( $existing_quants[0]['id'] )
+			: null;
+
+		$apply_context = array( 'set_inventory_quantity_auto_apply' => true );
+
+		if ( $quant_id ) {
+			// Try direct quantity write first (some Odoo/API setups allow it and it updates on-hand immediately).
+			$result = $this->update_record( 'stock.quant', $quant_id, array( 'quantity' => $qty ) );
+			if ( ! is_wp_error( $result ) ) {
+				$this->logger->info( sprintf( '[Stock] Success: updated quant %d (quantity), variant %d, qty %d', $quant_id, $product_variant_id, $qty ), 'product' );
+				return true;
+			}
+			// Fallback: inventory_quantity + action_apply_inventory (standard Odoo flow when quantity is readonly).
+			$this->logger->info( sprintf( '[Stock] Updating existing quant %d to inventory_quantity %d', $quant_id, $qty ), 'product' );
+			$result = $this->update_record( 'stock.quant', $quant_id, array( 'inventory_quantity' => $qty ) );
+			if ( is_wp_error( $result ) ) {
+				$this->logger->error( sprintf( '[Stock] Update failed: %s', $result->get_error_message() ), 'product' );
+				return $result;
+			}
+			$this->call_method( 'stock.quant', 'action_apply_inventory', array( array( $quant_id ) ), array( 'context' => $apply_context ) );
+			$this->logger->info( sprintf( '[Stock] Success: updated quant %d, variant %d, qty %d', $quant_id, $product_variant_id, $qty ), 'product' );
+			return true;
+		}
+
+		$this->logger->info( sprintf( '[Stock] Creating quant for variant %d, location %d, qty %d', $product_variant_id, $location_id, $qty ), 'product' );
+		// Try create with quantity first (some Odoo/API setups allow it).
+		$create_payload = array(
+			'product_id'  => absint( $product_variant_id ),
+			'location_id' => absint( $location_id ),
+			'quantity'    => $qty,
+		);
+		$created_id = $this->create_record( 'stock.quant', $create_payload );
+		if ( ! is_wp_error( $created_id ) ) {
+			$created_id = absint( $created_id );
+			$this->logger->info( sprintf( '[Stock] Success: created quant %d (quantity) for variant %d, qty %d', $created_id, $product_variant_id, $qty ), 'product' );
+			return true;
+		}
+		// Fallback: inventory_quantity + inventory_quantity_set, then action_apply_inventory.
+		$create_payload = array(
+			'product_id'             => absint( $product_variant_id ),
+			'location_id'            => absint( $location_id ),
+			'inventory_quantity'      => $qty,
+			'inventory_quantity_set'  => true,
+		);
+		$created_id = $this->create_record( 'stock.quant', $create_payload );
+		if ( is_wp_error( $created_id ) ) {
+			$this->logger->error( sprintf( '[Stock] Create failed: %s', $created_id->get_error_message() ), 'product' );
+			return $created_id;
+		}
+		$created_id = absint( $created_id );
+		if ( $created_id ) {
+			$this->call_method( 'stock.quant', 'action_apply_inventory', array( array( $created_id ) ), array( 'context' => $apply_context ) );
+		}
+		$this->logger->info( sprintf( '[Stock] Success: created quant %d for variant %d, qty %d', $created_id, $product_variant_id, $qty ), 'product' );
+		return true;
 	}
 
 }

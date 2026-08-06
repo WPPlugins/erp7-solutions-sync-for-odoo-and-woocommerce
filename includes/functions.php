@@ -128,6 +128,62 @@ function erp7sync_is_local_dev_site() {
  *
  * @return array Plans keyed by slug.
  */
+/**
+ * Announcement authored in the connector admin, cached locally.
+ * Returns array|null. Remote content: every field is sanitized here, and the
+ * renderer escapes again on output — this is never trusted markup.
+ *
+ * @param bool $force_refresh Skip the cache.
+ * @return array|null
+ */
+function erp7sync_get_announcement( $force_refresh = false ) {
+	$cached = get_transient( 'erp7sync_connector_announcement' );
+	if ( ! $force_refresh && false !== $cached ) {
+		// 'none' is the negative-cache sentinel (a real announcement is an array).
+		return is_array( $cached ) ? $cached : null;
+	}
+
+	if ( ! class_exists( 'ERP7Sync_Middleware_API' ) ) {
+		return null;
+	}
+
+	$api    = new ERP7Sync_Middleware_API();
+	$result = $api->get_announcement();
+	if ( is_wp_error( $result ) ) {
+		set_transient( 'erp7sync_connector_announcement', 'none', 5 * MINUTE_IN_SECONDS );
+		return null;
+	}
+
+	$item = ( is_array( $result ) && isset( $result['data'] ) ) ? $result['data'] : null;
+	if ( ! is_array( $item ) || empty( $item['id'] ) || empty( $item['message'] ) ) {
+		set_transient( 'erp7sync_connector_announcement', 'none', 5 * MINUTE_IN_SECONDS );
+		return null;
+	}
+
+	$erp7sync_types = array( 'info', 'success', 'warning', 'critical' );
+	$erp7sync_type  = isset( $item['type'] ) ? sanitize_key( (string) $item['type'] ) : 'info';
+	$announcement   = array(
+		'id'         => absint( $item['id'] ),
+		'title'      => isset( $item['title'] ) ? sanitize_text_field( (string) $item['title'] ) : '',
+		'message'    => sanitize_text_field( (string) $item['message'] ),
+		'type'       => in_array( $erp7sync_type, $erp7sync_types, true ) ? $erp7sync_type : 'info',
+		'link_url'   => ! empty( $item['link_url'] ) ? esc_url_raw( (string) $item['link_url'] ) : '',
+		'link_label' => ! empty( $item['link_label'] ) ? sanitize_text_field( (string) $item['link_label'] ) : '',
+	);
+
+	// Short TTL: an announcement edited or deleted in the connector should
+	// reach stores within minutes, not an hour.
+	set_transient( 'erp7sync_connector_announcement', $announcement, 10 * MINUTE_IN_SECONDS );
+	return $announcement;
+}
+
+/**
+ * Drop the cached announcement so the next read refetches.
+ */
+function erp7sync_flush_announcement_cache() {
+	delete_transient( 'erp7sync_connector_announcement' );
+}
+
 function erp7sync_get_connector_pricing_plans() {
 	$cached = get_transient( 'erp7sync_connector_pricing_plans' );
 	if ( is_array( $cached ) ) {
@@ -171,6 +227,7 @@ function erp7sync_get_connector_pricing_plans() {
 			'price'            => $price,
 			'billing_period'   => isset( $item['billing_period'] ) ? sanitize_text_field( (string) $item['billing_period'] ) : 'month',
 			'billing_interval' => isset( $item['billing_interval'] ) ? absint( $item['billing_interval'] ) : 1,
+			'trial_days'       => isset( $item['trial_days'] ) ? absint( $item['trial_days'] ) : 0,
 		);
 	}
 
@@ -1038,6 +1095,29 @@ function erp7sync_sanitize_settings( $input ) {
  * @return int Number of option rows deleted.
  */
 function erp7sync_delete_plugin_data( $args = array() ) {
+	// On multisite, plugin data lives in every subsite's tables; uninstall.php
+	// runs once, so walk the network and purge each blog in turn.
+	if ( is_multisite() && function_exists( 'get_sites' ) ) {
+		$erp7sync_deleted = 0;
+		$erp7sync_sites   = get_sites( array( 'fields' => 'ids', 'number' => 0 ) );
+		foreach ( (array) $erp7sync_sites as $erp7sync_blog_id ) {
+			switch_to_blog( (int) $erp7sync_blog_id );
+			$erp7sync_deleted += (int) erp7sync_delete_plugin_data_for_site( $args );
+			restore_current_blog();
+		}
+		return $erp7sync_deleted;
+	}
+
+	return erp7sync_delete_plugin_data_for_site( $args );
+}
+
+/**
+ * Purge plugin data for the CURRENT site only.
+ *
+ * @param array $args { drop_tables: bool, clean_meta: bool }.
+ * @return int Number of option rows deleted.
+ */
+function erp7sync_delete_plugin_data_for_site( $args = array() ) {
 	global $wpdb;
 
 	$args = wp_parse_args(
@@ -1053,7 +1133,9 @@ function erp7sync_delete_plugin_data( $args = array() ) {
 	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin data cleanup uses prefixed options and custom tables.
 
 	// Delete option rows that use plugin prefixes.
-	$option_prefixes = array( 'erp7sync_', 'odoo_wc_' );
+	// '_erp7sync_' catches leading-underscore options (e.g. _erp7sync_is_multi_company);
+	// 'wp_odoo_wc_' catches WP_Background_Process batch state for the export/import queues.
+	$option_prefixes = array( 'erp7sync_', 'odoo_wc_', '_erp7sync_', 'wp_odoo_wc_' );
 	foreach ( $option_prefixes as $prefix ) {
 		$like = $wpdb->esc_like( $prefix ) . '%';
 		$result = $wpdb->query(
@@ -1094,6 +1176,14 @@ function erp7sync_delete_plugin_data( $args = array() ) {
 		'_transient_timeout_odoo_wc_cache_',
 		'_site_transient_odoo_wc_cache_',
 		'_site_transient_timeout_odoo_wc_cache_',
+		// Per-product Odoo error markers written during product sync.
+		'_transient_odoo_err_',
+		'_transient_timeout_odoo_err_',
+		// WP_Background_Process locks for the export/import queues.
+		'_site_transient_wp_odoo_wc_',
+		'_site_transient_timeout_wp_odoo_wc_',
+		'_transient_wp_odoo_wc_',
+		'_transient_timeout_wp_odoo_wc_',
 	);
 
 	foreach ( $transient_prefixes as $prefix ) {
@@ -1130,6 +1220,15 @@ function erp7sync_delete_plugin_data( $args = array() ) {
 		}
 	}
 
+	// uninstall.php only loads helpers/functions, so pull these in before use —
+	// otherwise both branches below silently never run.
+	foreach ( array( 'class-odoo-wc-cache-manager.php', 'class-odoo-wc-logger.php' ) as $erp7sync_cleanup_class ) {
+		$erp7sync_cleanup_path = __DIR__ . '/' . $erp7sync_cleanup_class;
+		if ( file_exists( $erp7sync_cleanup_path ) ) {
+			require_once $erp7sync_cleanup_path;
+		}
+	}
+
 	// Clear caches and logs if the classes are available.
 	if ( class_exists( 'ERP7Sync_Cache_Manager' ) ) {
 		ERP7Sync_Cache_Manager::clear_cache( null );
@@ -1142,13 +1241,21 @@ function erp7sync_delete_plugin_data( $args = array() ) {
 		}
 	}
 
-	// Remove scheduled events.
+	// Remove scheduled events (including the merged Pro-era hooks).
 	$cron_hooks = array(
 		'erp7sync_sync_products',
 		'erp7sync_sync_orders',
 		'erp7sync_sync_customers',
 		'erp7sync_connection_monitor',
 		'erp7sync_daily_cache_refresh',
+		'erp7sync_import_orders',
+		'erp7sync_sync_stock',
+		'erp7sync_sync_price',
+		'erp7sync_process_queue',
+		'erp7sync_process_api_queue_all',
+		'erp7sync_cleanup_queue',
+		'erp7sync_cleanup_logs',
+		'erp7sync_cleanup_api_queue',
 	);
 
 	foreach ( $cron_hooks as $hook ) {
@@ -1199,14 +1306,27 @@ function erp7sync_delete_plugin_data( $args = array() ) {
 			)
 		);
 
-		// Delete customer meta with plugin prefixes (plus exclude flag and contract id).
+		// Delete customer/admin meta with plugin prefixes (plus exclude flag and
+		// contract id). The unprefixed-underscore family covers UI state like
+		// erp7sync_upgrade_modal_snooze and erp7sync_pending_checkout_url_*.
+		$erp7sync_bare_prefix = $wpdb->esc_like( 'erp7sync_' ) . '%';
 		$wpdb->query(
 			$wpdb->prepare(
-				"DELETE FROM {$wpdb->usermeta} WHERE meta_key LIKE %s OR meta_key LIKE %s OR meta_key = %s OR meta_key = %s",
+				"DELETE FROM {$wpdb->usermeta} WHERE meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key = %s OR meta_key = %s",
 				$odoo_prefix,
 				$erp7sync_prefix,
+				$erp7sync_bare_prefix,
 				$exclude_key,
 				$contract_key
+			)
+		);
+
+		// Delete term meta written on product categories mapped to Odoo.
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->termmeta} WHERE meta_key LIKE %s OR meta_key LIKE %s",
+				$odoo_prefix,
+				$erp7sync_prefix
 			)
 		);
 
@@ -1554,10 +1674,10 @@ function erp7sync_handle_catalog_webhook_row_default( $row, $success, $data, $me
 	$type = isset( $row['type'] ) ? (string) $row['type'] : '';
 	if ( $success ) {
 		$api_queue->mark_completed( $row['id'] );
-		$logger->info( sprintf( 'Catalog webhook ignored in Lite for %s (job_id: %s)', $type, $job_id ), 'queue' );
+		$logger->info( sprintf( 'Catalog webhook had no handler for %s (job_id: %s)', $type, $job_id ), 'queue' );
 	} else {
 		$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		$logger->error( sprintf( 'Catalog webhook ignored in Lite for %s (job_id: %s) - %s', $type, $job_id, $message ), 'queue' );
+		$logger->error( sprintf( 'Catalog webhook had no handler for %s (job_id: %s) - %s', $type, $job_id, $message ), 'queue' );
 	}
 	return null;
 }
@@ -1725,8 +1845,11 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 			$success_count = (int) get_option( 'erp7sync_order_export_successful', 0 );
 			update_option( 'erp7sync_order_export_successful', $success_count + 1 );
 			update_option( 'erp7sync_order_export_last_sync', current_time( 'mysql' ) );
-			if ( function_exists( 'erp7sync_increment_order_sync_count' ) && ! erp7sync_is_pro_active() ) {
+			if ( function_exists( 'erp7sync_increment_order_sync_count' ) && ! erp7sync_has_active_subscription() ) {
 				erp7sync_increment_order_sync_count();
+			}
+			if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+				erp7sync_flush_usage_cache();
 			}
 			$order = wc_get_order( $order_id );
 			if ( $order && is_a( $order, 'WC_Order' ) ) {
@@ -1809,6 +1932,12 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 				update_option( 'erp7sync_order_import_remaining', max( 0, $remaining - 1 ) );
 			}
 		}
+		// Each imported order consumed one order credit server-side. Flush the
+		// cached usage per webhook (cheap transient delete) so the banner and
+		// limit modal stay accurate regardless of which path ends the run.
+		if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+			erp7sync_flush_usage_cache();
+		}
 		$pending   = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
 		$awaiting  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 		$deferred  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
@@ -1816,6 +1945,11 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 		if ( 0 === $remaining && 0 === $pending && 0 === $awaiting && 0 === $deferred ) {
 			update_option( 'erp7sync_order_import_running', false );
 			update_option( 'erp7sync_order_import_completed_at', current_time( 'mysql' ) );
+			// Imported orders consumed order credits server-side — refetch
+			// usage so the banner/modal reflect the new counts immediately.
+			if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+				erp7sync_flush_usage_cache();
+			}
 		}
 	} else {
 		// Pro add-on queue types (product export/import, inventory sync,

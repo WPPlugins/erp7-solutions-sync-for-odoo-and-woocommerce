@@ -515,6 +515,9 @@ class ERP7Sync_Cron {
 				update_option( 'erp7sync_order_import_remaining', 0 );
 				update_option( 'erp7sync_order_import_running', false );
 				update_option( 'erp7sync_order_import_completed_at', current_time( 'mysql' ) );
+				if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+					erp7sync_flush_usage_cache();
+				}
 				$imported_count = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_COMPLETED );
 				$failed_count   = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_FAILED );
 				if ( method_exists( $this->logger, 'success' ) && 0 === $failed_count ) {
@@ -931,13 +934,23 @@ class ERP7Sync_Cron {
 
 		$this->logger->info( 'Starting scheduled order export to Odoo', 'cron' );
 
-		// Get orders to export (not yet synced).
+		// Get orders to export (not yet synced under either marker family —
+		// legacy-synced orders must not be re-exported as duplicates).
 		$args = array(
 			'limit' => 500,
 			'date_created' => '>' . strtotime( '-30 days' ),
 			'meta_query' => array(
+				'relation' => 'AND',
 				array(
 					'key' => '_erp7sync_synced',
+					'compare' => 'NOT EXISTS',
+				),
+				array(
+					'key' => '_odoo_synced',
+					'compare' => 'NOT EXISTS',
+				),
+				array(
+					'key' => '_odoo_order_id',
 					'compare' => 'NOT EXISTS',
 				),
 			),
@@ -956,6 +969,22 @@ class ERP7Sync_Cron {
 			return;
 		}
 
+		// Free plan: cap the batch at the remaining monthly allowance — the
+		// overflow would only be rejected by the service. Fails open when the
+		// quota is unknown; paid stores are never capped.
+		$batch_total   = count( $order_ids );
+		$quota_skipped = 0;
+		$quota_cap     = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'orders' ) : null;
+		if ( null !== $quota_cap && $batch_total > $quota_cap ) {
+			if ( 0 === $quota_cap ) {
+				$this->logger->warning( sprintf( 'Scheduled order export skipped: monthly free order sync limit reached (%d orders waiting).', $batch_total ), 'cron' );
+				return;
+			}
+			$order_ids     = array_slice( $order_ids, 0, $quota_cap );
+			$quota_skipped = $batch_total - $quota_cap;
+			$this->logger->warning( sprintf( 'Scheduled order export capped at %1$d of %2$d orders (free plan limit; %3$d skipped).', count( $order_ids ), $batch_total, $quota_skipped ), 'cron' );
+		}
+
 		// Queue orders for background export.
 		$processor = new ERP7Sync_Order_Export();
 
@@ -969,6 +998,8 @@ class ERP7Sync_Cron {
 		erp7sync_set_order_export_running( true );
 		update_option( 'erp7sync_order_export_count', count( $order_ids ) );
 		update_option( 'erp7sync_order_export_remaining', count( $order_ids ) );
+		update_option( 'erp7sync_order_export_batch_total', $batch_total );
+		update_option( 'erp7sync_order_export_quota_skipped', $quota_skipped );
 
 		$this->logger->info(
 			sprintf( 'Queued %d orders for export to Odoo', count( $order_ids ) ),
@@ -1112,6 +1143,21 @@ class ERP7Sync_Cron {
 				delete_transient( $lock_key );
 				return;
 			}
+
+			// Free plan: cap at the remaining order allowance (fail open when unknown).
+			$erp7sync_oi_cron_total = count( $extracted_order_ids );
+			$erp7sync_oi_cron_cap   = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'orders' ) : null;
+			if ( null !== $erp7sync_oi_cron_cap && $erp7sync_oi_cron_total > $erp7sync_oi_cron_cap ) {
+				if ( 0 === $erp7sync_oi_cron_cap ) {
+					$this->logger->warning( sprintf( 'Order import cron skipped: monthly free order sync limit reached (%d orders waiting).', $erp7sync_oi_cron_total ), 'cron' );
+					delete_transient( $lock_key );
+					return;
+				}
+				$extracted_order_ids = array_slice( $extracted_order_ids, 0, $erp7sync_oi_cron_cap );
+				$this->logger->warning( sprintf( 'Order import cron capped at %1$d of %2$d orders (free plan limit).', count( $extracted_order_ids ), $erp7sync_oi_cron_total ), 'cron' );
+			}
+			update_option( 'erp7sync_order_import_batch_total', $erp7sync_oi_cron_total );
+			update_option( 'erp7sync_order_import_quota_skipped', max( 0, $erp7sync_oi_cron_total - count( $extracted_order_ids ) ) );
 
 			$this->logger->info( sprintf( 'Order import cron: Found %d orders to queue', count( $extracted_order_ids ) ), 'cron' );
 

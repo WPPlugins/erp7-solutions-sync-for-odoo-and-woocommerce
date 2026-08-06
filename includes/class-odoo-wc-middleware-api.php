@@ -93,13 +93,23 @@ class ERP7Sync_Middleware_API {
 	 * @param string $domain Site domain or URL.
 	 * @return array|WP_Error
 	 */
-	public function get_subscription_status( $domain ) {
+	/**
+	 * Subscription status for a domain.
+	 *
+	 * @param string $domain  Site domain.
+	 * @param int    $timeout Seconds. The default 5 suits routine polling; the
+	 *                        checkout return passes more, because the service
+	 *                        reconciles the Stripe session on that call and a
+	 *                        timeout there leaves the store looking unpaid.
+	 * @return array|WP_Error
+	 */
+	public function get_subscription_status( $domain, $timeout = 5 ) {
 		$params = array(
 			'action' => 'subscription_exist',
 			'domain' => $domain,
 		);
 
-		return $this->get( '/pricing/subscription', $params, 5 );
+		return $this->get( '/pricing/subscription', $params, max( 1, (int) $timeout ) );
 	}
 
 	/**
@@ -107,6 +117,16 @@ class ERP7Sync_Middleware_API {
 	 *
 	 * @return array|WP_Error Decoded middleware response.
 	 */
+	/**
+	 * Announcement this store should currently show (or null payload).
+	 * Public endpoint — the connector targets by domain and plan tier.
+	 *
+	 * @return array|WP_Error
+	 */
+	public function get_announcement() {
+		return $this->get( '/pricing/announcement', array( 'domain' => get_site_url() ), 5 );
+	}
+
 	public function get_pricing_plans() {
 		// Send the site domain so the connector can filter plans by billing
 		// mode (live stores only see plans with a live-mode Stripe price).

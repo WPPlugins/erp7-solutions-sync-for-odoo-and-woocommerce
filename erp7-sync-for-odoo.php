@@ -2,8 +2,8 @@
 /**
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
- * Description: Sync WooCommerce orders with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Product, customer, and inventory sync available via the Pro add-on.
- * Version: 2.1.4
+ * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
+ * Version: 2.2.0
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Requires at least: 5.8
@@ -23,11 +23,15 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.1.4' );
+define( 'ERP7SYNC_VERSION', '2.2.0' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
 define( 'ERP7SYNC_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
+
+// Human support channels, surfaced in the plugin row and the settings footer.
+define( 'ERP7SYNC_SUPPORT_EMAIL', 'support@techmarbles.com' );
+define( 'ERP7SYNC_SUPPORT_CALL_URL', 'https://calendly.com/techmarbles/woocommerce-odoo-support' );
 
 /** Production connector API base URL. */
 if ( ! defined( 'ERP7SYNC_PRODUCTION_API_BASE_URL' ) ) {
@@ -98,13 +102,104 @@ add_action(
 				'admin_notices',
 				static function () {
 					echo '<div class="notice notice-warning"><p>';
-					echo esc_html__( 'Odoo Connector By ERP7: deactivate the other Odoo Connector plugin (odoo-woocommerce) to avoid duplicate hooks and conflicting behavior.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					echo esc_html__( 'Odoo Integration for WooCommerce: deactivate the other Odoo Connector plugin (odoo-woocommerce) to avoid duplicate hooks and conflicting behavior.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 					echo '</p></div>';
 				}
 			);
 		}
 	}
 );
+
+// ---------------------------------------------------------------------------
+// Built-in catalog modules (formerly the separate Pro add-on): product,
+// customer, inventory & realtime sync — settings tabs, cron, webhooks,
+// metabox, dashboard cards. Free stores get a metered monthly allowance
+// enforced by the OdooConnector service; nothing is locked in plugin code.
+//
+// Priority 10: AFTER an old Pro add-on's bootstrap (priority 5) and BEFORE
+// erp7sync_init (20). While the old add-on is still active it keeps providing
+// these modules and the built-in copies stand down entirely.
+// ---------------------------------------------------------------------------
+add_action( 'plugins_loaded', 'erp7sync_builtin_catalog_bootstrap', 10 );
+
+/**
+ * Load and wire the built-in catalog modules.
+ */
+function erp7sync_builtin_catalog_bootstrap() {
+	// Old Pro add-on active? Its main file defined this constant at load time.
+	// Defer to it completely and ask the admin to retire the add-on.
+	if ( defined( 'ERP7SYNC_PRO_PLUGIN_DIR' ) ) {
+		add_action( 'admin_notices', 'erp7sync_pro_addon_superseded_notice' );
+		return;
+	}
+
+	// Unlocks every erp7sync_is_pro_active() branch: catalog features are built in.
+	if ( ! defined( 'ERP7SYNC_PRO_ACTIVE' ) ) {
+		define( 'ERP7SYNC_PRO_ACTIVE', true );
+	}
+
+	// UI mirror of the service entitlement: inventory/stock sync remains
+	// subscription-only; products & customers are available to every store
+	// (the service meters the free monthly allowance server-side).
+	add_filter( 'erp7sync_can_use_feature', 'erp7sync_builtin_feature_entitlement', 10, 2 );
+
+	// Ensure Lite core (incl. ERP7Sync_API_JSON2) is loaded first.
+	if ( function_exists( 'erp7sync_load_files' ) ) {
+		erp7sync_load_files();
+	}
+
+	$erp7sync_catalog_modules = array(
+		'class-odoo-wc-pro-cron.php'            => 'ERP7Sync_Pro_Cron',
+		'class-odoo-wc-pro-settings.php'        => 'ERP7Sync_Pro_Settings',
+		'class-odoo-wc-pro-product-metabox.php' => 'ERP7Sync_Pro_Product_Metabox',
+		'class-odoo-wc-pro-dashboard.php'       => 'ERP7Sync_Pro_Dashboard',
+		'class-odoo-wc-pro-batch.php'           => 'ERP7Sync_Pro_Batch_Processor',
+	);
+	foreach ( $erp7sync_catalog_modules as $erp7sync_module_file => $erp7sync_module_class ) {
+		if ( class_exists( $erp7sync_module_class ) ) {
+			continue; // Already provided (safety against double-loading).
+		}
+		$erp7sync_module_path = ERP7SYNC_PLUGIN_DIR . 'includes/' . $erp7sync_module_file;
+		if ( file_exists( $erp7sync_module_path ) ) {
+			require_once $erp7sync_module_path;
+			if ( class_exists( $erp7sync_module_class ) ) {
+				new $erp7sync_module_class();
+			}
+		}
+	}
+
+	$erp7sync_webhooks = ERP7SYNC_PLUGIN_DIR . 'includes/functions-pro-webhooks.php';
+	if ( file_exists( $erp7sync_webhooks ) && ! function_exists( 'erp7sync_pro_handle_catalog_webhook' ) ) {
+		require_once $erp7sync_webhooks;
+	}
+}
+
+/**
+ * Feature entitlement (UI mirror of the service): inventory needs a plan,
+ * everything else is available — the service meters free usage server-side.
+ *
+ * @param bool   $allowed Default (true).
+ * @param string $feature Feature key.
+ * @return bool
+ */
+function erp7sync_builtin_feature_entitlement( $allowed, $feature ) {
+	if ( 'inventory' === $feature ) {
+		return function_exists( 'erp7sync_has_active_subscription' ) ? erp7sync_has_active_subscription() : $allowed;
+	}
+	return $allowed;
+}
+
+/**
+ * Notice while the retired Pro add-on is still active.
+ */
+function erp7sync_pro_addon_superseded_notice() {
+	if ( ! current_user_can( 'activate_plugins' ) ) {
+		return;
+	}
+	echo '<div class="notice notice-warning"><p>';
+	echo esc_html__( 'Product, customer & inventory sync are now built into Odoo Integration for WooCommerce — the separate Pro add-on is no longer needed. Please deactivate and delete the "Connector for Odoo Pro" plugin; all features and your subscription continue to work without it.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	echo '</p></div>';
+}
 
 // Initialize plugin after WooCommerce is fully loaded.
 add_action( 'plugins_loaded', 'erp7sync_init', 20 );
@@ -486,7 +581,9 @@ class ERP7Sync_Integration {
 	 */
 	public function admin_scripts( $hook ) {
 		if ( false !== strpos( $hook, 'wc-odoo' ) ) {
-			wp_enqueue_style( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/css/admin.css', array(), ERP7SYNC_VERSION );
+			$admin_css     = ERP7SYNC_PLUGIN_DIR . 'assets/css/admin.css';
+			$admin_css_ver = file_exists( $admin_css ) ? ERP7SYNC_VERSION . '.' . (string) filemtime( $admin_css ) : ERP7SYNC_VERSION;
+			wp_enqueue_style( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/css/admin.css', array(), $admin_css_ver );
 			$admin_js = ERP7SYNC_PLUGIN_DIR . 'assets/js/admin.js';
 			$admin_js_ver = ERP7SYNC_VERSION . '.' . (string) filemtime( $admin_js );
 			wp_enqueue_script( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/js/admin.js', array( 'jquery' ), $admin_js_ver, true );
@@ -546,6 +643,11 @@ class ERP7Sync_Integration {
 		}
 		$links[] = '<a href="https://odooconnector.cloud" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Website', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
 		$links[] = '<a href="https://wp.odooconnector.cloud/support" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
+		$support_mailto = function_exists( 'erp7sync_support_email_url' )
+			? erp7sync_support_email_url()
+			: 'mailto:' . ERP7SYNC_SUPPORT_EMAIL;
+		$links[] = '<a href="' . esc_url( $support_mailto ) . '">' . esc_html__( 'Email us', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
+		$links[] = '<a href="' . esc_url( ERP7SYNC_SUPPORT_CALL_URL ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Book a call', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>';
 		return $links;
 	}
 
@@ -944,7 +1046,9 @@ class ERP7Sync_Integration {
 		}
 
 		// Metabox/header styles (.erp7sync-*) live in admin.css.
-		wp_enqueue_style( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/css/admin.css', array(), ERP7SYNC_VERSION );
+		$erp7sync_admin_css     = ERP7SYNC_PLUGIN_DIR . 'assets/css/admin.css';
+		$erp7sync_admin_css_ver = file_exists( $erp7sync_admin_css ) ? ERP7SYNC_VERSION . '.' . (string) filemtime( $erp7sync_admin_css ) : ERP7SYNC_VERSION;
+		wp_enqueue_style( 'erp7sync-admin', ERP7SYNC_PLUGIN_URL . 'assets/css/admin.css', array(), $erp7sync_admin_css_ver );
 
 		$invoice_js = ERP7SYNC_PLUGIN_DIR . 'assets/js/invoice-metabox.js';
 		wp_enqueue_script(

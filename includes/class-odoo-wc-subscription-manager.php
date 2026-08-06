@@ -29,6 +29,11 @@ class ERP7Sync_Subscription_Manager {
 		$admin_url = add_query_arg( 'erp7sync_cb', $this->get_return_token(), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) );
 		if ( empty( $return_url ) ) {
 			$return_url = add_query_arg( array( 'notice' => 'subscription_created' ), $admin_url );
+		} else {
+			// The connector uses redirect_url (not admin_url) as the Stripe
+			// return target — the token must ride on it or handle_callback()
+			// bails and the success is never persisted.
+			$return_url = add_query_arg( 'erp7sync_cb', $this->get_return_token(), $return_url );
 		}
 		// Stripe Checkout returns the browser directly to this WP admin URL (with
 		// success=yes&session_id=...), so the callback handler runs on return. We no longer

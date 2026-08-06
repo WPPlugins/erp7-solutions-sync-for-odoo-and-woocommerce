@@ -1,488 +1,909 @@
 /**
- * Pricing tab — two-card layout
+ * Features tab (pricing / subscription) styles.
+ * Scope: .erp7sync-pricing-wrap only — pricing cards use the
+ * .erp7sync-pricing-card namespace so admin.css's generic .erp7sync-card
+ * rules never apply here.
  */
 
 .erp7sync-pricing-wrap {
-	max-width: 960px;
-	margin: 0;
+	--e7s-accent: #714B67;
+	--e7s-accent-dark: #5d3d55;
+	--e7s-accent-tint: #f7f2f6;
+	--e7s-accent-border: #dcc9d7;
+	--e7s-ink: #1d2327;
+	--e7s-muted: #646970;
+	--e7s-border: #dcdcde;
+	--e7s-ok: #2e7d32;
+	--e7s-warn: #996800;
+	--e7s-danger: #b32d2e;
+	max-width: 1200px;
+	margin-top: 16px;
 }
 
 .erp7sync-pricing-wrap > h1 {
 	display: none;
 }
 
-.erp7sync-pricing-header {
-	margin: 4px 0 24px;
-}
-
+/* ---- Page header ---- */
 .erp7sync-pricing-header h1 {
-	margin: 0 0 6px;
+	margin: 0 0 4px;
 	font-size: 23px;
 	font-weight: 600;
-	color: #1d2327;
-	line-height: 1.3;
+	color: var(--e7s-ink);
 }
 
 .erp7sync-pricing-subtitle {
-	margin: 0;
+	margin: 0 0 18px;
+	max-width: 720px;
 	font-size: 14px;
-	color: #646970;
-	line-height: 1.5;
-	max-width: 640px;
+	color: var(--e7s-muted);
 }
 
-.erp7sync-pricing-layout {
-	display: flex;
-	flex-direction: column;
-	gap: 20px;
-}
-
-/* Alerts */
+/* ---- Alerts ---- */
 .erp7sync-pricing-alert {
+	margin: 0 0 16px;
+	padding: 12px 16px;
 	border-radius: 10px;
-	padding: 14px 18px;
-	margin-bottom: 16px;
 	border: 1px solid transparent;
+	font-size: 13px;
 }
 
 .erp7sync-pricing-alert strong {
 	display: block;
-	margin-bottom: 4px;
+	margin-bottom: 2px;
 	font-size: 13px;
 }
 
 .erp7sync-pricing-alert p {
 	margin: 0;
-	font-size: 13px;
-	line-height: 1.5;
 }
 
 .erp7sync-pricing-alert--error {
 	background: #fcf0f1;
-	border-color: #f0b7bb;
+	border-color: #f0b7b8;
 	color: #8a2424;
 }
 
 .erp7sync-pricing-alert--info {
 	background: #eef6fc;
-	border-color: #9ec2e8;
+	border-color: #b8d9f0;
 	color: #135e96;
 }
 
 .erp7sync-pricing-alert--warning {
 	background: #fcf9e8;
-	border-color: #f0d58c;
+	border-color: #f0e1a0;
 	color: #8a6116;
 }
 
-/* Two-card grid */
-.erp7sync-tier-cards {
+/* ---- Layout: plan cards side by side, collapsed comparison below ---- */
+.erp7sync-pricing-layout {
 	display: grid;
-	grid-template-columns: repeat(2, minmax(0, 1fr));
+	grid-template-columns: minmax(0, 1fr);
+	gap: 20px;
+	align-items: start;
+	max-width: 960px;
+}
+
+.erp7sync-plan-cards {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
 	gap: 20px;
 	align-items: stretch;
 }
 
-@media (max-width: 782px) {
-	.erp7sync-tier-cards {
-		grid-template-columns: 1fr;
+@media ( min-width: 900px ) {
+	.erp7sync-plan-cards {
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
 	}
 }
 
-.erp7sync-tier-cards--single {
-	grid-template-columns: minmax(0, 480px);
-	justify-content: center;
+@media ( max-width: 899px ) {
+	/* CTA above the fold: Pro first when stacked. */
+	.erp7sync-pricing-card--hero {
+		order: -1;
+	}
 }
 
-.erp7sync-tier-cards--single .erp7sync-card {
-	min-height: 0;
+.erp7sync-plan-card--free .erp7sync-usage {
+	margin-top: auto;
 }
 
-/* Card shell — sized to content (no forced min-height, which left large
-   dead space in short states like a canceled subscription). */
-.erp7sync-card {
-	position: relative;
-	box-sizing: border-box;
-	background: #fff;
-	border: 1px solid #dcdcde;
-	border-radius: 12px;
-	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-	padding: 22px 22px 20px;
+.erp7sync-plan-card--free {
 	display: flex;
 	flex-direction: column;
 }
 
-/* Full-width feature showcase card */
-.erp7sync-card--wide {
-	max-width: none;
+.erp7sync-plan-card__feature--no {
+	color: var(--e7s-muted);
 }
 
-/* Free vs Pro comparison table */
-.erp7sync-compare-wrap {
-	overflow-x: auto;
-	margin: 8px 0 4px;
+.erp7sync-plan-card__feature--no::before {
+	content: "✕" !important;
+	color: #c3c4c7 !important;
+	background: none !important;
 }
 
-.erp7sync-compare-table {
-	width: 100%;
-	border-collapse: collapse;
-	font-size: 13px;
-}
-
-.erp7sync-compare-table th,
-.erp7sync-compare-table td {
-	padding: 8px 12px;
-	border-bottom: 1px solid #f0f0f1;
-	text-align: center;
-	vertical-align: middle;
-}
-
-.erp7sync-compare-table th[scope="row"],
-.erp7sync-compare-table__feature {
-	text-align: left;
-	font-weight: 400;
-	color: #3c434a;
-}
-
-.erp7sync-compare-table thead th {
-	font-weight: 700;
-	color: #1d2327;
-	border-bottom: 2px solid #dcdcde;
-}
-
-.erp7sync-compare-table__pro {
-	color: #2271b1 !important;
-}
-
-.erp7sync-compare-table__section th {
-	text-align: left;
-	font-weight: 700;
-	text-transform: uppercase;
-	letter-spacing: 0.04em;
-	font-size: 12px;
-	color: #1d2327;
-	background: #f6f7f7;
-	padding-top: 10px;
-	padding-bottom: 10px;
-}
-
-.erp7sync-compare-table__section .dashicons {
-	color: #2271b1;
-	font-size: 15px;
-	width: 15px;
-	height: 15px;
-	vertical-align: text-bottom;
-	margin-right: 4px;
-}
-
-.erp7sync-compare-yes {
-	color: #2e7d32;
-	font-weight: 700;
-}
-
-.erp7sync-compare-no {
-	color: #a7aaad;
-}
-
-.erp7sync-compare-table__cta td,
-.erp7sync-compare-table__cta th {
-	border-bottom: none;
-	padding-top: 14px;
-}
-
-.erp7sync-compare-table__cta form {
-	display: inline-block;
-	margin: 0;
-}
-
-.erp7sync-feature-groups {
-	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-	gap: 8px 24px;
-	margin: 8px 0 4px;
-}
-
-.erp7sync-feature-group__title {
-	display: flex;
-	align-items: center;
-	gap: 6px;
-	margin: 12px 0 6px;
-	font-size: 13px;
-	text-transform: uppercase;
-	letter-spacing: 0.04em;
-	color: #1d2327;
-}
-
-.erp7sync-feature-group__title .dashicons {
-	color: #2271b1;
-	font-size: 16px;
-	width: 16px;
-	height: 16px;
-}
-
-/* Compact billing card for the external service */
-.erp7sync-card--service {
-	max-width: 720px;
-	margin-top: 24px;
-}
-
-.erp7sync-card--service .erp7sync-plan-price {
-	margin: 12px 0;
-}
-
-.erp7sync-card--service .erp7sync-card__footer {
-	margin-top: 12px;
-}
-
-.erp7sync-card__top {
-	min-height: 28px;
-	margin-bottom: 10px;
-}
-
-.erp7sync-card__badge {
-	display: inline-flex;
-	align-items: center;
-	padding: 4px 10px;
+.erp7sync-plan-card__popular {
+	position: absolute;
+	top: -11px;
+	left: 50%;
+	transform: translateX(-50%);
+	padding: 3px 14px;
 	border-radius: 999px;
+	background: var(--e7s-accent);
+	color: #fff;
 	font-size: 11px;
 	font-weight: 700;
-	letter-spacing: 0.04em;
 	text-transform: uppercase;
-	line-height: 1.2;
+	letter-spacing: 0.05em;
+	white-space: nowrap;
 }
 
-.erp7sync-card__badge--active {
-	background: #2e7d32;
-	color: #fff;
-}
-
-.erp7sync-card__badge--premium {
-	background: #2271b1;
-	color: #fff;
-}
-
-.erp7sync-card__header h2 {
-	margin: 0 0 6px;
-	font-size: 18px;
-	font-weight: 600;
-	color: #1d2327;
-	line-height: 1.3;
-}
-
-.erp7sync-card__header p {
-	margin: 0;
-	font-size: 13px;
-	color: #646970;
-	line-height: 1.55;
-}
-
-.erp7sync-card__features {
-	list-style: none;
-	margin: 18px 0 0;
-	padding: 0;
-	flex: 1 1 auto;
-}
-
-.erp7sync-card__features li {
+/* ---- Collapsed full comparison ---- */
+.erp7sync-compare-details > summary {
 	display: flex;
-	align-items: flex-start;
-	gap: 10px;
-	padding: 8px 0;
-	font-size: 13px;
-	line-height: 1.45;
-	color: #3c434a;
-}
-
-.erp7sync-card__features li + li {
-	border-top: 1px solid #f0f0f1;
-}
-
-.erp7sync-card__check {
-	flex-shrink: 0;
-	width: 18px;
-	height: 18px;
-	margin-top: 1px;
-	display: inline-flex;
 	align-items: center;
-	justify-content: center;
-	border-radius: 50%;
-	background: #e8f5e9;
-	color: #2e7d32;
-	font-size: 11px;
-	font-weight: 700;
+	gap: 8px;
+	cursor: pointer;
+	font-size: 14px;
+	font-weight: 600;
+	color: var(--e7s-accent-dark);
+	list-style: none;
 }
 
-.erp7sync-card__check--premium {
-	background: #e8f0fa;
-	color: #2271b1;
+.erp7sync-compare-details > summary::-webkit-details-marker {
+	display: none;
 }
 
-.erp7sync-card__footer {
-	margin-top: auto;
-	padding-top: 20px;
+.erp7sync-compare-details > summary .dashicons {
+	color: var(--e7s-accent);
 }
 
-.erp7sync-card__footer form {
-	margin: 0;
+.erp7sync-compare-details__chevron {
+	margin-left: auto;
+	transition: transform 0.15s ease;
 }
 
-.erp7sync-card__footer-note {
-	margin: 0;
-	text-align: center;
+.erp7sync-compare-details[open] .erp7sync-compare-details__chevron {
+	transform: rotate(180deg);
+}
+
+.erp7sync-compare-details__sub {
+	margin: 10px 0 14px;
 	font-size: 13px;
-	font-weight: 500;
-	color: #2e7d32;
-	padding: 11px 14px;
-	border-radius: 8px;
-	background: #f1f8e9;
-	border: 1px solid #c5e1a5;
+	color: var(--e7s-muted);
 }
 
-.erp7sync-card__hint {
-	margin: 0 0 12px;
-	font-size: 12px;
-	color: #646970;
-	line-height: 1.5;
+/* ---- Card base ---- */
+.erp7sync-pricing-card {
+	background: #fff;
+	border: 1px solid var(--e7s-border);
+	border-radius: 12px;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+	padding: 22px;
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+	min-width: 0;
 }
 
-/* Tier variants */
-.erp7sync-card--free {
-	border-color: #aed581;
-	background: linear-gradient(180deg, #f9fcf6 0%, #fff 55%);
+.erp7sync-pricing-card__header h2 {
+	margin: 0 0 6px;
+	font-size: 17px;
+	font-weight: 600;
+	color: var(--e7s-ink);
 }
 
-.erp7sync-card--free.erp7sync-card--is-active {
-	border-color: #7cb342;
-	border-width: 2px;
-	box-shadow: 0 2px 10px rgba(124, 179, 66, 0.12);
+.erp7sync-pricing-card__header p {
+	margin: 0;
+	font-size: 13px;
+	color: var(--e7s-muted);
 }
 
-.erp7sync-card--paid {
-	border-color: #c3d9ed;
-	background: linear-gradient(180deg, #f6f9fc 0%, #fff 55%);
+.erp7sync-pricing-card__hint {
+	margin: 0;
+	font-size: 12.5px;
+	color: var(--e7s-muted);
 }
 
-.erp7sync-card--paid.erp7sync-card--is-active {
-	border-color: #2271b1;
-	border-width: 2px;
-	box-shadow: 0 2px 10px rgba(34, 113, 177, 0.12);
+.erp7sync-pricing-card__footer {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	margin-top: auto;
 }
 
-.erp7sync-card--paid .erp7sync-plan-price {
-	margin-top: 12px;
+/* ---- Hero (service/pricing card) ---- */
+.erp7sync-pricing-card--hero {
+	position: relative;
+	border: 2px solid var(--e7s-accent);
+	border-top-width: 2px;
+}
+
+.erp7sync-hero__header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+
+.erp7sync-hero__header h2 {
+	margin: 0;
+}
+
+.erp7sync-plan-price {
 	line-height: 1.1;
 }
 
 .erp7sync-plan-price__amount {
-	font-size: 30px;
+	font-size: 34px;
 	font-weight: 700;
-	color: #2271b1;
+	color: var(--e7s-accent);
 }
 
 .erp7sync-plan-price__period {
-	font-size: 15px;
-	font-weight: 500;
-	color: #646970;
-}
-
-/* Subscription meta on paid card */
-.erp7sync-subscription-stats--compact {
-	display: grid;
-	grid-template-columns: 1fr 1fr;
-	gap: 10px;
-	margin-top: 14px;
-}
-
-@media (max-width: 480px) {
-	.erp7sync-subscription-stats--compact {
-		grid-template-columns: 1fr;
-	}
-}
-
-.erp7sync-stat-card {
-	background: #f6f7f7;
-	border: 1px solid #e8e8e8;
-	border-radius: 8px;
-	padding: 10px 12px;
-}
-
-.erp7sync-stat-card__label {
-	display: block;
-	font-size: 11px;
-	font-weight: 600;
-	text-transform: uppercase;
-	letter-spacing: 0.03em;
-	color: #646970;
-	margin-bottom: 4px;
-}
-
-.erp7sync-stat-card__value {
-	display: block;
 	font-size: 14px;
-	font-weight: 600;
-	color: #1d2327;
-	line-height: 1.3;
+	color: var(--e7s-muted);
 }
 
-/* Buttons */
+.erp7sync-hero__features {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+}
+
+.erp7sync-hero__features li {
+	position: relative;
+	margin: 0;
+	padding-left: 24px;
+	font-size: 13px;
+	color: var(--e7s-ink);
+}
+
+.erp7sync-hero__features li::before {
+	content: "✓";
+	position: absolute;
+	left: 2px;
+	top: 0;
+	color: var(--e7s-ok);
+	font-weight: 700;
+}
+
+/* Primary CTA — brand purple, full width inside the cards. */
 .erp7sync-plan-cta {
 	display: block !important;
 	width: 100% !important;
-	box-sizing: border-box;
 	text-align: center !important;
-	padding: 10px 16px !important;
+	padding: 9px 14px !important;
 	font-size: 14px !important;
-	line-height: 1.4 !important;
 	border-radius: 8px !important;
-}
-
-.erp7sync-plan-cta.button-hero {
+	/* Long labels wrap instead of clipping at the button edge. */
+	white-space: normal !important;
 	height: auto !important;
-	min-height: 42px;
+	min-height: 0 !important;
+	line-height: 1.4 !important;
 }
 
+.erp7sync-pricing-wrap .button-primary.erp7sync-plan-cta {
+	background: var(--e7s-accent);
+	border-color: var(--e7s-accent);
+}
+
+.erp7sync-pricing-wrap .button-primary.erp7sync-plan-cta:hover,
+.erp7sync-pricing-wrap .button-primary.erp7sync-plan-cta:focus {
+	background: var(--e7s-accent-dark);
+	border-color: var(--e7s-accent-dark);
+}
+
+.erp7sync-plan-cta.loading {
+	opacity: 0.6;
+	pointer-events: none;
+}
+
+/* Cancel: quiet red outline, filled on hover. */
 .erp7sync-btn-cancel {
-	color: #b32d2e !important;
-	border-color: #b32d2e !important;
-	background: #fff !important;
+	color: var(--e7s-danger) !important;
+	border-color: var(--e7s-danger) !important;
+	background: transparent !important;
 }
 
 .erp7sync-btn-cancel:hover,
 .erp7sync-btn-cancel:focus {
 	color: #fff !important;
-	background: #b32d2e !important;
-	border-color: #8a2424 !important;
+	background: var(--e7s-danger) !important;
 }
 
-/* Legacy */
-.odoo-subscription-plans { max-width: none; margin: 0; padding: 0; }
-.odoo-plans-grid { display: contents; }
+/* ---- Trust signals ---- */
+.erp7sync-trust {
+	background: var(--e7s-accent-tint);
+	border: 1px solid var(--e7s-accent-border);
+	border-radius: 10px;
+	padding: 12px 14px;
+}
 
-/* Subscription date meta rows on the service card */
+.erp7sync-trust__headline {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	margin: 0 0 8px;
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--e7s-accent-dark);
+}
+
+.erp7sync-trust__headline .dashicons {
+	width: 16px;
+	height: 16px;
+	font-size: 16px;
+	color: var(--e7s-accent);
+}
+
+.erp7sync-trust__items {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+
+.erp7sync-trust__items li {
+	position: relative;
+	margin: 0;
+	padding-left: 18px;
+	font-size: 12px;
+	line-height: 1.5;
+	color: #50575e;
+}
+
+.erp7sync-trust__items li::before {
+	content: "•";
+	position: absolute;
+	left: 5px;
+	color: var(--e7s-accent);
+}
+
+/* One-liner trust note under the in-table CTA. */
+.erp7sync-trust-mini {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	margin: 6px 0 0;
+	font-size: 11.5px;
+	color: var(--e7s-muted);
+	white-space: nowrap;
+}
+
+.erp7sync-trust-mini .dashicons {
+	width: 14px;
+	height: 14px;
+	font-size: 14px;
+	color: var(--e7s-accent);
+}
+
+/* ---- Usage meters ---- */
+.erp7sync-usage {
+	background: #f6f7f7;
+	border: 1px solid var(--e7s-border);
+	border-radius: 10px;
+	padding: 14px 16px;
+}
+
+.erp7sync-usage__title {
+	margin: 0 0 10px;
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--e7s-ink);
+}
+
+.erp7sync-usage__row {
+	display: grid;
+	grid-template-columns: 90px minmax(0, 1fr) 64px;
+	align-items: center;
+	gap: 10px;
+	margin-bottom: 8px;
+}
+
+.erp7sync-usage__label {
+	font-size: 12.5px;
+	color: var(--e7s-ink);
+}
+
+.erp7sync-usage__bar {
+	display: block;
+	height: 8px;
+	border-radius: 999px;
+	background: #e0e0e0;
+	overflow: hidden;
+}
+
+.erp7sync-usage__fill {
+	display: block;
+	height: 100%;
+	border-radius: 999px;
+	transition: width 0.3s ease;
+}
+
+.erp7sync-usage__fill--ok {
+	background: var(--e7s-accent);
+}
+
+.erp7sync-usage__fill--warn {
+	background: #dba617;
+}
+
+.erp7sync-usage__fill--full {
+	background: var(--e7s-danger);
+}
+
+.erp7sync-usage__count {
+	font-size: 12px;
+	color: var(--e7s-muted);
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+}
+
+.erp7sync-usage__resets {
+	margin: 6px 0 0;
+	font-size: 11.5px;
+	color: var(--e7s-muted);
+}
+
+.erp7sync-usage__fallback {
+	margin: 0;
+	font-size: 12.5px;
+	color: var(--e7s-muted);
+}
+
+.erp7sync-usage__unlimited {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--e7s-ok);
+}
+
+.erp7sync-usage__unlimited .dashicons {
+	color: var(--e7s-ok);
+}
+
+/* ---- Comparison table ---- */
+.erp7sync-compare-wrap {
+	overflow-x: auto;
+	border: 1px solid var(--e7s-border);
+	border-radius: 10px;
+}
+
+.erp7sync-compare-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 12.5px;
+}
+
+.erp7sync-compare-table th,
+.erp7sync-compare-table td {
+	padding: 6px 12px;
+	text-align: left;
+	border-bottom: 1px solid #f0f0f1;
+	vertical-align: middle;
+}
+
+.erp7sync-compare-table thead th {
+	background: #fff;
+	font-weight: 600;
+	color: var(--e7s-ink);
+	border-bottom: 1px solid var(--e7s-border);
+	padding-top: 10px;
+	padding-bottom: 9px;
+	vertical-align: top;
+}
+
+.erp7sync-compare-table__feature {
+	width: 52%;
+}
+
+.erp7sync-compare-table thead th:nth-child(2),
+.erp7sync-compare-table tbody td:nth-child(2),
+.erp7sync-compare-table thead th:nth-child(3),
+.erp7sync-compare-table tbody td:nth-child(3) {
+	text-align: center;
+	white-space: nowrap;
+}
+
+/* Plan header cells: name + price subline (+ badge on Pro). */
+.erp7sync-compare-table__plan-badge {
+	display: inline-block;
+	margin-bottom: 3px;
+	padding: 1px 8px;
+	border-radius: 999px;
+	background: var(--e7s-accent);
+	color: #fff;
+	font-size: 9px;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+}
+
+.erp7sync-compare-table__plan-name {
+	display: block;
+	font-size: 13px;
+	font-weight: 700;
+	line-height: 1.25;
+}
+
+.erp7sync-compare-table__plan-sub {
+	display: block;
+	margin-top: 1px;
+	font-size: 11px;
+	font-weight: 500;
+	color: var(--e7s-muted);
+}
+
+.erp7sync-compare-table__pro {
+	color: var(--e7s-accent-dark);
+}
+
+.erp7sync-compare-table__pro .erp7sync-compare-table__plan-sub {
+	color: var(--e7s-accent);
+	font-weight: 600;
+}
+
+/* Highlight the whole Pro column. */
+.erp7sync-compare-table thead th:nth-child(3),
+.erp7sync-compare-table tbody tr:not(.erp7sync-compare-table__section) td:nth-child(3) {
+	background: linear-gradient(180deg, rgba(113, 75, 103, 0.05) 0%, rgba(113, 75, 103, 0.03) 100%);
+	border-left: 1px solid var(--e7s-accent-border);
+	border-right: 1px solid var(--e7s-accent-border);
+}
+
+.erp7sync-compare-table thead th:nth-child(3) {
+	border-top: 3px solid var(--e7s-accent);
+}
+
+.erp7sync-compare-table tbody th[scope="row"] {
+	font-weight: 400;
+	color: var(--e7s-ink);
+}
+
+.erp7sync-compare-table tbody tr:not(.erp7sync-compare-table__section):hover {
+	background: #fafafa;
+}
+
+.erp7sync-compare-table__section th {
+	background: var(--e7s-accent-tint);
+	color: var(--e7s-accent-dark);
+	font-size: 10.5px;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	padding-top: 6px;
+	padding-bottom: 6px;
+}
+
+/* Collapsible feature groups: header row stays, detail rows hide. */
+.erp7sync-compare-group.is-collapsed tr:not(.erp7sync-compare-table__section) {
+	display: none;
+}
+
+.erp7sync-compare-toggle {
+	display: flex;
+	align-items: center;
+	width: 100%;
+	margin: -6px -12px;
+	padding: 6px 12px;
+	background: none;
+	border: 0;
+	cursor: pointer;
+	font: inherit;
+	color: inherit;
+	text-transform: inherit;
+	letter-spacing: inherit;
+	text-align: left;
+}
+
+.erp7sync-compare-toggle:hover,
+.erp7sync-compare-toggle:focus {
+	color: var(--e7s-accent);
+}
+
+.erp7sync-compare-toggle__count {
+	margin-left: 6px;
+	padding: 0 7px;
+	border-radius: 999px;
+	background: #fff;
+	border: 1px solid var(--e7s-accent-border);
+	color: var(--e7s-accent-dark);
+	font-size: 10px;
+	line-height: 16px;
+}
+
+.erp7sync-compare-toggle__chevron {
+	margin-left: auto;
+	transition: transform 0.15s ease;
+}
+
+.erp7sync-compare-toggle[aria-expanded="true"] .erp7sync-compare-toggle__chevron {
+	transform: rotate(180deg);
+}
+
+.erp7sync-compare-table__section .dashicons {
+	width: 15px;
+	height: 15px;
+	font-size: 15px;
+	color: var(--e7s-accent);
+	vertical-align: text-bottom;
+	margin-right: 4px;
+}
+
+.erp7sync-compare-yes {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 16px;
+	height: 16px;
+	border-radius: 50%;
+	background: #e6f4ea;
+	color: var(--e7s-ok);
+	font-size: 10px;
+	font-weight: 700;
+	line-height: 1;
+}
+
+.erp7sync-compare-no {
+	color: #c3c4c7;
+	font-weight: 700;
+}
+
+.erp7sync-limit-chip {
+	display: inline-block;
+	padding: 2px 10px;
+	border-radius: 999px;
+	background: var(--e7s-accent-tint);
+	border: 1px solid var(--e7s-accent-border);
+	color: var(--e7s-accent-dark);
+	font-size: 11.5px;
+	font-weight: 600;
+}
+
+.erp7sync-compare-table__cta td,
+.erp7sync-compare-table__cta th {
+	border-bottom: none;
+	background: #fafafa;
+	padding-top: 12px;
+	padding-bottom: 12px;
+}
+
+.erp7sync-compare-table__cta .odoo-plan-form {
+	margin: 0;
+}
+
+.erp7sync-compare-table__cta .erp7sync-plan-cta {
+	white-space: nowrap;
+}
+
+/* "Current plan" badge */
+.erp7sync-card__badge {
+	display: inline-block;
+	padding: 4px 12px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 600;
+}
+
+.erp7sync-card__badge--active {
+	background: var(--e7s-ok);
+	color: #fff;
+}
+
+/* ---- Subscription dates ---- */
 .erp7sync-subscription-dates {
-	margin: 4px 0 16px;
+	margin: 0;
 	padding: 12px 16px;
 	background: #f6f7f7;
-	border: 1px solid #dcdcde;
-	border-radius: 6px;
-	display: grid;
-	gap: 8px;
+	border: 1px solid var(--e7s-border);
+	border-radius: 10px;
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
 }
 
 .erp7sync-subscription-dates__row {
 	display: flex;
+	align-items: baseline;
 	justify-content: space-between;
-	gap: 16px;
-	font-size: 13px;
+	gap: 12px;
 }
 
-.erp7sync-subscription-dates__row dt {
-	color: #646970;
+.erp7sync-subscription-dates dt {
 	margin: 0;
+	font-size: 12.5px;
+	color: var(--e7s-muted);
 }
 
-.erp7sync-subscription-dates__row dd {
+.erp7sync-subscription-dates dd {
 	margin: 0;
+	font-size: 12.5px;
 	font-weight: 600;
-	color: #1d2327;
+	color: var(--e7s-ink);
+}
+
+/* ---- Social proof (Shopify app rating) ---- */
+.erp7sync-social-proof {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	margin-top: 14px;
+	padding: 16px 14px 14px;
+	border: 1px solid #cfe0ae;
+	border-left: 4px solid #5e8e3e;
+	border-radius: 0 10px 10px 0;
+	background: linear-gradient(135deg, #f4f9ea 0%, #fff 70%);
+	text-decoration: none;
+	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.erp7sync-social-proof:hover,
+.erp7sync-social-proof:focus {
+	border-color: #5e8e3e;
+	box-shadow: 0 3px 10px rgba(94, 142, 62, 0.22);
+}
+
+.erp7sync-social-proof__badge {
+	position: absolute;
+	top: -9px;
+	left: 10px;
+	padding: 1px 10px;
+	border-radius: 999px;
+	background: #5e8e3e;
+	color: #fff;
+	font-size: 10px;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+	line-height: 16px;
+	white-space: nowrap;
+}
+
+.erp7sync-social-proof__icon {
+	width: 44px;
+	height: 44px;
+	border-radius: 10px;
+	flex-shrink: 0;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.erp7sync-social-proof__body {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.erp7sync-social-proof__rating {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	line-height: 1.3;
+}
+
+.erp7sync-social-proof__stars {
+	color: #e8a33d;
+	font-size: 15px;
+	letter-spacing: 1px;
+}
+
+.erp7sync-social-proof__score {
+	font-size: 15px;
+	color: var(--e7s-ink);
+}
+
+.erp7sync-social-proof__count {
+	font-size: 12px;
+	color: var(--e7s-muted);
+}
+
+.erp7sync-social-proof__text {
+	font-size: 12px;
+	line-height: 1.45;
+	color: #3c434a;
+}
+
+/* ---- Responsive: small screens ---- */
+.erp7sync-compare-table {
+	min-width: 520px;
+}
+
+@media ( max-width: 782px ) {
+	.erp7sync-pricing-card {
+		padding: 16px;
+		gap: 12px;
+	}
+
+	.erp7sync-pricing-header h1 {
+		font-size: 20px;
+	}
+
+	.erp7sync-plan-price__amount {
+		font-size: 28px;
+	}
+
+	.erp7sync-plan-cards {
+		gap: 24px;
+	}
+
+	.erp7sync-usage__row {
+		grid-template-columns: 72px minmax(0, 1fr) 52px;
+		gap: 8px;
+	}
+
+	.erp7sync-hero__features li,
+	.erp7sync-trust__items li {
+		font-size: 12.5px;
+	}
+
+	.erp7sync-subscription-dates__row {
+		flex-wrap: wrap;
+	}
+
+	.erp7sync-compare-details > summary {
+		font-size: 13px;
+	}
+
+	.erp7sync-social-proof {
+		flex-wrap: wrap;
+	}
+
+	.erp7sync-pricing-card__footer .odoo-plan-form button,
+	.erp7sync-pricing-card__footer .odoo-cancel-subscription-form button {
+		width: 100%;
+	}
+}
+
+/* ---- White card shell: matches the other settings tabs ---- */
+.erp7sync-pricing-shell {
+	max-width: 1100px;
+}
+
+.erp7sync-pricing-shell .erp7sync-pricing-header h1 {
+	font-size: 20px;
+}
+
+/* Inner cards sit on the white shell: soften to panel styling. */
+.erp7sync-pricing-shell .erp7sync-pricing-card {
+	box-shadow: none;
+}
+
+.erp7sync-pricing-shell .erp7sync-plan-card--free,
+.erp7sync-pricing-shell .erp7sync-compare-details {
+	background: #fbfafb;
+}
+
+/* ---- Free-trial badge on the Pro card ---- */
+.erp7sync-trial-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	align-self: flex-start;
+	padding: 5px 12px;
+	border-radius: 999px;
+	background: #e6f4ea;
+	border: 1px solid #b6dfc2;
+	color: #1e6b2e;
+	font-size: 12px;
+	font-weight: 600;
+}
+
+.erp7sync-trial-badge .dashicons {
+	font-size: 15px;
+	width: 15px;
+	height: 15px;
+	color: #2e7d32;
 }
