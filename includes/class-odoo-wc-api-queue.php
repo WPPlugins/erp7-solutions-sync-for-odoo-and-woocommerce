@@ -102,7 +102,11 @@ class ERP7Sync_Api_Queue {
 				'payload'      => $payload_json,
 				'status'       => self::STATUS_PENDING,
 				'attempts'     => 0,
-				'max_attempts' => 3,
+				// Transient failures (chiefly Odoo rate limiting) now defer the
+				// row instead of discarding it, and each deferral consumes an
+				// attempt. At 3 a throttle window outlasted the retries and the
+				// row died permanently — 816 of 1201 products in one import.
+				'max_attempts' => max( 1, min( 10, (int) apply_filters( 'erp7sync_queue_max_attempts', 5 ) ) ),
 				'created_at'   => $now,
 				'available_at' => $now,
 			),
@@ -489,7 +493,9 @@ class ERP7Sync_Api_Queue {
 			/* translators: %d: maximum number of attempts */
 			return $this->mark_failed( $id, sprintf( __( 'Max attempts (%d) reached', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $max ) );
 		}
-		$available_at = gmdate( 'Y-m-d H:i:s', time() + $delay_seconds );
+		// Must be on the same clock reserve_next() reads with, or the backoff is
+		// either skipped or delayed by the site's UTC offset.
+		$available_at = $this->local_mysql( $delay_seconds );
 		return false !== $wpdb->update(
 			$this->table,
 			array(
@@ -559,6 +565,26 @@ class ERP7Sync_Api_Queue {
 	 * @param int    $stale_minutes Age threshold in minutes (default 5).
 	 * @return int Number of rows marked failed.
 	 */
+	/**
+	 * Timestamp in the same clock the queue is read with.
+	 *
+	 * Every read compares against current_time( 'mysql' ) — site-local wall
+	 * clock. Writers that used gmdate( ..., time() ) were therefore writing UTC
+	 * into a local-clock column: on UTC+ sites retry backoff was skipped
+	 * entirely (rows became eligible immediately) and on UTC- sites rows went
+	 * invisible for the length of the offset.
+	 *
+	 * WordPress forces PHP's default timezone to UTC, so
+	 * strtotime( current_time( 'mysql' ) ) yields the local wall clock as an
+	 * epoch, and gmdate() formats it back without shifting it again.
+	 *
+	 * @param int $offset_seconds Seconds to add (negative for a past cutoff).
+	 * @return string MySQL datetime on the site-local clock.
+	 */
+	private function local_mysql( $offset_seconds = 0 ) {
+		return gmdate( 'Y-m-d H:i:s', strtotime( current_time( 'mysql' ) ) + (int) $offset_seconds );
+	}
+
 	public function fail_stale_awaiting_webhook( $type, $stale_minutes = 5 ) {
 		global $wpdb;
 		$this->ensure_table_exists();
@@ -567,7 +593,31 @@ class ERP7Sync_Api_Queue {
 			return 0;
 		}
 		$stale_minutes = max( 1, absint( $stale_minutes ) );
-		$cutoff        = gmdate( 'Y-m-d H:i:s', strtotime( current_time( 'mysql' ) ) - ( $stale_minutes * MINUTE_IN_SECONDS ) );
+		$cutoff        = $this->local_mysql( -1 * $stale_minutes * MINUTE_IN_SECONDS );
+		$now           = current_time( 'mysql' );
+
+		// A missing webhook usually means the service is pacing itself against
+		// Odoo's rate limit, not that the item is unimportable — so send the row
+		// back to pending and let it be dispatched again rather than discarding
+		// it. Rows that have used up their attempts still fail for good, so a
+		// genuinely dead job cannot loop forever.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$requeued = (int) $wpdb->query( $wpdb->prepare(
+			"UPDATE {$this->table}
+			SET status = %s, attempts = attempts + 1, reserved_at = NULL,
+				available_at = %s, middleware_job_id = NULL,
+				error_message = %s
+			WHERE type = %s AND status = %s
+			AND attempts + 1 < max_attempts
+			AND COALESCE(processed_at, reserved_at, created_at) < %s",
+			self::STATUS_PENDING,
+			$now,
+			__( 'No webhook within the timeout — re-queued for another attempt.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			$type,
+			self::STATUS_AWAITING_WEBHOOK,
+			$cutoff
+		) );
+
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$affected = $wpdb->query( $wpdb->prepare(
 			"UPDATE {$this->table}
@@ -576,11 +626,17 @@ class ERP7Sync_Api_Queue {
 			AND COALESCE(processed_at, reserved_at, created_at) < %s",
 			self::STATUS_FAILED,
 			__( 'Timed out waiting for the middleware webhook.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-			current_time( 'mysql' ),
+			$now,
 			$type,
 			self::STATUS_AWAITING_WEBHOOK,
 			$cutoff
 		) );
+
+		if ( $requeued > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
+			$logger = new ERP7Sync_Logger();
+			$logger->info( sprintf( 'Webhook timeout: re-queued %d row(s) for another attempt.', $requeued ), 'queue' );
+		}
+
 		return false === $affected ? 0 : (int) $affected;
 	}
 
@@ -677,9 +733,13 @@ class ERP7Sync_Api_Queue {
 		$stale_minutes = max( 1, absint( $stale_minutes ) );
 		$type          = $type ? sanitize_text_field( (string) $type ) : null;
 
-		$cutoff_ts = time() - ( $stale_minutes * MINUTE_IN_SECONDS );
-		$cutoff    = gmdate( 'Y-m-d H:i:s', $cutoff_ts );
-		$now       = current_time( 'mysql' );
+		// reserved_at is written with current_time( 'mysql' ), so the cutoff has
+		// to be on that same clock. With a UTC cutoff this compared wrong in both
+		// directions: on UTC- sites it matched every in-flight row and yanked it
+		// back to pending mid-request (duplicate imports/exports), and on UTC+
+		// sites it never matched, so genuinely stuck rows were never recovered.
+		$cutoff = $this->local_mysql( -1 * $stale_minutes * MINUTE_IN_SECONDS );
+		$now    = current_time( 'mysql' );
 
 		$failed_error = sprintf(
 			/* translators: %d: number of minutes a job was stuck in processing */
@@ -768,8 +828,10 @@ class ERP7Sync_Api_Queue {
 		$this->ensure_table_exists();
 
 		$hours = max( 1, absint( $hours ) );
-		$cutoff_ts = time() - ( $hours * HOUR_IN_SECONDS );
-		$cutoff    = gmdate( 'Y-m-d H:i:s', $cutoff_ts );
+		// processed_at / created_at are written on the local clock too, so a UTC
+		// cutoff either never deleted (UTC+) or deleted completed rows early
+		// (UTC-), which corrupts the "X imported, Y failed" run totals.
+		$cutoff = $this->local_mysql( -1 * $hours * HOUR_IN_SECONDS );
 
 		$deleted = (int) $wpdb->query(
 			$wpdb->prepare(

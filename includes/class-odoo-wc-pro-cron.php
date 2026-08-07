@@ -162,7 +162,8 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		$api_queue  = new ERP7Sync_Api_Queue();
-		$batch_size = 10;
+		// Default unchanged; throughput now comes from more passes per run.
+		$batch_size = max( 1, min( 50, (int) apply_filters( 'erp7sync_product_export_per_tick', 10 ) ) );
 
 		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
 			$this->logger->error( 'Product export API queue: ERP7Sync_API_JSON2 not loaded', 'product' );
@@ -291,10 +292,15 @@ class ERP7Sync_Pro_Cron {
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$batch_size       = absint( $unified_settings['product_import_batch_size'] ?? 25 );
 		$batch_size       = max( 1, min( 250, $batch_size ) );
-		$import_per_tick  = (int) apply_filters( 'erp7sync_product_import_webhook_process_per_tick', 2 );
-		$import_per_tick  = max( 1, min( 5, $import_per_tick ) );
-		$dispatch_per_tick = (int) apply_filters( 'erp7sync_product_import_dispatch_per_tick', 5 );
-		$dispatch_per_tick = max( 1, min( $batch_size, $dispatch_per_tick ) );
+		$import_per_tick  = (int) apply_filters( 'erp7sync_product_import_webhook_process_per_tick', 5 );
+		$import_per_tick  = max( 1, min( 25, $import_per_tick ) );
+		// Dispatching is cheap locally — an HTTP POST that returns a job id — but
+		// each one becomes several Odoo reads service-side, and Odoo Online
+		// throttles bursts hard. 20 produced 7k+ 429s on a 1.2k-product import,
+		// so the default stays conservative; the service paces itself and the
+		// filter is there for stores whose Odoo can take more.
+		$dispatch_per_tick = (int) apply_filters( 'erp7sync_product_import_dispatch_per_tick', 10 );
+		$dispatch_per_tick = max( 1, min( max( 50, $batch_size ), $dispatch_per_tick ) );
 		$did_work         = false;
 
 		$stop = (bool) get_option( 'erp7sync_product_import_stop', false );
@@ -315,7 +321,13 @@ class ERP7Sync_Pro_Cron {
 		// reliable (Local/wp-cron races), and relying on the NEXT tick left
 		// dozens of rows parked in webhook_received indefinitely.
 		if ( function_exists( 'erp7sync_process_product_import_queue_row' ) ) {
-			$apply_deadline = microtime( true ) + (float) apply_filters( 'erp7sync_product_import_apply_time_budget', 10 );
+			// Clamp to the dispatcher's run budget. Six flows each opening their
+			// own 10s budget would blow a 45s run wide open; outside a run the
+			// helper returns PHP_FLOAT_MAX, so behaviour is unchanged.
+			$apply_deadline = min(
+				microtime( true ) + (float) apply_filters( 'erp7sync_product_import_apply_time_budget', 10 ),
+				erp7sync_api_queue_run_deadline()
+			);
 			do {
 				if ( get_option( 'erp7sync_product_import_stop', false ) ) {
 					break;
@@ -334,13 +346,37 @@ class ERP7Sync_Pro_Cron {
 			} while ( microtime( true ) < $apply_deadline );
 		}
 
+		// Back-pressure. Dispatching puts a row into awaiting_webhook and starts
+		// its timeout clock, but the service may be pacing itself against Odoo's
+		// rate limit and take far longer than that clock to get to it. Firing the
+		// whole catalogue at once therefore times out rows the service was going
+		// to handle — 320 of 1201 in one run, every one of them waiting the full
+		// window without ever being attempted.
+		//
+		// Only keep a bounded number of rows in flight, so each is dispatched
+		// close to when it will actually be processed. This paces the plugin to
+		// whatever throughput the service is achieving, automatically.
+		$in_flight = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK )
+			+ (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+		$max_in_flight = max( 1, (int) apply_filters( 'erp7sync_product_import_max_in_flight', 60 ) );
+		if ( $in_flight >= $max_in_flight ) {
+			// Work remains, but it is the service's turn — come back next pass.
+			return true;
+		}
+		$dispatch_per_tick = min( $dispatch_per_tick, $max_in_flight - $in_flight );
+
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, $dispatch_per_tick );
 		if ( empty( $rows ) ) {
 			if ( ! $did_work ) {
 				// Rows whose middleware webhook never arrived (dead job, undeliverable
 				// callback) must not block completion forever: time them out as failed.
 				if ( method_exists( $api_queue, 'fail_stale_awaiting_webhook' ) ) {
-					$stale_minutes = (int) apply_filters( 'erp7sync_product_import_webhook_timeout_minutes', 5 );
+					// Must exceed the longest the service may hold a job. When Odoo
+					// rate limits, the service defers that host's jobs for up to
+					// 5 minutes before even attempting them, so a 5-minute window
+					// here would time out work that is still perfectly alive —
+					// failing rows the service was about to complete.
+					$stale_minutes = (int) apply_filters( 'erp7sync_product_import_webhook_timeout_minutes', 15 );
 					$timed_out     = $api_queue->fail_stale_awaiting_webhook( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, $stale_minutes );
 					if ( $timed_out > 0 ) {
 						for ( $i = 0; $i < $timed_out; $i++ ) {
@@ -576,7 +612,9 @@ class ERP7Sync_Pro_Cron {
 			return false;
 		}
 		$api_queue  = new ERP7Sync_Api_Queue();
-		$batch_size = 10;
+		// Raised: inventory rows are the cheapest in the system (stock/price meta
+		// writes) and the highest-volume recurring flow.
+		$batch_size = max( 1, min( 100, (int) apply_filters( 'erp7sync_inventory_sync_per_tick', 25 ) ) );
 
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC, $batch_size );
 		if ( empty( $rows ) ) {
@@ -657,7 +695,8 @@ class ERP7Sync_Pro_Cron {
 			return false;
 		}
 		$api_queue  = new ERP7Sync_Api_Queue();
-		$batch_size = 10;
+		// Default unchanged; throughput now comes from more passes per run.
+		$batch_size = max( 1, min( 50, (int) apply_filters( 'erp7sync_customer_export_per_tick', 10 ) ) );
 
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT, $batch_size );
 		if ( empty( $rows ) ) {

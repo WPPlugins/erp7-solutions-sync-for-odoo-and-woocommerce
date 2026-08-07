@@ -4,7 +4,7 @@ Tags: odoo, odoo integration, erp, woocommerce sync, invoice
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.2.0
+Stable tag: 2.2.1
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -172,6 +172,20 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 
 == Changelog ==
 
+= 2.2.1 =
+* Fixed - Odoo 19 and newer no longer ask for a username; those versions sign in with the API key alone, and the field is marked "Not required"
+* Fixed - Saving connection details now tests them, so a wrong database or password is reported straight away instead of the plugin still showing "Connected"
+* Fixed - Connection errors now appear in the Odoo Connection form itself, next to the field that needs correcting
+* Added - A wrong database name is now matched against your Odoo address, and the suggested name can be applied in one click
+* Added - Dashboard setup checklist showing which of product, order and customer sync are switched on, with a link to each; it collapses once all three are on
+* Added - Support email and call-booking links in the API settings card
+* Changed - Saving your connection now takes you to the configuration page, and saving configuration takes you to the dashboard
+* Changed - Product, order and customer setup tabs move to the end once your store is connected
+* Fixed - Queued work now retries on the correct schedule on stores not set to UTC; some stores retried immediately and others waited hours
+* Fixed - Large imports and exports now drain many times faster; queued items were only being processed once a minute regardless of backlog
+* Fixed - Rate-limited Odoo instances now back off and resume instead of failing repeatedly
+* Fixed - Server version now shows "-" when it is unknown, instead of incorrectly reporting 14.0
+
 = 2.2.0 =
 * Added - Product, customer, inventory and real-time sync are now built into this plugin (the separate Pro add-on is retired and no longer needed)
 * Added - Free service plan now includes 10 orders, 10 products and 10 customers synced per month; paid plans remove the limits
@@ -216,6 +230,9 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 * Dashboard, logging, HPOS-compatible order handling
 
 == Upgrade Notice ==
+
+= 2.2.1 =
+Connection fixes for Odoo 19+ (no username needed) and much faster bulk imports and exports. If your store is on Odoo 19 or newer, re-save your connection after updating.
 
 = 2.2.0 =
 Product, customer and inventory sync are now built into this plugin — the separate Pro add-on is no longer needed. The free service plan includes 10 orders, 10 products and 10 customers synced per month.

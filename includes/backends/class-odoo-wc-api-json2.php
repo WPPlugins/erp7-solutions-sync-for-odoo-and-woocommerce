@@ -463,6 +463,33 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$retry_after = (int) wp_remote_retrieve_header( $response, 'retry-after' );
 			}
 			$delay = $retry_after > 0 ? min( $retry_after, 30 ) : min( 5 * ( 2 ** $retry_count ), 30 );
+
+			// Tell the dispatcher to stop starting new work until the window
+			// passes. Without this, the rest of the run keeps hitting the same
+			// wall and every row burns its own backoff.
+			set_transient( 'erp7sync_api_rate_limited_until', time() + $delay, $delay + MINUTE_IN_SECONDS );
+
+			// Sleeping here holds a PHP worker doing nothing. A short wait is
+			// worth it to avoid re-queueing; a long one is not — the queue is
+			// itself the retry mechanism, and release_for_retry() defers the row
+			// without occupying anything.
+			$max_inline = max( 0, (int) apply_filters( 'erp7sync_api_max_inline_retry_sleep', 8 ) );
+			if ( $delay > $max_inline ) {
+				$this->logger->warning(
+					sprintf( 'JSON-2 rate limited (429) for %s/%s. Deferring to the queue for %ds instead of blocking.', $model, $method, $delay ),
+					'api'
+				);
+				return new WP_Error(
+					'odoo_rate_limited',
+					sprintf(
+						/* translators: %d: seconds until the rate limit window clears */
+						__( 'Too Many Requests — rate limited by Odoo. Retrying in %d seconds.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$delay
+					),
+					array( 'retry_after' => $delay, 'status' => 429 )
+				);
+			}
+
 			$this->logger->warning(
 				sprintf( 'JSON-2 rate limited (429) for %s/%s. Waiting %ds before retry (attempt %d/4).', $model, $method, $delay, $retry_count + 1 ),
 				'api'

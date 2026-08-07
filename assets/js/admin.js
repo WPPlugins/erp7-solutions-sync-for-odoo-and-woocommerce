@@ -1554,6 +1554,42 @@
         }, 100);
     });
 
+    // Setup checklist: remember a manual collapse/expand so the card does not
+    // fight the user on every page load. The stored value is tied to the
+    // completion state, so when the last area is switched on the PHP default
+    // (collapsed) wins again instead of a stale "open" reopening it.
+    $(function() {
+        const $setup = $('.erp7sync-setup[data-erp7sync-setup-state]');
+        if (!$setup.length) {
+            return;
+        }
+
+        const KEY = 'erp7sync_setup_open';
+        const state = $setup.attr('data-erp7sync-setup-state');
+        let stored = null;
+
+        try {
+            stored = JSON.parse(window.localStorage.getItem(KEY) || 'null');
+        } catch (e) {
+            stored = null;
+        }
+
+        if (stored && stored.state === state && typeof stored.open === 'boolean') {
+            $setup.prop('open', stored.open);
+        }
+
+        $setup.on('toggle', function() {
+            try {
+                window.localStorage.setItem(KEY, JSON.stringify({
+                    state: state,
+                    open: this.open
+                }));
+            } catch (e) {
+                // Private browsing or a full quota — the PHP default still applies.
+            }
+        });
+    });
+
     // Expose for Pro add-on scripts.
     window.ERP7SyncAdmin = OdooAdmin;
 

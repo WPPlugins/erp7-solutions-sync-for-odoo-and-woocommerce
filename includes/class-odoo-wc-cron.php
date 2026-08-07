@@ -17,6 +17,21 @@ if ( ! defined( 'ABSPATH' ) ) {
 class ERP7Sync_Cron {
 
 	/**
+	 * Option holding the drain lock (expiry timestamp). Autoloaded 'no'.
+	 */
+	const API_QUEUE_LOCK_OPTION = 'erp7sync_api_queue_lock';
+
+	/**
+	 * Deadline of the drain pass currently running, as a microtime float.
+	 *
+	 * Published so nested per-flow budgets can clamp themselves to the run
+	 * rather than each opening their own. 0.0 when no run is in progress.
+	 *
+	 * @var float
+	 */
+	public static $run_deadline = 0.0;
+
+	/**
 	 * Logger instance.
 	 *
 	 * @var ERP7Sync_Logger
@@ -41,6 +56,9 @@ class ERP7Sync_Cron {
 		add_action( 'erp7sync_process_api_queue_order_import', array( $this, 'process_api_queue_order_import' ) );
 		// Unified API queue dispatcher (preferred single entry point).
 		add_action( 'erp7sync_process_api_queue_all', array( $this, 'process_api_queue_all' ) );
+		// On-demand boost. A separate hook name so it can be scheduled even
+		// while the recurring dispatcher above is registered.
+		add_action( 'erp7sync_process_api_queue_boost', array( $this, 'process_api_queue_all' ) );
 
 		// Queue cleanup cron
 		add_action( 'erp7sync_cleanup_queue', array( $this, 'cleanup_old_queue_records' ) );
@@ -265,30 +283,133 @@ class ERP7Sync_Cron {
 			set_transient( 'erp7sync_api_queue_shutdown_throttle', 1, $throttle );
 			return;
 		}
-		set_transient( 'erp7sync_api_queue_shutdown_throttle', 1, $throttle );
+		// Hand the response back to the visitor BEFORE draining. Without this the
+		// browser's connection stays open for however long the drain takes — up
+		// to the 8s foreground budget — on an ordinary front-end page view.
+		// The PHP worker is still busy, but nobody is waiting on it.
+		$this->close_request_before_background_work();
+
 		$this->logger->debug( sprintf( 'API queue: running dispatcher on shutdown (%d pending, no-cron fallback)', $pending ), 'queue' );
 		$this->process_api_queue_all();
+		// Set the throttle AFTER the run, not before: a run can now last longer
+		// than the throttle window, and starting the clock up front meant the
+		// window had already expired by the time the run finished — so the next
+		// request would start another one immediately.
+		set_transient( 'erp7sync_api_queue_shutdown_throttle', 1, $throttle );
+	}
+
+	/**
+	 * Ask for a drain pass as soon as possible.
+	 *
+	 * This used to schedule 'erp7sync_process_api_queue_all' and bail out
+	 * whenever that hook already had a recurring schedule — which it always
+	 * does. Every "kick" after enqueueing work was therefore a no-op, and the
+	 * queue drained at the recurring interval no matter how deep the backlog
+	 * was. Scheduling a DIFFERENT hook sidesteps that: the recurring dispatcher
+	 * and the on-demand boost can coexist.
+	 *
+	 * Kept under the original method name so the ~25 existing call sites across
+	 * the plugin start working without being touched.
+	 *
+	 * @param int $delay_seconds Seconds to wait before the boost runs.
+	 * @return void
+	 */
+	/**
+	 * Flush and close the client connection so background work does not keep a
+	 * visitor's browser waiting.
+	 *
+	 * Only meaningful on PHP-FPM (fastcgi_finish_request) or LiteSpeed. On other
+	 * SAPIs this is a no-op and the foreground time budget is the only guard —
+	 * which is why that budget stays small.
+	 *
+	 * Called at shutdown priority 999, so the page output has already been
+	 * produced; anything a later shutdown callback tries to print would be
+	 * discarded, which is why this only runs when there is queue work to do.
+	 *
+	 * @return void
+	 */
+	private function close_request_before_background_work() {
+		if ( 'cli' === PHP_SAPI ) {
+			return;
+		}
+		if ( ! apply_filters( 'erp7sync_api_queue_close_connection_early', true ) ) {
+			return;
+		}
+		// Push whatever is buffered out to the client first.
+		while ( ob_get_level() > 0 ) {
+			@ob_end_flush(); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- A closed buffer must not fatal here.
+		}
+		@flush(); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+
+		if ( function_exists( 'fastcgi_finish_request' ) ) {
+			fastcgi_finish_request();
+		} elseif ( function_exists( 'litespeed_finish_request' ) ) {
+			litespeed_finish_request();
+		}
 	}
 
 	private function schedule_api_queue_all( $delay_seconds = 5 ) {
-		$delay_seconds = max( 1, absint( $delay_seconds ) );
-		// If dispatcher is already on a recurring schedule, don't add single events.
-		if ( wp_get_schedule( 'erp7sync_process_api_queue_all' ) ) {
+		$delay_seconds = max( 1, min( 60, absint( $delay_seconds ) ) );
+
+		// One pending boost is enough, however many rows were just enqueued.
+		if ( get_transient( 'erp7sync_api_queue_boost_pending' ) ) {
 			return;
 		}
-		if ( function_exists( 'as_next_scheduled_action' ) ) {
-			$next = as_next_scheduled_action( 'erp7sync_process_api_queue_all', array(), $this->get_api_queue_dispatcher_as_group() );
-			if ( $next ) {
+
+		if ( function_exists( 'as_schedule_single_action' ) && function_exists( 'as_next_scheduled_action' ) ) {
+			$group = $this->get_api_queue_dispatcher_as_group();
+			if ( as_next_scheduled_action( 'erp7sync_process_api_queue_boost', array(), $group ) ) {
 				return;
 			}
-		}
-		if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
-			wp_schedule_single_event( time() + $delay_seconds, 'erp7sync_process_api_queue_all' );
+			as_schedule_single_action( time() + $delay_seconds, 'erp7sync_process_api_queue_boost', array(), $group );
+		} elseif ( ! wp_next_scheduled( 'erp7sync_process_api_queue_boost' ) ) {
+			wp_schedule_single_event( time() + $delay_seconds, 'erp7sync_process_api_queue_boost' );
 			// Avoid spawn_cron() on admin UI — it can stall Local loopback; cron will pick this up.
 			if ( ! is_admin() && ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
 				spawn_cron();
 			}
 		}
+
+		set_transient( 'erp7sync_api_queue_boost_pending', 1, $delay_seconds + 30 );
+	}
+
+	/**
+	 * Claim the right to run a drain pass.
+	 *
+	 * add_option() is used rather than a transient because it compiles to an
+	 * INSERT that fails when the row exists — genuinely atomic. A
+	 * get_transient()/set_transient() pair is check-then-act and races, which is
+	 * exactly the situation here: the Action Scheduler loopback, WP-Cron and the
+	 * shutdown runner can all fire within the same second.
+	 *
+	 * The stored value is an expiry timestamp, so a lock orphaned by a PHP fatal
+	 * heals itself rather than blocking the queue forever.
+	 *
+	 * @return bool True when this process owns the run.
+	 */
+	private function acquire_api_queue_lock() {
+		$ttl = max( 60, (int) apply_filters( 'erp7sync_api_queue_lock_ttl', 5 * MINUTE_IN_SECONDS ) );
+
+		if ( add_option( self::API_QUEUE_LOCK_OPTION, time() + $ttl, '', 'no' ) ) {
+			return true;
+		}
+
+		$expires = (int) get_option( self::API_QUEUE_LOCK_OPTION, 0 );
+		if ( $expires > 0 && $expires < time() ) {
+			delete_option( self::API_QUEUE_LOCK_OPTION );
+			return (bool) add_option( self::API_QUEUE_LOCK_OPTION, time() + $ttl, '', 'no' );
+		}
+
+		return false;
+	}
+
+	/**
+	 * Release the drain lock. Safe to call when not held.
+	 *
+	 * @return void
+	 */
+	private function release_api_queue_lock() {
+		delete_option( self::API_QUEUE_LOCK_OPTION );
 	}
 
 	/**
@@ -300,6 +421,12 @@ class ERP7Sync_Cron {
 	 * @return void
 	 */
 	public function process_api_queue_all() {
+		// One drainer at a time. Without this, a run that outlives the tick
+		// interval would overlap the next one and both would hold PHP workers.
+		if ( ! $this->acquire_api_queue_lock() ) {
+			return;
+		}
+
 		// Ensure legacy per-type events don't keep firing alongside the dispatcher.
 		wp_clear_scheduled_hook( 'erp7sync_process_api_queue' );
 		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_products' );
@@ -308,21 +435,159 @@ class ERP7Sync_Cron {
 		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_customers' );
 		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_order_import' );
 
-		$has_more = false;
+		// A fatal bypasses finally; make sure the lock still goes.
+		register_shutdown_function( array( $this, 'release_api_queue_lock_on_shutdown' ) );
 
-		// Process in priority order.
+		$budget          = $this->get_api_queue_run_budget();
+		$deadline        = microtime( true ) + $budget;
+		self::$run_deadline = $deadline;
+		$hit_deadline    = false;
+		$passes          = 0;
+
+		try {
+			do {
+				if ( $this->api_queue_is_cooling_off() ) {
+					$this->logger->debug( 'API queue: rate limited upstream, ending run early', 'queue' );
+					break;
+				}
+				if ( $this->api_queue_memory_pressure_high() ) {
+					$this->logger->debug( 'API queue: memory pressure, ending run early', 'queue' );
+					break;
+				}
+
+				$has_more = $this->run_api_queue_pass();
+				$passes++;
+
+				if ( ! $has_more ) {
+					break;
+				}
+				// Never start a pass we cannot finish: rows reserved and then
+				// abandoned sit in "processing" until the stale sweep.
+				if ( ( $deadline - microtime( true ) ) < 5.0 ) {
+					$hit_deadline = true;
+					break;
+				}
+			} while ( true );
+		} finally {
+			self::$run_deadline = 0.0;
+			$this->release_api_queue_lock();
+		}
+
+		if ( $passes > 1 ) {
+			$this->logger->debug( sprintf( 'API queue: drained %d passes in one run', $passes ), 'queue' );
+		}
+
+		// Work remains and we ran out of budget: continue in a fresh request
+		// rather than holding this one open.
+		if ( $hit_deadline && $this->extend_api_queue_chain() ) {
+			$this->schedule_api_queue_all( 5 );
+		} else {
+			delete_transient( 'erp7sync_api_queue_chain' );
+		}
+	}
+
+	/**
+	 * Release the lock from a shutdown handler (fatals bypass finally).
+	 *
+	 * @return void
+	 */
+	public function release_api_queue_lock_on_shutdown() {
+		if ( self::$run_deadline > 0.0 ) {
+			$this->release_api_queue_lock();
+			self::$run_deadline = 0.0;
+		}
+	}
+
+	/**
+	 * One drain pass over every flow, in priority order.
+	 *
+	 * @return bool True when at least one flow still has work.
+	 */
+	private function run_api_queue_pass() {
+		$has_more = false;
 		$has_more = $this->process_api_queue( false ) || $has_more; // order export
 		// Pro catalog queues (products/customers/inventory) — only when Pro is loaded.
 		$has_more = (bool) apply_filters( 'erp7sync_process_api_queue_all_pro', $has_more );
 		$has_more = $this->process_api_queue_order_import( false ) || $has_more; // order import
+		return $has_more;
+	}
 
-		// If the dispatcher isn't on a recurring schedule (WP or Action Scheduler), self-reschedule when work remains.
-		if ( $has_more && ! wp_get_schedule( 'erp7sync_process_api_queue_all' ) ) {
-			if ( ! function_exists( 'as_next_scheduled_action' )
-				|| ! as_next_scheduled_action( 'erp7sync_process_api_queue_all', array(), $this->get_api_queue_dispatcher_as_group() ) ) {
-				$this->schedule_api_queue_all( 30 );
+	/**
+	 * How long this run may spend draining.
+	 *
+	 * Background contexts get a generous budget; a run triggered from a live
+	 * front-end request gets a small one, because it is holding a PHP-FPM worker
+	 * that a visitor may be waiting on. Always clamped to whatever the host's
+	 * max_execution_time actually allows, rather than calling set_time_limit().
+	 *
+	 * @return float Seconds.
+	 */
+	private function get_api_queue_run_budget() {
+		$is_background = ( defined( 'DOING_CRON' ) && DOING_CRON )
+			|| ( defined( 'WP_CLI' ) && WP_CLI )
+			|| ( function_exists( 'did_action' ) && did_action( 'action_scheduler_before_execute' ) > 0 );
+
+		$budget = (float) apply_filters(
+			'erp7sync_api_queue_run_time_budget',
+			$is_background ? 45.0 : 8.0,
+			$is_background
+		);
+		$budget = max( 3.0, min( 120.0, $budget ) );
+
+		$max_exec = (int) ini_get( 'max_execution_time' );
+		if ( $max_exec > 0 ) {
+			if ( defined( 'WP_START_TIMESTAMP' ) ) {
+				$started = (float) WP_START_TIMESTAMP;
+			} elseif ( isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ) {
+				$started = (float) $_SERVER['REQUEST_TIME_FLOAT'];
+			} else {
+				$started = microtime( true );
 			}
+			$remaining = $max_exec - ( microtime( true ) - $started ) - 5.0;
+			$budget    = min( $budget, max( 2.0, $remaining ) );
 		}
+
+		return $budget;
+	}
+
+	/**
+	 * Whether the service told us to back off recently.
+	 *
+	 * @return bool
+	 */
+	private function api_queue_is_cooling_off() {
+		$until = (int) get_transient( 'erp7sync_api_rate_limited_until' );
+		return $until > 0 && $until > time();
+	}
+
+	/**
+	 * Whether we are close enough to the memory limit to stop draining.
+	 *
+	 * @return bool
+	 */
+	private function api_queue_memory_pressure_high() {
+		$limit = wp_convert_hr_to_bytes( ini_get( 'memory_limit' ) );
+		return $limit > 0 && memory_get_usage( true ) > ( $limit * 0.80 );
+	}
+
+	/**
+	 * Bounded continuation across requests.
+	 *
+	 * Each link is its own short, individually bounded request — no long-lived
+	 * process for a host to kill — but the chain has to end, or a permanently
+	 * backed-up queue would boost forever.
+	 *
+	 * @return bool True when another link may be scheduled.
+	 */
+	private function extend_api_queue_chain() {
+		$max  = max( 1, min( 200, (int) apply_filters( 'erp7sync_api_queue_max_chain', 40 ) ) );
+		$used = (int) get_transient( 'erp7sync_api_queue_chain' );
+		if ( $used >= $max ) {
+			$this->logger->debug( sprintf( 'API queue: chain limit (%d) reached, falling back to the normal schedule', $max ), 'queue' );
+			return false;
+		}
+		set_transient( 'erp7sync_api_queue_chain', $used + 1, 10 * MINUTE_IN_SECONDS );
+		return true;
 	}
 
 	/**
@@ -333,7 +598,10 @@ class ERP7Sync_Cron {
 			return false;
 		}
 		$api_queue = new ERP7Sync_Api_Queue();
-		$batch_size = 10;
+		// Default unchanged: these rows do real WooCommerce work, and throughput
+		// now comes from the dispatcher running many passes per run rather than
+		// from a fatter batch. Filterable for stores that want to push harder.
+		$batch_size = max( 1, min( 50, (int) apply_filters( 'erp7sync_order_export_per_tick', 10 ) ) );
 		$stop = (bool) get_option( 'erp7sync_order_export_stop', false );
 		if ( $stop ) {
 			$api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );

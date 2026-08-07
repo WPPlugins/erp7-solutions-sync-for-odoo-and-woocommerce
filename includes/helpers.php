@@ -296,6 +296,122 @@ function erp7sync_realtime_queue_type() {
 }
 
 /**
+ * Guess the Odoo database name from an instance URL.
+ *
+ * Odoo Online serves one database per subdomain, so https://acme.odoo.com is
+ * almost always database "acme" — the single most common setup mistake is
+ * mistyping it. Deliberately returns nothing for self-hosted instances, where
+ * the database name is arbitrary and a confident wrong guess would send the
+ * admin down the wrong path.
+ *
+ * @param string $url Odoo instance URL.
+ * @return string Suggested database name, or '' when it cannot be inferred.
+ */
+function erp7sync_suggest_database_from_url( $url ) {
+	$url = trim( (string) $url );
+	if ( '' === $url ) {
+		return '';
+	}
+	if ( ! preg_match( '#^https?://#i', $url ) ) {
+		$url = 'https://' . $url;
+	}
+	$host = wp_parse_url( $url, PHP_URL_HOST );
+	if ( ! $host ) {
+		return '';
+	}
+	$host = strtolower( $host );
+
+	// Only *.odoo.com (and odoo.sh style subdomains) are predictable.
+	if ( ! preg_match( '/^([a-z0-9][a-z0-9-]*)\.odoo\.com$/', $host, $matches ) ) {
+		return '';
+	}
+	// "www.odoo.com" is the marketing site, not a customer instance.
+	if ( 'www' === $matches[1] ) {
+		return '';
+	}
+	return $matches[1];
+}
+
+/**
+ * Deadline of the API-queue drain pass currently running.
+ *
+ * Lets per-flow time budgets clamp themselves to the enclosing run instead of
+ * each opening their own. Returns PHP_FLOAT_MAX outside a run, so callers can
+ * min() against it unconditionally.
+ *
+ * @return float microtime deadline.
+ */
+function erp7sync_api_queue_run_deadline() {
+	if ( class_exists( 'ERP7Sync_Cron' ) && ERP7Sync_Cron::$run_deadline > 0.0 ) {
+		return (float) ERP7Sync_Cron::$run_deadline;
+	}
+	return PHP_FLOAT_MAX;
+}
+
+/**
+ * Whether a failure message describes a temporary condition worth retrying.
+ *
+ * Rate limiting is the important case: Odoo Online and the service in front of
+ * it throttle bulk runs, and a throttled item is not a broken item. Anything
+ * not matched here is treated as a real failure, so genuine data errors still
+ * fail fast rather than looping.
+ *
+ * @param string $message Failure message reported by the service.
+ * @return bool
+ */
+function erp7sync_is_transient_sync_failure( $message ) {
+	$message = strtolower( trim( (string) $message ) );
+	if ( '' === $message ) {
+		return false;
+	}
+	$patterns = array(
+		'too many requests',
+		'rate limit',
+		'rate-limited',
+		'429',
+		'timed out',
+		'timeout',
+		'temporarily unavailable',
+		'service unavailable',
+		'503',
+		'502',
+		'504',
+		'connection reset',
+		'econnreset',
+		'etimedout',
+	);
+	foreach ( $patterns as $pattern ) {
+		if ( false !== strpos( $message, $pattern ) ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * How long to wait before retrying a transient failure.
+ *
+ * Rate limits get a longer pause than a one-off timeout — retrying a throttled
+ * request too soon simply earns another 429.
+ *
+ * @param string $message Failure message reported by the service.
+ * @return int Seconds.
+ */
+function erp7sync_transient_retry_delay( $message ) {
+	$message = strtolower( (string) $message );
+	$is_rate_limited = ( false !== strpos( $message, 'too many requests' ) )
+		|| ( false !== strpos( $message, 'rate limit' ) )
+		|| ( false !== strpos( $message, '429' ) );
+	/**
+	 * Filter the retry delay applied to a temporary sync failure.
+	 *
+	 * @param int    $delay   Seconds to wait.
+	 * @param string $message Failure message.
+	 */
+	return (int) apply_filters( 'erp7sync_transient_retry_delay', $is_rate_limited ? 120 : 30, $message );
+}
+
+/**
  * Clear the running flag for flows that have actually finished, and remember
  * them briefly so the widget can report the outcome.
  *
@@ -1954,6 +2070,76 @@ function erp7sync_render_help_menu() {
 }
 
 /**
+ * Setup checklist for the dashboard: what is configured, and what is next.
+ *
+ * A step counts as done once its tab has been saved — the keys below only exist
+ * in the unified settings after a save, so "never visited" is distinguishable
+ * from "visited and turned off". Turning a sync off is a decision, not an
+ * incomplete step, so it still counts as done.
+ *
+ * @return array<int, array>
+ */
+function erp7sync_setup_steps() {
+	// Read the unified settings option directly. erp7sync_get_settings() returns
+	// a narrow legacy-shaped view (connection fields plus a few config keys) and
+	// does NOT carry the per-area flags below, so checking it reported every
+	// step as untouched no matter what had been saved.
+	$settings = (array) get_option( 'erp7sync_integration_settings', array() );
+
+	// Presence is not a usable signal: these keys are seeded with 'no' before
+	// anyone visits the tab, so "key exists" marked every area complete. Use the
+	// value — an area counts once it is actually switched on.
+	$enabled = function ( $key ) use ( $settings ) {
+		$value = $settings[ $key ] ?? '';
+		return in_array( $value, array( 'yes', '1', 1, true ), true );
+	};
+
+	return array(
+		array(
+			'key'   => 'products',
+			'label' => __( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'desc'  => __( 'Choose how products and stock move between Odoo and WooCommerce.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'url'   => admin_url( 'admin.php?page=wc-odoo-settings&tab=products' ),
+			'done'  => $enabled( 'product_sync_enabled' ) || $enabled( 'inventory_sync_enabled' ),
+		),
+		array(
+			'key'   => 'orders',
+			'label' => __( 'Order sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'desc'  => __( 'Decide when orders are sent to Odoo and whether they come back.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'url'   => admin_url( 'admin.php?page=wc-odoo-settings&tab=orders' ),
+			'done'  => $enabled( 'order_sync_enabled' ),
+		),
+		array(
+			'key'   => 'customers',
+			'label' => __( 'Customer sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'desc'  => __( 'Pick which customer roles are exported to Odoo, and when.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'url'   => admin_url( 'admin.php?page=wc-odoo-settings&tab=customers' ),
+			'done'  => $enabled( 'customer_export_enabled' ),
+		),
+	);
+}
+
+/**
+ * Support links for use inside a settings card.
+ *
+ * Same destinations as the admin-footer line, but placed where people actually
+ * get stuck — connecting Odoo is where setup most often stalls, and the footer
+ * is easy to miss.
+ *
+ * @return string HTML.
+ */
+function erp7sync_support_inline_links() {
+	$parts = array(
+		'<a href="' . esc_url( erp7sync_support_email_url() ) . '">' . esc_html( ERP7SYNC_SUPPORT_EMAIL ) . '</a>',
+		'<a href="' . esc_url( ERP7SYNC_SUPPORT_CALL_URL ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Schedule a call', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>',
+	);
+	return '<p class="erp7sync-card-support"><span class="dashicons dashicons-sos" aria-hidden="true"></span> '
+		. '<strong>' . esc_html__( 'Need help?', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong> '
+		. implode( ' <span class="erp7sync-card-support__sep">·</span> ', $parts )
+		. '</p>';
+}
+
+/**
  * Quiet support line in the admin footer of the plugin's own pages.
  *
  * @param string $text Existing footer text.
@@ -2382,9 +2568,17 @@ function erp7sync_render_sync_widget() {
 			return fetch( ajaxUrl, { method: 'POST', credentials: 'same-origin', body: data } ).then( function( r ) { return r.json(); } );
 		}
 
+		var ackSent = false;
+
 		function renderDone( done ) {
 			el.hidden = false;
 			el.classList.add( 'is-done' );
+			// Consume the result the first time it is shown, so navigating or
+			// refreshing inside the retention window doesn't replay it.
+			if ( ! ackSent ) {
+				ackSent = true;
+				post( 'erp7sync_ack_sync_completion' ).catch( function() {} );
+			}
 			heading.textContent = done.length > 1 ? i18n.doneMany.replace( '%d', done.length ) : i18n.done;
 			stopAll.hidden = true;
 			body.innerHTML = done.map( function( d ) {

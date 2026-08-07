@@ -85,6 +85,49 @@ abstract class ERP7Sync_API_Base {
 	 *
 	 * @return bool|WP_Error True on success, WP_Error on failure.
 	 */
+	/**
+	 * Whether a registration failure means "these credentials are wrong" as
+	 * opposed to "we could not reach the service right now".
+	 *
+	 * Only the former must block the login fallback — a connector hiccup should
+	 * not lock a working store out of its own settings screen.
+	 *
+	 * @param WP_Error $error Error returned by register().
+	 * @return bool
+	 */
+	protected function is_credential_rejection( $error ) {
+		if ( ! is_wp_error( $error ) ) {
+			return false;
+		}
+
+		$data       = $error->get_error_data();
+		$error_code = is_array( $data ) && isset( $data['error_code'] ) ? (string) $data['error_code'] : '';
+
+		$rejections = array(
+			'DATABASE_NOT_FOUND',
+			'INVALID_CREDENTIALS',
+			'INVALID_API_KEY',
+			'INVALID_CREDS',
+			'AUTHENTICATION_FAILED',
+			'ODOO_HOST_UNREACHABLE',
+			'MISSING_REQUIRED_FIELDS',
+		);
+		if ( in_array( $error_code, $rejections, true ) ) {
+			return true;
+		}
+
+		// The connector does not always send a machine code; fall back to the
+		// message, which is what the admin sees anyway.
+		$message = strtolower( $error->get_error_message() );
+		foreach ( array( 'invalid', 'not found', 'authentication', 'access denied', 'api key', 'credential', 'unauthor', 'validation', 'missing required' ) as $needle ) {
+			if ( false !== strpos( $message, $needle ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
 	public function authenticate() {
 		$domain = erp7sync_get_setting( 'domain', get_site_url() );
 
@@ -98,7 +141,25 @@ abstract class ERP7Sync_API_Base {
 		// Throttle so a persistently failing key doesn't add a slow XML-RPC register to every single
 		// API call. The throttle is cleared when settings are saved, so a real key change re-registers
 		// immediately; otherwise we retry at most once per window.
-		if ( $this->credentials_changed_since_registration() && false === get_transient( 'erp7sync_force_register_throttle' ) ) {
+		$erp7sync_creds_changed = $this->credentials_changed_since_registration();
+
+		// The throttle stops a persistently failing key adding a slow register to
+		// every API call — but it must never turn into a false "Connected". While
+		// throttled we still know the last attempt was rejected, so return that
+		// instead of falling through to /auth/login, which only sends the domain
+		// and therefore succeeds against the previously stored credentials.
+		if ( $erp7sync_creds_changed && false !== get_transient( 'erp7sync_force_register_throttle' ) ) {
+			$erp7sync_last_error = get_transient( 'erp7sync_last_register_error' );
+			if ( ! empty( $erp7sync_last_error ) && is_array( $erp7sync_last_error ) ) {
+				return new WP_Error(
+					'registration_failed',
+					(string) ( $erp7sync_last_error['message'] ?? __( 'The saved Odoo credentials were rejected.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+					array( 'error_code' => (string) ( $erp7sync_last_error['error_code'] ?? 'INVALID_CREDS' ) )
+				);
+			}
+		}
+
+		if ( $erp7sync_creds_changed && false === get_transient( 'erp7sync_force_register_throttle' ) ) {
 			set_transient( 'erp7sync_force_register_throttle', time(), 120 );
 			$this->logger->info( 'Odoo credentials changed since last registration; forcing re-register to push new key', 'api' );
 			$this->token = '';
@@ -107,8 +168,36 @@ abstract class ERP7Sync_API_Base {
 			if ( ! is_wp_error( $register_result ) ) {
 				return $register_result;
 			}
-			// If forced re-register failed, fall through to the normal login/register flow below.
-			$this->logger->warning( 'Forced re-register failed, falling back to login flow: ' . $register_result->get_error_message(), 'api' );
+			// The re-register failed. Whether we may fall through to /auth/login
+			// depends on WHY.
+			//
+			// /auth/login sends only the domain, so the service answers using the
+			// credentials it already has stored — the previous, working ones. If
+			// the new credentials were REJECTED, falling through hides that
+			// completely: the admin saves a wrong database or API key, gets a
+			// token issued against the old credentials, and the UI reports
+			// "Connected" while the settings on screen are invalid.
+			//
+			// So only fall through for transient problems (network, connector
+			// down). A rejection must surface.
+			if ( $this->is_credential_rejection( $register_result ) ) {
+				$this->logger->warning( 'Re-register rejected the new Odoo credentials: ' . $register_result->get_error_message(), 'api' );
+				// Remember it so calls made while the throttle is active report the
+				// real reason instead of silently logging in with the old key.
+				$erp7sync_reject_data = $register_result->get_error_data();
+				set_transient(
+					'erp7sync_last_register_error',
+					array(
+						'message'    => $register_result->get_error_message(),
+						'error_code' => is_array( $erp7sync_reject_data ) && isset( $erp7sync_reject_data['error_code'] )
+							? $erp7sync_reject_data['error_code']
+							: 'INVALID_CREDS',
+					),
+					15 * MINUTE_IN_SECONDS
+				);
+				return $register_result;
+			}
+			$this->logger->warning( 'Forced re-register failed (transient), falling back to login flow: ' . $register_result->get_error_message(), 'api' );
 		}
 
 		$login_payload = array( 'domain' => $domain );
@@ -163,7 +252,15 @@ abstract class ERP7Sync_API_Base {
 		$odoo_username = isset( $settings['odoo_username'] ) ? trim( $settings['odoo_username'] ) : '';
 		$odoo_password = isset( $settings['odoo_password'] ) ? trim( $settings['odoo_password'] ) : ( isset( $settings['password'] ) ? trim( $settings['password'] ) : '' );
 
-		if ( empty( $odoo_url ) || empty( $odoo_database ) || empty( $odoo_username ) || empty( $odoo_password ) ) {
+		// Odoo 19+ authenticates with the API key alone — requiring a username
+		// there would block registration for a correctly configured store.
+		$erp7sync_reg_version    = isset( $settings['version'] ) ? trim( (string) $settings['version'] ) : '';
+		$erp7sync_reg_normalized = $this->normalize_version( $erp7sync_reg_version );
+		$erp7sync_reg_major      = isset( $erp7sync_reg_normalized['major'] ) ? (int) $erp7sync_reg_normalized['major'] : 0;
+		$erp7sync_needs_username = ( $erp7sync_reg_major > 0 && $erp7sync_reg_major < 19 );
+
+		if ( empty( $odoo_url ) || empty( $odoo_database ) || empty( $odoo_password )
+			|| ( $erp7sync_needs_username && empty( $odoo_username ) ) ) {
 			$missing = array();
 			if ( empty( $odoo_url ) ) {
 				$missing[] = 'Odoo URL';
@@ -171,7 +268,7 @@ abstract class ERP7Sync_API_Base {
 			if ( empty( $odoo_database ) ) {
 				$missing[] = 'Database';
 			}
-			if ( empty( $odoo_username ) ) {
+			if ( $erp7sync_needs_username && empty( $odoo_username ) ) {
 				$missing[] = 'Username';
 			}
 			if ( empty( $odoo_password ) ) {
@@ -246,6 +343,9 @@ abstract class ERP7Sync_API_Base {
 				}
 				// Record which credentials were pushed so future authenticate() calls can detect changes.
 				update_option( 'erp7sync_registered_credentials_hash', $this->get_credentials_hash() );
+				// These credentials work now — drop any remembered rejection.
+				delete_transient( 'erp7sync_last_register_error' );
+				delete_transient( 'erp7sync_suggested_database' );
 				$this->logger->info( 'Registration successful', 'api' );
 				return true;
 			}
@@ -255,6 +355,16 @@ abstract class ERP7Sync_API_Base {
 		$error_code    = isset( $body['data']['error_code'] ) ? $body['data']['error_code'] : 'UNKNOWN_ERROR';
 		$database      = isset( $body['data']['database'] ) ? $body['data']['database'] : '';
 		$suggestion    = isset( $body['data']['suggestion'] ) ? $body['data']['suggestion'] : '';
+
+		// The service probed the database implied by the Odoo host and confirmed
+		// it works. Remember it so the settings screen can offer it as a
+		// one-click correction rather than making the admin retype it.
+		$suggested_database = isset( $body['data']['suggested_database'] ) ? sanitize_text_field( (string) $body['data']['suggested_database'] ) : '';
+		if ( '' !== $suggested_database ) {
+			set_transient( 'erp7sync_suggested_database', $suggested_database, 15 * MINUTE_IN_SECONDS );
+		} else {
+			delete_transient( 'erp7sync_suggested_database' );
+		}
 
 		if ( $this->is_subscription_required_auth_error( $error_message ) && 'free' !== $plan_type ) {
 			$this->logger->info( 'Registration rejected for subscription, retrying with plan_type free', 'api' );
@@ -367,8 +477,20 @@ abstract class ERP7Sync_API_Base {
 		$odoo_password = isset( $settings['odoo_password'] ) ? trim( $settings['odoo_password'] ) : ( isset( $settings['password'] ) ? trim( $settings['password'] ) : '' );
 		$version       = isset( $settings['version'] ) ? trim( (string) $settings['version'] ) : '';
 
-		// Require the same fields register() requires; otherwise a hash would be meaningless.
-		if ( '' === $odoo_url || '' === $odoo_database || '' === $odoo_username || '' === $odoo_password ) {
+		// Require the fields register() actually needs, which depend on version:
+		// Odoo 19+ authenticates with the API key alone and legitimately has no
+		// username. Demanding one here returned an empty hash for every Odoo 19
+		// store, so credentials_changed_since_registration() always answered
+		// "unchanged" — no forced re-register, and a wrong URL/database/API key
+		// silently fell through to a domain-only login that reported "Connected".
+		$normalized = $this->normalize_version( $version );
+		$major      = isset( $normalized['major'] ) ? (int) $normalized['major'] : 0;
+		$needs_username = ( $major > 0 && $major < 19 );
+
+		if ( '' === $odoo_url || '' === $odoo_database || '' === $odoo_password ) {
+			return '';
+		}
+		if ( $needs_username && '' === $odoo_username ) {
 			return '';
 		}
 
@@ -514,15 +636,24 @@ abstract class ERP7Sync_API_Base {
 	}
 
 	/**
-	 * Get Odoo server version formatted for connector (e.g. "19.0", "14.0").
+	 * Get Odoo server version formatted for connector (e.g. "19.0", "18.0").
 	 * Used so the connector can identify version and request type (legacy vs JSON-2).
 	 *
-	 * @return string Version string in X.0 format.
+	 * Returns "-" when the version is genuinely unknown — which is the normal
+	 * state before credentials validate, since detection needs a working
+	 * connection. This previously reported "14.0", which was a guess and a
+	 * damaging one: the service stores it, and version drives transport
+	 * selection (>=19 uses JSON-2, below that XML-RPC), so an Odoo Online store
+	 * that never validated was recorded as 14 and would then be talked to over
+	 * the wrong protocol. "-" carries no digits, so the service discards it and
+	 * runs its own detection instead of trusting a fabricated number.
+	 *
+	 * @return string Version string in X.0 format, or "-" when unknown.
 	 */
 	protected function get_odoo_server_version_formatted() {
 		$version   = $this->get_effective_odoo_version();
 		$normalized = isset( $version['normalized'] ) ? $version['normalized'] : '';
-		return is_string( $normalized ) && $normalized !== '' ? $normalized : '14.0';
+		return is_string( $normalized ) && $normalized !== '' ? $normalized : '-';
 	}
 
 	/**

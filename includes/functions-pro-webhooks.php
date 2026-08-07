@@ -449,6 +449,15 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			}
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => $log_msg, 'type' => 'info' );
 			$logger->info( sprintf( 'Product export webhook: product %d completed (job_id: %s)', $product_id, $job_id ), 'product' );
+		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ) ) ) {
+			// Temporary (rate limit / timeout): retry rather than discard, and
+			// don't stamp a sync error on the product for something that is
+			// about to be attempted again.
+			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( '⏳ Product %d temporarily failed (%s) — will retry', $product_id, $message ), 'type' => 'warning' );
+			$logger->warning( sprintf( 'Product export webhook: product %d rate-limited/temporary (job_id: %s) - %s — queued for retry', $product_id, $job_id, $message ), 'product' );
+			if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+				wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
+			}
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			update_post_meta( $product_id, '_odoo_sync_error', sanitize_text_field( $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
@@ -528,6 +537,28 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				erp7sync_decrement_product_import_remaining();
 				erp7sync_maybe_finalize_product_import_run();
 			}
+		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ) ) ) {
+			// Rate limits and timeouts are temporary: Odoo (or the service in
+			// front of it) is asking us to slow down, not telling us this
+			// product cannot be imported. Marking the row failed here threw the
+			// item away permanently and made a throttled run look like a
+			// catastrophic one. release_for_retry() still gives up for good once
+			// max_attempts is reached.
+			$logger->warning( sprintf( 'Product import webhook: template %d rate-limited/temporary failure (job_id: %s) - %s — queued for retry', $template_id, $job_id, $message ), 'product-import' );
+			if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+				erp7sync_append_realtime_sync_log(
+					sprintf(
+						/* translators: 1: template id, 2: message */
+						__( 'Template %1$d: temporary failure (%2$s) — will retry automatically', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$template_id,
+						$message ? (string) $message : __( 'rate limited', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					),
+					'warning'
+				);
+			}
+			if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+				wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
+			}
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			$logger->error( sprintf( 'Product import webhook: template %d failed (job_id: %s) - %s', $template_id, $job_id, $message ), 'product-import' );
@@ -576,6 +607,11 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				} else {
 					$api_queue->mark_completed( $row['id'] );
 				}
+			}
+		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ) ) ) {
+			// Temporary: retry instead of counting it as a failed item.
+			if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+				wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
 			}
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );

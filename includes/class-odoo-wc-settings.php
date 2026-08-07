@@ -31,6 +31,17 @@ class ERP7Sync_Settings {
 	private static $unified_settings_cache = null;
 
 	/**
+	 * Connection error recorded by the last settings save, if any.
+	 *
+	 * Read from its transient once per request in render() and displayed inside
+	 * the Odoo Connection card, so the message sits next to the fields that need
+	 * correcting rather than only at the top of the screen.
+	 *
+	 * @var string
+	 */
+	private static $connection_save_error = '';
+
+	/**
 	 * Log a debug message through the plugin logger.
 	 *
 	 * @param string $message Log message.
@@ -89,6 +100,7 @@ class ERP7Sync_Settings {
 		// Customer export had no stop endpoint at all — only a "reset stuck
 		// export" GET link. Route it through the same canonical stop.
 		add_action( 'wp_ajax_erp7sync_stop_customer_export', array( $this, 'ajax_stop_customer_export' ) );
+		add_action( 'wp_ajax_erp7sync_ack_sync_completion', array( $this, 'ajax_ack_sync_completion' ) );
 		add_action( 'wp_ajax_erp7sync_clear_cache', array( $this, 'ajax_clear_cache' ) );
 		add_action( 'wp_ajax_erp7sync_get_cache_status', array( $this, 'ajax_get_cache_status' ) );
 
@@ -432,9 +444,20 @@ class ERP7Sync_Settings {
 			}
 		}
 
-		// Show success message if settings were saved.
+		// A connection failure recorded during save. Read (and cleared) once here,
+		// then rendered inside the Odoo Connection card next to the fields that
+		// need fixing — see render_connection_tab().
+		$erp7sync_save_error = get_transient( 'erp7sync_settings_save_error' );
+		if ( ! empty( $erp7sync_save_error ) ) {
+			delete_transient( 'erp7sync_settings_save_error' );
+			self::$connection_save_error = (string) $erp7sync_save_error;
+		}
+
+		// Show success message if settings were saved. Suppressed when the save
+		// produced a connection error above — "saved successfully" next to a
+		// failure notice reads as a contradiction.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only admin notice flag after options save.
-		if ( isset( $_GET['settings-updated'] ) && 'true' === sanitize_text_field( wp_unslash( $_GET['settings-updated'] ) ) ) {
+		if ( empty( $erp7sync_save_error ) && isset( $_GET['settings-updated'] ) && 'true' === sanitize_text_field( wp_unslash( $_GET['settings-updated'] ) ) ) {
 			echo '<div class="notice notice-success is-dismissible"><p>';
 			esc_html_e( 'Settings saved successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 			echo '</p></div>';
@@ -533,14 +556,31 @@ class ERP7Sync_Settings {
 					<?php esc_html_e( 'Dashboard', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 				</a>
 				<?php endif; ?>
-				<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' ) ); ?>"
-				   class="nav-tab <?php echo 'connection' === $active_tab ? 'nav-tab-active' : ''; ?>">
-					<?php esc_html_e( 'API Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-				</a>
-				<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=configuration' ) ); ?>"
-				   class="nav-tab <?php echo 'configuration' === $active_tab ? 'nav-tab-active' : ''; ?> <?php echo ! $connection_configured ? 'nav-tab-disabled' : ''; ?>">
-					<?php esc_html_e( 'Configurations', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-				</a>
+				<?php
+				// Setup tabs (API Settings, Configurations) lead while the store is
+				// still being connected, then move to the end once it works — the
+				// day-to-day tabs are what an established store actually opens.
+				// They stay first whenever the connection is broken, because that
+				// is exactly when they are needed again.
+				$erp7sync_setup_tabs_last = (bool) $is_connected;
+
+				$erp7sync_render_setup_tabs = function () use ( $active_tab, $connection_configured ) {
+					?>
+					<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' ) ); ?>"
+					   class="nav-tab <?php echo 'connection' === $active_tab ? 'nav-tab-active' : ''; ?>">
+						<?php esc_html_e( 'API Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</a>
+					<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=configuration' ) ); ?>"
+					   class="nav-tab <?php echo 'configuration' === $active_tab ? 'nav-tab-active' : ''; ?> <?php echo ! $connection_configured ? 'nav-tab-disabled' : ''; ?>">
+						<?php esc_html_e( 'Configurations', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</a>
+					<?php
+				};
+
+				if ( ! $erp7sync_setup_tabs_last ) {
+					$erp7sync_render_setup_tabs();
+				}
+				?>
 				<?php
 				$extra_tabs = apply_filters( 'erp7sync_settings_tabs', array() );
 				if ( is_array( $extra_tabs ) ) {
@@ -584,6 +624,12 @@ class ERP7Sync_Settings {
 						<span class="erp7sync-nav-upgrade-badge"><?php esc_html_e( 'Upgrade', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 					<?php endif; ?>
 				</a>
+				<?php
+				// Connected: setup tabs go last (see above).
+				if ( $erp7sync_setup_tabs_last ) {
+					$erp7sync_render_setup_tabs();
+				}
+				?>
 			</nav>
 			</div><!-- .erp7sync-sticky-top -->
 
@@ -1294,13 +1340,46 @@ class ERP7Sync_Settings {
 					delete_transient( 'erp7sync_connection_test_onload_last' );
 				}
 
-				// If connection is valid after save, redirect to Configuration tab.
+				// If the new credentials actually work, move the admin on to
+				// Configuration; otherwise leave them here to fix them.
+				//
+				// This must be a LIVE test. get_connection_status() only reports
+				// the cached verdict, and the cache was just cleared two lines
+				// above — so it always answered "invalid" and this redirect could
+				// never fire.
 				if ( class_exists( 'ERP7Sync_Connection_Validator' ) ) {
-					$connection_status = ERP7Sync_Connection_Validator::get_connection_status();
-					if ( ! empty( $connection_status['is_valid'] ) ) {
+					// Run the test here rather than via
+					// run_connection_test_and_update_cache() so we keep the
+					// failure MESSAGE, not just a boolean — the admin needs to be
+					// told which field is wrong without hunting for the Test
+					// Connection button.
+					$erp7sync_test_api    = new ERP7Sync_API();
+					$erp7sync_test_result = $erp7sync_test_api->test_connection();
+
+					if ( is_wp_error( $erp7sync_test_result ) ) {
+						$erp7sync_connected  = false;
+						$erp7sync_test_error = $erp7sync_test_result->get_error_message();
+					} else {
+						$erp7sync_connected  = ! empty( $erp7sync_test_result['success'] );
+						$erp7sync_test_error = $erp7sync_connected ? '' : (string) ( $erp7sync_test_result['message'] ?? '' );
+					}
+
+					ERP7Sync_Connection_Validator::update_connection_cache( $erp7sync_connected );
+					update_option( 'erp7sync_last_connection_test', current_time( 'timestamp' ) );
+
+					if ( $erp7sync_connected ) {
+						delete_transient( 'erp7sync_settings_save_error' );
 						wp_safe_redirect( admin_url( 'admin.php?page=wc-odoo-settings&tab=configuration&settings-updated=true' ) );
 						exit;
 					}
+
+					// Carry the reason across the redirect so the admin sees it
+					// immediately after saving, without clicking Test Connection.
+					set_transient(
+						'erp7sync_settings_save_error',
+						$erp7sync_test_error !== '' ? $erp7sync_test_error : __( 'Could not connect to Odoo with these settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						MINUTE_IN_SECONDS
+					);
 				}
 
 				// Post/Redirect/Get: the nav tabs were already rendered from PRE-save state
@@ -1501,7 +1580,88 @@ class ERP7Sync_Settings {
 					<span class="dashicons dashicons-admin-plugins" aria-hidden="true"></span>
 					<h2><?php esc_html_e( 'Odoo Connection', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
 				</div>
+				<?php
+				// Connecting Odoo is where setup most often stalls, so offer a way
+				// to reach a human right here rather than only in the page footer.
+				if ( function_exists( 'erp7sync_support_inline_links' ) ) {
+					echo wp_kses_post( erp7sync_support_inline_links() );
+				}
+				?>
 				<p class="description"><?php esc_html_e( 'Enter your Odoo instance details and credentials, then test the connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+
+				<?php
+				// The last save failed to connect. Shown inside the card, next to
+				// the fields that need correcting, rather than only as a notice at
+				// the top of the screen.
+				$erp7sync_conn_error = self::$connection_save_error;
+				if ( ! empty( $erp7sync_conn_error ) ) :
+					$erp7sync_error_lc = strtolower( $erp7sync_conn_error );
+					// Which field to point at, so the admin is not left guessing.
+					$erp7sync_bad_field = '';
+					if ( false !== strpos( $erp7sync_error_lc, 'database' ) ) {
+						$erp7sync_bad_field = __( 'Database Name', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					} elseif ( false !== strpos( $erp7sync_error_lc, 'api key' ) || false !== strpos( $erp7sync_error_lc, 'password' ) || false !== strpos( $erp7sync_error_lc, 'authentication' ) ) {
+						$erp7sync_bad_field = __( 'Password / API Key', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					} elseif ( false !== strpos( $erp7sync_error_lc, 'host' ) || false !== strpos( $erp7sync_error_lc, 'url' ) || false !== strpos( $erp7sync_error_lc, 'unreachable' ) ) {
+						$erp7sync_bad_field = __( 'Odoo URL', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
+					?>
+					<div class="erp7sync-conn-error" role="alert">
+						<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+						<div>
+							<strong><?php esc_html_e( 'Connection failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+							<?php if ( $erp7sync_bad_field ) : ?>
+								<span class="erp7sync-conn-error__field">
+									<?php
+									printf(
+										/* translators: %s: name of the settings field to correct */
+										esc_html__( 'Check the %s field below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+										esc_html( $erp7sync_bad_field )
+									);
+									?>
+								</span>
+							<?php endif; ?>
+							<p><?php echo nl2br( esc_html( $erp7sync_conn_error ) ); ?></p>
+							<?php
+							// The service verified this database works with the saved
+							// API key, so offer it as a one-click correction.
+							$erp7sync_suggested_db = get_transient( 'erp7sync_suggested_database' );
+							if ( ! empty( $erp7sync_suggested_db ) ) :
+								?>
+								<p class="erp7sync-conn-error__fix">
+									<button type="button" class="button button-secondary erp7sync-apply-db"
+											data-db="<?php echo esc_attr( $erp7sync_suggested_db ); ?>">
+										<?php
+										printf(
+											/* translators: %s: the database name the service verified */
+											esc_html__( 'Use "%s"', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+											esc_html( $erp7sync_suggested_db )
+										);
+										?>
+									</button>
+									<span class="erp7sync-conn-error__fix-hint"><?php esc_html_e( 'then save to reconnect', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								</p>
+								<script>
+								( function() {
+									var btn = document.querySelector( '.erp7sync-apply-db' );
+									if ( ! btn ) { return; }
+									// This block renders ABOVE the form table, so the
+									// field does not exist yet — resolve it when the
+									// button is actually clicked.
+									btn.addEventListener( 'click', function() {
+										var db = document.getElementById( 'erp7sync_database' );
+										if ( ! db ) { return; }
+										db.value = btn.getAttribute( 'data-db' );
+										db.focus();
+										db.dispatchEvent( new Event( 'input' ) );
+										db.scrollIntoView( { block: 'center', behavior: 'smooth' } );
+									} );
+								} )();
+								</script>
+							<?php endif; ?>
+						</div>
+					</div>
+				<?php endif; ?>
 
 			<table class="form-table">
 				<?php // Odoo version is auto-detected on connection (shown in the API Connection bar) — no manual selection. ?>
@@ -1547,25 +1707,112 @@ class ERP7Sync_Settings {
 						<label for="erp7sync_database"><?php esc_html_e( 'Database Name', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
 					<td>
-						<input type="text" id="erp7sync_database" name="erp7sync_database" 
-							   value="<?php echo esc_attr( $unified_settings['database'] ?? get_option( 'erp7sync_database' ) ); ?>" 
+						<?php
+						$erp7sync_db_value = $unified_settings['database'] ?? get_option( 'erp7sync_database' );
+						// On Odoo Online the database is the subdomain, so it can be
+						// suggested from the URL the admin already typed. Only for
+						// *.odoo.com — a self-hosted database name is arbitrary and a
+						// confident wrong guess would be worse than no guess.
+						$erp7sync_db_suggestion = erp7sync_suggest_database_from_url( $unified_settings['odoo_url'] ?? get_option( 'erp7sync_odoo_url' ) );
+						?>
+						<input type="text" id="erp7sync_database" name="erp7sync_database"
+							   value="<?php echo esc_attr( $erp7sync_db_value ); ?>"
 							   class="regular-text" />
 						<p class="description">
 							<?php esc_html_e( 'Your Odoo database name', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 						</p>
+						<p class="description erp7sync-db-suggestion"<?php echo $erp7sync_db_suggestion ? '' : ' hidden'; ?>>
+							<?php esc_html_e( 'Suggested from your Odoo URL:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<button type="button" class="button-link erp7sync-db-suggestion__use"><code class="erp7sync-db-suggestion__value"><?php echo esc_html( (string) $erp7sync_db_suggestion ); ?></code></button>
+							<span class="erp7sync-db-suggestion__hint"><?php esc_html_e( '(click to use)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+						</p>
+						<script>
+						( function() {
+							var urlField = document.getElementById( 'erp7sync_odoo_url' );
+							var dbField  = document.getElementById( 'erp7sync_database' );
+							var wrap     = document.querySelector( '.erp7sync-db-suggestion' );
+							if ( ! urlField || ! dbField || ! wrap ) { return; }
+							var valueEl = wrap.querySelector( '.erp7sync-db-suggestion__value' );
+							var useBtn  = wrap.querySelector( '.erp7sync-db-suggestion__use' );
+
+							// Mirrors erp7sync_suggest_database_from_url() in PHP:
+							// only *.odoo.com, never www.
+							function suggest( url ) {
+								url = ( url || '' ).trim();
+								if ( ! url ) { return ''; }
+								if ( ! /^https?:\/\//i.test( url ) ) { url = 'https://' + url; }
+								var host;
+								try { host = new URL( url ).hostname.toLowerCase(); } catch ( e ) { return ''; }
+								var m = host.match( /^([a-z0-9][a-z0-9-]*)\.odoo\.com$/ );
+								if ( ! m || m[1] === 'www' ) { return ''; }
+								return m[1];
+							}
+
+							function refresh() {
+								var s = suggest( urlField.value );
+								// Nothing to offer, or they already have it right.
+								if ( ! s || s === dbField.value.trim() ) {
+									wrap.hidden = true;
+									return;
+								}
+								valueEl.textContent = s;
+								wrap.hidden = false;
+							}
+
+							useBtn.addEventListener( 'click', function() {
+								dbField.value = valueEl.textContent;
+								dbField.focus();
+								refresh();
+							} );
+							urlField.addEventListener( 'input', refresh );
+							dbField.addEventListener( 'input', refresh );
+							refresh();
+						} )();
+						</script>
 					</td>
 				</tr>
 				
+				<?php
+				// Odoo 19+ authenticates with an API key only — the username is
+				// never sent. Say so plainly once the version is known, instead of
+				// making every admin read the generic 16–18 vs 19+ explanation.
+				$erp7sync_major = 0;
+				if ( class_exists( 'ERP7Sync_Connection_Validator' ) ) {
+					$erp7sync_detected_version = get_option( 'erp7sync_version', '' );
+					if ( '' === $erp7sync_detected_version ) {
+						$erp7sync_detected_version = $unified_settings['version'] ?? '';
+					}
+					if ( preg_match( '/(\d{1,2})/', (string) $erp7sync_detected_version, $erp7sync_vm ) ) {
+						$erp7sync_major = (int) $erp7sync_vm[1];
+					}
+				}
+				$erp7sync_username_unused = ( $erp7sync_major >= 19 );
+				?>
 				<tr>
 					<th scope="row">
-						<label for="erp7sync_username"><?php esc_html_e( 'Username', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						<label for="erp7sync_username">
+							<?php esc_html_e( 'Username', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php if ( $erp7sync_username_unused ) : ?>
+								<span class="erp7sync-field-badge"><?php esc_html_e( 'Not required', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							<?php endif; ?>
+						</label>
 					</th>
 					<td>
-						<input type="text" id="erp7sync_username" name="erp7sync_username" 
-							   value="<?php echo esc_attr( $unified_settings['username'] ?? get_option( 'erp7sync_username' ) ); ?>" 
+						<input type="text" id="erp7sync_username" name="erp7sync_username"
+							   value="<?php echo esc_attr( $unified_settings['username'] ?? get_option( 'erp7sync_username' ) ); ?>"
 							   class="regular-text" />
 						<p class="description">
-							<?php esc_html_e( 'Your Odoo username (usually an email address). Required for Odoo 16–18; for Odoo 19+ it can be left empty when using an API key as the password. The Odoo version is detected automatically when you connect.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php if ( $erp7sync_username_unused ) : ?>
+								<?php
+								printf(
+									/* translators: %d: detected Odoo major version */
+									esc_html__( 'Not used on Odoo %d — authentication uses the API key below, so this field is ignored. You can leave it blank.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+									(int) $erp7sync_major
+								);
+								?>
+							<?php else : ?>
+								<?php esc_html_e( 'Your Odoo username (usually an email address). Required for Odoo 16–18; for Odoo 19+ it can be left empty when using an API key as the password. The Odoo version is detected automatically when you connect.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php endif; ?>
 						</p>
 					</td>
 				</tr>
@@ -1734,6 +1981,13 @@ class ERP7Sync_Settings {
 		delete_transient( 'erp7sync_middleware_circuit_open' );
 		delete_transient( 'erp7sync_middleware_failures' );
 		delete_option( 'erp7sync_connection_status_last' );
+
+		// The cached verdict describes the OLD credentials. It lives for 15
+		// minutes, so without this the API Settings bar kept reporting
+		// "Connected" — and Test Connection kept passing — after the username or
+		// password was changed to something invalid.
+		delete_transient( 'erp7sync_connection_status' );
+		delete_transient( 'erp7sync_last_connection_check' );
 
 		// Odoo-derived facts belong to the old instance.
 		if ( array_intersect( $erp7sync_changed, array( 'odoo_url', 'database', 'username' ) ) ) {
@@ -2718,6 +2972,22 @@ class ERP7Sync_Settings {
 	}
 
 	/**
+	 * AJAX: acknowledge a finished-sync result once it has been shown.
+	 *
+	 * The completion is kept in a short-lived transient so the widget can report
+	 * the outcome. Without this, every page load inside that window replays the
+	 * "Sync complete" card, which reads like the run happened again.
+	 */
+	public function ajax_ack_sync_completion() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+		delete_transient( 'erp7sync_recent_sync_completions' );
+		wp_send_json_success( array( 'acknowledged' => true ) );
+	}
+
+	/**
 	 * AJAX: stop a running customer export.
 	 *
 	 * Not feature-gated — a store must be able to halt work already in flight
@@ -3023,7 +3293,19 @@ class ERP7Sync_Settings {
 
 				$this->save_unified_settings( $settings );
 
-				echo '<div class="notice notice-success is-dismissible"><p>' . esc_html__( 'Settings saved successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p></div>';
+				// Configuration is the last step of setup, so hand the admin on to
+				// the Dashboard rather than leaving them on a form they have
+				// finished with. Post/Redirect/Get also stops a refresh from
+				// re-submitting.
+				$erp7sync_cfg_status = class_exists( 'ERP7Sync_Connection_Validator' )
+					? ERP7Sync_Connection_Validator::get_connection_status()
+					: array();
+				$erp7sync_cfg_target = ! empty( $erp7sync_cfg_status['is_valid'] ) ? 'dashboard' : 'configuration';
+
+				wp_safe_redirect(
+					admin_url( 'admin.php?page=wc-odoo-settings&tab=' . $erp7sync_cfg_target . '&settings-updated=true' )
+				);
+				exit;
 			}
 		}
 

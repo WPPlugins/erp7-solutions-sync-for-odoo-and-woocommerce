@@ -722,3 +722,73 @@
         padding: 12px;
     }
 }
+
+/* Setup checklist: what is configured and what is next. */
+.erp7sync-setup {
+    background: #fff;
+    border: 1px solid #dcc9d7;
+    border-left: 4px solid #714B67;
+    border-radius: 10px;
+    padding: 18px 20px;
+    margin: 0 0 20px;
+    box-shadow: 0 1px 2px rgba(0,0,0,.04);
+}
+.erp7sync-setup.is-complete { border-left-color: #2f8f5b; }
+/* The head is the <summary>: click/Enter/Space toggles the steps below. A
+   grid keeps the badge and chevron right-aligned without a wrapper element,
+   which <summary> would not accept (phrasing content plus one heading only). */
+.erp7sync-setup__head {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    align-items: center;
+    column-gap: 16px;
+    cursor: pointer;
+    list-style: none;
+}
+.erp7sync-setup__head::-webkit-details-marker { display: none; }
+.erp7sync-setup__head::marker { content: ''; }
+.erp7sync-setup__head:focus-visible { outline: 2px solid #714B67; outline-offset: 3px; border-radius: 4px; }
+.erp7sync-setup__head h2 { grid-column: 1; grid-row: 1; margin: 0; font-size: 16px; line-height: 1.3; color: #1d2327; display: flex; align-items: center; gap: 6px; padding: 0; }
+.erp7sync-setup.is-complete h2 .dashicons { color: #2f8f5b; }
+.erp7sync-setup__intro { grid-column: 1; grid-row: 2; margin: 4px 0 0; color: #50575e; font-size: 13px; max-width: 70ch; }
+.erp7sync-setup__count {
+    grid-column: 2; grid-row: 1;
+    background: #f7f2f6; border: 1px solid #e4d6e0; color: #714B67;
+    border-radius: 999px; padding: 3px 12px; font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.erp7sync-setup__chevron {
+    grid-column: 3; grid-row: 1;
+    color: #787c82; transition: transform .15s ease;
+}
+.erp7sync-setup[open] .erp7sync-setup__chevron { transform: rotate(180deg); }
+/* Collapsed, the intro is the only summary of what is left — keep it visible. */
+.erp7sync-setup:not([open]) .erp7sync-setup__intro { margin-bottom: 0; }
+.erp7sync-setup.is-complete .erp7sync-setup__count { background: #edf7f1; border-color: #cfe8db; color: #2f8f5b; }
+.erp7sync-setup__steps { list-style: none !important; margin: 16px 0 0 !important; padding: 0 !important; }
+.erp7sync-setup__step {
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px 0; margin: 0; border-top: 1px solid #f0f0f1; list-style: none;
+}
+.erp7sync-setup__step:first-child { border-top: 0; }
+.erp7sync-setup__marker {
+    flex-shrink: 0; width: 24px; height: 24px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: #f0f0f1; color: #646970; font-size: 12px; font-weight: 600;
+}
+.erp7sync-setup__step.is-done .erp7sync-setup__marker { background: #edf7f1; color: #2f8f5b; }
+.erp7sync-setup__step.is-done .erp7sync-setup__marker .dashicons { font-size: 16px; width: 16px; height: 16px; line-height: 16px; }
+.erp7sync-setup__step.is-next .erp7sync-setup__marker { background: #714B67; color: #fff; }
+.erp7sync-setup__body { flex: 1; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.erp7sync-setup__link { font-weight: 600; text-decoration: none; color: #714B67; font-size: 13.5px; }
+.erp7sync-setup__link:hover { text-decoration: underline; }
+.erp7sync-setup__desc { color: #787c82; font-size: 12.5px; }
+.erp7sync-setup__action { flex-shrink: 0; }
+@media (max-width: 782px) {
+    .erp7sync-setup__step { flex-wrap: wrap; }
+    .erp7sync-setup__action { width: 100%; padding-left: 36px; }
+    /* Narrow: title and chevron share row 1, badge drops under the intro. */
+    .erp7sync-setup__head { grid-template-columns: 1fr auto; }
+    .erp7sync-setup__intro { grid-column: 1 / -1; grid-row: 2; }
+    .erp7sync-setup__count { grid-column: 1; grid-row: 3; justify-self: start; margin-top: 8px; }
+    .erp7sync-setup__chevron { grid-column: 2; grid-row: 1; }
+}

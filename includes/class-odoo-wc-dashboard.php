@@ -38,7 +38,79 @@ class ERP7Sync_Dashboard {
 			if ( function_exists( 'erp7sync_render_announcement_bar' ) ) {
 				erp7sync_render_announcement_bar();
 			}
-			?>
+
+			// Setup guidance: connecting Odoo is only step one — nothing syncs
+			// until products, orders and customers are configured. Show what is
+			// left, in order, with a direct link to each.
+			if ( function_exists( 'erp7sync_setup_steps' ) ) :
+				$erp7sync_steps     = erp7sync_setup_steps();
+				$erp7sync_done      = array_values( array_filter( $erp7sync_steps, function ( $s ) { return ! empty( $s['done'] ); } ) );
+				$erp7sync_pending   = array_values( array_filter( $erp7sync_steps, function ( $s ) { return empty( $s['done'] ); } ) );
+				$erp7sync_total     = count( $erp7sync_steps );
+				$erp7sync_done_n    = count( $erp7sync_done );
+				$erp7sync_next      = $erp7sync_pending[0] ?? null;
+				?>
+				<details class="erp7sync-setup <?php echo $erp7sync_next ? '' : 'is-complete'; ?>" data-erp7sync-setup-state="<?php echo $erp7sync_next ? 'pending' : 'complete'; ?>" <?php echo $erp7sync_next ? 'open' : ''; ?>>
+					<summary class="erp7sync-setup__head">
+						<h2>
+							<?php if ( $erp7sync_next ) : ?>
+								<?php esc_html_e( 'Finish setting up your sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php else : ?>
+								<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
+								<?php esc_html_e( 'Setup complete', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php endif; ?>
+						</h2>
+						<span class="erp7sync-setup__intro">
+							<?php if ( $erp7sync_next ) : ?>
+								<?php
+								printf(
+									/* translators: 1: name of the next setup step, e.g. "Product sync" */
+									esc_html__( 'Your store is connected to Odoo. Next, set up %1$s — nothing syncs until each area is configured.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+									'<strong>' . esc_html( $erp7sync_next['label'] ) . '</strong>'
+								);
+								?>
+							<?php else : ?>
+								<?php esc_html_e( 'Product, order and customer sync are all switched on. You can change any of these at any time.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php endif; ?>
+						</span>
+						<span class="erp7sync-setup__count">
+							<?php
+							printf(
+								/* translators: 1: number of sync areas switched on, 2: total areas */
+								esc_html__( '%1$d of %2$d enabled', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+								(int) $erp7sync_done_n,
+								(int) $erp7sync_total
+							);
+							?>
+						</span>
+						<span class="erp7sync-setup__chevron dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
+					</summary>
+					<ol class="erp7sync-setup__steps">
+						<?php foreach ( $erp7sync_steps as $erp7sync_i => $erp7sync_step ) : ?>
+							<li class="erp7sync-setup__step <?php echo ! empty( $erp7sync_step['done'] ) ? 'is-done' : ''; ?> <?php echo ( $erp7sync_next && $erp7sync_next['key'] === $erp7sync_step['key'] ) ? 'is-next' : ''; ?>">
+								<span class="erp7sync-setup__marker" aria-hidden="true">
+									<?php if ( ! empty( $erp7sync_step['done'] ) ) : ?>
+										<span class="dashicons dashicons-yes"></span>
+									<?php else : ?>
+										<?php echo (int) ( $erp7sync_i + 1 ); ?>
+									<?php endif; ?>
+								</span>
+								<span class="erp7sync-setup__body">
+									<a href="<?php echo esc_url( $erp7sync_step['url'] ); ?>" class="erp7sync-setup__link"><?php echo esc_html( $erp7sync_step['label'] ); ?></a>
+									<span class="erp7sync-setup__desc"><?php echo esc_html( $erp7sync_step['desc'] ); ?></span>
+								</span>
+								<span class="erp7sync-setup__action">
+									<?php if ( ! empty( $erp7sync_step['done'] ) ) : ?>
+										<a href="<?php echo esc_url( $erp7sync_step['url'] ); ?>" class="button button-small"><?php esc_html_e( 'Review', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+									<?php else : ?>
+										<a href="<?php echo esc_url( $erp7sync_step['url'] ); ?>" class="button button-primary button-small"><?php esc_html_e( 'Set up', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+									<?php endif; ?>
+								</span>
+							</li>
+						<?php endforeach; ?>
+					</ol>
+				</details>
+			<?php endif; ?>
 			<!-- Statistics Cards -->
 			<div class="wc-odoo-stats-container">
 				<div class="wc-odoo-stat-card">

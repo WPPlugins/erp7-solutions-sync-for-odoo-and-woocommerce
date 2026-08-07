@@ -2084,3 +2084,80 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
         font-size: 18px;
     }
 }
+
+/* "Not required" marker next to a settings field that this Odoo version ignores. */
+.erp7sync-field-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: #f0f0f1;
+    border: 1px solid #dcdcde;
+    color: #646970;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.6;
+    vertical-align: middle;
+    text-transform: none;
+}
+
+/* Connection failure shown inside the Odoo Connection card. */
+.erp7sync-conn-error {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    margin: 0 0 18px;
+    padding: 12px 14px;
+    border: 1px solid #f0b1b1;
+    border-left: 4px solid #d63638;
+    border-radius: 6px;
+    background: #fcf0f1;
+    color: #1d2327;
+}
+.erp7sync-conn-error .dashicons-warning { color: #d63638; flex-shrink: 0; }
+.erp7sync-conn-error strong { display: block; font-size: 13px; }
+.erp7sync-conn-error__field {
+    display: inline-block;
+    margin-top: 2px;
+    font-size: 12px;
+    color: #8a2424;
+    font-weight: 500;
+}
+.erp7sync-conn-error p { margin: 6px 0 0; font-size: 12.5px; line-height: 1.6; color: #50575e; }
+
+/* Database name suggested from the Odoo URL. */
+.erp7sync-db-suggestion { margin-top: 4px !important; }
+.erp7sync-db-suggestion[hidden] { display: none !important; }
+.erp7sync-db-suggestion__use { padding: 0; border: 0; background: none; cursor: pointer; vertical-align: baseline; }
+.erp7sync-db-suggestion__use code {
+    background: #f0f6fc;
+    border: 1px solid #c5d9ed;
+    border-radius: 3px;
+    padding: 1px 6px;
+    color: #0a4b78;
+    font-size: 12px;
+}
+.erp7sync-db-suggestion__use:hover code { background: #dcebfa; }
+.erp7sync-db-suggestion__hint { color: #787c82; font-size: 11.5px; margin-left: 4px; }
+
+/* Support links inside a settings card (setup help, where people get stuck). */
+.erp7sync-card-support {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin: 0 0 10px !important;
+    padding: 8px 12px;
+    border: 1px solid #dbe4ec;
+    border-radius: 6px;
+    background: #f6f9fc;
+    font-size: 13px;
+    color: #50575e;
+}
+.erp7sync-card-support .dashicons-sos { color: #714B67; font-size: 17px; width: 17px; height: 17px; }
+.erp7sync-card-support strong { color: #1d2327; font-weight: 600; }
+.erp7sync-card-support a { color: #714B67; text-decoration: none; font-weight: 500; }
+.erp7sync-card-support a:hover { text-decoration: underline; }
+.erp7sync-card-support__sep { color: #c3c4c7; }
+.erp7sync-conn-error__fix { margin: 10px 0 0 !important; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.erp7sync-conn-error__fix-hint { font-size: 12px; color: #8a2424; }

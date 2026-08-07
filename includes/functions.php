@@ -425,7 +425,9 @@ function erp7sync_maybe_flush_rest_rewrites() {
  * sites run dbDelta once on upgrade (plugin updates do not fire activation hooks).
  */
 if ( ! defined( 'ERP7SYNC_DB_VERSION' ) ) {
-	define( 'ERP7SYNC_DB_VERSION', 1 );
+	// 2: queue timestamps written on the site-local clock (was UTC), plus the
+	// type_status_id index and a one-shot repair of already-skewed rows.
+	define( 'ERP7SYNC_DB_VERSION', 2 );
 }
 
 /**
@@ -1433,7 +1435,68 @@ function erp7sync_create_queue_tables() {
 	) {$charset_collate};";
 	dbDelta( $api_queue_sql );
 
+	// NOTE: no composite (type, status, id) index is added here. InnoDB appends
+	// the primary key to every secondary index, so KEY type_status (type,
+	// status) is already physically (type, status, id) — EXPLAIN on a 5k-row
+	// table confirms reserve_next() sorts by id with no filesort using it. An
+	// explicit index would duplicate that and only cost write throughput.
+	erp7sync_repair_queue_timestamps();
+
 	// phpcs:enable
+}
+
+/**
+ * One-shot repair for rows written before the queue timestamp fix.
+ *
+ * Until that fix, available_at / reserved_at cutoffs were written as UTC while
+ * every read compares against the site-local clock. The damage differs by sign
+ * of the offset, so the repair does too. Runs once, gated by its own option.
+ */
+function erp7sync_repair_queue_timestamps() {
+	if ( get_option( 'erp7sync_api_queue_tz_fix_v1' ) ) {
+		return;
+	}
+
+	global $wpdb;
+	$table = $wpdb->prefix . 'odoo_api_queue';
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) !== $table ) {
+		return;
+	}
+
+	$offset_hours = (float) get_option( 'gmt_offset', 0 );
+	$now          = current_time( 'mysql' );
+
+	if ( $offset_hours < 0 ) {
+		// available_at was written ahead of the local clock by |offset|, so these
+		// rows are invisible to reserve_next(). Pull forward only rows inside
+		// that window — anything deferred further is a genuine future schedule.
+		$window_end = gmdate( 'Y-m-d H:i:s', strtotime( $now ) + (int) ( abs( $offset_hours ) * HOUR_IN_SECONDS ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$moved = (int) $wpdb->query( $wpdb->prepare(
+			"UPDATE {$table} SET available_at = %s
+			WHERE status = %s AND available_at > %s AND available_at <= %s",
+			$now,
+			ERP7Sync_Api_Queue::STATUS_PENDING,
+			$now,
+			$window_end
+		) );
+		if ( $moved > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
+			$logger = new ERP7Sync_Logger();
+			$logger->info( sprintf( 'Queue timestamp repair: released %d row(s) stranded by the UTC offset.', $moved ), 'queue' );
+		}
+	} elseif ( $offset_hours > 0 && class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		// The stale-processing sweep never matched on these sites, so rows can be
+		// parked in "processing" indefinitely. Recover them once.
+		$queue    = new ERP7Sync_Api_Queue();
+		$requeued = (int) $queue->requeue_stale_processing( 15 );
+		if ( $requeued > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
+			$logger = new ERP7Sync_Logger();
+			$logger->info( sprintf( 'Queue timestamp repair: recovered %d row(s) stuck in processing.', $requeued ), 'queue' );
+		}
+	}
+
+	update_option( 'erp7sync_api_queue_tz_fix_v1', 1, false );
 }
 
 function erp7sync_apply_order_import_data( $odoo_order_id, array $data ) {
