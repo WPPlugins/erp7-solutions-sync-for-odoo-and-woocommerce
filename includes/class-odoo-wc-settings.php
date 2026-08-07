@@ -2896,12 +2896,35 @@ class ERP7Sync_Settings {
 		if ( function_exists( 'erp7sync_finalize_completed_syncs' ) ) {
 			erp7sync_finalize_completed_syncs();
 		}
-		wp_send_json_success(
-			array(
-				'syncs'     => function_exists( 'erp7sync_get_active_syncs' ) ? erp7sync_get_active_syncs() : array(),
-				'completed' => function_exists( 'erp7sync_get_recent_completions' ) ? erp7sync_get_recent_completions() : array(),
-			)
+
+		$erp7sync_payload = array(
+			'syncs'     => function_exists( 'erp7sync_get_active_syncs' ) ? erp7sync_get_active_syncs() : array(),
+			'completed' => function_exists( 'erp7sync_get_recent_completions' ) ? erp7sync_get_recent_completions() : array(),
 		);
+
+		// Live console lines, only for the channels the caller asked for. The
+		// global widget sends no log_channels, so its payload is unchanged —
+		// it polls from every admin screen and must not grow.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above.
+		$erp7sync_requested = isset( $_POST['log_channels'] ) ? sanitize_text_field( wp_unslash( $_POST['log_channels'] ) ) : '';
+		if ( '' !== $erp7sync_requested && function_exists( 'erp7sync_sync_log_channels' ) ) {
+			$erp7sync_known = erp7sync_sync_log_channels();
+			$erp7sync_logs  = array();
+			foreach ( array_filter( array_map( 'sanitize_key', explode( ',', $erp7sync_requested ) ) ) as $erp7sync_channel ) {
+				if ( ! isset( $erp7sync_known[ $erp7sync_channel ] ) ) {
+					continue;
+				}
+				// Refreshing the watch window is what lets a gated channel
+				// accept writes at all — an unwatched run logs nothing.
+				erp7sync_sync_log_touch_watch( $erp7sync_channel );
+				$erp7sync_logs[ $erp7sync_channel ] = erp7sync_sync_log_read( $erp7sync_channel );
+			}
+			if ( $erp7sync_logs ) {
+				$erp7sync_payload['logs'] = $erp7sync_logs;
+			}
+		}
+
+		wp_send_json_success( $erp7sync_payload );
 	}
 
 	/**
@@ -3591,7 +3614,9 @@ class ERP7Sync_Settings {
 						</label>
 					</td>
 				</tr>
-				<tr>
+				<?php // Only meaningful once fiscal positions are switched on; hidden
+				// server-side too so it does not flash in before the JS runs. ?>
+				<tr id="erp7sync-fiscal-position-row"<?php echo $use_fiscal_positions ? '' : ' style="display:none;"'; ?>>
 					<th scope="row">
 						<label for="erp7sync_fiscal_position"><?php esc_html_e( 'Select Fiscal Position', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 					</th>
@@ -4537,6 +4562,7 @@ class ERP7Sync_Settings {
 					<select id="log-filter-type" class="button" style="height: 32px; padding: 0 10px; margin-left: 10px;">
 						<option value="" <?php selected( $filter_type, '' ); ?>><?php esc_html_e( 'All Types', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="info" <?php selected( $filter_type, 'info' ); ?>><?php esc_html_e( 'Info', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+						<option value="activity" <?php selected( $filter_type, 'activity' ); ?>><?php esc_html_e( 'Sync activity', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="success" <?php selected( $filter_type, 'success' ); ?>><?php esc_html_e( 'Success', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="error" <?php selected( $filter_type, 'error' ); ?>><?php esc_html_e( 'Error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="warning" <?php selected( $filter_type, 'warning' ); ?>><?php esc_html_e( 'Warning', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
@@ -4562,6 +4588,15 @@ class ERP7Sync_Settings {
 					<button type="button" class="button button-primary" id="apply-log-filter-btn">
 					<?php esc_html_e( 'Apply Filter', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
+					<?php
+					// The list is server-rendered, so refreshing means reloading with
+					// the current filters and page intact — not jumping back to page 1.
+					// A link rather than a JS reload so it also works middle-clicked.
+					?>
+					<a href="<?php echo esc_url( add_query_arg( 'erp7sync_r', time() ) ); ?>" class="button" id="erp7sync-refresh-logs-btn">
+						<span class="dashicons dashicons-update" aria-hidden="true"></span>
+						<?php esc_html_e( 'Refresh', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</a>
 				<?php if ( ! empty( $filter_type ) || ! empty( $filter_context ) ) : ?>
 					<a href="<?php echo esc_url( remove_query_arg( array( 'log_type', 'log_context', 'paged' ) ) ); ?>" class="button">
 						<?php esc_html_e( 'Clear Filter', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
@@ -5092,8 +5127,11 @@ class ERP7Sync_Settings {
 		$order_import_queue_active = false;
 		if ( class_exists( 'ERP7Sync_Api_Queue' ) ) {
 			$order_import_api_queue = new ERP7Sync_Api_Queue();
+			// Pending BY STATUS, not count_pending(): the latter only sees rows
+			// available right now, so a run whose rows are all in retry backoff
+			// reads as inactive and the flag below is cleared mid-run.
 			$order_import_queue_active = (
-				$order_import_api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT ) > 0
+				$order_import_api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_PENDING ) > 0
 				|| $order_import_api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK ) > 0
 				|| $order_import_api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_PROCESSING ) > 0
 				|| $order_import_api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED ) > 0
@@ -5284,6 +5322,7 @@ class ERP7Sync_Settings {
 							<span id="wc-odoo-order-export-total"><?php echo esc_html( $total ); ?></span>
 							(<?php echo esc_html( $progress ); ?>%)
 						</p>
+						<div id="wc-odoo-order-export-log" class="erp7sync-log-console" role="log" aria-live="polite" hidden></div>
 						<?php
 						$erp7sync_oe_quota_skipped = (int) get_option( 'erp7sync_order_export_quota_skipped', 0 );
 						$erp7sync_oe_batch_total   = (int) get_option( 'erp7sync_order_export_batch_total', 0 );
@@ -5820,6 +5859,7 @@ class ERP7Sync_Settings {
 								}
 								?>
 							</p>
+							<div id="wc-odoo-order-import-log" class="erp7sync-log-console" role="log" aria-live="polite" hidden></div>
 						</div>
 					</div>
 					
@@ -5972,22 +6012,25 @@ class ERP7Sync_Settings {
 								</div>
 							</td>
 						</tr>
-						<tr>
-							<th scope="row">
-								<label><?php esc_html_e( 'Odoo Order Status to WooCommerce Status Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
-							</th>
-							<td>
+						<?php // Full-width row: this card is ~610px, so a side label left the
+						// mapping table about 294px and forced it to scroll sideways.
+						// The label reads better above the table anyway. ?>
+						<tr class="wc-odoo-status-mapping-row">
+							<td colspan="2">
+								<h4 class="wc-odoo-status-mapping-heading"><?php esc_html_e( 'Odoo Order Status to WooCommerce Status Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
 								<p class="description"><?php esc_html_e( 'Map Odoo order states to WooCommerce order statuses when importing orders.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-								<div class="wc-odoo-status-mapping-wrap" style="max-width: 680px; width: 100%; overflow-x: auto; margin-top: 10px;">
-								<table class="widefat wc-odoo-status-mapping-table" style="width: 100%; min-width: 520px; table-layout: fixed;">
+								<?php // Styling lives in admin.css so the narrow-screen rules can
+								// reach it; inline styles cannot be overridden by a media query. ?>
+								<div class="wc-odoo-status-mapping-wrap">
+								<table class="widefat wc-odoo-status-mapping-table">
 									<colgroup>
-										<col style="width: 35%;">
-										<col style="width: 65%;">
+										<col class="wc-odoo-status-mapping-col-state">
+										<col class="wc-odoo-status-mapping-col-status">
 									</colgroup>
 									<thead>
 										<tr>
-											<th style="white-space: normal; word-break: break-word; text-align: center;"><?php esc_html_e( 'Odoo Order State', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
-											<th style="white-space: normal; word-break: break-word; text-align: center;"><?php esc_html_e( 'WooCommerce Order Status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+											<th><?php esc_html_e( 'Odoo Order State', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+											<th><?php esc_html_e( 'WooCommerce Order Status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
 										</tr>
 									</thead>
 									<tbody>
@@ -6009,8 +6052,8 @@ class ERP7Sync_Settings {
 													<br>
 													<small class="erp7sync-muted">(<?php echo esc_html( $odoo_state ); ?>)</small>
 												</td>
-												<td>
-													<select name="erp7sync_order_status_mapping[<?php echo esc_attr( $odoo_state ); ?>]" style="width: 100%; max-width: 100%; box-sizing: border-box;">
+												<td data-label="<?php esc_attr_e( 'WooCommerce Order Status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+													<select name="erp7sync_order_status_mapping[<?php echo esc_attr( $odoo_state ); ?>]">
 														<option value=""><?php esc_html_e( '-- Use Default (Pending) --', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 														<?php foreach ( $wc_order_statuses as $status_key => $status_label ) : ?>
 															<option value="<?php echo esc_attr( $status_key ); ?>" <?php selected( $mapped_status, $status_key ); ?>>
@@ -7197,6 +7240,7 @@ class ERP7Sync_Settings {
 				return new WP_Error( 'no_valid_orders', __( 'No valid orders to import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
+			erp7sync_sync_log_reset( 'order_import' );
 			update_option( 'erp7sync_order_import_running', true );
 			update_option( 'erp7sync_order_import_count', $enqueued );
 			update_option( 'erp7sync_order_import_remaining', $enqueued );

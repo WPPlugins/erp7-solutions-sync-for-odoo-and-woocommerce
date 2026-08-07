@@ -267,6 +267,33 @@ class ERP7Sync_Cron {
 		if ( is_admin() && ! ( defined( 'DOING_AJAX' ) && DOING_AJAX ) ) {
 			return;
 		}
+		// ...and never from the read-only progress pollers. Those fire every few
+		// seconds while an admin watches a sync, and each one that starts a drain
+		// occupies a PHP worker for up to the foreground budget. Shared hosts and
+		// local dev commonly run pm.max_children = 2, so two overlapping drains
+		// leave nothing to serve the page the admin is trying to open — which
+		// presents as the whole site hanging. This runner exists as a no-cron
+		// fallback for ordinary traffic; a progress bar must never trigger work.
+		if ( defined( 'DOING_AJAX' ) && DOING_AJAX ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Reading the action name only, to decide whether to do background work.
+			$erp7sync_action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
+			$erp7sync_readonly_actions = apply_filters(
+				'erp7sync_api_queue_shutdown_skip_actions',
+				array(
+					'erp7sync_get_active_syncs',
+					'erp7sync_get_realtime_sync_progress',
+					'erp7sync_get_sync_progress',
+					'erp7sync_get_batch_progress',
+					'erp7sync_get_queue_status',
+					'erp7sync_check_import_status',
+					'erp7sync_ack_sync_completion',
+					'heartbeat',
+				)
+			);
+			if ( in_array( $erp7sync_action, $erp7sync_readonly_actions, true ) ) {
+				return;
+			}
+		}
 		if ( ! apply_filters( 'erp7sync_api_queue_shutdown_runner', true ) ) {
 			return;
 		}
@@ -348,7 +375,18 @@ class ERP7Sync_Cron {
 		}
 	}
 
-	private function schedule_api_queue_all( $delay_seconds = 5 ) {
+	/**
+	 * Schedule a boost pass over the API queue.
+	 *
+	 * Public because ERP7Sync_Pro_Cron delegates its own kick to this instance
+	 * via $plugin->cron. It was private, which made that cross-class call a
+	 * fatal — and method_exists() at the call site returns true for private
+	 * methods, so the guard there never caught it.
+	 *
+	 * @param int $delay_seconds Delay before the boost runs.
+	 * @return void
+	 */
+	public function schedule_api_queue_all( $delay_seconds = 5 ) {
 		$delay_seconds = max( 1, min( 60, absint( $delay_seconds ) ) );
 
 		// One pending boost is enough, however many rows were just enqueued.
@@ -480,10 +518,40 @@ class ERP7Sync_Cron {
 		// Work remains and we ran out of budget: continue in a fresh request
 		// rather than holding this one open.
 		if ( $hit_deadline && $this->extend_api_queue_chain() ) {
-			$this->schedule_api_queue_all( 5 );
+			$this->schedule_api_queue_all( $this->get_api_queue_chain_gap() );
 		} else {
 			delete_transient( 'erp7sync_api_queue_chain' );
 		}
+	}
+
+	/**
+	 * How long to wait before the next link in a drain chain.
+	 *
+	 * Chained drains are what keep a long import moving, but back-to-back links
+	 * mean a PHP worker is occupied almost continuously for the whole run. On
+	 * WordPress's default loopback cron that worker is the same pool serving the
+	 * site, and small pools are common — so a 1,800-product import made the
+	 * admin sluggish from start to finish.
+	 *
+	 * Be greedy only when the work is genuinely free (WP-CLI or a real system
+	 * crontab): there, nothing is competing. On loopback cron, leave as much
+	 * idle time as the drain itself takes, halving the footprint. Imports take
+	 * proportionally longer in that configuration — the fix for that is a real
+	 * cron, which then also unlocks the much larger drain budget.
+	 *
+	 * @return int Seconds before the next chained run.
+	 */
+	private function get_api_queue_chain_gap() {
+		$is_cron            = ( defined( 'DOING_CRON' ) && DOING_CRON )
+			|| ( function_exists( 'did_action' ) && did_action( 'action_scheduler_before_execute' ) > 0 );
+		$is_free_background = ( defined( 'WP_CLI' ) && WP_CLI )
+			|| ( $is_cron && defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON );
+
+		return (int) apply_filters(
+			'erp7sync_api_queue_chain_gap_seconds',
+			$is_free_background ? 5 : 15,
+			$is_free_background
+		);
 	}
 
 	/**
@@ -523,14 +591,33 @@ class ERP7Sync_Cron {
 	 * @return float Seconds.
 	 */
 	private function get_api_queue_run_budget() {
-		$is_background = ( defined( 'DOING_CRON' ) && DOING_CRON )
-			|| ( defined( 'WP_CLI' ) && WP_CLI )
+		$is_cron = ( defined( 'DOING_CRON' ) && DOING_CRON )
 			|| ( function_exists( 'did_action' ) && did_action( 'action_scheduler_before_execute' ) > 0 );
+
+		// Only WP-CLI and a real system crontab are genuinely free: nothing is
+		// holding a web server process. WordPress's default cron is a loopback
+		// HTTP request to wp-cron.php, which occupies a PHP-FPM worker for the
+		// whole run exactly like a page view — and shared hosts and local dev
+		// commonly allow only 2. A 45s drain there leaves a single worker for
+		// the entire site, which is why the admin appears to hang mid-import.
+		// Loopback cron therefore gets a short budget and relies on the existing
+		// chain to continue in a fresh request: same throughput, spread over
+		// more, shorter requests instead of monopolising a worker.
+		$is_free_background = ( defined( 'WP_CLI' ) && WP_CLI )
+			|| ( $is_cron && defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON );
+
+		if ( $is_free_background ) {
+			$default = 45.0;
+		} elseif ( $is_cron ) {
+			$default = 15.0;
+		} else {
+			$default = 8.0;
+		}
 
 		$budget = (float) apply_filters(
 			'erp7sync_api_queue_run_time_budget',
-			$is_background ? 45.0 : 8.0,
-			$is_background
+			$default,
+			$is_free_background || $is_cron
 		);
 		$budget = max( 3.0, min( 120.0, $budget ) );
 
@@ -611,7 +698,8 @@ class ERP7Sync_Cron {
 		}
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, $batch_size );
 		if ( empty( $rows ) ) {
-			$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
+			// By status, not count_pending() — backing-off rows keep the run alive.
+			$pending  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 			$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 			if ( 0 === $pending && 0 === $awaiting && erp7sync_order_export_running() ) {
 				$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
@@ -654,11 +742,22 @@ class ERP7Sync_Cron {
 
 			// Send order to middleware: POST /orders/sync with X-Queue: 1 (job_id + webhook), not JSON-RPC sync_order_json2.
 			$this->logger->info( sprintf( 'Order export queue: sending order %d to middleware (connector, queued)', $order_id ), 'order-export' );
+			erp7sync_log_item(
+				'order-export',
+				/* translators: %d: WooCommerce order number */
+				sprintf( __( 'Order export STARTED: #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ),
+				'started'
+			);
 			$result = $middleware_api->sync_order_middleware_queued( $order );
 
 			if ( is_wp_error( $result ) ) {
 				$err_msg = $result->get_error_message();
-				$this->logger->error( sprintf( 'Order export API queue: order %d - %s', $order_id, $err_msg ), 'order-export' );
+				erp7sync_log_item(
+					'order-export',
+					/* translators: 1: WooCommerce order number, 2: failure reason */
+					sprintf( __( 'Order export FAILED: #%1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id, $err_msg ),
+					'failed'
+				);
 				$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
 				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
 				// If max attempts is reached here, no webhook will arrive, so the UI progress must move forward too.
@@ -672,7 +771,7 @@ class ERP7Sync_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Order export queue: order %d queued on middleware (job_id: %s). Waiting for webhook.', $order_id, $job_id ), 'order-export' );
+					$this->logger->info( sprintf( 'Order export queue: order %d queued on middleware (job_id: %s). waiting for response.', $order_id, $job_id ), 'order-export' );
 				} else {
 					$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
@@ -705,7 +804,12 @@ class ERP7Sync_Cron {
 				$this->decrement_order_export_remaining();
 			} else {
 				$err_msg = isset( $result['message'] ) ? $result['message'] : __( 'Middleware returned error', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-				$this->logger->error( sprintf( 'Order export API queue: order %d - %s', $order_id, $err_msg ), 'order-export' );
+				erp7sync_log_item(
+					'order-export',
+					/* translators: 1: WooCommerce order number, 2: failure reason */
+					sprintf( __( 'Order export FAILED: #%1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id, $err_msg ),
+					'failed'
+				);
 				$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
 				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
 				// No webhook will arrive on final failure.
@@ -754,26 +858,44 @@ class ERP7Sync_Cron {
 				: $this->apply_order_import_data( $odoo_order_id, $order_data );
 			if ( is_wp_error( $apply_result ) ) {
 				$api_queue->mark_failed( $row['id'], $apply_result->get_error_message() );
-				$this->logger->error(
+				erp7sync_log_item(
+					'order-import',
+					/* translators: 1: Odoo sale order id, 2: failure reason */
 					sprintf(
-						'Order import deferred apply: order %d failed - %s',
+						__( 'Order import FAILED: Odoo sale order %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 						$odoo_order_id,
 						$apply_result->get_error_message()
 					),
-					'order-import'
+					'failed'
 				);
 			} else {
 				$api_queue->mark_completed( $row['id'] );
 				update_option( 'erp7sync_order_import_last_sync_date', current_time( 'mysql' ) );
 				update_option( 'erp7sync_order_import_last_sync_order_id', $odoo_order_id );
 				$this->logger->info( sprintf( 'Order import deferred apply: order %d imported', $odoo_order_id ), 'order-import' );
+				// The importer returns the WooCommerce order id; use it rather than
+				// re-querying, which finds nothing this soon after the write.
+				$erp7sync_wc_id = ( is_array( $apply_result ) && ! empty( $apply_result['wc_order_id'] ) )
+					? absint( $apply_result['wc_order_id'] )
+					: 0;
+				erp7sync_log_item(
+					'order-import',
+					$erp7sync_wc_id
+						/* translators: 1: Odoo sale order id, 2: WooCommerce order number */
+						? sprintf( __( 'Order import SUCCESS: Odoo sale order %1$d → WooCommerce #%2$d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_order_id, $erp7sync_wc_id )
+						/* translators: %d: Odoo sale order id */
+						: sprintf( __( 'Order import SUCCESS: Odoo sale order %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_order_id ),
+					'success'
+				);
 			}
 			$this->decrement_order_import_remaining();
 		}
 
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, $batch_size );
 		if ( empty( $rows ) && empty( $deferred_rows ) ) {
-			$pending   = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+			// By status, not count_pending(): rows in retry backoff are not
+			// available now but the run is not finished either.
+			$pending   = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 			$awaiting  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 			$deferred  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
 			// If the queue table is empty (nothing pending/awaiting/deferred), the run must be finished.
@@ -821,6 +943,12 @@ class ERP7Sync_Cron {
 			}
 
 			$this->logger->info( sprintf( 'Order import queue: queueing sale.order.read for %d (X-Queue:1)', $odoo_order_id ), 'order-import' );
+			erp7sync_log_item(
+				'order-import',
+				/* translators: %d: Odoo sale order id */
+				sprintf( __( 'Order import STARTED: Odoo sale order %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_order_id ),
+				'started'
+			);
 			// We only queue the initial sale.order.read.
 			// The webhook will then apply the full order using the existing import_order() method.
 			$result = $middleware_api->import_order_sale_order_read_queued( $odoo_order_id );
@@ -836,7 +964,7 @@ class ERP7Sync_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Order import queue: order %d queued on middleware (job_id: %s). Waiting for webhook.', $odoo_order_id, $job_id ), 'order-import' );
+					$this->logger->info( sprintf( 'Order import queue: order %d queued on middleware (job_id: %s). waiting for response.', $odoo_order_id, $job_id ), 'order-import' );
 				} else {
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
 				}

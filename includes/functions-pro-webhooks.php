@@ -330,6 +330,22 @@ function erp7sync_process_product_import_queue_row( $row, $job_id = '' ) {
 		sprintf( 'Product import: template %d imported (WooCommerce ID: %s) (job_id: %s)', $template_id, (string) $imported_id, (string) $job_id ),
 		'product-import'
 	);
+	// Plain-language line for the Logs tab. The name only exists once the
+	// product is in WooCommerce, which is why the "started" line above can only
+	// quote the Odoo template id.
+	$erp7sync_item_name = '';
+	if ( $imported_id && function_exists( 'get_the_title' ) ) {
+		$erp7sync_item_name = (string) get_the_title( (int) $imported_id );
+	}
+	erp7sync_log_item(
+		'product-import',
+		'' !== $erp7sync_item_name
+			/* translators: 1: product name, 2: WooCommerce product id */
+			? sprintf( __( 'Product import SUCCESS: %1$s (WooCommerce #%2$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_item_name, (string) $imported_id )
+			/* translators: %s: WooCommerce product id */
+			: sprintf( __( 'Product import SUCCESS: WooCommerce #%s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), (string) $imported_id ),
+		'success'
+	);
 	if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 		erp7sync_append_realtime_sync_log(
 			sprintf(
@@ -383,7 +399,8 @@ function erp7sync_maybe_finalize_product_import_run() {
 
 	$api_queue = new ERP7Sync_Api_Queue();
 	$remaining = (int) get_option( 'erp7sync_product_import_remaining', 0 );
-	$pending   = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
+	// By status, not count_pending() — backing-off rows keep the run alive.
+	$pending   = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 	$awaiting  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 	$received  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
 	$processing = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_PROCESSING );
@@ -604,8 +621,34 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				if ( is_wp_error( $applied ) ) {
 					$api_queue->mark_failed( $row['id'], $applied->get_error_message() );
 					$inventory_failed = true;
+					erp7sync_append_realtime_sync_log(
+						/* translators: 1: template id, 2: failure reason */
+						sprintf( __( 'Template %1$d: failed — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $applied->get_error_message() ),
+						'error',
+						'inventory'
+					);
+					erp7sync_log_item(
+						'inventory-sync',
+						/* translators: 1: template id, 2: failure reason */
+						sprintf( __( 'Inventory sync FAILED: Odoo template %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $applied->get_error_message() ),
+						'failed'
+					);
 				} else {
 					$api_queue->mark_completed( $row['id'] );
+					// This is where a queued inventory run actually lands — the
+					// worker only dispatches, the result arrives here by webhook.
+					erp7sync_append_realtime_sync_log(
+						/* translators: %d: Odoo product template id */
+						sprintf( __( 'Template %d: stock/price updated', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id ),
+						'info',
+						'inventory'
+					);
+					erp7sync_log_item(
+						'inventory-sync',
+						/* translators: %d: Odoo product template id */
+						sprintf( __( 'Inventory sync SUCCESS: Odoo template %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id ),
+						'success'
+					);
 				}
 			}
 		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ) ) ) {
@@ -658,7 +701,8 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 		if ( $remaining > 0 ) {
 			update_option( 'erp7sync_customer_export_remaining', max( 0, $remaining - 1 ) );
 		}
-		$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT );
+		// By status, not count_pending() — backing-off rows keep the run alive.
+		$pending  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 		$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 		if ( 0 === $remaining && 0 === $pending && 0 === $awaiting ) {
 			update_option( 'erp7sync_customer_export_running', false );

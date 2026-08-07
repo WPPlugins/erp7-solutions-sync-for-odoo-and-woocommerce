@@ -34,6 +34,7 @@ class ERP7Sync_Pro_Settings {
 		add_action( 'wp_ajax_erp7sync_stop_realtime_sync', array( $this, 'ajax_stop_realtime_sync' ) );
 		add_action( 'wp_ajax_erp7sync_clear_realtime_logs', array( $this, 'ajax_clear_realtime_logs' ) );
 		add_action( 'wp_ajax_erp7sync_export_products', array( $this, 'ajax_export_products' ) );
+		add_action( 'wp_ajax_erp7sync_backfill_template_ids', array( $this, 'ajax_backfill_template_ids' ) );
 		add_action( 'rest_api_init', array( $this, 'register_rest_routes' ) );
 
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_pro_admin_assets' ) );
@@ -480,8 +481,16 @@ class ERP7Sync_Pro_Settings {
 						spawn_cron();
 					}
 				}
-			} elseif ( $queue_size === 0 && $remaining === 0 ) {
-				// No jobs and no remaining - clean up
+			} elseif ( $queue_size === 0 && $remaining === 0 && ! $this->product_import_has_queue_work() ) {
+				// No jobs and no remaining - clean up.
+				//
+				// The two checks above only know about the legacy ERP7Sync_Queue
+				// and the _remaining option. Imports now run on the API queue,
+				// where _remaining is known to drift (it is why the progress
+				// helper trusts queue counts over the options). Without the
+				// third check, merely opening this tab during a live import
+				// marked the run finished — killing the progress panel and the
+				// global widget while the queue kept working.
 				update_option( 'erp7sync_product_import_running', false );
 				delete_transient( 'erp7sync_import_in_progress' );
 			}
@@ -502,14 +511,14 @@ class ERP7Sync_Pro_Settings {
 				<div style="display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap;">
 					<span id="wc-odoo-product-manual-btn-wrap" style="<?php echo $product_sync_enabled ? '' : 'display: none;'; ?>">
 					<button type="button" id="wc-odoo-realtime-sync-products-btn" class="button button-primary" 
-						<?php echo $is_running ? 'disabled' : ''; ?>
+						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
 						<?php endif; ?>>
 						<?php esc_html_e( 'Import Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
 					<button type="button" id="wc-odoo-export-products-btn" class="button button-secondary" 
-						<?php echo $is_running ? 'disabled' : ''; ?>
+						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
 						<?php endif; ?>>
@@ -518,7 +527,7 @@ class ERP7Sync_Pro_Settings {
 					</span>
 					<span id="wc-odoo-inventory-manual-btn-wrap" style="<?php echo $inventory_sync_enabled ? '' : 'display: none;'; ?>">
 					<button type="button" id="wc-odoo-realtime-sync-inventory-btn" class="button button-primary" 
-						<?php echo $is_running ? 'disabled' : ''; ?>
+						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
 						<?php endif; ?>>
@@ -530,6 +539,37 @@ class ERP7Sync_Pro_Settings {
 					</button>
 				</div>
 				
+				<?php
+				// Products auto-created from order lines only ever recorded the Odoo
+				// variant id, so inventory sync (which matches on the template)
+				// skips them silently. Offer a one-click repair, and only when
+				// there is actually something to repair.
+				$erp7sync_unlinked = function_exists( 'erp7sync_find_products_missing_template_id' )
+					? erp7sync_find_products_missing_template_id( 0 )
+					: array( 'count' => 0 );
+				if ( ! empty( $erp7sync_unlinked['count'] ) ) :
+					?>
+					<div class="notice notice-warning inline erp7sync-backfill-notice" style="margin: 0 0 15px;">
+						<p>
+							<strong><?php esc_html_e( 'Some products are not being inventory-synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong><br>
+							<?php
+							printf(
+								/* translators: %d: number of products missing their Odoo template id */
+								esc_html__( '%d product(s) came from Odoo via an order, but only their variant id was recorded. Inventory sync matches on the Odoo template, so these are skipped. Linking them is safe and can be re-run.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+								(int) $erp7sync_unlinked['count']
+							);
+							?>
+						</p>
+						<p>
+							<button type="button" class="button button-secondary" id="erp7sync-backfill-template-ids-btn"
+								data-remaining="<?php echo esc_attr( (int) $erp7sync_unlinked['count'] ); ?>">
+								<?php esc_html_e( 'Link these products to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</button>
+							<span id="erp7sync-backfill-status" style="margin-left: 8px;"></span>
+						</p>
+					</div>
+				<?php endif; ?>
+
 				<div id="wc-odoo-realtime-sync-progress" style="display:none; margin-top: 20px;">
 					<?php
 					// The panel is shared by product import and export — read the
@@ -556,10 +596,6 @@ class ERP7Sync_Pro_Settings {
 					</div>
 					<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
 						<h3 style="margin: 0;"><?php esc_html_e( 'Sync Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-						<button type="button" id="wc-odoo-refresh-sync-status-btn" class="button button-secondary" style="display:none;">
-							<span class="dashicons dashicons-update" style="vertical-align: middle;"></span>
-							<?php esc_html_e( 'Refresh Status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-						</button>
 					</div>
 					<div style="background: #f0f0f0; border-radius: 4px; padding: 2px; margin: 10px 0; position: relative;">
 						<div id="wc-odoo-realtime-progress-bar" style="background: #2271b1; height: 24px; border-radius: 3px; width: 0%; min-width: 2%; transition: width 0.3s ease; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 12px; font-weight: bold;">
@@ -1034,35 +1070,31 @@ class ERP7Sync_Pro_Settings {
 			
 			// Toggle button states based on settings
 			function updateButtonStates() {
+				// NB: this infers "running" from whether the Stop button is
+				// visible, which is false while the page is still initialising.
+				// A product import already in flight is therefore invisible to
+				// it, and it would re-enable buttons the server rendered
+				// disabled. data-erp7sync-lock is the authoritative signal —
+				// set server-side at render and maintained by the global sync
+				// widget — so it wins here and keeps its own tooltip.
 				var isRunning = $('#wc-odoo-stop-realtime-sync-btn').is(':visible');
-				
-				var $productsBtn = $('#wc-odoo-realtime-sync-products-btn');
-				var $inventoryBtn = $('#wc-odoo-realtime-sync-inventory-btn');
-				var $exportBtn = $('#wc-odoo-export-products-btn');
-				
-				// Import Products button - disabled only when sync is running (manual operation, always available)
-				$productsBtn.prop('disabled', isRunning);
-				if (isRunning) {
-					$productsBtn.attr('title', '<?php echo esc_js( __( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-				} else {
-					$productsBtn.removeAttr('title');
-				}
-				
-				// Import Inventories/Prices button - disabled only when sync is running (manual operation, always available)
-				$inventoryBtn.prop('disabled', isRunning);
-				if (isRunning) {
-					$inventoryBtn.attr('title', '<?php echo esc_js( __( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-				} else {
-					$inventoryBtn.removeAttr('title');
-				}
-				
-				// Export Products button - disabled only if running
-				$exportBtn.prop('disabled', isRunning);
-				if (isRunning) {
-					$exportBtn.attr('title', '<?php echo esc_js( __( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-				} else {
-					$exportBtn.removeAttr('title');
-				}
+				var runningTitle = '<?php echo esc_js( __( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
+
+				var locked = function( $b ) { return $b.attr('data-erp7sync-lock') === '1'; };
+
+				$.each({
+					products:  $('#wc-odoo-realtime-sync-products-btn'),
+					inventory: $('#wc-odoo-realtime-sync-inventory-btn'),
+					exportBtn: $('#wc-odoo-export-products-btn')
+				}, function( _key, $btn ) {
+					if ( ! $btn.length ) { return; }
+					$btn.prop('disabled', isRunning || locked($btn));
+					if (isRunning) {
+						$btn.attr('title', runningTitle);
+					} else if ( ! locked($btn) ) {
+						$btn.removeAttr('title');
+					}
+				});
 			}
 			
 			$('#erp7sync_product_import_update_stocks').on('change', function() {
@@ -1193,17 +1225,38 @@ class ERP7Sync_Pro_Settings {
 
 			// Real-Time Sync Polling
 			var realtimeSyncInterval = null;
+			// Set once a poll reports a live run, so the completion branch can
+			// tell "the run I watched just finished" from "counters left over
+			// from a previous run on a tab that was idle when it loaded".
+			var sawRealtimeRunning = false;
+			// Adaptive polling. Every poll is an HTTP request that occupies a PHP
+			// worker, and hosts commonly allow very few. Polling every 3s on an
+			// idle tab — as this did at first — is pure waste that competes with
+			// the sync itself. Fast only while something is actually running,
+			// slow otherwise, and nothing at all while the tab is in the
+			// background.
+			var ERP7_POLL_ACTIVE = 3000, ERP7_POLL_IDLE = 20000;
+			function erp7RealtimePollDelay() {
+				return sawRealtimeRunning ? ERP7_POLL_ACTIVE : ERP7_POLL_IDLE;
+			}
 			function startRealtimeSyncPolling() {
 				if (realtimeSyncInterval) {
 					return; // Already polling
 				}
-				realtimeSyncInterval = setInterval(function() {
+				// Self-scheduling rather than setInterval, so the delay can change
+				// as the run starts and finishes.
+				realtimeSyncInterval = setTimeout(function tick() {
+					if (document.hidden) {
+						realtimeSyncInterval = setTimeout(tick, erp7RealtimePollDelay());
+						return;
+					}
 					$.ajax({
 						url: erp7sync_ajax.ajax_url,
 						type: 'POST',
 						data: {
 							action: 'erp7sync_get_realtime_sync_progress',
-							nonce: erp7sync_ajax.nonce
+							nonce: erp7sync_ajax.nonce,
+							log_channels: 'products'
 						},
 						success: function(response) {
 							if (response.success && response.data) {
@@ -1231,6 +1284,19 @@ class ERP7Sync_Pro_Settings {
 									$('#erp7sync-realtime-quota-note').show();
 								}
 								
+								// A run is under way — reveal the panel and the way out
+								// of it. Covers scheduled imports (which never click
+								// a button) and Export Products, whose own handler
+								// never showed the Stop button.
+								if (data.running) {
+									sawRealtimeRunning = true;
+									$('#wc-odoo-realtime-sync-progress').show();
+									$('#wc-odoo-stop-realtime-sync-btn').show();
+									if (data.flow) {
+										$('#wc-odoo-stop-realtime-sync-btn').attr('data-flow', data.flow);
+									}
+								}
+
 								// Update logs - show all logs, not just when array exists
 								var logsHtml = '';
 								if (data.logs && Array.isArray(data.logs) && data.logs.length > 0) {
@@ -1241,7 +1307,9 @@ class ERP7Sync_Pro_Settings {
 										else if (log.type === 'info') color = '#4ec9b0'; // Cyan for info
 										else if (log.message && log.message.toLowerCase().indexOf('success') !== -1) color = '#6a9955'; // Green for success
 										var timeStr = log.time ? log.time.split(' ')[1] : new Date().toLocaleTimeString();
-										logsHtml += '<div style="color: ' + color + '; margin-bottom: 3px; padding: 2px 0;">[' + timeStr + '] ' + log.message + '</div>';
+										// Escaped: these messages carry Odoo-supplied
+										// product names and went into .html() raw.
+										logsHtml += '<div style="color: ' + color + '; margin-bottom: 3px; padding: 2px 0;">[' + erp7syncEscapeHtml(timeStr) + '] ' + erp7syncEscapeHtml(log.message) + '</div>';
 									});
 								}
 								if (logsHtml) {
@@ -1253,13 +1321,17 @@ class ERP7Sync_Pro_Settings {
 									}
 								}
 								
-								// Check if completed (require total > 0 so idle total=0,running=false does not hide the bar instantly)
-								if (!data.running && (data.total || 0) > 0) {
-									clearInterval(realtimeSyncInterval);
-									realtimeSyncInterval = null;
+								// Check if completed. Requires having actually seen the
+								// run: polling now starts unconditionally, so an idle
+								// tab with leftover counters would otherwise play the
+								// completion animation on its very first response.
+								if (!data.running && (data.total || 0) > 0 && sawRealtimeRunning) {
+									// Drop back to the idle cadence rather than stopping:
+									// the loop must stay alive to notice the next run, but
+									// there is no reason to keep asking every 3 seconds.
+									sawRealtimeRunning = false;
 									$('#wc-odoo-stop-realtime-sync-btn').hide();
-									$('#wc-odoo-refresh-sync-status-btn').hide();
-									// Ensure progress shows 100% before hiding
+										// Ensure progress shows 100% before hiding
 									$('#wc-odoo-realtime-progress-bar').css('width', '100%');
 									$('#wc-odoo-realtime-progress-text').text('100%');
 									// Hide sync progress section after a short delay so user sees 100%
@@ -1316,8 +1388,16 @@ class ERP7Sync_Pro_Settings {
 								}
 							}
 						}
+					,
+						complete: function() {
+							// Reschedule only after the response lands, so a slow
+							// host never stacks overlapping requests.
+							realtimeSyncInterval = setTimeout(tick, erp7RealtimePollDelay());
+						}
 					});
-				}, 2000); // Poll every 2 seconds
+				// First tick fires immediately: a run already under way (or one
+				// started from cron) must show up on load, not 20 seconds later.
+				}, 0);
 			}
 
 			// Real-Time Sync Products
@@ -1491,7 +1571,12 @@ class ERP7Sync_Pro_Settings {
 					url: erp7sync_ajax.ajax_url,
 					type: 'POST',
 					data: {
-						action: 'erp7sync_stop_realtime_sync',
+						// Canonical stop. erp7sync_stop_realtime_sync only clears
+						// erp7sync_realtime_* state, which a scheduled import never
+						// sets — the button would report success and the import
+						// would carry on. data-flow comes from the poller.
+						action: 'erp7sync_stop_sync',
+						flow: $btn.attr('data-flow') || 'realtime_sync',
 						nonce: erp7sync_ajax.nonce
 					},
 					success: function(response) {
@@ -1578,40 +1663,71 @@ class ERP7Sync_Pro_Settings {
 				});
 			});
 
-			// Refresh Status Button - clears logs and reloads
-			$('#wc-odoo-refresh-sync-status-btn').on('click', function() {
-				// Clear logs before reloading
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_clear_realtime_logs',
-						nonce: erp7sync_ajax.nonce
-					},
-					success: function() {
-						location.reload();
-					},
-					error: function() {
-						location.reload();
-					}
-				});
+			// Backfill: link order-created products to their Odoo template so
+			// inventory sync can see them. Loops in batches until nothing is left.
+			$('#erp7sync-backfill-template-ids-btn').on('click', function () {
+				var $btn = $(this);
+				var $out = $('#erp7sync-backfill-status');
+				var linked = 0;
+				$btn.prop('disabled', true);
+
+				function runBatch() {
+					$out.text('<?php echo esc_js( __( 'Linking…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
+					$.post(erp7sync_ajax.ajax_url, {
+						action: 'erp7sync_backfill_template_ids',
+						nonce: erp7sync_ajax.nonce,
+						batch: 100
+					}).done(function (res) {
+						if (!res || !res.success || !res.data) {
+							$out.text((res && res.data && res.data.message) ? res.data.message : 'Failed.');
+							$btn.prop('disabled', false);
+							return;
+						}
+						linked += (res.data.updated || 0);
+						$out.text(res.data.message || '');
+						// Stop when a batch links nothing, otherwise an unresolvable
+						// product would loop forever.
+						if ((res.data.remaining || 0) > 0 && (res.data.updated || 0) > 0) {
+							runBatch();
+						} else {
+							$btn.prop('disabled', false);
+							if ((res.data.remaining || 0) === 0) {
+								$('.erp7sync-backfill-notice').slideUp();
+							}
+						}
+					}).fail(function () {
+						$out.text('<?php echo esc_js( __( 'Request failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
+						$btn.prop('disabled', false);
+					});
+				}
+				runBatch();
 			});
 
-			// Check if real-time sync is already running on page load
+			// Is a product-area run already under way at page load?
+			//
+			// This used to read erp7sync_realtime_sync_running alone — a flag only
+			// the manual buttons set. A scheduled import sets erp7sync_product_import_running
+			// instead, so the tab rendered no panel, no log and no Stop while an
+			// import was plainly running (and, since the trigger buttons are now
+			// disabled during a run, no explanation for why they were greyed out).
 			<?php
-			$realtime_running = get_option( 'erp7sync_realtime_sync_running', false );
-			if ( $realtime_running ) :
+			$erp7sync_products_running = erp7sync_sync_flow_running( 'realtime_sync' )
+				|| erp7sync_sync_flow_running( 'product_import' );
+			if ( $erp7sync_products_running ) :
 			?>
 			$('#wc-odoo-realtime-sync-progress').show();
 			$('#wc-odoo-stop-realtime-sync-btn').show();
-			$('#wc-odoo-realtime-sync-products-btn').prop('disabled', true);
-			$('#wc-odoo-realtime-sync-inventory-btn').prop('disabled', true);
-			$('#wc-odoo-export-products-btn').prop('disabled', true);
-			startRealtimeSyncPolling();
 			<?php else : ?>
 			// Hide sync progress section when sync is not running
 			$('#wc-odoo-realtime-sync-progress').hide();
 			<?php endif; ?>
+			// Poll regardless: a run started from cron, or from another tab, must
+			// bring the panel up here without a reload. The poller reveals the
+			// panel itself when it sees a live run, and sawRealtimeRunning stops
+			// an idle tab replaying an old completion.
+			// Button enable/disable is deliberately NOT touched here — the global
+			// sync widget owns that via data-erp7sync-lock.
+			startRealtimeSyncPolling();
 
 			// Legacy import button - redirect to real-time sync
 			$('#wc-odoo-import-products-btn').on('click', function() {
@@ -1743,35 +1859,6 @@ class ERP7Sync_Pro_Settings {
 				});
 			});
 			
-			<?php if ( $is_running ) : ?>
-			// Auto-refresh progress every 5 seconds
-			setInterval(function() {
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_get_sync_progress',
-						nonce: erp7sync_ajax.nonce,
-						type: 'product_import'
-					},
-					headers: {
-						'X-WP-Nonce': erp7sync_ajax.nonce
-					},
-					success: function(response) {
-						if (response.success && response.data) {
-							$('#wc-odoo-product-import-count').text(response.data.completed);
-							$('#wc-odoo-product-import-total').text(response.data.total);
-							var progress = response.data.total > 0 ? Math.round((response.data.completed / response.data.total) * 100) : 0;
-							$('#wc-odoo-product-import-progress > div > div').css('width', progress + '%');
-							
-							if (!response.data.running) {
-								location.reload();
-							}
-						}
-					}
-				});
-			}, 5000);
-			<?php endif; ?>
 		});
 		<?php
 		$erp7sync_products_tab_js = ob_get_clean();
@@ -1933,8 +2020,10 @@ class ERP7Sync_Pro_Settings {
 					<a href="<?php echo esc_url( wp_nonce_url( add_query_arg( 'erp7sync_reset_customer_export', '1', admin_url( 'admin.php?page=wc-odoo-settings&tab=customers' ) ), 'erp7sync_reset_customer_export' ) ); ?>" class="button" style="margin-left: 8px;"><?php esc_html_e( 'Reset stuck export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
 				<?php endif; ?>
 				
-			<?php if ( $is_running ) : ?>
-				<div id="wc-odoo-customer-export-progress" style="margin-top: 20px; padding: 15px; background: #f6f7f7; border-radius: 4px; border: 1px solid #dcdcde;">
+				<?php // Always rendered, hidden when idle: a scheduled export must be able
+				// to reveal this panel without a page reload, and a conditional block
+				// that is absent from the DOM can never be shown by JS. ?>
+			<div id="wc-odoo-customer-export-progress" style="margin-top: 20px; padding: 15px; background: #f6f7f7; border-radius: 4px; border: 1px solid #dcdcde;<?php echo $is_running ? '' : ' display: none;'; ?>">
 					<h3 style="margin-top: 0;"><?php esc_html_e( 'Export Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
 					<div style="background: #f0f0f0; border-radius: 4px; padding: 2px; margin: 10px 0;">
 						<div style="background: #2271b1; height: 24px; border-radius: 2px; width: <?php echo esc_attr( $progress ); ?>%; transition: width 0.3s;"></div>
@@ -1979,8 +2068,13 @@ class ERP7Sync_Pro_Settings {
 						<?php echo esc_html( $last_sync ); ?>
 					</p>
 					<?php endif; ?>
+					<div id="wc-odoo-customer-export-log" class="erp7sync-log-console" role="log" aria-live="polite" hidden></div>
+					<p>
+						<button type="button" id="wc-odoo-stop-customer-export-btn" class="button erp7sync-button-danger"<?php echo $is_running ? '' : ' style="display:none;"'; ?>>
+							<?php esc_html_e( 'Stop Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						</button>
+					</p>
 				</div>
-				<?php endif; ?>
 			</div>
 			
 			<!-- Customer Export Settings Section: WooCommerce → Odoo -->
@@ -2092,45 +2186,101 @@ class ERP7Sync_Pro_Settings {
 				});
 			});
 			
-			<?php if ( $is_running ) : ?>
-			var customerExportPoll = setInterval(function() {
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_get_sync_progress',
-						nonce: erp7sync_ajax.nonce,
-						type: 'customer_export'
-					},
-					success: function(response) {
-						if (response.success && response.data) {
-							$('#wc-odoo-customer-export-count').text(response.data.completed);
-							$('#wc-odoo-customer-export-total').text(response.data.total);
-							var failed = parseInt(response.data.failed, 10) || 0;
-							var $failedEl = $('#wc-odoo-customer-export-failed');
-							if ($failedEl.length) {
-								$failedEl.text(failed).css('color', failed > 0 ? '#d63638' : '');
-							}
-							var progress = response.data.total > 0 ? Math.round((response.data.completed / response.data.total) * 100) : 0;
-							var $bar = $('#wc-odoo-customer-export-progress').find('div > div');
-							$bar.css('width', Math.max(progress, 2) + '%');
-							if (!response.data.running) {
-								$('#wc-odoo-customer-export-status').text('<?php esc_html_e( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+			// Customer export console: progress + live log + Stop, driven by the
+			// flow-agnostic snapshot the global widget already polls. Runs
+			// unconditionally so a scheduled export (which never clicks the
+			// button) brings the panel up here without a reload.
+			(function () {
+				var $panel  = $('#wc-odoo-customer-export-progress');
+				var $log    = $('#wc-odoo-customer-export-log');
+				var $stop   = $('#wc-odoo-stop-customer-export-btn');
+				if (!$panel.length) { return; }
+				var sawRunning = false;
+
+				function renderLog(entries) {
+					if (!$log.length || !entries || !entries.length) { return; }
+					// Text nodes only: these lines carry customer names from Odoo.
+					var el = $log[0];
+					var atBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
+					el.textContent = '';
+					entries.forEach(function (entry) {
+						var line = document.createElement('div');
+						line.className = 'erp7sync-log-console__line is-' + (entry.type || 'info');
+						var time = document.createElement('span');
+						time.className = 'erp7sync-log-console__time';
+						time.textContent = '[' + String(entry.time || '').split(' ').pop() + '] ';
+						line.appendChild(time);
+						line.appendChild(document.createTextNode(String(entry.message || '')));
+						el.appendChild(line);
+					});
+					$log.prop('hidden', false);
+					if (atBottom) { el.scrollTop = el.scrollHeight; }
+				}
+
+				// Adaptive: every poll occupies a PHP worker, and hosts commonly
+				// allow very few. Fast only while the export is live, slow
+				// otherwise, and nothing while the tab is in the background.
+				var ACTIVE_MS = 3000, IDLE_MS = 20000, ceTimer = null;
+				function ceDelay() { return sawRunning ? ACTIVE_MS : IDLE_MS; }
+				function cePoll() {
+					if (document.hidden) { ceTimer = setTimeout(cePoll, ceDelay()); return; }
+					$.ajax({
+						url: erp7sync_ajax.ajax_url,
+						type: 'POST',
+						data: {
+							action: 'erp7sync_get_active_syncs',
+							nonce: erp7sync_ajax.nonce,
+							log_channels: 'customer_export'
+						},
+						success: function (response) {
+							if (!response || !response.success || !response.data) { return; }
+							var data = response.data;
+							var row = null;
+							(data.syncs || []).forEach(function (s) {
+								if ((s.keys || [s.key]).indexOf('customer_export') !== -1) { row = s; }
+							});
+							if (data.logs && data.logs.customer_export) { renderLog(data.logs.customer_export); }
+
+							var $bar = $panel.find('div > div').first();
+							if (row) {
+								sawRunning = true;
+								$panel.show();
+								$stop.show();
+								$('#wc-odoo-customer-export-count').text(row.completed);
+								$('#wc-odoo-customer-export-total').text(row.total);
+								$('#wc-odoo-customer-export-status').text('<?php echo esc_js( __( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
+								var $failedEl = $('#wc-odoo-customer-export-failed');
+								if ($failedEl.length) {
+									$failedEl.text(row.failed).css('color', row.failed > 0 ? '#d63638' : '');
+								}
+								$bar.css('width', Math.max(row.percent || 0, 2) + '%');
+							} else if (sawRunning) {
+								sawRunning = false;
+								$('#wc-odoo-customer-export-status').text('<?php echo esc_js( __( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 								$bar.css('width', '100%');
-								clearInterval(customerExportPoll);
-								// Show the completed state briefly, then hide the panel and
-								// restore the button (no reload — the settings form below may
-								// have unsaved edits).
-								setTimeout(function() {
-									$('#wc-odoo-customer-export-progress').fadeOut(400);
-									$('#wc-odoo-export-customers-btn').prop('disabled', false).html('<span class="dashicons dashicons-upload" style="margin-right: 5px; vertical-align: middle;"></span><?php echo esc_js( __( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
-								}, 10000);
+								$stop.hide();
+								// Show the completed state briefly, then hide the panel.
+								// No reload — the settings form below may have unsaved edits.
+								setTimeout(function () { $panel.fadeOut(400); }, 10000);
 							}
-						}
-					}
+						},
+						// Reschedule after the response, never on a fixed interval.
+						complete: function () { ceTimer = setTimeout(cePoll, ceDelay()); }
+					});
+				}
+				cePoll();
+
+				$stop.on('click', function () {
+					var $btn = $(this);
+					if (!window.confirm('<?php echo esc_js( __( 'Stop the customer export? Customers already exported stay exported; the rest are cancelled.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>')) { return; }
+					$btn.prop('disabled', true);
+					$.post(erp7sync_ajax.ajax_url, {
+						action: 'erp7sync_stop_sync',
+						flow: 'customer_export',
+						nonce: erp7sync_ajax.nonce
+					}).always(function () { $btn.prop('disabled', false); });
 				});
-			}, 2000);
-			<?php endif; ?>
+			})();
 		});
 		<?php
 		$erp7sync_customers_tab_js = ob_get_clean();
@@ -2384,6 +2534,7 @@ class ERP7Sync_Pro_Settings {
 			}
 
 			// Update status and schedule cron worker.
+			erp7sync_sync_log_reset( 'customer_export' );
 			update_option( 'erp7sync_customer_export_running', true );
 			update_option( 'erp7sync_customer_export_started_at', time() );
 			update_option( 'erp7sync_customer_export_count', count( $customer_ids ) );
@@ -2918,8 +3069,13 @@ class ERP7Sync_Pro_Settings {
 		erp7sync_ajax_deny_unless_feature( 'products' );
 
 		// Same guard as inventory path — otherwise a second click can double-queue and the progress bar had no "running" state.
-		if ( get_option( 'erp7sync_realtime_sync_running', false ) ) {
-			wp_send_json_error( array( 'message' => __( 'Real-time sync is already running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		// Flag OR real queue contents. The running flag is a single option shared
+		// by the products, inventory and export variants and has proven easy to
+		// clear by accident — when that happened a second run started on top of a
+		// live one and every item was queued twice, doubling the Odoo calls.
+		if ( get_option( 'erp7sync_realtime_sync_running', false )
+			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT ) > 0 ) {
+			wp_send_json_error( array( 'message' => __( 'A product sync is already running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			return;
 		}
 
@@ -3086,9 +3242,13 @@ class ERP7Sync_Pro_Settings {
 
 		erp7sync_ajax_deny_unless_feature( 'inventory' );
 
-		// Check if already running.
-		if ( get_option( 'erp7sync_realtime_sync_running', false ) ) {
-			wp_send_json_error( array( 'message' => __( 'Real-time sync is already running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		// Flag OR real queue contents. The running flag is a single option shared
+		// by the products, inventory and export variants and has proven easy to
+		// clear by accident — when that happened a second run started on top of a
+		// live one and every item was queued twice, doubling the Odoo calls.
+		if ( get_option( 'erp7sync_realtime_sync_running', false )
+			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC ) > 0 ) {
+			wp_send_json_error( array( 'message' => __( 'An inventory sync is already running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			return;
 		}
 
@@ -3116,6 +3276,12 @@ class ERP7Sync_Pro_Settings {
 			return;
 		}
 		$api_queue = new ERP7Sync_Api_Queue();
+		// Clear finished rows from earlier runs first. Progress is derived from
+		// the queue table, so leaving them makes the total the sum of every run
+		// ("3874/5611" for a 1,737-product catalogue) instead of this one.
+		if ( method_exists( $api_queue, 'delete_completed_and_failed_for_type' ) ) {
+			$api_queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC );
+		}
 		
 		// Get all synced products from WooCommerce.
 		$args = array(
@@ -3244,6 +3410,63 @@ class ERP7Sync_Pro_Settings {
 
 
 	/**
+	 * Whether the API queue still holds product-import work.
+	 *
+	 * Counts pending BY STATUS rather than via count_pending(), so rows sitting
+	 * in retry backoff (available_at in the future) still count as outstanding.
+	 * Under a rate limit that is every row, and treating them as absent is what
+	 * makes a live run look finished.
+	 *
+	 * @return bool True while any row is queued, in flight or awaiting a webhook.
+	 */
+	private function product_import_has_queue_work() {
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return false;
+		}
+		$queue    = new ERP7Sync_Api_Queue();
+		$statuses = array(
+			ERP7Sync_Api_Queue::STATUS_PENDING,
+			ERP7Sync_Api_Queue::STATUS_PROCESSING,
+			ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK,
+			ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED,
+		);
+		foreach ( $statuses as $status ) {
+			if ( (int) $queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, $status ) > 0 ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * AJAX: link Odoo-created products to their template id.
+	 *
+	 * Products auto-created from an order line record only the Odoo variant id,
+	 * so inventory sync — which matches on the template — never sees them. This
+	 * resolves the template for a batch and stores it. Safe to run repeatedly:
+	 * it only ever touches products that are still missing the value.
+	 *
+	 * @return void
+	 */
+	public function ajax_backfill_template_ids() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+		erp7sync_ajax_deny_unless_feature( 'products' );
+
+		if ( ! function_exists( 'erp7sync_backfill_odoo_template_ids' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Backfill helper unavailable.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above.
+		$batch  = isset( $_POST['batch'] ) ? absint( wp_unslash( $_POST['batch'] ) ) : 100;
+		$result = erp7sync_backfill_odoo_template_ids( $batch );
+
+		wp_send_json_success( $result );
+	}
+
+	/**
 	 * AJAX: Get Real-Time Sync Progress
 	 */
 	public function ajax_get_realtime_sync_progress() {
@@ -3253,6 +3476,47 @@ class ERP7Sync_Pro_Settings {
 		}
 
 		erp7sync_ajax_deny_unless_feature( 'products' );
+
+		// Scheduled imports never touch the erp7sync_realtime_* options — only
+		// erp7sync_product_import_running — so everything below reports "not
+		// running" and the tab shows nothing while an import is plainly under
+		// way. Report from the shared read-only snapshot instead.
+		//
+		// This branch deliberately writes NO erp7sync_realtime_* option. Doing
+		// so would make erp7sync_get_active_syncs() list a second, phantom
+		// "Product sync" row alongside the real one in the global widget.
+		if ( '' === (string) get_option( 'erp7sync_realtime_sync_type', '' )
+			&& ! get_option( 'erp7sync_realtime_sync_running', false )
+			&& function_exists( 'erp7sync_sync_flow_running' )
+			&& erp7sync_sync_flow_running( 'product_import' ) ) {
+
+			$erp7sync_row = null;
+			foreach ( erp7sync_get_active_syncs() as $erp7sync_active ) {
+				if ( in_array( 'product_import', (array) $erp7sync_active['keys'], true ) ) {
+					$erp7sync_row = $erp7sync_active;
+					break;
+				}
+			}
+			if ( $erp7sync_row ) {
+				erp7sync_sync_log_touch_watch( 'products' );
+				wp_send_json_success(
+					array(
+						'total'         => (int) $erp7sync_row['total'],
+						'completed'     => (int) $erp7sync_row['completed'],
+						'failed'        => (int) $erp7sync_row['failed'],
+						'remaining'     => (int) $erp7sync_row['remaining'],
+						'running'       => true,
+						'progress'      => (int) $erp7sync_row['percent'],
+						'logs'          => erp7sync_sync_log_read( 'products' ),
+						'type'          => 'products',
+						'flow'          => $erp7sync_row['key'],
+						'summary'       => array(),
+						'batch_total'   => (int) $erp7sync_row['batch_total'],
+						'quota_skipped' => (int) $erp7sync_row['quota_skipped'],
+					)
+				);
+			}
+		}
 
 		$total = (int) get_option( 'erp7sync_realtime_sync_count', 0 );
 		$remaining = (int) get_option( 'erp7sync_realtime_sync_remaining', 0 );
@@ -3349,6 +3613,10 @@ class ERP7Sync_Pro_Settings {
 				'progress' => $progress,
 				'logs' => $logs,
 				'type' => $type,
+				// Which flow key Stop must target. A products run is backed by
+				// the product_import queue, so stopping realtime_sync alone
+				// would clear realtime_* state and leave the import running.
+				'flow' => ( 'products' === $type && erp7sync_sync_flow_running( 'product_import' ) ) ? 'product_import' : 'realtime_sync',
 				'summary' => $summary, // Include summary with variant counts.
 				'batch_total'   => (int) get_option( $erp7sync_rt_quota_prefix . '_batch_total', 0 ),
 				'quota_skipped' => (int) get_option( $erp7sync_rt_quota_prefix . '_quota_skipped', 0 ),
@@ -3436,8 +3704,13 @@ class ERP7Sync_Pro_Settings {
 		$logger->info( 'Starting product export to Odoo', 'product' );
 
 		// Prevent starting a second realtime/export while one is running.
-		if ( get_option( 'erp7sync_realtime_sync_running', false ) ) {
-			wp_send_json_error( array( 'message' => __( 'A sync/export is already running. Please wait for it to finish.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		// Flag OR real queue contents. The running flag is a single option shared
+		// by the products, inventory and export variants and has proven easy to
+		// clear by accident — when that happened a second run started on top of a
+		// live one and every item was queued twice, doubling the Odoo calls.
+		if ( get_option( 'erp7sync_realtime_sync_running', false )
+			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT ) > 0 ) {
+			wp_send_json_error( array( 'message' => __( 'A sync or export is already running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 		}
 
 		// Clear stale "import is running" flag so manual export is not blocked (e.g. after a previous import or queue run that didn't clear it).
@@ -3495,6 +3768,12 @@ class ERP7Sync_Pro_Settings {
 			wp_send_json_error( array( 'message' => __( 'API queue class not found', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 		}
 		$api_queue = new ERP7Sync_Api_Queue();
+		// Clear finished rows from earlier runs first. Progress is derived from
+		// the queue table, so leaving them makes the total the sum of every run
+		// ("3874/5611" for a 1,737-product catalogue) instead of this one.
+		if ( method_exists( $api_queue, 'delete_completed_and_failed_for_type' ) ) {
+			$api_queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT );
+		}
 		$total     = count( $product_ids );
 
 		$logs = array();

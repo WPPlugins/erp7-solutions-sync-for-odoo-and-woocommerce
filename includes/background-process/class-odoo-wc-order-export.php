@@ -126,6 +126,12 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 					sprintf( 'Successfully exported order %d to Odoo', $order_id ),
 					'order'
 				);
+				erp7sync_log_item(
+					'order-export',
+					/* translators: %d: WooCommerce order number */
+					sprintf( __( 'Order export SUCCESS: #%d → Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ),
+					'success'
+				);
 			} elseif ( $already_synced ) {
 				// Order was already synced, don't count as new export.
 				$this->logger->info(

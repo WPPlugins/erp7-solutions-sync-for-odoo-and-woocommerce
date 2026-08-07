@@ -129,7 +129,13 @@ class ERP7Sync_Subscription_Frontend {
 			exit;
 		}
 		$user_id = get_current_user_id();
-		$existing_subscription = $this->subscription_manager->get_user_subscription( $user_id );
+		// Ask the connector, never the local mirror. This gate decides whether the
+		// admin is allowed to pay at all, so it must not run on a cached or stale
+		// row: a subscription canceled or terminated service-side leaves the local
+		// record reading 'active' until the next sync, and the admin is then locked
+		// out of resubscribing with "Subscription already active". The fresh lookup
+		// also rewrites the local row, so the stale state is corrected in passing.
+		$existing_subscription = $this->subscription_manager->get_user_subscription( $user_id, true );
 		if ( $existing_subscription ) {
 			$existing_status = $existing_subscription['status'] ?? '';
 			$existing_contract_id = $existing_subscription['contract_id'] ?? '';

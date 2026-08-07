@@ -616,10 +616,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			wp_json_encode( $safe_headers ),
 			$body_json
 		);
+		// Debug level, not info. This is a full HTTP dump — URL, headers and
+		// body — useful only when tracing a connector problem. At info it also
+		// reached the live sync console, where one wall-of-text line per order
+		// buried the readable "order 975 queued (job_id: …)" trail.
 		if ( function_exists( 'wc_get_logger' ) ) {
-			wc_get_logger()->info( $message, array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			wc_get_logger()->debug( $message, array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
-		$this->logger->info( $message, 'order-import' );
+		$this->logger->debug( $message, 'order-import' );
 	}
 
 	/**
@@ -3777,6 +3781,27 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$meta_target      = $woo_variation_id ? $woo_variation_id : $woo_product_id;
 		if ( $meta_target > 0 ) {
 			update_post_meta( $meta_target, '_odoo_variation_id', $new_id );
+		}
+
+		// Also record the template id. Creating a product.product implicitly
+		// creates its product.template, and inventory sync matches on the
+		// template — without this the product is created here and then silently
+		// skipped by every inventory run, which is what stranded ~400 products.
+		// _odoo_product_id belongs on the parent product, never on a variation.
+		if ( $woo_product_id > 0 ) {
+			$erp7sync_tmpl_rows = $this->search_read(
+				'product.product',
+				array( array( 'id', '=', $new_id ) ),
+				array( 'id', 'product_tmpl_id' ),
+				1
+			);
+			if ( ! is_wp_error( $erp7sync_tmpl_rows ) && ! empty( $erp7sync_tmpl_rows[0]['product_tmpl_id'] ) ) {
+				$erp7sync_tmpl    = $erp7sync_tmpl_rows[0]['product_tmpl_id'];
+				$erp7sync_tmpl_id = is_array( $erp7sync_tmpl ) ? absint( reset( $erp7sync_tmpl ) ) : absint( $erp7sync_tmpl );
+				if ( $erp7sync_tmpl_id > 0 ) {
+					update_post_meta( $woo_product_id, '_odoo_product_id', (string) $erp7sync_tmpl_id );
+				}
+			}
 		}
 
 		$this->logger->info( sprintf(

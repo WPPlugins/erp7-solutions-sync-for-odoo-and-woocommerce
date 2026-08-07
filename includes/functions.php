@@ -1507,7 +1507,11 @@ function erp7sync_apply_order_import_data( $odoo_order_id, array $data ) {
 	if ( $is_order_for_wc && class_exists( 'ERP7Sync_Order_Import' ) ) {
 		$order_import = new ERP7Sync_Order_Import();
 		$result       = $order_import->create_order_from_order_for_wc( $odoo_order_id, $data, $logger );
-		return is_wp_error( $result ) ? $result : true;
+		// Pass the importer's array through (it carries wc_order_id) instead of
+		// flattening to true — the caller logs the WooCommerce order number, and
+		// re-querying for it right after the write returns nothing. The only
+		// caller checks is_wp_error(), so a truthy array is equivalent.
+		return $result;
 	}
 
 	// Raw Odoo format: use Settings (requires admin/cron includes).
@@ -1825,7 +1829,31 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 
 	if ( ! $row || empty( $row['type'] ) || empty( $row['payload'] ) || ! is_array( $row['payload'] ) ) {
 		// True orphan (Stop cleared queue, or wrong site). Soft-ack so connector does not retry forever.
-		$logger->warning( sprintf( 'Webhook callback: job_id %s not found or invalid payload (ignored)', $job_id ), 'queue' );
+		//
+		// One line per orphan floods the log: stopping a sync, or a batch of
+		// results arriving after their rows were cleaned up, produces hundreds of
+		// identical rows that bury the readable per-item trail. The dedupe
+		// throttle cannot help because each message carries a different job_id.
+		// Keep the detail at debug level, and surface a single counted warning at
+		// most once every five minutes so a systematic problem is still visible.
+		$logger->info( sprintf( 'Webhook callback: job_id %s not found or invalid payload (ignored)', $job_id ), 'queue' );
+
+		$erp7sync_orphan_count = (int) get_transient( 'erp7sync_orphan_callback_count' ) + 1;
+		set_transient( 'erp7sync_orphan_callback_count', $erp7sync_orphan_count, 5 * MINUTE_IN_SECONDS );
+		// Right after a Stop these are expected, not a fault: the admin cancelled
+		// the run and the connector is still returning work that was already in
+		// flight. Say nothing new; everything logged before the Stop stays.
+		if ( ! get_transient( 'erp7sync_orphan_callback_notice' ) && ! get_transient( 'erp7sync_recently_stopped' ) ) {
+			set_transient( 'erp7sync_orphan_callback_notice', 1, 5 * MINUTE_IN_SECONDS );
+			$logger->warning(
+				sprintf(
+					/* translators: %d: number of ignored webhook callbacks */
+					__( 'Webhook callbacks ignored: %d result(s) arrived with no matching queue row. Normal right after stopping a sync, or when results arrive after their rows were cleaned up. Enable debug logging to see each job id.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$erp7sync_orphan_count
+				),
+				'queue'
+			);
+		}
 		$res = new WP_REST_Response(
 			array(
 				'success'  => true,
@@ -1944,7 +1972,10 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 		if ( $remaining > 0 ) {
 			update_option( 'erp7sync_order_export_remaining', max( 0, $remaining - 1 ) );
 		}
-		$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
+		// By status, not count_pending(): rows in retry backoff are not available
+		// now, but the run is not finished either — treating them as absent marks
+		// a live run complete, which is the normal state under a rate limit.
+		$pending  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 		$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 		if ( 0 === $remaining && 0 === $pending && 0 === $awaiting ) {
 			erp7sync_set_order_export_running( false );
@@ -2001,7 +2032,10 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 		if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
 			erp7sync_flush_usage_cache();
 		}
-		$pending   = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT );
+		// By status, not count_pending(): rows in retry backoff are not available
+		// now, but the run is not finished either — treating them as absent marks
+		// a live run complete, which is the normal state under a rate limit.
+		$pending   = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 		$awaiting  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 		$deferred  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
 		$remaining = (int) get_option( 'erp7sync_order_import_remaining', 0 );

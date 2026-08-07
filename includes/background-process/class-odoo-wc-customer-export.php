@@ -79,15 +79,30 @@ class ERP7Sync_Customer_Export extends WP_Background_Process {
 			$customer_sync = new ERP7Sync_Customer_Sync();
 			$result = $customer_sync->sync_customer( $customer_id );
 
+			// Plain-language line for the Logs tab: the email is what a store
+			// owner recognises, not the WordPress user id.
+			$erp7sync_cust      = get_userdata( (int) $customer_id );
+			$erp7sync_cust_name = ( $erp7sync_cust && ! empty( $erp7sync_cust->user_email ) )
+				? $erp7sync_cust->user_email
+				: sprintf( '#%d', (int) $customer_id );
+
 			if ( true === $result ) {
 				$this->logger->info(
 					sprintf( 'Successfully exported customer %d to Odoo', $customer_id ),
 					'customer-export'
 				);
+				erp7sync_log_item(
+					'customer-export',
+					/* translators: %s: customer email or id */
+					sprintf( __( 'Customer export SUCCESS: %s → Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_cust_name ),
+					'success'
+				);
 			} else {
-				$this->logger->error(
-					sprintf( 'Failed to export customer %d to Odoo', $customer_id ),
-					'customer-export'
+				erp7sync_log_item(
+					'customer-export',
+					/* translators: %s: customer email or id */
+					sprintf( __( 'Customer export FAILED: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_cust_name ),
+					'failed'
 				);
 			}
 

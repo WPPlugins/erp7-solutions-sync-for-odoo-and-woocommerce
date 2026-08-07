@@ -4,7 +4,7 @@ Tags: odoo, odoo integration, erp, woocommerce sync, invoice
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.2.1
+Stable tag: 2.2.2
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -172,6 +172,19 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 
 == Changelog ==
 
+= 2.2.2 =
+* Added - Live progress, a per-item log and a Stop button on the Products, Orders and Customers tabs — including syncs started on a schedule
+* Added - Readable sync log ("Order import SUCCESS: Odoo sale order 466 to WooCommerce #16241") without turning on debug logging
+* Added - Refresh button on the Logs tab
+* Added - Setup checklist on the dashboard collapses once every sync area is switched on
+* Fixed - Fatal error ("Call to private method") that could take the site down while sync work was being queued
+* Fixed - Progress and the Stop button disappearing part-way through a sync that was still running
+* Fixed - Progress totals counted earlier runs as well as the current one
+* Fixed - Odoo product names could be rendered as HTML in the sync log (security fix)
+* Changed - "Select Fiscal Position" is hidden unless fiscal positions are enabled
+* Changed - Settings screens, including the order status mapping table, now work on phones and small windows
+* Changed - Repeated internal warnings are summarised instead of filling the log
+
 = 2.2.1 =
 * Fixed - Odoo 19 and newer no longer ask for a username; those versions sign in with the API key alone, and the field is marked "Not required"
 * Fixed - Saving connection details now tests them, so a wrong database or password is reported straight away instead of the plugin still showing "Connected"
@@ -230,6 +243,9 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 * Dashboard, logging, HPOS-compatible order handling
 
 == Upgrade Notice ==
+
+= 2.2.2 =
+Important fix: 2.2.1 could trigger a fatal error while queueing sync work. This release also fixes syncs being reported as finished while still running, and adds live progress and a readable sync log.
 
 = 2.2.1 =
 Connection fixes for Odoo 19+ (no username needed) and much faster bulk imports and exports. If your store is on Odoo 19 or newer, re-save your connection after updating.

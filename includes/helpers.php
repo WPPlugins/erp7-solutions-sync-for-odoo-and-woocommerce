@@ -204,6 +204,12 @@ function erp7sync_order_export_running() {
  */
 function erp7sync_set_order_export_running( $running ) {
 	if ( $running ) {
+		// Only a not-running -> running transition starts a new run. This is
+		// also called mid-run to refresh the TTL, and resetting the console
+		// log there would wipe the run's history every few seconds.
+		if ( ! get_transient( 'erp7sync_order_export_running' ) && function_exists( 'erp7sync_sync_log_reset' ) ) {
+			erp7sync_sync_log_reset( 'order_export' );
+		}
 		set_transient( 'erp7sync_order_export_running', 1, 30 * MINUTE_IN_SECONDS );
 	} else {
 		delete_transient( 'erp7sync_order_export_running' );
@@ -275,6 +281,452 @@ function erp7sync_sync_flow_running( $flow ) {
 	return 'transient' === $config['flag_type']
 		? (bool) get_transient( $config['flag'] )
 		: (bool) get_option( $config['flag'], false );
+}
+
+/**
+ * Items of a queue type still waiting to finish.
+ *
+ * Counts pending BY STATUS so rows in retry backoff still count as outstanding.
+ * Use this to decide "is this flow busy?" rather than trusting a running flag:
+ * flags are single options shared by several flows and have proven easy to
+ * clear by accident, which let a second run start on top of a live one and
+ * double-queue every item.
+ *
+ * @param string $queue_type One of the ERP7Sync_Api_Queue::TYPE_* values.
+ * @return int Rows queued, in flight, or awaiting a webhook.
+ */
+function erp7sync_queue_outstanding( $queue_type ) {
+	if ( ! $queue_type || ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		return 0;
+	}
+	$queue = new ERP7Sync_Api_Queue();
+	$total = 0;
+	foreach ( array(
+		ERP7Sync_Api_Queue::STATUS_PENDING,
+		ERP7Sync_Api_Queue::STATUS_PROCESSING,
+		ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK,
+		ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED,
+	) as $status ) {
+		$total += (int) $queue->count_by_status( $queue_type, $status );
+	}
+	return $total;
+}
+
+/**
+ * Products linked to Odoo by variant id but missing their template id.
+ *
+ * Order-line auto-creation records only the product.product id, because that is
+ * what sale.order.line needs. Inventory sync reads product.template, so those
+ * products are invisible to it — see erp7sync_backfill_odoo_template_ids().
+ *
+ * @param int $limit Maximum rows to return; 0 for the count only.
+ * @return array{count:int, items:array<int,int>} WooCommerce id => Odoo variant id.
+ */
+function erp7sync_find_products_missing_template_id( $limit = 0 ) {
+	global $wpdb;
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off maintenance scan over the plugin's own meta.
+	$count = (int) $wpdb->get_var(
+		"SELECT COUNT(*) FROM {$wpdb->posts} p
+		JOIN {$wpdb->postmeta} v ON v.post_id = p.ID AND v.meta_key = '_odoo_variation_id'
+		LEFT JOIN {$wpdb->postmeta} t ON t.post_id = p.ID AND t.meta_key = '_odoo_product_id'
+		WHERE p.post_type = 'product' AND t.post_id IS NULL AND v.meta_value <> ''"
+	);
+
+	$items = array();
+	if ( $limit > 0 ) {
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT p.ID AS wc_id, v.meta_value AS variant_id
+				FROM {$wpdb->posts} p
+				JOIN {$wpdb->postmeta} v ON v.post_id = p.ID AND v.meta_key = '_odoo_variation_id'
+				LEFT JOIN {$wpdb->postmeta} t ON t.post_id = p.ID AND t.meta_key = '_odoo_product_id'
+				WHERE p.post_type = 'product' AND t.post_id IS NULL AND v.meta_value <> ''
+				ORDER BY p.ID ASC LIMIT %d",
+				$limit
+			),
+			ARRAY_A
+		);
+		foreach ( (array) $rows as $row ) {
+			$variant = absint( $row['variant_id'] );
+			if ( $variant > 0 ) {
+				$items[ (int) $row['wc_id'] ] = $variant;
+			}
+		}
+	}
+	// phpcs:enable
+
+	return array( 'count' => $count, 'items' => $items );
+}
+
+/**
+ * Give variant-linked products their Odoo template id.
+ *
+ * Reads product.product in batches and writes product_tmpl_id to
+ * _odoo_product_id, which is the key inventory sync matches on. Deliberately a
+ * one-off action the admin triggers, not an automatic migration: it costs one
+ * Odoo read per batch and rewrites product meta.
+ *
+ * @param int $batch Products to resolve in one call.
+ * @return array{checked:int, updated:int, remaining:int, message:string}
+ */
+function erp7sync_backfill_odoo_template_ids( $batch = 100 ) {
+	$batch = max( 1, min( 200, absint( $batch ) ) );
+	$found = erp7sync_find_products_missing_template_id( $batch );
+
+	if ( empty( $found['items'] ) ) {
+		return array(
+			'checked'   => 0,
+			'updated'   => 0,
+			'remaining' => 0,
+			'message'   => __( 'Nothing to backfill — every Odoo-linked product already has its template id.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		);
+	}
+
+	if ( ! class_exists( 'ERP7Sync_API' ) ) {
+		return array(
+			'checked'   => 0,
+			'updated'   => 0,
+			'remaining' => $found['count'],
+			'message'   => __( 'Odoo API is not available.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		);
+	}
+
+	$api     = new ERP7Sync_API();
+	$backend = $api->get_backend();
+	if ( ! $backend || ! method_exists( $backend, 'search_read' ) ) {
+		return array(
+			'checked'   => 0,
+			'updated'   => 0,
+			'remaining' => $found['count'],
+			'message'   => __( 'Odoo backend does not support the lookup this needs.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		);
+	}
+
+	$variant_ids = array_values( array_unique( array_map( 'absint', $found['items'] ) ) );
+	$records     = $backend->search_read(
+		'product.product',
+		array( array( 'id', 'in', $variant_ids ) ),
+		array( 'id', 'product_tmpl_id' ),
+		count( $variant_ids )
+	);
+
+	if ( is_wp_error( $records ) ) {
+		return array(
+			'checked'   => count( $variant_ids ),
+			'updated'   => 0,
+			'remaining' => $found['count'],
+			/* translators: %s: error message from Odoo */
+			'message'   => sprintf( __( 'Odoo lookup failed: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $records->get_error_message() ),
+		);
+	}
+
+	// variant id => template id. Odoo returns product_tmpl_id as [id, name].
+	$template_by_variant = array();
+	foreach ( (array) $records as $record ) {
+		$variant_id = isset( $record['id'] ) ? absint( $record['id'] ) : 0;
+		$tmpl       = isset( $record['product_tmpl_id'] ) ? $record['product_tmpl_id'] : null;
+		$tmpl_id    = is_array( $tmpl ) ? absint( reset( $tmpl ) ) : absint( $tmpl );
+		if ( $variant_id > 0 && $tmpl_id > 0 ) {
+			$template_by_variant[ $variant_id ] = $tmpl_id;
+		}
+	}
+
+	$updated = 0;
+	foreach ( $found['items'] as $wc_id => $variant_id ) {
+		if ( empty( $template_by_variant[ $variant_id ] ) ) {
+			continue;
+		}
+		update_post_meta( $wc_id, '_odoo_product_id', (string) $template_by_variant[ $variant_id ] );
+		++$updated;
+	}
+
+	$remaining = max( 0, $found['count'] - $updated );
+
+	if ( class_exists( 'ERP7Sync_Logger' ) ) {
+		$logger = new ERP7Sync_Logger();
+		$logger->activity(
+			sprintf(
+				/* translators: 1: products updated, 2: products still missing a template id */
+				__( 'Backfill: linked %1$d product(s) to their Odoo template; %2$d still to do.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$updated,
+				$remaining
+			),
+			'product'
+		);
+	}
+
+	return array(
+		'checked'   => count( $found['items'] ),
+		'updated'   => $updated,
+		'remaining' => $remaining,
+		'message'   => sprintf(
+			/* translators: 1: products updated, 2: products checked, 3: products remaining */
+			__( 'Linked %1$d of %2$d checked. %3$d still missing a template id.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			$updated,
+			count( $found['items'] ),
+			$remaining
+		),
+	);
+}
+
+/**
+ * Record one item's sync in plain language, for the Logs tab.
+ *
+ * These are the lines a store owner reads: "Order #1042 exported to Odoo",
+ * "Product import failed: Blue Shirt — Access denied". They persist at the
+ * default log level, unlike the technical info() lines beside them, which need
+ * debug turned on.
+ *
+ * One row per item, so a 2,000-product import writes roughly 4,000 rows (start
+ * + outcome). Rows are pruned after 30 days. Stores that would rather not carry
+ * that can turn it off:
+ *
+ *     add_filter( 'erp7sync_log_item_activity', '__return_false' );
+ *
+ * or drop just the "started" half:
+ *
+ *     add_filter( 'erp7sync_log_item_started', '__return_false' );
+ *
+ * @param string $context Log context slug, e.g. 'product-import'.
+ * @param string $message Human-readable message.
+ * @param string $outcome 'started' | 'success' | 'failed'.
+ * @return void
+ */
+function erp7sync_log_item( $context, $message, $outcome = 'success' ) {
+	if ( ! apply_filters( 'erp7sync_log_item_activity', true, $context, $outcome ) ) {
+		return;
+	}
+	if ( 'started' === $outcome && ! apply_filters( 'erp7sync_log_item_started', true, $context ) ) {
+		return;
+	}
+	if ( ! class_exists( 'ERP7Sync_Logger' ) ) {
+		return;
+	}
+	static $logger = null;
+	if ( null === $logger ) {
+		$logger = new ERP7Sync_Logger();
+	}
+	// Failures go in as errors so they keep their existing prominence and the
+	// WooCommerce mirror; the rest are the plain activity trail.
+	if ( 'failed' === $outcome ) {
+		$logger->error( $message, $context );
+		return;
+	}
+	$logger->activity( $message, $context );
+}
+
+/**
+ * Live sync-log channels.
+ *
+ * One channel per admin console. Entries are always { time, message, type },
+ * so a single renderer serves all four.
+ *
+ * The 'products' channel deliberately keeps the legacy option name: about
+ * twenty places already read and write erp7sync_realtime_sync_logs directly,
+ * and renaming it would mean touching every one of them for no user-visible
+ * gain. The other three are new, and are transients so they can never be
+ * autoloaded and cost nothing on an object-cache store.
+ *
+ * @return array<string, array> Channel key => descriptor.
+ */
+function erp7sync_sync_log_channels() {
+	return array(
+		'products'        => array(
+			'storage' => 'option',
+			'key'     => 'erp7sync_realtime_sync_logs',
+			'flows'   => array( 'realtime_sync', 'product_import' ),
+			// Products accumulates whether or not anyone is looking, which is
+			// what makes "open the tab mid-import and see the history" work.
+			'gated'   => false,
+		),
+		'order_export'    => array(
+			'storage' => 'transient',
+			'key'     => 'erp7sync_synclog_order_export',
+			'flows'   => array( 'order_export' ),
+			'gated'   => true,
+		),
+		'order_import'    => array(
+			'storage' => 'transient',
+			'key'     => 'erp7sync_synclog_order_import',
+			'flows'   => array( 'order_import' ),
+			'gated'   => true,
+		),
+		'customer_export' => array(
+			'storage' => 'transient',
+			'key'     => 'erp7sync_synclog_customer_export',
+			'flows'   => array( 'customer_export' ),
+			'gated'   => true,
+		),
+	);
+}
+
+/**
+ * Maximum entries retained per channel.
+ */
+const ERP7SYNC_SYNC_LOG_MAX = 200;
+
+/**
+ * How long a gated channel keeps accepting writes after the last poll.
+ */
+const ERP7SYNC_SYNC_LOG_WATCH_TTL = 45;
+
+/**
+ * Read a channel's entries.
+ *
+ * @param string $channel Channel key.
+ * @return array List of { time, message, type }.
+ */
+function erp7sync_sync_log_read( $channel ) {
+	$channels = erp7sync_sync_log_channels();
+	if ( ! isset( $channels[ $channel ] ) ) {
+		return array();
+	}
+	$config  = $channels[ $channel ];
+	$entries = 'transient' === $config['storage']
+		? get_transient( $config['key'] )
+		: get_option( $config['key'], array() );
+
+	return is_array( $entries ) ? array_values( $entries ) : array();
+}
+
+/**
+ * Mark a channel as being watched by an open admin tab.
+ *
+ * Gated channels only accept writes while this is set, so an unattended cron
+ * run pays a cached read per item instead of rewriting a 200-entry buffer.
+ *
+ * @param string $channel Channel key.
+ * @return void
+ */
+function erp7sync_sync_log_touch_watch( $channel ) {
+	if ( isset( erp7sync_sync_log_channels()[ $channel ] ) ) {
+		set_transient( 'erp7sync_synclog_watch_' . $channel, 1, ERP7SYNC_SYNC_LOG_WATCH_TTL );
+	}
+}
+
+/**
+ * Whether an admin tab is currently reading this channel.
+ *
+ * @param string $channel Channel key.
+ * @return bool
+ */
+function erp7sync_sync_log_is_watched( $channel ) {
+	return (bool) get_transient( 'erp7sync_synclog_watch_' . $channel );
+}
+
+/**
+ * Append one entry to a channel.
+ *
+ * @param string $channel Channel key.
+ * @param string $message Human-readable line.
+ * @param string $type    info|success|warning|error.
+ * @return void
+ */
+function erp7sync_sync_log_append( $channel, $message, $type = 'info' ) {
+	$channels = erp7sync_sync_log_channels();
+	if ( ! isset( $channels[ $channel ] ) ) {
+		return;
+	}
+	$config = $channels[ $channel ];
+	if ( ! empty( $config['gated'] ) && ! erp7sync_sync_log_is_watched( $channel ) ) {
+		return;
+	}
+
+	// Strip markup at the source: these lines carry Odoo-supplied names, and
+	// defence here means a renderer bug cannot become script execution.
+	$message = trim( wp_strip_all_tags( (string) $message ) );
+	if ( '' === $message ) {
+		return;
+	}
+	if ( strlen( $message ) > 300 ) {
+		$message = substr( $message, 0, 297 ) . '...';
+	}
+
+	$entries   = erp7sync_sync_log_read( $channel );
+	$entries[] = array(
+		'time'    => current_time( 'mysql' ),
+		'message' => $message,
+		'type'    => in_array( $type, array( 'info', 'success', 'warning', 'error' ), true ) ? $type : 'info',
+	);
+	if ( count( $entries ) > ERP7SYNC_SYNC_LOG_MAX ) {
+		$entries = array_slice( $entries, -ERP7SYNC_SYNC_LOG_MAX );
+	}
+
+	if ( 'transient' === $config['storage'] ) {
+		set_transient( $config['key'], $entries, 30 * MINUTE_IN_SECONDS );
+		return;
+	}
+	// Third argument pins autoload off. This option reached ~25KB and was
+	// autoloaded into every page load of the entire site, front end included.
+	update_option( $config['key'], $entries, false );
+}
+
+/**
+ * Clear a channel at the start of a run.
+ *
+ * @param string $channel Channel key.
+ * @return void
+ */
+function erp7sync_sync_log_reset( $channel ) {
+	$channels = erp7sync_sync_log_channels();
+	if ( ! isset( $channels[ $channel ] ) ) {
+		return;
+	}
+	$config = $channels[ $channel ];
+	if ( 'transient' === $config['storage'] ) {
+		delete_transient( $config['key'] );
+		return;
+	}
+	update_option( $config['key'], array(), false );
+}
+
+/**
+ * Route a plugin log line into the matching live console.
+ *
+ * Called from ERP7Sync_Logger::log(). Order export, order import and customer
+ * export already emit good per-item lines through that single funnel, so this
+ * tap gives all three consoles a live log without adding a call site to any
+ * worker. Product contexts are deliberately absent — that channel has its own
+ * writers, and tapping it as well would duplicate every line.
+ *
+ * @param string $message Log message.
+ * @param string $type    Log type.
+ * @param string $context Log context slug.
+ * @return void
+ */
+function erp7sync_sync_log_capture( $message, $type, $context ) {
+	// Order export debug-logs every single order; that is not console material.
+	if ( 'debug' === $type ) {
+		return;
+	}
+
+	$map = array(
+		'order'           => 'order_export',
+		'order-export'    => 'order_export',
+		'order-import'    => 'order_import',
+		'customer'        => 'customer_export',
+		'customer-export' => 'customer_export',
+	);
+	if ( ! isset( $map[ $context ] ) ) {
+		return;
+	}
+	$channel = $map[ $context ];
+
+	// Only while that flow is actually running — otherwise a realtime
+	// single-order sync would write to the console forever.
+	$running = false;
+	foreach ( erp7sync_sync_log_channels()[ $channel ]['flows'] as $flow ) {
+		if ( erp7sync_sync_flow_running( $flow ) ) {
+			$running = true;
+			break;
+		}
+	}
+	if ( ! $running ) {
+		return;
+	}
+
+	erp7sync_sync_log_append( $channel, $message, $type );
 }
 
 /**
@@ -638,6 +1090,30 @@ function erp7sync_stop_sync_flow( $flow ) {
 		$processor = new $processors[ $flow ]();
 		if ( method_exists( $processor, 'cancel_process' ) ) {
 			$processor->cancel_process();
+		}
+	}
+
+	// Mark the store as just-stopped. Work already handed to the connector keeps
+	// running and its results keep arriving for a while, with no queue row left
+	// to match — expected after a Stop, and not worth a warning each time. This
+	// suppresses those NEW entries only; nothing already logged is removed.
+	set_transient( 'erp7sync_recently_stopped', 1, 10 * MINUTE_IN_SECONDS );
+
+	// Close out the live console before the flag goes, while the append guard
+	// still passes. Deliberately not a reset: the admin has just stopped this
+	// run and the log is the record of what it managed to do.
+	foreach ( erp7sync_sync_log_channels() as $erp7sync_channel => $erp7sync_config ) {
+		if ( in_array( $flow, $erp7sync_config['flows'], true ) ) {
+			erp7sync_sync_log_append(
+				$erp7sync_channel,
+				sprintf(
+					/* translators: %d: number of queued items cancelled. */
+					__( 'Stopped by admin — %d queued items cancelled.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					(int) $deleted
+				),
+				'warning'
+			);
+			break;
 		}
 	}
 
@@ -2546,6 +3022,8 @@ function erp7sync_render_sync_widget() {
 				'doneMany'   => __( '%d syncs complete', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 				/* translators: 1: items synced successfully, 2: items processed in total. */
 				'doneDetail' => __( '%1$d of %2$d synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: %s: name of the sync currently running, e.g. "Product import". */
+				'locked'     => __( 'Unavailable while “%s” is running. Stop it first, or wait for it to finish.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			)
 		);
 		?>;
@@ -2569,6 +3047,65 @@ function erp7sync_render_sync_widget() {
 		}
 
 		var ackSent = false;
+
+		// Buttons that kick off a new sweep, mapped to the area they touch. A
+		// running sync locks only its OWN area: re-running a product import
+		// while one is in flight would double-queue the same products, but it
+		// is no reason to stop someone exporting orders. '*' marks an action
+		// that is destructive for every flow, so any running sync locks it.
+		var TRIGGERS = {
+			'manual-import-products':              'products',
+			'wc-odoo-realtime-sync-products-btn':  'products',
+			'wc-odoo-export-products-btn':         'products',
+			'wc-odoo-realtime-sync-inventory-btn': 'products',
+			'wc-odoo-import-all-orders-btn':       'orders',
+			'wc-odoo-export-orders-btn':           'orders',
+			'wc-odoo-export-customers-btn':        'customers',
+			'wc-odoo-clear-all-queues-btn':        '*'
+		};
+
+		// Sync flow key -> area. Mirrors erp7sync_sync_flows(); an unrecognised
+		// key locks nothing but still counts as "something is running" for '*'.
+		var FLOW_AREA = {
+			product_import:  'products',
+			realtime_sync:   'products',
+			order_import:    'orders',
+			order_export:    'orders',
+			customer_export: 'customers'
+		};
+
+		// Only ever re-enable what we disabled: a button may also be disabled by
+		// its own handler or by a quota limit, and clearing that would hand the
+		// admin a button that fails when clicked.
+		function setTriggersLocked( syncs ) {
+			var holders = {};
+			var anyLabel = null;
+			( syncs || [] ).forEach( function( s ) {
+				var area = FLOW_AREA[ s.key ];
+				if ( area && ! holders[ area ] ) { holders[ area ] = s.label; }
+				if ( ! anyLabel ) { anyLabel = s.label; }
+			} );
+
+			Object.keys( TRIGGERS ).forEach( function( id ) {
+				var b = document.getElementById( id );
+				if ( ! b ) { return; }
+				var area = TRIGGERS[ id ];
+				var holder = ( '*' === area ) ? anyLabel : ( holders[ area ] || null );
+				if ( holder ) {
+					if ( ! b.disabled ) {
+						b.disabled = true;
+						b.setAttribute( 'data-erp7sync-lock', '1' );
+						b.setAttribute( 'data-erp7sync-title', b.title || '' );
+						b.title = i18n.locked.replace( '%s', holder );
+					}
+				} else if ( b.getAttribute( 'data-erp7sync-lock' ) === '1' ) {
+					b.disabled = false;
+					b.title = b.getAttribute( 'data-erp7sync-title' ) || '';
+					b.removeAttribute( 'data-erp7sync-lock' );
+					b.removeAttribute( 'data-erp7sync-title' );
+				}
+			} );
+		}
 
 		function renderDone( done ) {
 			el.hidden = false;
@@ -2598,6 +3135,9 @@ function erp7sync_render_sync_widget() {
 		}
 
 		function render( syncs, completed ) {
+			// Server truth drives the lock on every poll, so a sync that ends,
+			// is stopped, or dies unlocks its area without a page reload.
+			setTriggersLocked( syncs );
 			if ( ! syncs.length ) {
 				if ( completed && completed.length ) { renderDone( completed ); return; }
 				el.hidden = true;
@@ -2640,6 +3180,23 @@ function erp7sync_render_sync_widget() {
 		function stop() {
 			if ( timer ) { clearInterval( timer ); timer = null; }
 		}
+
+		function start() {
+			if ( ! timer ) { timer = setInterval( poll, 3000 ); }
+		}
+
+		// Polling stops once nothing is running, so a sync started afterwards on
+		// this page would go unnoticed and the buttons would stay unlocked.
+		// Restart on any trigger click and re-poll once the request has had time
+		// to register the run. Deliberately no optimistic disable here: the click
+		// must reach the button's own handler untouched, and a sync that fails to
+		// start would otherwise leave the buttons stuck until the next poll.
+		document.addEventListener( 'click', function( e ) {
+			var t = e.target && e.target.closest ? e.target.closest( 'button, a.button' ) : null;
+			if ( ! t || ! t.id || ! TRIGGERS.hasOwnProperty( t.id ) ) { return; }
+			start();
+			setTimeout( poll, 800 );
+		} );
 
 		body.addEventListener( 'click', function( e ) {
 			var btn = e.target.closest( '.erp7sync-sw__stop' );

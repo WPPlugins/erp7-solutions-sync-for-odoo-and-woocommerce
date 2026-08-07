@@ -946,35 +946,13 @@
 				});
 			});
 
-			// Auto-refresh progress for order export
+			// Wake the export processor so it starts within seconds (fallback if the
+		// first wake after "Start Export" didn't run). Progress and the live log
+		// now come from the shared sync poller at the bottom of this file.
 		if (erp7syncOrdersData.isRunning) {
-			// Wake processor so it starts within seconds (fallback if first wake after "Start Export" didn't run)
 			setTimeout(function() {
 				$.post(erp7sync_ajax.ajax_url, { action: 'erp7sync_wake_order_export', nonce: erp7sync_ajax.nonce });
 			}, 1500);
-			setInterval(function() {
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_get_sync_progress',
-						nonce: erp7sync_ajax.nonce,
-						type: 'order_export'
-					},
-					success: function(response) {
-						if (response.success && response.data) {
-							$('#wc-odoo-order-export-count').text(response.data.completed);
-							$('#wc-odoo-order-export-total').text(response.data.total);
-							var progress = response.data.total > 0 ? Math.round((response.data.completed / response.data.total) * 100) : 0;
-							$('#wc-odoo-order-export-progress-fill').css('width', progress + '%');
-							
-							if (!response.data.running) {
-								location.reload();
-							}
-						}
-					}
-				});
-			}, 5500); // Poll every 5-6 seconds
 			}
 
 			$orderExportStopBtn.on('click', function() {
@@ -1021,45 +999,128 @@
 				});
 			});
 			
-			// Auto-refresh progress for order export (updates only after actual sync completion)
-		if (erp7syncOrdersData.isRunning) {
-			var orderExportProgressInterval = setInterval(function() {
-				$.ajax({
-					url: erp7sync_ajax.ajax_url,
-					type: 'POST',
-					data: {
-						action: 'erp7sync_get_sync_progress',
-						nonce: erp7sync_ajax.nonce,
-						type: 'order_export'
+					// ---------------------------------------------------------------
+			// Shared sync panel: progress + live log + Stop for order export
+			// and order import, driven by the flow-agnostic snapshot the global
+			// widget already uses. This is what makes a run started by cron —
+			// or from another browser tab — appear here without a reload; the
+			// old pollers only ran when the server had rendered isRunning=true.
+			//
+			// Replaces two duplicate order-export pollers. pollBatchProgress()
+			// and the queue monitor are deliberately left alone.
+			// ---------------------------------------------------------------
+			(function () {
+				var PANELS = {
+					order_export: {
+						panel: '#wc-odoo-order-export-progress',
+						fill:  '#wc-odoo-order-export-progress-fill',
+						count: '#wc-odoo-order-export-count',
+						total: '#wc-odoo-order-export-total',
+						stop:  '#wc-odoo-stop-order-export-btn',
+						log:   '#wc-odoo-order-export-log'
 					},
-					success: function(response) {
-						if (response.success && response.data) {
-							var completed = parseInt(response.data.completed) || 0;
-							var total = parseInt(response.data.total) || 0;
-							var progress = total > 0 ? Math.round((completed / total) * 100) : 0;
-							
-							// Update UI elements
-							$('#wc-odoo-order-export-count').text(completed);
-							$('#wc-odoo-order-export-total').text(total);
-							$('#wc-odoo-order-export-progress-fill').css('width', progress + '%');
-							
-							// Update progress text
-							var progressText = completed + ' / ' + total + ' (' + progress + '%)';
-							$('#wc-odoo-order-export-progress-line').html('<strong>' + erp7syncOrdersI18n.progress + '</strong> ' + progressText);
-							
-							// Stop interval and reload when complete
-							if (!response.data.running) {
-								clearInterval(orderExportProgressInterval);
-								setTimeout(function() {
-									location.reload();
-								}, 2000);
-							}
-						}
-					},
-					error: function() {
-						// Silently fail - don't spam console
+					order_import: {
+						panel: '#wc-odoo-import-all-progress',
+						fill:  '#wc-odoo-import-all-progress-bar',
+						status:'#wc-odoo-import-all-status',
+						stop:  '#wc-odoo-stop-order-import-btn',
+						log:   '#wc-odoo-order-import-log'
 					}
-				});
-			}, 5500); // Poll every 5-6 seconds
-			}
+				};
+
+				// Nothing to drive on this render (both master switches off).
+				if (!$(PANELS.order_export.panel).length && !$(PANELS.order_import.panel).length) {
+					return;
+				}
+
+				var seen = { order_export: false, order_import: false };
+
+				function renderLog(sel, entries) {
+					var $log = $(sel);
+					if (!$log.length) { return; }
+					if (!entries || !entries.length) { return; }
+					// Rebuilt with text nodes, never innerHTML: these lines carry
+					// Odoo-supplied order and customer names.
+					var el = $log[0];
+					var atBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 40;
+					el.textContent = '';
+					entries.forEach(function (entry) {
+						var line = document.createElement('div');
+						line.className = 'erp7sync-log-console__line is-' + (entry.type || 'info');
+						var time = document.createElement('span');
+						time.className = 'erp7sync-log-console__time';
+						time.textContent = '[' + String(entry.time || '').split(' ').pop() + '] ';
+						line.appendChild(time);
+						line.appendChild(document.createTextNode(String(entry.message || '')));
+						el.appendChild(line);
+					});
+					$log.prop('hidden', false);
+					// Only follow the tail if the admin was already at the bottom,
+					// so scrolling back through history is not yanked away.
+					if (atBottom) { el.scrollTop = el.scrollHeight; }
+				}
+
+				function apply(data) {
+					var rows = {};
+					(data.syncs || []).forEach(function (s) {
+						(s.keys || [s.key]).forEach(function (k) { rows[k] = s; });
+					});
+
+					Object.keys(PANELS).forEach(function (flow) {
+						var cfg = PANELS[flow];
+						var row = rows[flow];
+						if (row) {
+							seen[flow] = true;
+							$(cfg.panel).show();
+							$(cfg.fill).css('width', (row.percent || 0) + '%');
+							if (cfg.count) { $(cfg.count).text(row.completed); }
+							if (cfg.total) { $(cfg.total).text(row.total); }
+							if (cfg.status) {
+								$(cfg.status).text(
+									erp7syncOrdersI18n.progress + ' ' + row.completed + ' / ' + row.total +
+									' (' + (row.percent || 0) + '%)'
+								);
+							}
+							// Visibility only — the global widget owns disabled
+							// state via data-erp7sync-lock.
+							$(cfg.stop).show();
+						} else if (seen[flow]) {
+							// Finished while we watched: settle at 100% and leave
+							// the log up so the outcome stays readable. No reload —
+							// this page holds unsaved settings forms.
+							seen[flow] = false;
+							$(cfg.fill).css('width', '100%');
+							$(cfg.stop).hide();
+						}
+						if (data.logs && data.logs[flow]) { renderLog(cfg.log, data.logs[flow]); }
+					});
+				}
+
+				// Adaptive: every poll occupies a PHP worker, and hosts commonly
+				// allow very few. Fast only while a run is live, slow otherwise,
+				// and nothing at all while the tab is in the background.
+				var ACTIVE_MS = 3000, IDLE_MS = 20000, timer = null;
+				function delay() { return (seen.order_export || seen.order_import) ? ACTIVE_MS : IDLE_MS; }
+				function poll() {
+					if (document.hidden) { timer = setTimeout(poll, delay()); return; }
+					$.ajax({
+						url: erp7sync_ajax.ajax_url,
+						type: 'POST',
+						data: {
+							action: 'erp7sync_get_active_syncs',
+							nonce: erp7sync_ajax.nonce,
+							log_channels: 'order_export,order_import'
+						},
+						success: function (response) {
+							if (response && response.success && response.data) { apply(response.data); }
+						},
+						// Reschedule after the response, never on a fixed interval,
+						// so a slow host cannot stack overlapping requests.
+						complete: function () { timer = setTimeout(poll, delay()); }
+					});
+				}
+
+				poll();
+			})();
+
 		});

@@ -140,7 +140,10 @@ class ERP7Sync_Pro_Cron {
 	private function schedule_api_queue_all( $delay_seconds = 5 ) {
 		if ( class_exists( 'ERP7Sync_Integration' ) ) {
 			$plugin = ERP7Sync_Integration::get_instance();
-			if ( $plugin && isset( $plugin->cron ) && is_object( $plugin->cron ) && method_exists( $plugin->cron, 'schedule_api_queue_all' ) ) {
+			// is_callable(), not method_exists(): the latter reports true for a
+			// private method, so a visibility change turns this guarded delegation
+			// into a fatal instead of falling through to the direct schedule below.
+			if ( $plugin && isset( $plugin->cron ) && is_object( $plugin->cron ) && is_callable( array( $plugin->cron, 'schedule_api_queue_all' ) ) ) {
 				$plugin->cron->schedule_api_queue_all( $delay_seconds );
 				return;
 			}
@@ -173,11 +176,26 @@ class ERP7Sync_Pro_Cron {
 
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT, $batch_size );
 		if ( empty( $rows ) ) {
-			$pending = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT );
+			// Count pending BY STATUS, not count_pending(): the latter only sees
+			// rows available right now, so a run whose rows are all in retry
+			// backoff reads as finished and the flag is cleared mid-run. Under a
+			// rate limit that is the normal state, and the progress panel and
+			// widget would vanish while the run was still very much alive.
+			$pending = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 			$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 
 			// If nothing left to send and nothing awaiting webhook, finalize realtime progress if it was running.
-			if ( 0 === $pending && 0 === $awaiting && get_option( 'erp7sync_realtime_sync_running', false ) ) {
+			//
+			// Only when the active realtime run is actually the export. The
+			// erp7sync_realtime_* options are shared by the products, inventory
+			// and export variants, so without this type check an idle export
+			// worker — which runs on every dispatcher pass — finalised whatever
+			// run was live. An inventory sync of 1,737 products was marked
+			// finished seconds after starting: flag cleared, remaining zeroed,
+			// progress panel and widget gone, while the queue kept working.
+			if ( 0 === $pending && 0 === $awaiting
+				&& 'export' === get_option( 'erp7sync_realtime_sync_type', '' )
+				&& get_option( 'erp7sync_realtime_sync_running', false ) ) {
 				update_option( 'erp7sync_realtime_sync_running', false );
 				update_option( 'erp7sync_realtime_sync_remaining', 0 );
 				update_option( 'erp7sync_realtime_sync_completed_at', current_time( 'mysql' ) );
@@ -230,7 +248,7 @@ class ERP7Sync_Pro_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Product export queue: product %d queued on middleware (job_id: %s). Waiting for webhook.', $product_id, $job_id ), 'product' );
+					$this->logger->info( sprintf( 'Product export queue: product %d queued on middleware (job_id: %s). waiting for response.', $product_id, $job_id ), 'product' );
 					$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( 'Queued on middleware (job_id: %s). Waiting for callback...', $job_id ), 'type' => 'info' );
 				} else {
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
@@ -389,7 +407,10 @@ class ERP7Sync_Pro_Cron {
 						}
 					}
 				}
-				$pending    = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
+				// By status, not count_pending() — see the note in the product
+				// export worker: backing-off rows would otherwise mark the run
+				// complete while it is still going.
+				$pending    = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 				$awaiting   = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 				$received   = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
 				$processing = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_PROCESSING );
@@ -476,6 +497,12 @@ class ERP7Sync_Pro_Cron {
 			}
 			
 			$this->logger->info( sprintf( 'Product import queue: requesting template %d from middleware', $template_id ), 'product-import' );
+			erp7sync_log_item(
+				'product-import',
+				/* translators: %d: Odoo product template id */
+				sprintf( __( 'Product import STARTED: Odoo template %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id ),
+				'started'
+			);
 			if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 				erp7sync_append_realtime_sync_log(
 					sprintf(
@@ -491,7 +518,12 @@ class ERP7Sync_Pro_Cron {
 			
 			if ( is_wp_error( $result ) ) {
 				$err_msg = $result->get_error_message();
-				$this->logger->error( sprintf( 'Product import API queue: template %d - %s', $template_id, $err_msg ), 'product-import' );
+				erp7sync_log_item(
+					'product-import',
+					/* translators: 1: Odoo product template id, 2: failure reason */
+					sprintf( __( 'Product import FAILED: Odoo template %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $err_msg ),
+					'failed'
+				);
 				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 					erp7sync_append_realtime_sync_log(
 						sprintf(
@@ -512,12 +544,12 @@ class ERP7Sync_Pro_Cron {
 			
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Product import queue: template %d queued on middleware (job_id: %s). Waiting for webhook.', $template_id, $job_id ), 'product-import' );
+					$this->logger->info( sprintf( 'Product import queue: template %d queued on middleware (job_id: %s). waiting for response.', $template_id, $job_id ), 'product-import' );
 					if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 						erp7sync_append_realtime_sync_log(
 							sprintf(
 								/* translators: 1: template id, 2: middleware job id */
-								__( 'Template %1$d: queued on middleware (job %2$s) — waiting for webhook…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+								__( 'Template %1$d: queued on middleware (job %2$s) — waiting for response…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 								$template_id,
 								$job_id
 							),
@@ -641,6 +673,20 @@ class ERP7Sync_Pro_Cron {
 			}
 
 			$this->logger->info( sprintf( 'Inventory sync queue: requesting template %d from middleware', $template_id ), 'inventory-sync' );
+			// Console + Logs tab. The console helper defaults to products-only, so
+			// an inventory run must name its own type or every line is dropped.
+			erp7sync_append_realtime_sync_log(
+				/* translators: %d: Odoo product template id */
+				sprintf( __( 'Template %d: requesting stock/price from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id ),
+				'info',
+				'inventory'
+			);
+			erp7sync_log_item(
+				'inventory-sync',
+				/* translators: %d: Odoo product template id */
+				sprintf( __( 'Inventory sync STARTED: Odoo template %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id ),
+				'started'
+			);
 			$backend = $api->get_backend();
 			$result = method_exists( $backend, 'import_inventory' ) ? $backend->import_inventory( $template_id, $warehouses, $quantity_type ) : $backend->import_product( $template_id, $warehouses, $quantity_type );
 
@@ -661,14 +707,50 @@ class ERP7Sync_Pro_Cron {
 				$applied = erp7sync_apply_inventory_sync_data( $template_id, $result['data'], $update_stock, $update_price );
 				if ( is_wp_error( $applied ) ) {
 					$api_queue->mark_failed( $row['id'], $applied->get_error_message() );
+					erp7sync_append_realtime_sync_log(
+						/* translators: 1: template id, 2: failure reason */
+						sprintf( __( 'Template %1$d: failed — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $applied->get_error_message() ),
+						'error',
+						'inventory'
+					);
+					erp7sync_log_item(
+						'inventory-sync',
+						/* translators: 1: template id, 2: failure reason */
+						sprintf( __( 'Inventory sync FAILED: Odoo template %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $applied->get_error_message() ),
+						'failed'
+					);
 				} else {
 					$api_queue->mark_completed( $row['id'] );
+					erp7sync_append_realtime_sync_log(
+						/* translators: %d: Odoo product template id */
+						sprintf( __( 'Template %d: stock/price updated', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id ),
+						'info',
+						'inventory'
+					);
+					erp7sync_log_item(
+						'inventory-sync',
+						/* translators: %d: Odoo product template id */
+						sprintf( __( 'Inventory sync SUCCESS: Odoo template %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id ),
+						'success'
+					);
 				}
 				// Update realtime sync counters for inventory runs (so UI progress moves).
 				$this->increment_realtime_processed_and_decrement_remaining();
 			} else {
 				$err_msg = isset( $result['message'] ) ? (string) $result['message'] : __( 'Middleware returned error', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				$api_queue->mark_failed( $row['id'], sanitize_text_field( $err_msg ) );
+				erp7sync_append_realtime_sync_log(
+					/* translators: 1: template id, 2: failure reason */
+					sprintf( __( 'Template %1$d: failed — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $err_msg ),
+					'error',
+					'inventory'
+				);
+				erp7sync_log_item(
+					'inventory-sync',
+					/* translators: 1: template id, 2: failure reason */
+					sprintf( __( 'Inventory sync FAILED: Odoo template %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $err_msg ),
+					'failed'
+				);
 				// Finalized (failed) - still count as processed so UI doesn't stick at 0%.
 				$this->increment_realtime_processed_and_decrement_remaining();
 				$failed = (int) get_option( 'erp7sync_realtime_sync_failed', 0 );
@@ -700,7 +782,9 @@ class ERP7Sync_Pro_Cron {
 
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT, $batch_size );
 		if ( empty( $rows ) ) {
-			$pending  = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT );
+			// By status, not count_pending() — backing-off rows must keep the
+			// run alive, or the export reads as finished under a rate limit.
+			$pending  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
 			$awaiting = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 			if ( 0 === $pending && 0 === $awaiting && get_option( 'erp7sync_customer_export_running', false ) ) {
 				$remaining = (int) get_option( 'erp7sync_customer_export_remaining', 0 );
@@ -742,6 +826,16 @@ class ERP7Sync_Pro_Cron {
 			}
 
 			$this->logger->info( sprintf( 'Customer export queue: sending customer %d to middleware', $customer_id ), 'customer-export' );
+			$erp7sync_cu = get_userdata( (int) $customer_id );
+			erp7sync_log_item(
+				'customer-export',
+				/* translators: %s: customer email or id */
+				sprintf(
+					__( 'Customer export STARTED: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					( $erp7sync_cu && ! empty( $erp7sync_cu->user_email ) ) ? $erp7sync_cu->user_email : sprintf( '#%d', (int) $customer_id )
+				),
+				'started'
+			);
 			$result = $middleware_api->sync_customers( array( $customer ) );
 
 			if ( is_wp_error( $result ) ) {
@@ -755,7 +849,7 @@ class ERP7Sync_Pro_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Customer export queue: customer %d queued on middleware (job_id: %s). Waiting for webhook.', $customer_id, $job_id ), 'customer-export' );
+					$this->logger->info( sprintf( 'Customer export queue: customer %d queued on middleware (job_id: %s). waiting for response.', $customer_id, $job_id ), 'customer-export' );
 				} else {
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
 				}
@@ -1088,6 +1182,7 @@ class ERP7Sync_Pro_Cron {
 		$processor->save()->dispatch();
 
 		// Update status.
+		erp7sync_sync_log_reset( 'customer_export' );
 		update_option( 'erp7sync_customer_export_running', true );
 		update_option( 'erp7sync_customer_export_count', count( $customer_ids ) );
 		update_option( 'erp7sync_customer_export_remaining', count( $customer_ids ) );

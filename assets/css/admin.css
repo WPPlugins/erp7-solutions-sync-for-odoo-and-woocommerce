@@ -2161,3 +2161,158 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 .erp7sync-card-support__sep { color: #c3c4c7; }
 .erp7sync-conn-error__fix { margin: 10px 0 0 !important; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .erp7sync-conn-error__fix-hint { font-size: 12px; color: #8a2424; }
+
+/* Live sync console: per-item lines while a run is in flight. Lifted from the
+   inline styles the Products tab used, so all consoles look the same. */
+.erp7sync-log-console {
+    max-height: 320px;
+    overflow-y: auto;
+    background: #1e1e1e;
+    color: #d4d4d4;
+    padding: 12px 15px;
+    margin-top: 12px;
+    border: 1px solid #3c3c3c;
+    border-radius: 4px;
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 12px;
+    line-height: 1.6;
+}
+.erp7sync-log-console[hidden] { display: none; }
+.erp7sync-log-console__line { margin-bottom: 3px; padding: 2px 0; color: #858585; }
+.erp7sync-log-console__line.is-info { color: #4ec9b0; }
+.erp7sync-log-console__line.is-success { color: #6a9955; }
+.erp7sync-log-console__line.is-warning { color: #dcdcaa; }
+.erp7sync-log-console__line.is-error { color: #f48771; }
+.erp7sync-log-console__time { color: #6b6b6b; }
+.erp7sync-log-console__empty { color: #858585; font-style: italic; }
+
+/* Odoo -> WooCommerce order status mapping table.
+   Two columns on desktop; on narrow screens each row stacks into
+   "state label above its dropdown" rather than side-scrolling a form. */
+.wc-odoo-status-mapping-row > td { padding-left: 0; }
+.wc-odoo-status-mapping-heading { margin: 4px 0 2px; font-size: 14px; }
+.wc-odoo-status-mapping-wrap { max-width: 680px; width: 100%; margin-top: 10px; }
+.wc-odoo-status-mapping-table { width: 100%; table-layout: fixed; }
+.wc-odoo-status-mapping-col-state { width: 35%; }
+.wc-odoo-status-mapping-col-status { width: 65%; }
+.wc-odoo-status-mapping-table th {
+    white-space: normal;
+    word-break: break-word;
+    text-align: center;
+}
+.wc-odoo-status-mapping-table th { padding: 10px 12px; }
+.wc-odoo-status-mapping-table td {
+    white-space: normal;
+    word-break: break-word;
+    vertical-align: middle;
+    padding: 12px;
+}
+.wc-odoo-status-mapping-table td strong { display: block; line-height: 1.35; }
+.wc-odoo-status-mapping-table td .erp7sync-muted { display: block; margin-top: 1px; }
+/* The markup separates the two with a <br>; both are block-level here, so the
+   line break just adds an empty line. */
+.wc-odoo-status-mapping-table td br { display: none; }
+.wc-odoo-status-mapping-table select {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+    min-height: 34px;
+    padding: 4px 24px 4px 8px;
+}
+
+@media (max-width: 782px) {
+    .wc-odoo-status-mapping-table,
+    .wc-odoo-status-mapping-table tbody,
+    .wc-odoo-status-mapping-table tr,
+    .wc-odoo-status-mapping-table td {
+        display: block;
+        width: auto;
+    }
+    /* Column headers make no sense once the rows stack; each cell carries
+       its own label instead (see data-label below). */
+    .wc-odoo-status-mapping-table thead,
+    .wc-odoo-status-mapping-table colgroup { display: none; }
+    .wc-odoo-status-mapping-table tr {
+        padding: 14px 12px;
+        border-bottom: 1px solid #e4e4e7;
+    }
+    .wc-odoo-status-mapping-table tr:last-child { border-bottom: 0; }
+    /* Padding lives on the row once cells are blocks, so the state label and
+       its dropdown share one consistent inset instead of each cell adding its
+       own and the text sitting flush against the card edge. */
+    .wc-odoo-status-mapping-table td { padding: 0 !important; border: 0 !important; }
+    .wc-odoo-status-mapping-table td[data-label]::before {
+        content: attr(data-label);
+        display: block;
+        margin: 12px 0 5px;
+        font-size: 12px;
+        font-weight: 600;
+        color: #50575e;
+    }
+    .wc-odoo-status-mapping-table select {
+        min-height: 40px;
+        padding: 6px 28px 6px 10px;
+    }
+}
+
+@media (max-width: 782px) {
+    /* min-width:400px plus 25px padding either side = 450px, wider than a
+       phone viewport, so every card pushed the page into horizontal scroll. */
+    .erp7sync-card {
+        /* Full row each, rather than sharing one: flex:1 with no min-width
+           let two cards halve the width and squeezed their contents to
+           unusable widths. */
+        flex: 1 1 100%;
+        min-width: 0;
+        padding: 16px;
+    }
+    /* The tab bar cannot fit on one line on a phone. Scroll it sideways
+       rather than wrapping: wrapping doubles the height of the sticky header,
+       which on a short viewport leaves almost no room for the page itself. */
+    .wc-odoo-settings .nav-tab-wrapper {
+        display: flex;
+        flex-wrap: nowrap;
+        gap: 4px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: thin;
+    }
+    .wc-odoo-settings .nav-tab {
+        margin: 0;
+        flex: 0 0 auto;
+        white-space: nowrap;
+    }
+}
+
+/* Short viewports (landscape phones, small windows): a sticky header that
+   takes a third of the screen is worse than one that scrolls away. */
+@media (max-height: 620px) {
+    .wc-odoo-settings .erp7sync-sticky-top { position: static; }
+    body.woocommerce_page_wc-odoo-settings #wpfooter { position: static; }
+}
+
+/* Per-item sync trail in the Logs tab: informational, so visually quieter than
+   success/warning/error, which mark outcomes needing attention. */
+.sync-status-activity {
+    background: #eef4fb;
+    border: 1px solid #cfe0f3;
+    color: #1d4b78;
+}
+
+/* Refresh button in the Logs toolbar. Flex-centre the icon against the label:
+   vertical-align on a dashicon only positions its box, while the glyph inside
+   sits on its own baseline, so the icon still reads as sitting high. */
+#erp7sync-refresh-logs-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+#erp7sync-refresh-logs-btn .dashicons {
+    font-size: 16px;
+    width: 16px;
+    height: 16px;
+    line-height: 1;
+    margin: 0;
+    vertical-align: middle;
+}

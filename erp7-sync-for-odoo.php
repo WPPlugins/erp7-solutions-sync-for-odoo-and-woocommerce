@@ -3,7 +3,7 @@
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
- * Version: 2.2.1
+ * Version: 2.2.2
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Requires at least: 5.8
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.2.1' );
+define( 'ERP7SYNC_VERSION', '2.2.2' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -677,6 +677,12 @@ class ERP7Sync_Integration {
 			return;
 		}
 
+		// Connection state, read once and shared with the notice below. Entirely
+		// cache-based, so this never blocks plugins.php on a network call.
+		$erp7sync_connection_status = class_exists( 'ERP7Sync_Connection_Validator' )
+			? ERP7Sync_Connection_Validator::get_connection_status()
+			: array( 'has_settings' => false, 'is_valid' => false );
+
 		// Subscription status notice — cache-only so plugins.php never blocks on middleware.
 		if ( class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
 			$saas_validator = ERP7Sync_SaaS_Validator::get_instance();
@@ -686,9 +692,16 @@ class ERP7Sync_Integration {
 			$notice_type = 'error';
 
 			if ( null === $subscription_status ) {
-				// No cached status yet: optional info without a network call.
-				$notice_type = 'info';
-				$message = __( 'ERP7 Sync uses the OdooConnector cloud service. Configure your connection under WooCommerce → ERP7 Sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				// No cached subscription answer yet. That is the normal state for a
+				// fresh install, where this pointer is useful — but it is also the
+				// state whenever the cache has simply expired, and telling an
+				// already-configured store to "configure your connection" is both
+				// wrong and confusing. Stores with credentials saved are covered by
+				// the connection notice below, which says something specific.
+				if ( empty( $erp7sync_connection_status['has_settings'] ) ) {
+					$notice_type = 'info';
+					$message = __( 'ERP7 Sync uses the OdooConnector cloud service. Configure your connection under WooCommerce → ERP7 Sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
 			} elseif ( false !== $check_failed || empty( $subscription_status['has_active'] ) ) {
 				if ( ! empty( $subscription_status['has_subscription'] ) ) {
 					if ( 'expired' === $subscription_status['status'] ) {
@@ -715,7 +728,7 @@ class ERP7Sync_Integration {
 
 		// Connection status notice.
 		if ( class_exists( 'ERP7Sync_Connection_Validator' ) ) {
-			$connection_status = ERP7Sync_Connection_Validator::get_connection_status();
+			$connection_status = $erp7sync_connection_status;
 
 			if ( ! $connection_status['has_settings'] ) {
 				echo '<div class="notice notice-warning is-dismissible"><p>' .

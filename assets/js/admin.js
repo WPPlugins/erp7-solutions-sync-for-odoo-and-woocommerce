@@ -854,6 +854,15 @@
             if (!$select.length) {
                 return;
             }
+            // Hide the whole row, not just disable the field: a greyed-out
+            // "Select Fiscal Position" with a refresh button next to it reads
+            // as broken rather than as not-applicable.
+            const $row = $('#erp7sync-fiscal-position-row');
+            if ($row.length) {
+                isEnabled ? $row.show() : $row.hide();
+            }
+            // Kept disabled as well, so the value is not submitted while the
+            // feature is off — that is the existing save behaviour.
             $select.prop('disabled', !isEnabled);
         },
 

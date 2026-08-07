@@ -42,19 +42,27 @@ class ERP7Sync_Logger {
 	public function log( $message, $type = 'info', $context = '' ) {
 		global $wpdb;
 
+		// Mirror into the live admin console before the level filter and the
+		// dedupe throttle below. The console is not the DB log: it must show
+		// per-item info lines that never persist at the default log level.
+		if ( function_exists( 'erp7sync_sync_log_capture' ) ) {
+			erp7sync_sync_log_capture( $message, $type, $context );
+		}
+
 		// Get log level setting (unified settings or legacy option).
 		$log_level = function_exists( 'erp7sync_get_setting' ) ? erp7sync_get_setting( 'log_level', 'info' ) : get_option( 'erp7sync_log_level', 'info' );
 		if ( ! in_array( $log_level, array( 'debug', 'info', 'warning', 'error' ), true ) ) {
 			$log_level = 'info';
 		}
 
-		// Define log level priorities ('success' ranks like 'info').
+		// Define log level priorities ('success' and 'activity' rank like 'info').
 		$levels = array(
-			'debug'   => 0,
-			'info'    => 1,
-			'success' => 1,
-			'warning' => 2,
-			'error'   => 3,
+			'debug'    => 0,
+			'info'     => 1,
+			'success'  => 1,
+			'activity' => 1,
+			'warning'  => 2,
+			'error'    => 3,
 		);
 		if ( ! isset( $levels[ $type ] ) ) {
 			$type = 'info';
@@ -68,7 +76,12 @@ class ERP7Sync_Logger {
 		// Persist to DB: success/warning/error always — customers must see key
 		// outcomes (e.g. "Order exported") at the default log level, not only
 		// problems. Plain info/debug rows persist only when log_level is 'debug'.
-		$persist_to_db = in_array( $type, array( 'success', 'warning', 'error' ), true )
+		// 'activity' is the plain-language per-item trail ("Order #1234 exported").
+		// It ranks like info so it is not noisy, but it must persist at the
+		// default log level — otherwise a store owner who has not enabled debug
+		// sees only a single "completed: N imported" line and no record of what
+		// actually synced.
+		$persist_to_db = in_array( $type, array( 'success', 'activity', 'warning', 'error' ), true )
 			|| ( 'debug' === $log_level && in_array( $type, array( 'info', 'debug' ), true ) );
 		if ( ! $persist_to_db ) {
 			return;
@@ -166,6 +179,21 @@ class ERP7Sync_Logger {
 	 */
 	public function success( $message, $context = '' ) {
 		$this->log( $message, 'success', $context );
+	}
+
+	/**
+	 * Plain-language record of one item syncing, for store owners.
+	 *
+	 * Persists at the default log level, unlike info(). Volume is one row per
+	 * item, so it is filterable for very large catalogues — see
+	 * erp7sync_log_item().
+	 *
+	 * @param string $message Human-readable message.
+	 * @param string $context Log context slug.
+	 * @return void
+	 */
+	public function activity( $message, $context = '' ) {
+		$this->log( $message, 'activity', $context );
 	}
 
 	/**
