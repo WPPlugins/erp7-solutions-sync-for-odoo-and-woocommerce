@@ -427,7 +427,9 @@ function erp7sync_maybe_flush_rest_rewrites() {
 if ( ! defined( 'ERP7SYNC_DB_VERSION' ) ) {
 	// 2: queue timestamps written on the site-local clock (was UTC), plus the
 	// type_status_id index and a one-shot repair of already-skewed rows.
-	define( 'ERP7SYNC_DB_VERSION', 2 );
+	// 3: one-shot repair of _odoo_variation_id rows that stored the WooCommerce
+	// variation id instead of the Odoo variant id (see erp7sync_repair_variation_odoo_ids).
+	define( 'ERP7SYNC_DB_VERSION', 3 );
 }
 
 /**
@@ -440,7 +442,86 @@ function erp7sync_maybe_upgrade_db() {
 		return;
 	}
 	erp7sync_create_tables();
+	erp7sync_repair_variation_odoo_ids();
 	update_option( 'erp7sync_db_version', ERP7SYNC_DB_VERSION, false );
+}
+
+/**
+ * Clear _odoo_variation_id values that hold the WooCommerce variation id.
+ *
+ * Product export used to write the Woo variation id into this meta instead of
+ * the Odoo product.product id it is supposed to hold. The value looks valid, so
+ * later stock, price and order-line lookups resolved it against Odoo and could
+ * reach an unrelated record.
+ *
+ * The correct Odoo ids cannot be recovered locally, so the bad rows are deleted
+ * rather than rewritten: an absent mapping falls back to SKU matching and is
+ * repopulated by the next sync, while a wrong one keeps mis-targeting silently.
+ * Rows where the value coincidentally equals the post id are cleared too — that
+ * only forces the same harmless re-resolution.
+ *
+ * Runs once, guarded by its own option so a later schema bump cannot repeat it.
+ *
+ * @return int Number of variations cleared.
+ */
+function erp7sync_repair_variation_odoo_ids() {
+	if ( get_option( 'erp7sync_variation_meta_repaired' ) ) {
+		return 0;
+	}
+
+	global $wpdb;
+	$cleared  = 0;
+	$batch    = 500;
+	$max_runs = 200; // Hard stop: 100k variations, far past any real catalogue.
+
+	for ( $run = 0; $run < $max_runs; $run++ ) {
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery -- one-off repair, no cache to use.
+		$post_ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT pm.post_id
+				FROM {$wpdb->postmeta} pm
+				INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+				WHERE pm.meta_key = %s
+					AND p.post_type = %s
+					AND pm.meta_value = CAST(pm.post_id AS CHAR)
+				LIMIT %d",
+				'_odoo_variation_id',
+				'product_variation',
+				$batch
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery
+
+		if ( empty( $post_ids ) ) {
+			break;
+		}
+
+		foreach ( $post_ids as $post_id ) {
+			// delete_post_meta(), not a bulk DELETE, so the post-meta cache is
+			// invalidated — a stale cached value would outlive the repair.
+			delete_post_meta( (int) $post_id, '_odoo_variation_id' );
+			$cleared++;
+		}
+
+		if ( count( $post_ids ) < $batch ) {
+			break;
+		}
+	}
+
+	update_option( 'erp7sync_variation_meta_repaired', 1, false );
+
+	if ( $cleared > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
+		$logger = new ERP7Sync_Logger();
+		$logger->info(
+			sprintf(
+				'Cleared %d variation(s) whose _odoo_variation_id held the WooCommerce id; they will be re-linked on the next sync.',
+				$cleared
+			),
+			'upgrade'
+		);
+	}
+
+	return $cleared;
 }
 
 /**

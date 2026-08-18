@@ -191,12 +191,14 @@ function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $up
  * - Short: { "9925": 94, "9926": 95 } — value is Odoo product.product (variant) id.
  * - Long: { "9925": { "woo_variation_id": 9925, "odoo_variant_id": 190 }, ... }
  *
- * @param int   $parent_product_id WooCommerce variable product (parent) ID.
- * @param array $normalized_data   From erp7sync_normalize_middleware_webhook_result()['data'].
- * @param array $raw_body          Full decoded webhook body (fallbacks for nested variant_mappings).
+ * @param int        $parent_product_id WooCommerce variable product (parent) ID.
+ * @param array      $normalized_data   From erp7sync_normalize_middleware_webhook_result()['data'].
+ * @param array      $raw_body          Full decoded webhook body (fallbacks for nested variant_mappings).
+ * @param array|null $mappings          This product's map, when the caller has already isolated it
+ *                                      from a multi-product callback. Null resolves it from the body.
  * @return int Number of variations updated.
  */
-function erp7sync_apply_variant_mappings_from_product_export_webhook( $parent_product_id, $normalized_data, $raw_body ) {
+function erp7sync_apply_variant_mappings_from_product_export_webhook( $parent_product_id, $normalized_data, $raw_body, $mappings = null ) {
 	$parent_product_id = absint( $parent_product_id );
 	if ( ! $parent_product_id || ! function_exists( 'wc_get_product' ) ) {
 		return 0;
@@ -205,9 +207,38 @@ function erp7sync_apply_variant_mappings_from_product_export_webhook( $parent_pr
 	$normalized_data = is_array( $normalized_data ) ? $normalized_data : array();
 	$raw_body          = is_array( $raw_body ) ? $raw_body : array();
 	
+	// Resolve THIS product's variant map. The callback may carry results for
+	// several products, so an entry must be selected by woo_id — reading
+	// synced[0] would give every product in a batch the first one's mapping.
 	$maps = array();
-	if ( isset($raw_body['data']['synced'][0]['variant_mappings'] ) && is_array( $raw_body['data']['synced'][0]['variant_mappings'] ) ) {
-		$maps = $raw_body['data']['synced'][0]['variant_mappings'];
+	if ( is_array( $mappings ) ) {
+		// Caller already isolated the entry for this product.
+		$maps = $mappings;
+	} elseif ( isset( $normalized_data['variant_mappings'] ) && is_array( $normalized_data['variant_mappings'] ) ) {
+		// erp7sync_normalize_middleware_webhook_result() hoists this for single-product callbacks.
+		$maps = $normalized_data['variant_mappings'];
+	} elseif ( isset( $raw_body['data']['variant_mappings'] ) && is_array( $raw_body['data']['variant_mappings'] ) ) {
+		$maps = $raw_body['data']['variant_mappings'];
+	} elseif ( isset( $raw_body['data']['synced'] ) && is_array( $raw_body['data']['synced'] ) ) {
+		$synced = $raw_body['data']['synced'];
+		foreach ( $synced as $entry_row ) {
+			if ( ! is_array( $entry_row ) || ! isset( $entry_row['woo_id'] ) ) {
+				continue;
+			}
+			if ( (int) $entry_row['woo_id'] !== $parent_product_id ) {
+				continue;
+			}
+			if ( isset( $entry_row['variant_mappings'] ) && is_array( $entry_row['variant_mappings'] ) ) {
+				$maps = $entry_row['variant_mappings'];
+			}
+			break;
+		}
+		// Legacy single-item callbacks carried no woo_id to match on.
+		if ( empty( $maps ) && 1 === count( $synced )
+			&& isset( $synced[0]['variant_mappings'] ) && is_array( $synced[0]['variant_mappings'] )
+			&& ! isset( $synced[0]['woo_id'] ) ) {
+			$maps = $synced[0]['variant_mappings'];
+		}
 	}
 
 	if ( empty( $maps ) || ! is_array( $maps ) ) {
@@ -229,7 +260,20 @@ function erp7sync_apply_variant_mappings_from_product_export_webhook( $parent_pr
 			continue;
 		}
 
-		update_post_meta( $key, '_odoo_variation_id', (string) $key );
+		// $key is the WooCommerce variation ID; $entry is the Odoo product.product
+		// ID the connector matched it to. This meta must hold the ODOO id — it is
+		// what later stock, price and order-line lookups resolve against, so
+		// storing the Woo id here silently points them at an unrelated Odoo record.
+		$odoo_variant_id = is_array( $entry )
+			? ( isset( $entry['odoo_variant_id'] ) ? $entry['odoo_variant_id'] : ( isset( $entry['id'] ) ? $entry['id'] : null ) )
+			: $entry;
+		$odoo_variant_id = absint( $odoo_variant_id );
+		if ( ! $odoo_variant_id ) {
+			// Connector sends null for a variation it could not match in Odoo.
+			continue;
+		}
+
+		update_post_meta( $key, '_odoo_variation_id', (string) $odoo_variant_id );
 		update_post_meta( $key, '_odoo_synced', 'yes' );
 		update_post_meta( $key, '_odoo_synced_date', current_time( 'mysql' ) );
 		++$updated;
