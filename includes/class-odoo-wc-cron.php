@@ -482,6 +482,16 @@ class ERP7Sync_Cron {
 		$hit_deadline    = false;
 		$passes          = 0;
 
+		// Reused across passes; the signature is one grouped query, so building
+		// a queue object per pass would cost more than the check saves.
+		$erp7sync_signature_queue = null;
+		if ( class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			$erp7sync_signature_queue = new ERP7Sync_Api_Queue();
+			if ( ! method_exists( $erp7sync_signature_queue, 'state_signature' ) ) {
+				$erp7sync_signature_queue = null;
+			}
+		}
+
 		try {
 			do {
 				if ( $this->api_queue_is_cooling_off() ) {
@@ -493,12 +503,42 @@ class ERP7Sync_Cron {
 					break;
 				}
 
+				$erp7sync_before = $erp7sync_signature_queue ? $erp7sync_signature_queue->state_signature() : '';
+
 				$has_more = $this->run_api_queue_pass();
 				$passes++;
 
 				if ( ! $has_more ) {
 					break;
 				}
+
+				// "Has more" is not "can do more".
+				//
+				// A flow reports work remaining whenever rows exist in ANY state,
+				// including awaiting_webhook — rows already sent to the service
+				// and waiting on its reply. The in-flight cap then refuses to
+				// send more, so the pass does nothing, says "still work to do",
+				// and the loop runs again immediately. Runs of 7,700 passes were
+				// observed on a live import: ~90,000 COUNT queries in one
+				// request, achieving nothing, holding a PHP worker for the whole
+				// budget. That is most of what "the site is slow during a sync"
+				// was.
+				//
+				// So compare the queue's state across the pass. Unchanged means
+				// this pass moved nothing and the next one cannot either — the
+				// webhook or the next tick will move it. Stop and give the
+				// worker back.
+				if ( '' !== $erp7sync_before ) {
+					$erp7sync_after = $erp7sync_signature_queue->state_signature();
+					if ( $erp7sync_after === $erp7sync_before ) {
+						$this->logger->debug(
+							sprintf( 'API queue: pass %d changed nothing (waiting on the service), ending run', $passes ),
+							'queue'
+						);
+						break;
+					}
+				}
+
 				// Never start a pass we cannot finish: rows reserved and then
 				// abandoned sit in "processing" until the stale sweep.
 				if ( ( $deadline - microtime( true ) ) < 5.0 ) {
@@ -681,6 +721,13 @@ class ERP7Sync_Cron {
 	 * Process API request queue (order export, etc.)
 	 */
 	public function process_api_queue( $reschedule = true ) {
+		// Nothing runs while the flow is switched off — not the timer, not the
+		// queue. Rows already banked stay put; re-enabling resumes them.
+		if ( function_exists( 'erp7sync_flow_enabled' )
+			&& ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT ) ) {
+			return false;
+		}
+
 		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
 			return false;
 		}
@@ -758,8 +805,19 @@ class ERP7Sync_Cron {
 					sprintf( __( 'Order export FAILED: #%1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id, $err_msg ),
 					'failed'
 				);
-				$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
-				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
+				// Retry only what a retry could fix. An order whose products were
+				// deleted will never grow line items back, yet it burned all five
+				// attempts and wrote a log row for each — 478 such orders produced
+				// ~2,400 pointless attempts. Rate limits and timeouts still retry.
+				$erp7sync_can_retry = ! function_exists( 'erp7sync_is_transient_sync_failure' )
+					|| erp7sync_is_transient_sync_failure( $err_msg );
+				$final_attempt = ! $erp7sync_can_retry
+					|| ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
+				if ( $erp7sync_can_retry ) {
+					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ), $err_msg );
+				} else {
+					$api_queue->mark_failed( $row['id'], $err_msg );
+				}
 				// If max attempts is reached here, no webhook will arrive, so the UI progress must move forward too.
 				if ( $final_attempt ) {
 					$this->decrement_order_export_remaining();
@@ -810,8 +868,19 @@ class ERP7Sync_Cron {
 					sprintf( __( 'Order export FAILED: #%1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id, $err_msg ),
 					'failed'
 				);
-				$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
-				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
+				// Retry only what a retry could fix. An order whose products were
+				// deleted will never grow line items back, yet it burned all five
+				// attempts and wrote a log row for each — 478 such orders produced
+				// ~2,400 pointless attempts. Rate limits and timeouts still retry.
+				$erp7sync_can_retry = ! function_exists( 'erp7sync_is_transient_sync_failure' )
+					|| erp7sync_is_transient_sync_failure( $err_msg );
+				$final_attempt = ! $erp7sync_can_retry
+					|| ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
+				if ( $erp7sync_can_retry ) {
+					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ), $err_msg );
+				} else {
+					$api_queue->mark_failed( $row['id'], $err_msg );
+				}
 				// No webhook will arrive on final failure.
 				if ( $final_attempt ) {
 					$this->decrement_order_export_remaining();
@@ -832,6 +901,13 @@ class ERP7Sync_Cron {
 	 * Worker fetches order via Legacy API; if middleware returns queued job_id we wait for webhook with order data.
 	 */
 	public function process_api_queue_order_import( $reschedule = true ) {
+		// Nothing runs while the flow is switched off — not the timer, not the
+		// queue. Rows already banked stay put; re-enabling resumes them.
+		if ( function_exists( 'erp7sync_flow_enabled' )
+			&& ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT ) ) {
+			return false;
+		}
+
 		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
 			return false;
 		}
@@ -843,6 +919,15 @@ class ERP7Sync_Cron {
 
 		// Apply deferred webhook payloads first (fast webhook ACK → background WC create).
 		$deferred_rows = $api_queue->reserve_webhook_received( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, $batch_size );
+
+		// Term counts are recalculated on every product insert, and this loop can
+		// create several products per order. Defer them so the recount happens
+		// once for the whole batch instead of once per product.
+		$erp7sync_defer_terms = ! empty( $deferred_rows ) && function_exists( 'wp_defer_term_counting' );
+		if ( $erp7sync_defer_terms ) {
+			wp_defer_term_counting( true );
+		}
+
 		foreach ( $deferred_rows as $row ) {
 			$odoo_order_id = isset( $row['payload']['odoo_order_id'] ) ? absint( $row['payload']['odoo_order_id'] ) : 0;
 			$order_data    = ( isset( $row['payload']['order_data'] ) && is_array( $row['payload']['order_data'] ) )
@@ -891,6 +976,27 @@ class ERP7Sync_Cron {
 			$this->decrement_order_import_remaining();
 		}
 
+		// One recount for the batch, then back to normal so nothing else in the
+		// request inherits the deferral.
+		if ( $erp7sync_defer_terms ) {
+			wp_defer_term_counting( false );
+		}
+
+		// Back-pressure. Dispatching starts a row's webhook timeout, but the
+		// service drains its own queue at a fixed concurrency: firing a 1,000-order
+		// run in twenty seconds puts every row on a 15-minute clock for work that
+		// will not be reached for an hour, so they time out en masse on jobs the
+		// service then completes successfully. Bounding what is in flight paces
+		// the run to whatever throughput the service is achieving.
+		$in_flight = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK )
+			+ (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+		$max_in_flight = max( 1, (int) apply_filters( 'erp7sync_order_import_max_in_flight', 100 ) );
+		if ( $in_flight >= $max_in_flight ) {
+			// Work remains, but it is the service's turn — come back next pass.
+			return true;
+		}
+		$batch_size = min( $batch_size, $max_in_flight - $in_flight );
+
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, $batch_size );
 		if ( empty( $rows ) && empty( $deferred_rows ) ) {
 			// By status, not count_pending(): rows in retry backoff are not
@@ -910,10 +1016,13 @@ class ERP7Sync_Cron {
 				}
 				$imported_count = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_COMPLETED );
 				$failed_count   = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, ERP7Sync_Api_Queue::STATUS_FAILED );
+				$erp7sync_order_summary = function_exists( 'erp7sync_sync_summary_message' )
+					? erp7sync_sync_summary_message( __( 'Order import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $imported_count, $failed_count )
+					: sprintf( 'Order import completed: %d imported, %d failed.', $imported_count, $failed_count );
 				if ( method_exists( $this->logger, 'success' ) && 0 === $failed_count ) {
-					$this->logger->success( sprintf( 'Order import completed: %d imported, %d failed.', $imported_count, $failed_count ), 'order-import' );
+					$this->logger->success( $erp7sync_order_summary, 'order-import' );
 				} else {
-					$this->logger->warning( sprintf( 'Order import completed: %d imported, %d failed.', $imported_count, $failed_count ), 'order-import' );
+					$this->logger->warning( $erp7sync_order_summary, 'order-import' );
 				}
 			}
 			return false;
@@ -1133,7 +1242,8 @@ class ERP7Sync_Cron {
 		// Scheduled order export sweep: user-facing "Scheduled Export" group on the
 		// Orders tab. Enabled by default; frequency setting wins over the legacy
 		// global sync_interval. Reschedule when the frequency changed.
-		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'yes' ) === 'yes';
+		// Defaults off — see sync_orders().
+		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'no' ) === 'yes';
 		$order_wc_to_odoo_enabled  = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
 		if ( $order_export_cron_enabled && $order_wc_to_odoo_enabled ) {
 			$order_export_frequency = $unified_settings['order_export_frequency'] ?? $interval;
@@ -1155,7 +1265,7 @@ class ERP7Sync_Cron {
 			}
 			if ( ! $export_next || $export_schedule !== $order_export_frequency ) {
 				wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
-				wp_schedule_event( time(), $order_export_frequency, 'erp7sync_sync_orders' );
+				wp_schedule_event( erp7sync_next_schedule_start( $order_export_frequency ), $order_export_frequency, 'erp7sync_sync_orders' );
 				$this->logger->info( sprintf( 'Scheduled order export cron with frequency: %s', $order_export_frequency ), 'cron' );
 			}
 		} else {
@@ -1189,7 +1299,7 @@ class ERP7Sync_Cron {
 			// Reschedule if not scheduled or frequency changed
 			if ( ! $next_scheduled || $current_schedule !== $order_import_frequency ) {
 				wp_clear_scheduled_hook( 'erp7sync_import_orders' );
-				wp_schedule_event( time(), $order_import_frequency, 'erp7sync_import_orders' );
+				wp_schedule_event( erp7sync_next_schedule_start( $order_import_frequency ), $order_import_frequency, 'erp7sync_import_orders' );
 				$this->logger->info( sprintf( 'Scheduled order import cron with frequency: %s', $order_import_frequency ), 'cron' );
 			}
 		} else {
@@ -1237,6 +1347,7 @@ class ERP7Sync_Cron {
 		wp_clear_scheduled_hook( 'erp7sync_sync_products' );
 		wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
 		wp_clear_scheduled_hook( 'erp7sync_sync_customers' );
+		wp_clear_scheduled_hook( 'erp7sync_import_customers' );
 		wp_clear_scheduled_hook( 'erp7sync_sync_stock' );
 		wp_clear_scheduled_hook( 'erp7sync_sync_price' );
 		wp_clear_scheduled_hook( 'erp7sync_import_orders' );
@@ -1316,7 +1427,10 @@ class ERP7Sync_Cron {
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
 		$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
-		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'yes' ) === 'yes';
+		// Off unless the store turns it on. A scheduled sweep that exports every
+		// unsynced order of the last 30 days is not something an install should
+		// start doing on its own.
+		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'no' ) === 'yes';
 
 		if ( ! $order_sync_enabled || ! $order_auto_sync || ! $order_export_cron_enabled ) {
 			return;
@@ -1334,6 +1448,12 @@ class ERP7Sync_Cron {
 		// legacy-synced orders must not be re-exported as duplicates).
 		$args = array(
 			'limit' => 500,
+			// Refunds are orders too as far as this query is concerned: without
+			// a type, wc_get_orders() hands back shop_order_refund objects, which
+			// the exporter rejects as "Invalid order ID". They never get a synced
+			// marker either, so every refund in the store came back on every
+			// sweep, erroring forever.
+			'type'  => 'shop_order',
 			'date_created' => '>' . strtotime( '-30 days' ),
 			'meta_query' => array(
 				'relation' => 'AND',

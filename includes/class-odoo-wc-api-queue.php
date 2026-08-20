@@ -25,6 +25,7 @@ class ERP7Sync_Api_Queue {
 	const TYPE_PRODUCT_IMPORT = 'product_import';
 	const TYPE_INVENTORY_SYNC = 'inventory_sync';
 	const TYPE_CUSTOMER_EXPORT = 'customer_export';
+	const TYPE_CUSTOMER_IMPORT = 'customer_import';
 
 	const STATUS_PENDING          = 'pending';
 	const STATUS_PROCESSING       = 'processing';
@@ -71,6 +72,15 @@ class ERP7Sync_Api_Queue {
 	 */
 	public function enqueue( $type, array $payload ) {
 		global $wpdb;
+
+		// A disabled flow takes no work. Guarding here rather than only in the
+		// worker keeps the table from filling up while a flow is off: checkout
+		// hooks, status changes and manual actions all enqueue, and none of them
+		// consult the sync settings.
+		if ( function_exists( 'erp7sync_flow_enabled' ) && ! erp7sync_flow_enabled( $type ) ) {
+			return false;
+		}
+
 		$this->ensure_table_exists();
 		$now = current_time( 'mysql' );
 		$payload_json = wp_json_encode( $payload );
@@ -228,6 +238,39 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
+	 * Attach one middleware job id to several rows and move them all to awaiting_webhook.
+	 *
+	 * A batched request produces a single job id covering every product in it, so the
+	 * rows must transition together — a partial transition would leave rows in
+	 * `processing` that nothing reserves and nothing times out.
+	 *
+	 * @param int[]  $ids    Row IDs.
+	 * @param string $job_id Middleware job ID shared by all of them.
+	 * @return int Rows updated.
+	 */
+	public function mark_awaiting_webhook_bulk( array $ids, $job_id ) {
+		global $wpdb;
+
+		$job_id = sanitize_text_field( $job_id );
+		$ids    = array_values( array_unique( array_filter( array_map( 'absint', $ids ) ) ) );
+		if ( '' === $job_id || empty( $ids ) ) {
+			return 0;
+		}
+
+		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		$updated      = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$this->table}
+				SET status = %s, middleware_job_id = %s
+				WHERE id IN ({$placeholders})",
+				array_merge( array( self::STATUS_AWAITING_WEBHOOK, $job_id ), $ids )
+			)
+		);
+
+		return false === $updated ? 0 : (int) $updated;
+	}
+
+	/**
 	 * Store webhook payload and defer WooCommerce apply to background worker.
 	 *
 	 * @param int    $id           Row ID.
@@ -365,6 +408,73 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
+	 * Get every row sharing a middleware job ID.
+	 *
+	 * A batched request covers N products under one job id, so its callback has to
+	 * finalize N rows. `get_row_by_middleware_job_id()` stays the single-row lookup
+	 * used by the order flows, which are still one row per job.
+	 *
+	 * Ordered by id so the first element is deterministic — callers that only need
+	 * one row (orders) can keep treating `$rows[0]` as today's LIMIT 1 result.
+	 *
+	 * @param string      $job_id Middleware job ID.
+	 * @param string|null $type   Optional type filter.
+	 * @param int         $limit  Safety cap on rows returned.
+	 * @return array List of rows with payload decoded; empty when none match.
+	 */
+	public function get_rows_by_middleware_job_id( $job_id, $type = null, $limit = 200 ) {
+		global $wpdb;
+		$job_id = is_numeric( $job_id ) ? (string) $job_id : sanitize_text_field( (string) $job_id );
+		if ( '' === $job_id ) {
+			return array();
+		}
+		$limit = max( 1, min( 500, (int) $limit ) );
+
+		// Tolerate the column holding a numeric job id written as either type, but
+		// ONLY when the job id really is numeric. Comparing a varchar column to an
+		// integer makes MySQL cast the column, and every non-numeric value casts to
+		// 0 — so an unconditional `= %d` matches every row whose job id is a
+		// non-numeric string, not just this one.
+		$is_numeric_job = ctype_digit( $job_id );
+
+		$where  = 'middleware_job_id = %s';
+		$params = array( $job_id );
+		if ( $is_numeric_job ) {
+			$where   .= ' OR middleware_job_id = %d';
+			$params[] = absint( $job_id );
+		}
+
+		if ( $type ) {
+			array_unshift( $params, $type );
+			$sql = "SELECT id, type, payload, status, attempts, max_attempts, middleware_job_id FROM {$this->table}
+				WHERE type = %s AND ( {$where} )
+				ORDER BY id ASC
+				LIMIT %d";
+		} else {
+			$sql = "SELECT id, type, payload, status, attempts, max_attempts, middleware_job_id FROM {$this->table}
+				WHERE ( {$where} )
+				ORDER BY id ASC
+				LIMIT %d";
+		}
+		$params[] = $limit;
+
+		$rows = $wpdb->get_results( $wpdb->prepare( $sql, $params ), ARRAY_A );
+
+		if ( ! is_array( $rows ) ) {
+			return array();
+		}
+		foreach ( $rows as &$row ) {
+			$row['payload'] = json_decode( (string) $row['payload'], true );
+			if ( ! is_array( $row['payload'] ) ) {
+				$row['payload'] = array();
+			}
+		}
+		unset( $row );
+
+		return $rows;
+	}
+
+	/**
 	 * Find an active order_import row by Odoo sale.order id (race: webhook before middleware_job_id saved).
 	 *
 	 * @param int $odoo_order_id Odoo sale.order ID.
@@ -481,17 +591,67 @@ class ERP7Sync_Api_Queue {
 	 * @param int $delay_seconds Seconds until available again.
 	 * @return bool
 	 */
-	public function release_for_retry( $id, $delay_seconds = 60 ) {
+	public function release_for_retry( $id, $delay_seconds = 60, $reason = '', $count_attempt = true ) {
 		global $wpdb;
-		$row = $wpdb->get_row( $wpdb->prepare( "SELECT id, attempts, max_attempts FROM {$this->table} WHERE id = %d", $id ), ARRAY_A );
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT id, attempts, max_attempts, created_at FROM {$this->table} WHERE id = %d", $id ), ARRAY_A );
 		if ( ! $row ) {
 			return false;
 		}
+
+		// A rate limit or a timeout says nothing about whether this row can ever
+		// succeed, so it must not spend the attempt budget reserved for real
+		// per-item errors. Charging it did: a 1,017-product export lost five
+		// perfectly valid products to "Max attempts (5) reached" purely because
+		// Odoo throttled them five times.
+		//
+		// Bounded by age instead of by count, so a permanently throttled row
+		// still cannot spin forever.
+		if ( ! $count_attempt ) {
+			$max_age = (int) apply_filters( 'erp7sync_queue_transient_retry_max_age', 6 * HOUR_IN_SECONDS, $this->table );
+			$created = ! empty( $row['created_at'] ) ? strtotime( $row['created_at'] ) : 0;
+			if ( $created > 0 && ( time() - $created ) > $max_age ) {
+				$reason = trim( (string) $reason );
+				return $this->mark_failed(
+					$id,
+					sprintf(
+						/* translators: 1: hours spent retrying, 2: last failure reason */
+						__( 'Still failing temporarily after %1$d hours — last error: %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						max( 1, (int) round( $max_age / HOUR_IN_SECONDS ) ),
+						'' !== $reason ? $reason : __( 'unknown', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					)
+				);
+			}
+
+			$available_at = $this->local_mysql( $delay_seconds );
+			return false !== $wpdb->update(
+				$this->table,
+				array(
+					'status'            => self::STATUS_PENDING,
+					'reserved_at'       => null,
+					'available_at'      => $available_at,
+					'middleware_job_id' => null,
+				),
+				array( 'id' => $id ),
+				array( '%s', '%s', '%s', '%s' ),
+				array( '%d' )
+			);
+		}
+
 		$attempts = (int) $row['attempts'] + 1;
 		$max      = (int) $row['max_attempts'];
 		if ( $attempts >= $max ) {
+			// Keep WHY it failed. "Max attempts (5) reached" describes the
+			// bookkeeping, not the problem, and it was the only thing left on the
+			// row — so a screen showing "478 failed" could not say what went
+			// wrong, and the reason had to be dug out of the log.
+			$reason  = trim( (string) $reason );
 			/* translators: %d: maximum number of attempts */
-			return $this->mark_failed( $id, sprintf( __( 'Max attempts (%d) reached', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $max ) );
+			$message = sprintf( __( 'Max attempts (%d) reached', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $max );
+			if ( '' !== $reason ) {
+				/* translators: 1: number of attempts, 2: last failure reason */
+				$message = sprintf( __( 'Max attempts (%1$d) reached — last error: %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $max, $reason );
+			}
+			return $this->mark_failed( $id, $message );
 		}
 		// Must be on the same clock reserve_next() reads with, or the backoff is
 		// either skipped or delayed by the site's UTC offset.
@@ -503,9 +663,14 @@ class ERP7Sync_Api_Queue {
 				'reserved_at'  => null,
 				'attempts'     => $attempts,
 				'available_at' => $available_at,
+				// Drop the job id with the retry. Keeping it lets a late callback
+				// from the abandoned job match this row and complete it, even though
+				// the row is now queued for a fresh attempt — and once one job id
+				// covers a whole batch, late callbacks stop being rare.
+				'middleware_job_id' => null,
 			),
 			array( 'id' => $id ),
-			array( '%s', '%s', '%d', '%s' ),
+			array( '%s', '%s', '%d', '%s', '%s' ),
 			array( '%d' )
 		);
 	}
@@ -516,6 +681,36 @@ class ERP7Sync_Api_Queue {
 	 * @param string|null $type Optional type filter.
 	 * @return int
 	 */
+	/**
+	 * Cheap signature of the whole queue's state.
+	 *
+	 * One grouped query standing in for "did anything move?". The dispatcher
+	 * compares it across a drain pass: identical means the pass achieved
+	 * nothing, so looping again would only repeat it.
+	 *
+	 * Includes attempts, so a row that was retried — same status, new attempt
+	 * count — still registers as progress.
+	 *
+	 * @return string Signature, or '' when the table is unavailable.
+	 */
+	public function state_signature() {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$rows = $wpdb->get_results(
+			"SELECT type, status, COUNT(*) AS n, COALESCE( SUM( attempts ), 0 ) AS a
+			FROM {$this->table} GROUP BY type, status ORDER BY type, status",
+			ARRAY_A
+		);
+		if ( ! is_array( $rows ) ) {
+			return '';
+		}
+		$parts = array();
+		foreach ( $rows as $row ) {
+			$parts[] = $row['type'] . ':' . $row['status'] . ':' . $row['n'] . ':' . $row['a'];
+		}
+		return implode( '|', $parts );
+	}
+
 	public function count_pending( $type = null ) {
 		global $wpdb;
 		if ( $type ) {
@@ -540,6 +735,40 @@ class ERP7Sync_Api_Queue {
 	 * @param string $status Status.
 	 * @return int
 	 */
+	/**
+	 * Count rows of a type/status created at or after a moment.
+	 *
+	 * The progress panel measures a run from the queue table, but the table keeps
+	 * finished rows: counting every completed row of the type made a fresh run of
+	 * 50 products start at "1019 of 1069 done" and show a full progress bar before
+	 * it had sent anything. Scoping to the run's start fixes that without deleting
+	 * history.
+	 *
+	 * @param string $type   Queue type.
+	 * @param string $status Row status.
+	 * @param string $since  MySQL datetime, site local. Empty means no bound.
+	 * @return int
+	 */
+	public function count_by_status_since( $type, $status, $since = '' ) {
+		global $wpdb;
+		$type   = sanitize_text_field( (string) $type );
+		$status = sanitize_text_field( (string) $status );
+		if ( '' === $type || '' === $status ) {
+			return 0;
+		}
+		$since = trim( (string) $since );
+		if ( '' === $since ) {
+			return $this->count_by_status( $type, $status );
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		return (int) $wpdb->get_var( $wpdb->prepare(
+			"SELECT COUNT(*) FROM {$this->table} WHERE type = %s AND status = %s AND created_at >= %s",
+			$type,
+			$status,
+			$since
+		) );
+	}
+
 	public function count_by_status( $type, $status ) {
 		global $wpdb;
 		$type   = sanitize_text_field( (string) $type );

@@ -15,10 +15,15 @@
 			}
 
 			function toggleInvoiceCreateForFields() {
+				// Registering a payment needs an invoice, so the whole payment row
+				// follows the invoice switch rather than sitting there tickable
+				// with nothing to act on.
 				if ($('#erp7sync_order_export_invoice').is(':checked')) {
 					$('#erp7sync_order_invoice_create_for_options').slideDown();
+					$('#erp7sync_register_payment_row').slideDown();
 				} else {
 					$('#erp7sync_order_invoice_create_for_options').slideUp();
+					$('#erp7sync_register_payment_row').slideUp();
 				}
 			}
 

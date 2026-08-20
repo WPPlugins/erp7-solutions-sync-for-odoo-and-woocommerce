@@ -2292,6 +2292,15 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
     body.woocommerce_page_wc-odoo-settings #wpfooter { position: static; }
 }
 
+/* One item the store could not sync — a data problem in its own catalogue, not
+   a fault in the plugin. Kept visually distinct from the red of .sync-status-error
+   so a page of skipped products does not read as a page of broken syncs. */
+.sync-status-failed {
+    background: #fdeceb;
+    border: 1px solid #f3c6c2;
+    color: #8a3227;
+}
+
 /* Per-item sync trail in the Logs tab: informational, so visually quieter than
    success/warning/error, which mark outcomes needing attention. */
 .sync-status-activity {
@@ -2315,4 +2324,39 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
     line-height: 1;
     margin: 0;
     vertical-align: middle;
+}
+
+/* "15 failed" under a dashboard stat. Sits below the label, quieter than the
+   headline number but in the colour used for failures elsewhere, so a card can
+   report trouble without the ratio having to imply it. */
+.wc-odoo-stat-failed {
+    margin: 2px 0 0;
+    font-size: 12px;
+    line-height: 1.4;
+}
+.wc-odoo-stat-failed a {
+    color: #8a3227;
+    text-decoration: none;
+}
+.wc-odoo-stat-failed a:hover,
+.wc-odoo-stat-failed a:focus {
+    text-decoration: underline;
+}
+
+/* "Open product in Odoo" beside a failed log line. Inline with the message so
+   it reads as part of the sentence, not another column. */
+.erp7sync-log-odoo-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: 6px;
+    font-size: 12px;
+    white-space: nowrap;
+    text-decoration: none;
+}
+.erp7sync-log-odoo-link .dashicons-external {
+    width: 14px;
+    height: 14px;
+    font-size: 14px;
+    line-height: 1;
 }

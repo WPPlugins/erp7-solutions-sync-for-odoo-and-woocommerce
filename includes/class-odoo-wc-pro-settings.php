@@ -352,7 +352,7 @@ class ERP7Sync_Pro_Settings {
 				wp_clear_scheduled_hook( 'erp7sync_sync_products' );
 				// Only schedule if master product sync is enabled AND product import cron is enabled.
 				if ( isset( $_POST['erp7sync_product_sync_enabled'] ) && isset( $_POST['erp7sync_product_import_enabled'] ) ) {
-						wp_schedule_event( time(), $product_sync_frequency, 'erp7sync_sync_products' );
+						wp_schedule_event( erp7sync_next_schedule_start( $product_sync_frequency ), $product_sync_frequency, 'erp7sync_sync_products' );
 					}
 				}
 
@@ -388,7 +388,7 @@ class ERP7Sync_Pro_Settings {
 					wp_clear_scheduled_hook( 'erp7sync_sync_stock' );
 					wp_clear_scheduled_hook( 'erp7sync_sync_price' );
 					if ( isset( $_POST['erp7sync_inventory_sync_enabled'] ) && ( isset( $_POST['erp7sync_product_import_update_stocks'] ) || isset( $_POST['erp7sync_product_import_update_price'] ) ) ) {
-						wp_schedule_event( time(), $inventory_sync_frequency, 'erp7sync_sync_stock' );
+						wp_schedule_event( erp7sync_next_schedule_start( $inventory_sync_frequency ), $inventory_sync_frequency, 'erp7sync_sync_stock' );
 					}
 				}
 
@@ -1225,6 +1225,11 @@ class ERP7Sync_Pro_Settings {
 
 			// Real-Time Sync Polling
 			var realtimeSyncInterval = null;
+			// True from the moment a run is requested until a poll confirms it is
+			// actually running. Polling starts on click, but the start request is
+			// still collecting products, so the first poll answers about the
+			// PREVIOUS run — finished, total > 0 — and the bar jumped to 100%.
+			var erp7AwaitingRunStart = false;
 			// Set once a poll reports a live run, so the completion branch can
 			// tell "the run I watched just finished" from "counters left over
 			// from a previous run on a tab that was idle when it loaded".
@@ -1240,6 +1245,12 @@ class ERP7Sync_Pro_Settings {
 				return sawRealtimeRunning ? ERP7_POLL_ACTIVE : ERP7_POLL_IDLE;
 			}
 			function startRealtimeSyncPolling() {
+				// A new run owns the panel: clear the previous run's bar rather
+				// than leaving it at 100% until the first poll lands.
+				erp7AwaitingRunStart = true;
+				$('#wc-odoo-realtime-progress-bar').css('width', '2%');
+				$('#wc-odoo-realtime-progress-text').text('0%');
+
 				if (realtimeSyncInterval) {
 					return; // Already polling
 				}
@@ -1263,9 +1274,15 @@ class ERP7Sync_Pro_Settings {
 								var data = response.data;
 								var progress = data.progress || 0;
 								
+								// A run that has begun clears the guard; until then a
+								// "not running" answer describes the PREVIOUS run and must
+								// not be drawn as this one's completion.
+								if (data.running) {
+									erp7AwaitingRunStart = false;
+								}
 								// When completed (not running, total > 0), show 100% so user sees completion
 								if (!data.running && (data.total || 0) > 0) {
-									progress = 100;
+									progress = erp7AwaitingRunStart ? 0 : 100;
 								}
 								// Update progress bar
 								var progressWidth = progress > 0 ? progress + '%' : '2%';
@@ -1426,6 +1443,9 @@ class ERP7Sync_Pro_Settings {
 						nonce: erp7sync_ajax.nonce,
 						type: 'products'
 					},
+					// The server has established this run by the time it answers, so
+					// a later "not running" is genuine completion, not the last run.
+					complete: function() { erp7AwaitingRunStart = false; },
 					success: function(response) {
 						if (response.success) {
 							var message = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Sync started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
@@ -1510,6 +1530,7 @@ class ERP7Sync_Pro_Settings {
 						nonce: erp7sync_ajax.nonce,
 						type: 'inventory'
 					},
+					complete: function() { erp7AwaitingRunStart = false; },
 					success: function(response) {
 						if (response.success) {
 							var message = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Inventory sync started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
@@ -1631,6 +1652,7 @@ class ERP7Sync_Pro_Settings {
 						action: 'erp7sync_export_products',
 						nonce: erp7sync_ajax.nonce
 					},
+					complete: function() { erp7AwaitingRunStart = false; },
 					success: function(response) {
 						// Polling handles running-state UI; errors come back as
 						// success:false on HTTP 200 and must stop the panel here.
@@ -2802,8 +2824,45 @@ class ERP7Sync_Pro_Settings {
 			update_option( 'erp7sync_product_import_batch_total', $erp7sync_import_batch_total );
 			update_option( 'erp7sync_product_import_quota_skipped', $erp7sync_import_quota_skipped );
 
+			// Honour the Batch Size setting here too. It used to apply only to the
+			// scheduled run, so the same setting meant "cap the run" on one trigger
+			// and nothing at all on the other — an admin who set 100 could still
+			// queue a 1,200-product catalogue by clicking the button.
+			$erp7sync_import_unified    = get_option( 'erp7sync_integration_settings', array() );
+			$erp7sync_import_batch_size = absint( is_array( $erp7sync_import_unified ) && isset( $erp7sync_import_unified['product_import_batch_size'] ) ? $erp7sync_import_unified['product_import_batch_size'] : 100 );
+			if ( ! in_array( $erp7sync_import_batch_size, array( 50, 100, 150, 200, 250 ), true ) ) {
+				$erp7sync_import_batch_size = 100;
+			}
+			$erp7sync_import_found = count( $product_ids );
+			if ( $erp7sync_import_found > $erp7sync_import_batch_size ) {
+				$product_ids = array_slice( $product_ids, 0, $erp7sync_import_batch_size );
+			}
+
 			$total = count( $product_ids );
 			$logger->info( sprintf( 'Product import: Found %d product template IDs to import (queue mode)', $total ), 'product-import' );
+
+			// Name the trigger. The scheduled run says "Scheduled import"; without a
+			// counterpart here, the absence of a label is the only thing telling the
+			// two apart, which is easy to miss.
+			if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+				erp7sync_append_realtime_sync_log(
+					$erp7sync_import_found > $total
+						? sprintf(
+							/* translators: 1: queued now, 2: found in Odoo, 3: batch size */
+							__( 'Manual import — queuing %1$d of %2$d products (batch size %3$d). Run again to continue; products already imported are skipped.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$total,
+							$erp7sync_import_found,
+							$erp7sync_import_batch_size
+						)
+						: sprintf(
+							/* translators: %d: number of products */
+							__( 'Manual import — queuing %d product(s) from Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$total
+						),
+					'info',
+					'products'
+				);
+			}
 
 			// API queue mode (middleware may queue job_id + webhook returns final product data)
 			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
@@ -3138,6 +3197,12 @@ class ERP7Sync_Pro_Settings {
 				}
 			}
 
+			// Progress is scoped to rows created at or after the run's start stamp,
+			// and this handler queues first and resets afterwards. Take the stamp
+			// now, before the first row exists, or every row written in the
+			// intervening second falls outside the run and the bar reads 0%.
+			$erp7sync_run_started_at = current_time( 'mysql' );
+
 			foreach ( $product_template_ids as $template_id ) {
 				$template_id = absint( $template_id );
 				if ( $template_id <= 0 ) {
@@ -3164,6 +3229,11 @@ class ERP7Sync_Pro_Settings {
 				/* translators: %d: number of products */
 				$this->add_realtime_log( $logs, sprintf( __( 'Started product import for %d products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $enqueued ), 'info' );
 				update_option( 'erp7sync_realtime_sync_type', 'products' );
+				// Wipe the previous run's progress, logs and stop flag first: they are
+				// shared options, and stale ones show as a full bar with old log lines.
+				if ( function_exists( 'erp7sync_reset_realtime_run' ) ) {
+					erp7sync_reset_realtime_run( '', $erp7sync_run_started_at );
+				}
 				update_option( 'erp7sync_realtime_sync_running', true );
 				update_option( 'erp7sync_realtime_sync_count', $enqueued );
 				update_option( 'erp7sync_realtime_sync_remaining', $enqueued );
@@ -3343,6 +3413,12 @@ class ERP7Sync_Pro_Settings {
 
 			$this->add_realtime_log( $logs, sprintf( 'Queuing: WC product %d → Odoo template ID %d (Name: %s, SKU: %s)', $wc_product_id, $odoo_id, $product_name, $product_sku ? $product_sku : '(empty)' ), 'info' );
 			
+			// Stamp the run start before the first row exists — progress is scoped
+			// to created_at >= started_at, and this handler resets afterwards.
+			if ( ! isset( $erp7sync_run_started_at ) ) {
+				$erp7sync_run_started_at = current_time( 'mysql' );
+			}
+
 			$product_ids[] = $odoo_id;
 			$api_queue->enqueue(
 				ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC,
@@ -3372,6 +3448,11 @@ class ERP7Sync_Pro_Settings {
 			}
 
 			// Update status (reset processed so progress reflects this run).
+			// Wipe the previous run's progress, logs and stop flag first: they are
+			// shared options, and stale ones show as a full bar with old log lines.
+			if ( function_exists( 'erp7sync_reset_realtime_run' ) ) {
+				erp7sync_reset_realtime_run( '', isset( $erp7sync_run_started_at ) ? $erp7sync_run_started_at : '' );
+			}
 			update_option( 'erp7sync_realtime_sync_running', true );
 			update_option( 'erp7sync_realtime_sync_type', 'inventory' );
 			update_option( 'erp7sync_realtime_sync_count', count( $product_ids ) );
@@ -3527,17 +3608,35 @@ class ERP7Sync_Pro_Settings {
 		$type = get_option( 'erp7sync_realtime_sync_type', '' );
 
 		// "Import Products" uses API queue (product_import) but this endpoint used to only read erp7sync_realtime_sync_*,
-		// so running stayed false and the UI hid immediately. Drive progress from the queue while type is products.
-		if ( 'products' === $type && class_exists( 'ERP7Sync_Api_Queue' ) ) {
-			$api_queue      = new ERP7Sync_Api_Queue();
-			$pending        = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
-			$processing     = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_PROCESSING );
-			$awaiting       = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
-			$completed_live = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_COMPLETED );
-			$failed         = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_FAILED );
+		// so running stayed false and the UI hid immediately. Drive progress from the queue.
+		//
+		// Resolve the queue from the run type rather than assuming product_import:
+		// all three realtime variants share these options, so hardcoding one meant
+		// an export or inventory run was measured against an unrelated (usually
+		// empty) queue, reported as not running, and then had its `remaining`
+		// forced to 0 by the guard below — an empty progress bar while the queue
+		// was still full and the start buttons were still locked.
+		$realtime_queue = function_exists( 'erp7sync_realtime_queue_type' ) ? erp7sync_realtime_queue_type() : '';
+		if ( '' !== $realtime_queue && class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			$api_queue = new ERP7Sync_Api_Queue();
 
-			$total     = $pending + $processing + $awaiting + $completed_live + $failed;
-			$remaining = $pending + $processing + $awaiting;
+			// Count only this run's rows. The table keeps finished ones, so counting
+			// every completed row of the type made a new run of 50 products open at
+			// "1019 of 1069 done" with a full progress bar before it had sent
+			// anything — the bar was reporting the previous run.
+			$erp7sync_run_since = (string) get_option( 'erp7sync_realtime_sync_started_at', '' );
+
+			$pending        = $api_queue->count_by_status_since( $realtime_queue, ERP7Sync_Api_Queue::STATUS_PENDING, $erp7sync_run_since );
+			$processing     = $api_queue->count_by_status_since( $realtime_queue, ERP7Sync_Api_Queue::STATUS_PROCESSING, $erp7sync_run_since );
+			$awaiting       = $api_queue->count_by_status_since( $realtime_queue, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK, $erp7sync_run_since );
+			$received       = $api_queue->count_by_status_since( $realtime_queue, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED, $erp7sync_run_since );
+			$completed_live = $api_queue->count_by_status_since( $realtime_queue, ERP7Sync_Api_Queue::STATUS_COMPLETED, $erp7sync_run_since );
+			$failed         = $api_queue->count_by_status_since( $realtime_queue, ERP7Sync_Api_Queue::STATUS_FAILED, $erp7sync_run_since );
+
+			// webhook_received is work in flight too: results are stored but not yet
+			// applied, so counting it as finished ends the run early.
+			$total     = $pending + $processing + $awaiting + $received + $completed_live + $failed;
+			$remaining = $pending + $processing + $awaiting + $received;
 			$running   = $remaining > 0;
 			$processed = $completed_live + $failed;
 
@@ -3547,7 +3646,7 @@ class ERP7Sync_Pro_Settings {
 			update_option( 'erp7sync_realtime_sync_processed', $processed );
 			update_option( 'erp7sync_realtime_sync_failed', $failed );
 
-			if ( ! $running && $total > 0 ) {
+			if ( ! $running && $total > 0 && ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT === $realtime_queue ) {
 				update_option( 'erp7sync_product_import_running', false );
 				update_option( 'erp7sync_product_import_remaining', 0 );
 			}
@@ -3777,6 +3876,11 @@ class ERP7Sync_Pro_Settings {
 		$total     = count( $product_ids );
 
 		$logs = array();
+		// Wipe the previous run's progress, logs and stop flag first: they are
+		// shared options, and stale ones show as a full bar with old log lines.
+		if ( function_exists( 'erp7sync_reset_realtime_run' ) ) {
+			erp7sync_reset_realtime_run();
+		}
 		update_option( 'erp7sync_realtime_sync_running', true );
 		update_option( 'erp7sync_realtime_sync_type', 'export' );
 		update_option( 'erp7sync_realtime_sync_count', $total );

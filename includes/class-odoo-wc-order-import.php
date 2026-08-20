@@ -124,8 +124,10 @@ class ERP7Sync_Order_Import {
 					continue;
 				}
 				$product = $this->get_product_for_line( $line );
+				$erp7sync_product_is_new = false;
 				if ( ! $product ) {
 					$product = $this->create_product_from_line( $line, $logger, $odoo_order_id );
+					$erp7sync_product_is_new = (bool) $product;
 				}
 				if ( ! $product ) {
 					continue;
@@ -150,8 +152,18 @@ class ERP7Sync_Order_Import {
 						$item->save();
 						$items_added++;
 
-						// Keep catalog price aligned when order import brought a different unit price.
-						if ( $price > 0 && abs( (float) $product->get_regular_price() - $price ) > 0.001 ) {
+						// Seed the catalogue price on a product this import just
+						// created — it has none otherwise.
+						//
+						// Deliberately NOT for products that already existed. A sale
+						// line records what was charged at the time, so an import of
+						// last year's orders was rewriting today's prices, one line
+						// at a time, and paying a full product save for each. On a
+						// 1,000-order backfill that is thousands of writes to undo
+						// the catalogue. Prices belong to the product import.
+						if ( $erp7sync_product_is_new
+							&& $price > 0
+							&& abs( (float) $product->get_regular_price() - $price ) > 0.001 ) {
 							$product->set_regular_price( (string) $price );
 							$product->set_price( (string) $price );
 							$product->save();
@@ -247,23 +259,55 @@ class ERP7Sync_Order_Import {
 			}
 		}
 
-		// 2. Odoo product ID (meta _erp7sync_variation_id or _erp7sync_product_id) — before wc_get_product( product_id ).
-		if ( $meta_odoo_id > 0 ) {
-			$args = array(
-				'post_type'      => array( 'product', 'product_variation' ),
-				'posts_per_page' => 1,
-				'fields'         => 'ids',
-				'meta_query'     => array(
-					'relation' => 'OR',
-					array( 'key' => '_erp7sync_variation_id', 'value' => $meta_odoo_id, 'compare' => '=' ),
-					array( 'key' => '_odoo_variation_id', 'value' => $meta_odoo_id, 'compare' => '=' ),
-					array( 'key' => '_erp7sync_product_id', 'value' => $meta_odoo_id, 'compare' => '=' ),
-					array( 'key' => '_odoo_product_id', 'value' => $meta_odoo_id, 'compare' => '=' ),
-				),
+		// 2. Match on Odoo ids — but each id against its OWN meta.
+		//
+		// A sale line's product_id is a product.product: a VARIANT. This used to
+		// search that number against the template keys too, so an order line for
+		// variant 4 matched a completely unrelated product whose TEMPLATE was 4 —
+		// on a real order, two units of a shirt arrived as two units of a
+		// discount product. The two id spaces are independent; matching across
+		// them is guesswork that happens to succeed often enough to hide.
+		$variant_odoo_id  = $meta_odoo_id;
+		$template_odoo_id = isset( $line['product_tmpl_id'] ) ? absint( $line['product_tmpl_id'] ) : 0;
+
+		if ( $variant_odoo_id > 0 ) {
+			$posts = get_posts(
+				array(
+					'post_type'      => array( 'product', 'product_variation' ),
+					'posts_per_page' => 1,
+					'fields'         => 'ids',
+					'meta_query'     => array(
+						'relation' => 'OR',
+						array( 'key' => '_erp7sync_variation_id', 'value' => $variant_odoo_id, 'compare' => '=' ),
+						array( 'key' => '_odoo_variation_id', 'value' => $variant_odoo_id, 'compare' => '=' ),
+					),
+				)
 			);
-			$posts = get_posts( $args );
 			if ( ! empty( $posts ) ) {
 				return wc_get_product( absint( $posts[0] ) );
+			}
+		}
+
+		// Only a template id may match the template meta, and only when the
+		// product is not variable — a variable parent cannot be an order line.
+		if ( $template_odoo_id > 0 ) {
+			$posts = get_posts(
+				array(
+					'post_type'      => array( 'product' ),
+					'posts_per_page' => 1,
+					'fields'         => 'ids',
+					'meta_query'     => array(
+						'relation' => 'OR',
+						array( 'key' => '_erp7sync_product_id', 'value' => $template_odoo_id, 'compare' => '=' ),
+						array( 'key' => '_odoo_product_id', 'value' => $template_odoo_id, 'compare' => '=' ),
+					),
+				)
+			);
+			if ( ! empty( $posts ) ) {
+				$candidate = wc_get_product( absint( $posts[0] ) );
+				if ( $candidate && ! $candidate->is_type( 'variable' ) ) {
+					return $candidate;
+				}
 			}
 		}
 
@@ -289,13 +333,31 @@ class ERP7Sync_Order_Import {
 		if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
 			return;
 		}
-		$odoo_id = isset( $line['odoo_product_id'] ) ? absint( $line['odoo_product_id'] ) : ( isset( $line['product_id'] ) ? absint( $line['product_id'] ) : 0 );
+		// A sale line's product_id is a product.product — a VARIANT id. Writing it
+		// to _erp7sync_product_id, the key that means TEMPLATE everywhere else,
+		// made every consumer of that key wrong: variant 1127 was read as
+		// template 1127, and a variation of one product was attached to another
+		// product that happened to share the number.
+		//
+		// Variant id goes to the variant key. The template id is written only
+		// when the service actually told us what it is.
+		$odoo_id  = isset( $line['odoo_product_id'] ) ? absint( $line['odoo_product_id'] ) : ( isset( $line['product_id'] ) ? absint( $line['product_id'] ) : 0 );
+		$odoo_tpl = isset( $line['product_tmpl_id'] ) ? absint( $line['product_tmpl_id'] ) : 0;
+
 		if ( $odoo_id > 0 ) {
+			$product->update_meta_data( '_erp7sync_variation_id', (string) $odoo_id );
+		}
+
+		if ( $odoo_tpl > 0 ) {
 			if ( function_exists( 'erp7sync_update_product_meta' ) ) {
-				erp7sync_update_product_meta( $product, '_erp7sync_product_id', $odoo_id );
+				erp7sync_update_product_meta( $product, '_erp7sync_product_id', $odoo_tpl );
 			} else {
-				$product->update_meta_data( '_erp7sync_product_id', $odoo_id );
+				$product->update_meta_data( '_erp7sync_product_id', $odoo_tpl );
 			}
+		} elseif ( $odoo_id > 0 && ! $product->get_meta( '_erp7sync_product_id' ) ) {
+			// No template id available (older service build). Better to leave the
+			// template key empty than to fill it with a variant id.
+			$product->delete_meta_data( '_erp7sync_product_id' );
 		}
 		$product->update_meta_data( '_erp7sync_synced', 'yes' );
 		$product->update_meta_data( '_erp7sync_synced_date', current_time( 'mysql' ) );
@@ -328,6 +390,257 @@ class ERP7Sync_Order_Import {
 		if ( $odoo_order_id > 0 ) {
 			$item->update_meta_data( '_erp7sync_order_id', (string) $odoo_order_id );
 		}
+	}
+
+	/**
+	 * Create the variation an order line refers to, under its variable parent.
+	 *
+	 * The parent is keyed on the Odoo TEMPLATE id, so every line of the same
+	 * product lands under one variable product instead of scattering a simple
+	 * product per size. Attribute names and keys follow the same convention the
+	 * product importer uses (local attributes, `sanitize_title()` keys), so a
+	 * later full import of that template matches these rows rather than fighting
+	 * them for the SKU.
+	 *
+	 * @param array           $line          Line item from the middleware.
+	 * @param ERP7Sync_Logger $logger        Logger.
+	 * @param int             $odoo_order_id Parent Odoo sale.order id.
+	 * @param int             $template_id   Odoo product.template id.
+	 * @param array           $attributes    [{id, name, values:[{id, name}]}]
+	 * @param string          $sku           Variant SKU.
+	 * @param string          $title         Line title (fallback parent name).
+	 * @param float           $price         Unit price.
+	 * @param int             $variant_id    Odoo product.product id.
+	 * @return WC_Product_Variation|false
+	 */
+	private function create_variation_from_line( $line, $logger, $odoo_order_id, $template_id, $attributes, $sku, $title, $price, $variant_id ) {
+		// One value per attribute — this line is a single variant.
+		$wanted = array();
+		foreach ( $attributes as $attribute ) {
+			$attr_name = isset( $attribute['name'] ) ? sanitize_text_field( (string) $attribute['name'] ) : '';
+			$values    = ( isset( $attribute['values'] ) && is_array( $attribute['values'] ) ) ? $attribute['values'] : array();
+			$first     = reset( $values );
+			$val_name  = ( is_array( $first ) && isset( $first['name'] ) ) ? sanitize_text_field( (string) $first['name'] ) : '';
+			if ( '' === $attr_name || '' === $val_name ) {
+				continue;
+			}
+			$wanted[ $attr_name ] = $val_name;
+		}
+		if ( empty( $wanted ) ) {
+			return false;
+		}
+
+		$parent = $this->find_or_create_variable_parent( $template_id, $line, $title, $logger );
+		if ( ! $parent ) {
+			return false;
+		}
+
+		// The parent must advertise every value its variations use, or
+		// WooCommerce shows the variation but will not let anyone pick it.
+		$parent_attributes = $parent->get_attributes();
+		$changed           = false;
+		$position          = count( $parent_attributes );
+		foreach ( $wanted as $attr_name => $val_name ) {
+			$key = sanitize_title( $attr_name );
+			if ( isset( $parent_attributes[ $key ] ) ) {
+				$options = $parent_attributes[ $key ]->get_options();
+				if ( ! in_array( $val_name, $options, true ) ) {
+					$options[] = $val_name;
+					$parent_attributes[ $key ]->set_options( $options );
+					$changed = true;
+				}
+				continue;
+			}
+			$attribute_obj = new WC_Product_Attribute();
+			$attribute_obj->set_id( 0 );
+			$attribute_obj->set_name( $attr_name );
+			$attribute_obj->set_options( array( $val_name ) );
+			$attribute_obj->set_position( $position++ );
+			$attribute_obj->set_visible( true );
+			$attribute_obj->set_variation( true );
+			$parent_attributes[ $key ] = $attribute_obj;
+			$changed                   = true;
+		}
+		if ( $changed ) {
+			$parent->set_attributes( $parent_attributes );
+			$parent->save();
+		}
+
+		$variation = new WC_Product_Variation();
+		$variation->set_parent_id( $parent->get_id() );
+		if ( '' !== $sku ) {
+			$variation->set_sku( $sku );
+		}
+		$variation->set_regular_price( (string) $price );
+		$variation->set_price( (string) $price );
+		$variation->set_status( 'publish' );
+
+		$variation_attributes = array();
+		foreach ( $wanted as $attr_name => $val_name ) {
+			$variation_attributes[ sanitize_title( $attr_name ) ] = $val_name;
+		}
+		$variation->set_attributes( $variation_attributes );
+
+		// Same stale-lookup handling as the simple path: a SKU can be held by
+		// index rows whose product is long gone.
+		try {
+			$variation->save();
+		} catch ( Exception $e ) {
+			if ( '' === $sku
+				|| ! function_exists( 'erp7sync_is_orphan_sku_lookup_error' )
+				|| ! erp7sync_is_orphan_sku_lookup_error( $e->getMessage() )
+				|| erp7sync_clear_orphan_sku_lookup( $sku ) < 1
+			) {
+				$logger->error( sprintf( 'Order import: could not create variation for SKU %s — %s', $sku, $e->getMessage() ), 'order-import' );
+				return false;
+			}
+			try {
+				$variation->save();
+			} catch ( Exception $retry_error ) {
+				$logger->error( sprintf( 'Order import: could not create variation for SKU %s after clearing stale lookup rows — %s', $sku, $retry_error->getMessage() ), 'order-import' );
+				return false;
+			}
+		}
+
+		$variation_id = $variation->get_id();
+		if ( $variant_id > 0 ) {
+			// Both keys: the importer reads one, the exporter the other.
+			update_post_meta( $variation_id, '_odoo_variation_id', (string) $variant_id );
+			update_post_meta( $variation_id, '_erp7sync_variation_id', (string) $variant_id );
+		}
+		update_post_meta( $variation_id, '_erp7sync_imported', 'yes' );
+		update_post_meta( $variation_id, '_erp7sync_import_source', 'order_import' );
+		if ( $odoo_order_id > 0 ) {
+			update_post_meta( $variation_id, '_erp7sync_imported_from_order_id', (string) $odoo_order_id );
+		}
+
+		// Flushing the parent's transients and re-syncing its price range on every
+		// variation is wasted work when an order adds several variations of the
+		// same product, and doubly so across a run. Queue it and let WooCommerce
+		// do it once per parent at shutdown.
+		if ( function_exists( 'wc_deferred_product_sync' ) ) {
+			wc_deferred_product_sync( $parent->get_id() );
+		} elseif ( function_exists( 'wc_delete_product_transients' ) ) {
+			wc_delete_product_transients( $parent->get_id() );
+		}
+
+		$logger->info(
+			sprintf(
+				'Order import: created WC variation %d of product %d from line (SKU: %s, Odoo variant: %d, template: %d, %s)',
+				$variation_id,
+				$parent->get_id(),
+				$sku,
+				$variant_id,
+				$template_id,
+				wp_json_encode( $wanted )
+			),
+			'order-import'
+		);
+
+		return wc_get_product( $variation_id );
+	}
+
+	/**
+	 * Find the variable product for an Odoo template, or create an empty one.
+	 *
+	 * Matching is on the Odoo template id under either meta key the plugin has
+	 * used, so a parent created by the product importer is reused rather than
+	 * duplicated.
+	 *
+	 * @param int             $template_id Odoo product.template id.
+	 * @param array           $line        Line item (for the template name).
+	 * @param string          $title       Fallback name.
+	 * @param ERP7Sync_Logger $logger      Logger.
+	 * @return WC_Product_Variable|false
+	 */
+	private function find_or_create_variable_parent( $template_id, $line, $title, $logger ) {
+		global $wpdb;
+
+		// An order with four lines of the same product asks for the same parent
+		// four times, and a run of 900 orders repeats that across every batch.
+		// The lookup is a postmeta scan (meta_value is not indexed), so caching
+		// it per request removes most of the queries this path costs.
+		static $erp7sync_parent_cache = array();
+		if ( isset( $erp7sync_parent_cache[ $template_id ] ) ) {
+			$cached = wc_get_product( $erp7sync_parent_cache[ $template_id ] );
+			if ( $cached && $cached->is_type( 'variable' ) ) {
+				return $cached;
+			}
+			unset( $erp7sync_parent_cache[ $template_id ] );
+		}
+
+		// Match on _odoo_product_id ONLY. That key has always meant "Odoo
+		// template", and only the product importer writes it.
+		//
+		// _erp7sync_product_id is deliberately not trusted: order import used to
+		// write VARIANT ids into it, so a lookup for template 1127 matched a
+		// product whose real template was 408 but which carried variant 1127 —
+		// and promoting that to variable attached one product's variation to a
+		// different product. New writes are correct now, but historic rows still
+		// hold the bad value, so the key stays untrusted here.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- targeted id lookup; no cache exists for it.
+		$existing_id = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT pm.post_id FROM {$wpdb->postmeta} pm
+				INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'product'
+				WHERE pm.meta_key = '_odoo_product_id' AND pm.meta_value = %s
+				ORDER BY pm.post_id ASC LIMIT 1",
+				(string) $template_id
+			)
+		);
+
+		if ( $existing_id ) {
+			$product = wc_get_product( $existing_id );
+			if ( ! $product ) {
+				return false;
+			}
+			if ( ! $product->is_type( 'variable' ) ) {
+				// Promote only a placeholder. The match above proves this product
+				// IS this template, but a real simple product that a shop owner
+				// maintains must not be silently converted to variable.
+				if ( 'order_import' !== $product->get_meta( '_erp7sync_import_source' ) ) {
+					$logger->warning(
+						sprintf( 'Order import: product %d is the store copy of Odoo template %d but is not a variable product; leaving it unchanged.', $existing_id, $template_id ),
+						'order-import'
+					);
+					return false;
+				}
+				wp_set_object_terms( $existing_id, 'variable', 'product_type' );
+				$product = wc_get_product( $existing_id );
+			}
+			if ( $product && $product->is_type( 'variable' ) ) {
+				$erp7sync_parent_cache[ $template_id ] = $existing_id;
+				return $product;
+			}
+			return false;
+		}
+
+		$name = isset( $line['template_name'] ) && '' !== trim( (string) $line['template_name'] )
+			? sanitize_text_field( (string) $line['template_name'] )
+			: $title;
+
+		$parent = new WC_Product_Variable();
+		$parent->set_name( $name );
+		$parent->set_status( 'publish' );
+		$parent->set_catalog_visibility( 'visible' );
+		try {
+			$parent->save();
+		} catch ( Exception $e ) {
+			$logger->error( sprintf( 'Order import: could not create variable parent for Odoo template %d — %s', $template_id, $e->getMessage() ), 'order-import' );
+			return false;
+		}
+
+		$parent_id = $parent->get_id();
+		update_post_meta( $parent_id, '_odoo_product_id', (string) $template_id );
+		update_post_meta( $parent_id, '_erp7sync_product_id', (string) $template_id );
+		update_post_meta( $parent_id, '_erp7sync_imported', 'yes' );
+		update_post_meta( $parent_id, '_erp7sync_import_source', 'order_import' );
+
+		$logger->info( sprintf( 'Order import: created variable product %d for Odoo template %d (%s)', $parent_id, $template_id, $name ), 'order-import' );
+
+		$erp7sync_parent_cache[ $template_id ] = $parent_id;
+
+		return wc_get_product( $parent_id );
 	}
 
 	/**
@@ -368,6 +681,54 @@ class ERP7Sync_Order_Import {
 
 		$price = isset( $line['price'] ) ? floatval( $line['price'] ) : 0;
 
+		// A sale line points at a product.product, which for a variable product
+		// is one VARIANT. Creating that as a standalone simple product gives the
+		// variant's SKU to something that is not a variation — and the later
+		// product import for the same template then throws on the duplicate SKU
+		// and loses the variation entirely. Build the variation instead, under a
+		// variable parent keyed to the Odoo template.
+		//
+		// Only when the template genuinely has more than one variant: a
+		// single-variant template is how Odoo writes a simple product, and it
+		// should stay simple here too.
+		$erp7sync_template_id  = isset( $line['product_tmpl_id'] ) ? absint( $line['product_tmpl_id'] ) : 0;
+		$erp7sync_variant_cnt  = isset( $line['variant_count'] ) ? absint( $line['variant_count'] ) : 0;
+		$erp7sync_line_attrs   = ( isset( $line['attributes'] ) && is_array( $line['attributes'] ) ) ? $line['attributes'] : array();
+
+		// Only in local-attribute mode. The product importer builds `pa_*`
+		// taxonomy attributes when the store chose global, and a local attribute
+		// created here would be a different attribute entirely — the parent would
+		// carry both, and the variation's meta key would not match the one the
+		// importer writes. Under global, keep the old simple-product behaviour
+		// until this path can create taxonomy terms the same way.
+		$erp7sync_attr_mode = erp7sync_get_setting( 'product_import_attributes_as', 'local' );
+		if ( ! in_array( $erp7sync_attr_mode, array( 'local', 'global' ), true ) ) {
+			$erp7sync_attr_mode = 'local';
+		}
+
+		if ( 'local' === $erp7sync_attr_mode && $erp7sync_template_id > 0 && $erp7sync_variant_cnt > 1 && ! empty( $erp7sync_line_attrs ) ) {
+			$erp7sync_variation = $this->create_variation_from_line(
+				$line,
+				$logger,
+				$odoo_order_id,
+				$erp7sync_template_id,
+				$erp7sync_line_attrs,
+				$sku,
+				$title,
+				$price,
+				$odoo_id
+			);
+			if ( $erp7sync_variation ) {
+				return $erp7sync_variation;
+			}
+			// Fall through to the simple product: recording the order with a
+			// placeholder beats failing the import outright.
+			$logger->warning(
+				sprintf( 'Order import: could not build variation for SKU %s (Odoo template %d); falling back to a simple product.', $sku, $erp7sync_template_id ),
+				'order-import'
+			);
+		}
+
 		$product = new WC_Product_Simple();
 		$product->set_name( $title );
 		if ( $sku !== '' ) {
@@ -377,7 +738,31 @@ class ERP7Sync_Order_Import {
 		$product->set_catalog_visibility( 'visible' );
 		$product->set_regular_price( (string) $price );
 		$product->set_price( (string) $price );
-		$product->save();
+
+		// WooCommerce checks SKU uniqueness against wc_product_meta_lookup, which
+		// can hold rows for products that no longer exist. An order arriving for
+		// such a SKU would otherwise throw here and fail the whole order import —
+		// a customer-facing failure caused by a stale index row. Clear the orphans
+		// and save once more; a SKU held by a real product still throws, as it must.
+		try {
+			$product->save();
+		} catch ( Exception $e ) {
+			if ( '' === $sku
+				|| ! function_exists( 'erp7sync_is_orphan_sku_lookup_error' )
+				|| ! erp7sync_is_orphan_sku_lookup_error( $e->getMessage() )
+				|| erp7sync_clear_orphan_sku_lookup( $sku ) < 1
+			) {
+				$logger->error( sprintf( 'Order import: could not create product for SKU %s — %s', $sku, $e->getMessage() ), 'order-import' );
+				return false;
+			}
+			$logger->warning( sprintf( 'Order import: SKU %s was held by stale lookup rows for deleted products; cleared and retrying.', $sku ), 'order-import' );
+			try {
+				$product->save();
+			} catch ( Exception $retry_error ) {
+				$logger->error( sprintf( 'Order import: could not create product for SKU %s after clearing stale lookup rows — %s', $sku, $retry_error->getMessage() ), 'order-import' );
+				return false;
+			}
+		}
 
 		$this->apply_odoo_meta_to_imported_product( $product, $line, $odoo_order_id );
 

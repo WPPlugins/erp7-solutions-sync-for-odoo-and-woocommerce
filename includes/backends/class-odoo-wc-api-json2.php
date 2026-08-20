@@ -514,11 +514,28 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$code    = 'odoo_json2_error';
 			$detail  = '';
 			if ( is_array( $body ) ) {
-				$detail = isset( $body['error']['message'] ) ? $body['error']['message'] : ( isset( $body['message'] ) ? $body['message'] : '' );
+				if ( isset( $body['error']['message'] ) ) {
+					$detail = $body['error']['message'];
+				} elseif ( isset( $body['error'] ) && is_string( $body['error'] ) ) {
+					// The connector reports Odoo's own message as a plain string,
+					// e.g. "Record does not exist or has been deleted." Reading
+					// only ['error']['message'] discarded it and left operators
+					// chasing a phantom endpoint/version problem.
+					$detail = $body['error'];
+				} elseif ( isset( $body['message'] ) ) {
+					$detail = $body['message'];
+				}
 			}
+			$detail = is_string( $detail ) ? trim( preg_replace( '/\s+/', ' ', $detail ) ) : '';
+
 			if ( 404 === $status_code ) {
-				$code    = 'endpoint_not_found';
-				$message = __( 'Requested endpoint or model was not found. Verify the Odoo version and model name.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				$code = 'endpoint_not_found';
+				// A 404 carrying a specific Odoo message is not a missing
+				// endpoint — the call arrived and Odoo rejected it. Say what it
+				// actually said instead of blaming the version or model name.
+				$message = '' !== $detail
+					? $detail
+					: __( 'Requested endpoint or model was not found. Verify the Odoo version and model name.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 			} elseif ( 429 === $status_code ) {
 				$code    = 'odoo_rate_limited';
 				$message = __( 'Odoo is rate limiting requests. The sync will retry automatically — reduce the batch size if this keeps happening.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
@@ -653,23 +670,136 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return new WP_Error( 'invalid_products', __( 'Products must be provided as an array', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		$product_data = array();
+		// Single request: prepare everything into one chunk, preserving the exact
+		// wire format callers relied on before chunking existed.
+		$prepared = $this->prepare_product_export_chunks( $products, count( $products ), 0 );
+		$chunks   = $prepared['chunks'];
+
+		if ( empty( $chunks ) || empty( $chunks[0] ) ) {
+			return new WP_Error( 'no_valid_products', __( 'No valid products to sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		return $this->sync_prepared_products_bulk_sync_queued( $chunks[0] );
+	}
+
+	/**
+	 * Prepare products for export and split them into request-sized chunks.
+	 *
+	 * Lives here rather than in the worker because prepare_product_data() is
+	 * protected and only its OUTPUT can be measured: a product's encoded size is
+	 * unbounded (images travel as base64), so a fixed item count says nothing
+	 * about how many bytes the request will carry.
+	 *
+	 * Chunks close on item count OR byte budget. The connector caps request
+	 * bodies at 10 MB; the default budget here is well under that to leave room
+	 * for the payload wrapper and any reverse proxy with a lower limit. A single
+	 * oversized product gets a chunk of its own so a 413 is attributable to it
+	 * and can be failed permanently, instead of poisoning a whole batch that
+	 * would then retry the same impossible body until attempts run out.
+	 *
+	 * @param array $products   WC_Product objects or numeric IDs.
+	 * @param int   $max_items  Max products per chunk.
+	 * @param int   $max_bytes  Max encoded bytes per chunk; 0 disables the size split.
+	 * @return array{chunks: array<int,array>, skipped: array<int,string>, unchanged: array<int,string>}
+	 *         skipped maps woo_id => reason; unchanged maps woo_id => payload hash.
+	 */
+	public function prepare_product_export_chunks( $products, $max_items = 10, $max_bytes = 4194304 ) {
+		$chunks    = array();
+		$skipped   = array();
+		$unchanged = array();
+
+		// Re-exporting a product whose payload is byte-identical to the one Odoo
+		// already accepted costs ~10 Odoo requests and changes nothing. Most syncs
+		// are re-runs over a mostly-static catalogue, so this is the difference
+		// between thousands of requests and none.
+		$skip_unchanged = (bool) apply_filters( 'erp7sync_product_export_skip_unchanged', true );
+
+		if ( empty( $products ) || ! is_array( $products ) ) {
+			return array( 'chunks' => $chunks, 'skipped' => $skipped, 'unchanged' => $unchanged );
+		}
+
+		$max_items = max( 1, (int) $max_items );
+		$max_bytes = max( 0, (int) $max_bytes );
+
+		$current       = array();
+		$current_bytes = 0;
+
 		foreach ( $products as $product ) {
+			$requested_id = is_numeric( $product ) ? absint( $product ) : 0;
 			if ( is_numeric( $product ) ) {
 				$product = wc_get_product( $product );
 			}
 			if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
 				$this->logger->warning( 'Invalid product object encountered during queued bulk sync', 'api' );
+				// Report it so the caller can fail that queue row rather than
+				// leave it reserved with nothing explaining the silence.
+				$skipped[ $requested_id ] = __( 'Invalid product', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				continue;
 			}
+
+			$product_id = $product->get_id();
+
 			try {
-				$product_data[] = $this->prepare_product_data( $product );
+				$prepared = $this->prepare_product_data( $product );
 			} catch ( Exception $e ) {
 				$this->logger->error( 'Error preparing product data for bulk queued sync: ' . $e->getMessage(), 'api' );
+				$skipped[ $product_id ] = $e->getMessage();
 				continue;
 			}
+
+			// Measure what will actually be transmitted.
+			$encoded = wp_json_encode( $prepared );
+			$size    = false === $encoded ? 0 : strlen( $encoded );
+
+			// Hash the content only. Hashing the transmitted bytes seemed safer, but
+			// the payload carries the Odoo ids, and those are written back by the
+			// webhook after a successful export — so every product looked changed on
+			// the run straight after it was exported.
+			$payload_hash = function_exists( 'erp7sync_export_payload_hash' )
+				? erp7sync_export_payload_hash( $prepared )
+				: ( ( false === $encoded ) ? '' : md5( $encoded ) );
+			if ( $skip_unchanged && '' !== $payload_hash ) {
+				$already = (string) get_post_meta( $product_id, '_erp7sync_export_hash', true );
+				$mapped  = (string) get_post_meta( $product_id, '_odoo_product_id', true );
+				// Only skip when Odoo genuinely has it: a matching hash with no
+				// Odoo id means a previous run recorded the hash but never landed.
+				if ( '' !== $already && $already === $payload_hash && '' !== $mapped ) {
+					$unchanged[ $product_id ] = $payload_hash;
+					continue;
+				}
+			}
+			// Remember what this dispatch is sending; promoted to the real hash
+			// only once the webhook confirms Odoo accepted it.
+			if ( '' !== $payload_hash ) {
+				update_post_meta( $product_id, '_erp7sync_export_hash_pending', $payload_hash );
+			}
+
+			$over_items = count( $current ) >= $max_items;
+			$over_bytes = $max_bytes > 0 && ! empty( $current ) && ( $current_bytes + $size ) > $max_bytes;
+			if ( $over_items || $over_bytes ) {
+				$chunks[]      = $current;
+				$current       = array();
+				$current_bytes = 0;
+			}
+
+			$current[]      = $prepared;
+			$current_bytes += $size;
 		}
 
+		if ( ! empty( $current ) ) {
+			$chunks[] = $current;
+		}
+
+		return array( 'chunks' => $chunks, 'skipped' => $skipped, 'unchanged' => $unchanged );
+	}
+
+	/**
+	 * Send one already-prepared chunk of products to the connector, queued.
+	 *
+	 * @param array $product_data Output of prepare_product_export_chunks()['chunks'][n].
+	 * @return array|WP_Error Connector response (job id when queued).
+	 */
+	public function sync_prepared_products_bulk_sync_queued( array $product_data ) {
 		if ( empty( $product_data ) ) {
 			return new WP_Error( 'no_valid_products', __( 'No valid products to sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
@@ -1526,7 +1656,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$order_export_invoice = ( $unified_settings['order_export_invoice'] ?? 'no' ) === 'yes';
 		$order_invoice_create_for = $unified_settings['order_invoice_create_for'] ?? array();
 		$order_default_discount_product = $unified_settings['order_default_discount_product'] ?? '';
+
+		// Where does a coupon go in Odoo — a Disc.% on each product line, or its
+		// own negative line? "Map discount to product line" chooses. The separate
+		// line used to need a discount product configured, and without one the
+		// discount was simply lost; it now falls back to a service product created
+		// on demand, exactly as shipping and fees do.
 		$order_map_discount_to_product_line = ( $unified_settings['order_map_discount_to_product_line'] ?? 'no' ) === 'yes';
+		$erp7sync_discount_as_line = ! $order_map_discount_to_product_line;
 		$order_default_shipping_product = $unified_settings['order_default_shipping_product'] ?? '';
 		$default_tax_id = $unified_settings['default_tax'] ?? '';
 		$shipping_tax_id = $unified_settings['shipping_tax'] ?? '';
@@ -1804,9 +1941,34 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					), 'api' );
 				}
 			} else {
-				// Discount will be added as separate line, so use original price for product line
+				// Discount goes on a separate line, so this line carries the full price.
 				$price_unit = $line_subtotal / max( 1, absint( $quantity ) );
 				$discount_percentage = 0; // No discount on line item when using separate discount line
+
+				// ...but that separate line only exists when a discount product is
+				// configured. Without one, the discount was dropped entirely: the
+				// product lines went out at full price and no compensating line
+				// followed, so Odoo billed more than WooCommerce charged. A 10%
+				// coupon on a 12,688 order left Odoo 1,268.80 too high.
+				//
+				// With nowhere to put it, put it on the line it came from.
+				// Only when the discount will not appear as its own line. Both at
+				// once would take it off twice.
+				if ( $line_discount > 0.01 && ! $erp7sync_discount_as_line ) {
+					$discount_percentage = ( $line_subtotal > 0 )
+						? min( 100, round( ( $line_discount / $line_subtotal ) * 100, 4 ) )
+						: 0;
+					$this->logger->info(
+						sprintf(
+							'Order %1$d: Item "%2$s" — no discount product configured, so the %3$s discount is applied to the line itself (%4$s%%).',
+							$order_id,
+							$item_name,
+							erp7sync_format_price( $line_discount ),
+							$discount_percentage
+						),
+						'api'
+					);
+				}
 				if ( $line_discount > 0 ) {
 					$this->logger->info( sprintf( 'Order %d: Item "%s" will have discount of %s added as separate line (using original price: %s, unit price: %s)', 
 						$order_id, 
@@ -1884,8 +2046,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$discount_percentage > 0 ? erp7sync_format_price( $price_unit * ( 1 - ( $discount_percentage / 100 ) ) ) : erp7sync_format_price( $price_unit )
 			), 'api' );
 			
-			// Add discount to line item if mapping discount to product line
-			if ( $order_map_discount_to_product_line && $line_discount > 0 ) {
+			// Send the discount whenever we computed one — either because the store
+			// maps discounts onto product lines, or because the fallback above had
+			// nowhere else to put it.
+			if ( $discount_percentage > 0 && $line_discount > 0 ) {
 				// Add standard Odoo discount field (percentage)
 				$line_data['discount'] = (float) round( $discount_percentage, 2 );
 				
@@ -1925,18 +2089,33 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// Add discount as separate line item if default_discount_product is set and not mapping to product lines
 		$discount_total = abs( (float) $order->get_total_discount() );
-		if ( $discount_total > 0 && ! empty( $order_default_discount_product ) && ! $order_map_discount_to_product_line ) {
+		if ( $discount_total > 0 && $erp7sync_discount_as_line ) {
+			// Fall back to a dedicated SKU when the store has not named one, so
+			// the discount always has somewhere to live.
+			$erp7sync_discount_sku = '' !== $order_default_discount_product ? $order_default_discount_product : 'wc-discount';
+
 			// Find discount product in Odoo by SKU
-			$discount_product_id = $this->find_product_in_odoo_by_sku( $order_default_discount_product );
-			
+			$discount_product_id = $this->find_product_in_odoo_by_sku( $erp7sync_discount_sku );
+
 			// If not found, create the discount product
 			if ( ! $discount_product_id ) {
 				$this->logger->info( sprintf( 'Order %d: Discount product with SKU "%s" not found. Creating discount product in Odoo...', $order_id, $order_default_discount_product ), 'api' );
-				$discount_product_id = $this->create_or_get_discount_product( $order_default_discount_product );
+				$discount_product_id = $this->create_or_get_discount_product( $erp7sync_discount_sku );
 				
 				if ( is_wp_error( $discount_product_id ) ) {
+					// Carrying on without the line would export an order whose
+					// total is higher than the customer paid, and nothing
+					// downstream would notice. Stop instead — the queue retries.
 					$this->logger->error( sprintf( 'Order %d: Failed to create discount product: %s', $order_id, $discount_product_id->get_error_message() ), 'api' );
-					$discount_product_id = null;
+					return new WP_Error(
+						'discount_product_failed',
+						sprintf(
+							/* translators: %1$d: WooCommerce order id, %2$s: underlying error */
+							__( 'Order %1$d not exported: the discount of this order could not be represented in Odoo (%2$s).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$order_id,
+							$discount_product_id->get_error_message()
+						)
+					);
 				}
 			}
 			
@@ -2005,8 +2184,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$shipping_product_id = $this->create_or_get_shipping_product( $order_default_shipping_product );
 				}
 				if ( is_wp_error( $shipping_product_id ) ) {
+					// Dropping the shipping line understates the Odoo total.
 					$this->logger->error( sprintf( 'Order %d: Failed to create shipping product: %s', $order_id, $shipping_product_id->get_error_message() ), 'api' );
-					$shipping_product_id = null;
+					return new WP_Error(
+						'shipping_product_failed',
+						sprintf(
+							/* translators: %1$d: WooCommerce order id, %2$s: underlying error */
+							__( 'Order %1$d not exported: its shipping charge could not be represented in Odoo (%2$s).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$order_id,
+							$shipping_product_id->get_error_message()
+						)
+					);
 				}
 			} else {
 				// Default Shipping Product Mapping is empty: create a service product with the name of the shipping method and attach to order.
@@ -2014,8 +2202,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$this->logger->info( sprintf( 'Order %d: Default shipping product not set; creating/finding service product for "%s" (SKU: %s)', $order_id, $shipping_info['name'], $shipping_info['sku'] ), 'api' );
 				$shipping_product_id = $this->create_or_get_shipping_product_by_name( $shipping_info['sku'], $shipping_info['name'] );
 				if ( is_wp_error( $shipping_product_id ) ) {
+					// Dropping the shipping line understates the Odoo total.
 					$this->logger->error( sprintf( 'Order %d: Failed to create shipping product by name: %s', $order_id, $shipping_product_id->get_error_message() ), 'api' );
-					$shipping_product_id = null;
+					return new WP_Error(
+						'shipping_product_failed',
+						sprintf(
+							/* translators: %1$d: WooCommerce order id, %2$s: underlying error */
+							__( 'Order %1$d not exported: its shipping charge could not be represented in Odoo (%2$s).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$order_id,
+							$shipping_product_id->get_error_message()
+						)
+					);
 				}
 			}
 
@@ -2039,6 +2236,68 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$this->logger->info( sprintf( 'Order %d: Shipping line added (Odoo product ID: %d)', $order_id, $shipping_product_id ), 'api' );
 			} else {
 				$this->logger->warning( sprintf( 'Order %d: Could not find or create shipping product. Shipping will not be added as separate line.', $order_id ), 'api' );
+			}
+		}
+
+		// Fee lines (WooCommerce "fee" items: handling, gift wrap, surcharges).
+		//
+		// These were dropped entirely. Shipping got a line, products got lines,
+		// and anything the store charged as a fee simply vanished — so Odoo
+		// under-billed by the fee amount on every order carrying one.
+		//
+		// Reuses the same service-product helper as shipping: find or create a
+		// product named after the fee, then add it as a one-unit line.
+		if ( method_exists( $order, 'get_items' ) ) {
+			foreach ( $order->get_items( 'fee' ) as $erp7sync_fee ) {
+				$erp7sync_fee_total = (float) $erp7sync_fee->get_total();
+				$erp7sync_fee_name  = sanitize_text_field( $erp7sync_fee->get_name() );
+				if ( '' === $erp7sync_fee_name ) {
+					$erp7sync_fee_name = __( 'Fee', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
+				// A zero fee is not worth a line; a negative one is a discount and
+				// Odoo accepts it as a negative price.
+				if ( abs( $erp7sync_fee_total ) < 0.01 ) {
+					continue;
+				}
+
+				$erp7sync_fee_sku = 'wc-fee-' . sanitize_title( $erp7sync_fee_name );
+				$erp7sync_fee_product = $this->create_or_get_shipping_product_by_name( $erp7sync_fee_sku, $erp7sync_fee_name );
+				if ( is_wp_error( $erp7sync_fee_product ) || ! $erp7sync_fee_product ) {
+					// Skipping the fee understates the Odoo total by its amount.
+					$this->logger->error(
+						sprintf( 'Order %1$d: could not create a product for fee "%2$s".', $order_id, $erp7sync_fee_name ),
+						'api'
+					);
+					return new WP_Error(
+						'fee_product_failed',
+						sprintf(
+							/* translators: %1$d: WooCommerce order id, %2$s: fee name */
+							__( 'Order %1$d not exported: the fee "%2$s" could not be represented in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$order_id,
+							$erp7sync_fee_name
+						)
+					);
+				}
+
+				$erp7sync_fee_line = array(
+					'product_id'      => $erp7sync_fee_product,
+					'product_uom_qty' => 1,
+					'price_unit'      => (float) erp7sync_format_price( $erp7sync_fee_total ),
+					'name'            => $erp7sync_fee_name,
+				);
+				// Fees are taxed in WooCommerce, so carry the same tax the product
+				// lines use rather than leaving Odoo to guess.
+				if ( ! empty( $default_tax_id ) ) {
+					$erp7sync_fee_tax_field = $this->get_tax_field_name_for_sale_order_line();
+					if ( $erp7sync_fee_tax_field ) {
+						$erp7sync_fee_line[ $erp7sync_fee_tax_field ] = array( array( 6, 0, array( absint( $default_tax_id ) ) ) );
+					}
+				}
+				$order_line_values[] = array( 0, 0, $erp7sync_fee_line );
+				$this->logger->info(
+					sprintf( 'Order %1$d: exported fee "%2$s" (%3$s) as an order line.', $order_id, $erp7sync_fee_name, erp7sync_format_price( $erp7sync_fee_total ) ),
+					'api'
+				);
 			}
 		}
 
@@ -2379,731 +2638,133 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return new WP_Error( 'order_not_found', sprintf( __( 'Odoo order %d not found in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_order_id ) );
 		}
 		
-		// Ensure order is confirmed before creating invoice
-		$order_read = $this->call_method( 'sale.order', 'read', array( array( $odoo_order_id ), array( 'state' ) ) );
-		if ( is_wp_error( $order_read ) || ! isset( $order_read[0]['state'] ) ) {
-			$this->logger->error( sprintf( 'Order %d: Could not read order state before creating invoice. Error: %s, Response: %s', $order_id, is_wp_error( $order_read ) ? $order_read->get_error_message() : 'Unknown', wp_json_encode( $order_read ) ), 'api' );
-			return new WP_Error( 'cannot_read_order', __( 'Could not read order state', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		// Let Odoo invoice the order.
+		//
+		// This used to assemble the account.move here: read the sale order, read
+		// its lines, rebuild them as invoice lines, hunt for a journal (falling
+		// back to a hardcoded id 1 that does not exist in every database), then
+		// create the move. That skipped everything Odoo knows — each product's
+		// invoicing policy, qty_to_invoice, and the link from invoice line back to
+		// sale order line. The invoice existed but the ORDER never knew: it stayed
+		// "to invoice" with invoice_count 0, so Odoo would happily let someone
+		// create a second invoice for the same order.
+		//
+		// The service now drives Odoo's own invoicing wizard — the one behind the
+		// Create Invoice button — so the policy applies, the link is made, and a
+		// second attempt is refused by Odoo rather than by us.
+		$erp7sync_invoice_payload = array();
+
+		$erp7sync_journal = get_option( 'erp7sync_invoice_journal', '' );
+		if ( '' === $erp7sync_journal ) {
+			$erp7sync_journal = $unified_settings['invoice_journal'] ?? '';
+		}
+		if ( absint( $erp7sync_journal ) > 0 ) {
+			$erp7sync_invoice_payload['journal_id'] = absint( $erp7sync_journal );
 		}
 
-		$current_state = $order_read[0]['state'];
-		
-		// Confirm order if it's still in draft state
-		if ( 'draft' === $current_state || 'sent' === $current_state ) {
-			$this->logger->info( sprintf( 'Order %d: Confirming order before creating invoice (current state: %s)', $order_id, $current_state ), 'api' );
-			$confirm_result = $this->call_method( 'sale.order', 'action_confirm', array( array( $odoo_order_id ) ) );
-			if ( is_wp_error( $confirm_result ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Failed to confirm order before invoice creation: %s', $order_id, $confirm_result->get_error_message() ), 'api' );
-				return $confirm_result;
-			} else {
-				$this->logger->info( sprintf( 'Order %d: Order confirmed successfully', $order_id ), 'api' );
+		if ( ( $unified_settings['order_force_invoice_date_to_order_date'] ?? 'no' ) === 'yes' ) {
+			$erp7sync_order_date = $order->get_date_created();
+			if ( $erp7sync_order_date ) {
+				$erp7sync_invoice_payload['invoice_date'] = $erp7sync_order_date->date( 'Y-m-d' );
 			}
 		}
-		
-		// Create invoice directly via account.move model
-		$this->logger->info( sprintf( 'Order %d: Creating invoice in Odoo via account.move...', $order_id ), 'api' );
-		
-		// Read sale order to get all necessary details using call_method
-		$this->logger->info( sprintf( 'Order %d: Reading sale order %d details...', $order_id, $odoo_order_id ), 'api' );
-		$order_read = $this->call_method( 'sale.order', 'read', array( 
-			array( $odoo_order_id ), 
-			array( 'partner_id', 'order_line', 'name', 'date_order', 'currency_id', 'company_id' ) 
-		) );
-		
-		if ( is_wp_error( $order_read ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to read sale order %d: %s', $order_id, $odoo_order_id, $order_read->get_error_message() ), 'api' );
-			/* translators: %s: error message */
-			return new WP_Error( 'order_read_failed', sprintf( __( 'Failed to read sale order: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_read->get_error_message() ) );
+
+		// Always post: a draft invoice cannot be paid, and every payment option
+		// below needs a posted one.
+		$erp7sync_invoice_payload['post'] = true;
+
+		// Decide payment up front so the service can create, post and pay in one
+		// operation. All three settings lead to the same Odoo action — registering
+		// a payment through the payment wizard. What Odoo then SHOWS is its own
+		// call: "In Payment" until the payment is reconciled against a bank
+		// statement, "Paid" after. The plugin cannot choose between those, and the
+		// old code's attempt to — writing state = 'in_payment' onto the move — was
+		// never valid: account.move.state accepts only draft/posted/cancel, and
+		// payment_state is computed from reconciliation, not writable.
+		// NOT ltrim($status, 'wc-'): that strips any leading w, c or - characters,
+		// so "completed" becomes "ompleted" and no status ever matches.
+		$erp7sync_status_raw = (string) $order_status;
+		if ( 0 === strpos( $erp7sync_status_raw, 'wc-' ) ) {
+			$erp7sync_status_raw = substr( $erp7sync_status_raw, 3 );
 		}
-		
-		if ( empty( $order_read ) || ! isset( $order_read[0] ) ) {
-			$this->logger->error( sprintf( 'Order %d: Sale order %d not found. Response: %s', $order_id, $odoo_order_id, wp_json_encode( $order_read ) ), 'api' );
-			/* translators: %d: Odoo sale order ID */
-			return new WP_Error( 'order_read_failed', sprintf( __( 'Sale order %d not found in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_order_id ) );
-		}
-		
-		$sale_order = $order_read[0];
-		$partner_id = is_array( $sale_order['partner_id'] ) ? $sale_order['partner_id'][0] : $sale_order['partner_id'];
-		$order_name = $sale_order['name'] ?? '';
-		$date_order = $sale_order['date_order'] ?? gmdate( 'Y-m-d' );
-		$currency_id = is_array( $sale_order['currency_id'] ) ? $sale_order['currency_id'][0] : ( $sale_order['currency_id'] ?? false );
-		$company_id = is_array( $sale_order['company_id'] ) ? $sale_order['company_id'][0] : ( $sale_order['company_id'] ?? false );
-		
-		// Extract order line IDs
-		$order_line_ids = array();
-		if ( ! empty( $sale_order['order_line'] ) ) {
-			if ( is_array( $sale_order['order_line'] ) ) {
-				foreach ( $sale_order['order_line'] as $line_item ) {
-					if ( is_array( $line_item ) && isset( $line_item['id'] ) ) {
-						$order_line_ids[] = absint( $line_item['id'] );
-					} elseif ( is_array( $line_item ) && isset( $line_item[0] ) ) {
-						$order_line_ids[] = absint( $line_item[0] );
-					} elseif ( is_numeric( $line_item ) ) {
-						$order_line_ids[] = absint( $line_item );
-					}
-				}
-			} else {
-				$order_line_ids = array( absint( $sale_order['order_line'] ) );
-			}
-		}
-		
-		// Read order lines to create invoice lines
-		$invoice_lines = array();
-		if ( ! empty( $order_line_ids ) ) {
-			// Read order lines - include discount field to transfer discount to invoice
-			// Also read product default_code/barcode to identify shipping lines
-			$order_lines = $this->call_method( 'sale.order.line', 'read', array( 
-				$order_line_ids, 
-				array( 'id', 'product_id', 'name', 'product_uom_qty', 'price_unit', 'discount', 'tax_id', 'tax_ids', 'product_uom' ) 
-			) );
-			
-			// Pre-fetch product SKUs for all lines to identify shipping lines efficiently
-			$product_ids_to_check = array();
-			foreach ( $order_lines as $line ) {
-				$product_id = is_array( $line['product_id'] ) ? $line['product_id'][0] : $line['product_id'];
-				if ( ! empty( $product_id ) ) {
-					$product_ids_to_check[] = $product_id;
-				}
-			}
-			
-			// Read all products at once to get SKUs
-			$product_skus_map = array();
-			if ( ! empty( $product_ids_to_check ) && ! empty( $order_default_shipping_product ) ) {
-				$products_read = $this->call_method( 'product.product', 'read', array( 
-					$product_ids_to_check, 
-					array( 'id', 'default_code', 'barcode' ) 
-				) );
-				if ( ! is_wp_error( $products_read ) && ! empty( $products_read ) ) {
-					foreach ( $products_read as $product ) {
-						$prod_id = is_array( $product['id'] ) ? $product['id'][0] : $product['id'];
-						$sku = $product['default_code'] ?? $product['barcode'] ?? '';
-						if ( ! empty( $sku ) ) {
-							$product_skus_map[ $prod_id ] = $sku;
-						}
-					}
-				}
-			}
-			
-			if ( ! is_wp_error( $order_lines ) && ! empty( $order_lines ) ) {
-				foreach ( $order_lines as $line ) {
-					$sale_line_id = is_array( $line['id'] ) ? $line['id'][0] : $line['id'];
-					$product_id = is_array( $line['product_id'] ) ? $line['product_id'][0] : $line['product_id'];
-					$product_uom = is_array( $line['product_uom'] ) ? $line['product_uom'][0] : ( $line['product_uom'] ?? false );
-					
-					// Check if this line is a shipping line by comparing product SKU with shipping product SKU
-					$is_shipping_line = false;
-					if ( ! empty( $order_default_shipping_product ) && ! empty( $product_id ) ) {
-						// Use pre-fetched SKU map for faster lookup
-						$product_sku = $product_skus_map[ $product_id ] ?? '';
-						if ( ! empty( $product_sku ) && $product_sku === $order_default_shipping_product ) {
-							$is_shipping_line = true;
-							$this->logger->info( sprintf( 'Order %d: ✓ Invoice line "%s" identified as SHIPPING LINE (Product ID: %d, SKU: %s, Expected: %s)', $order_id, $line['name'], $product_id, $product_sku, $order_default_shipping_product ), 'api' );
-						} elseif ( ! empty( $product_sku ) ) {
-							$this->logger->info( sprintf( 'Order %d: Invoice line "%s" is NOT shipping line (Product ID: %d, SKU: %s, Expected: %s)', $order_id, $line['name'], $product_id, $product_sku, $order_default_shipping_product ), 'api' );
-						} else {
-							$this->logger->warning( sprintf( 'Order %d: Invoice line "%s" - Product ID %d has no SKU in map. Cannot determine if shipping line.', $order_id, $line['name'], $product_id ), 'api' );
-						}
-					} elseif ( ! empty( $order_default_shipping_product ) ) {
-						$this->logger->warning( sprintf( 'Order %d: Shipping product SKU configured (%s) but product_id is empty for line "%s"', $order_id, $order_default_shipping_product, $line['name'] ), 'api' );
-					}
-					
-					// Handle taxes
-					$tax_ids = array();
-					
-					// For shipping lines: only add tax if shipping_tax_id is explicitly configured (no fallback to default tax)
-					if ( $is_shipping_line ) {
-						if ( ! empty( $shipping_tax_id ) ) {
-							$tax_ids[] = absint( $shipping_tax_id );
-							$this->logger->info( sprintf( 'Order %d: Invoice shipping line "%s" - Using configured shipping tax ID: %d', $order_id, $line['name'], $shipping_tax_id ), 'api' );
-						} else {
-							// Shipping tax is null/empty - no tax will be added to shipping line
-							$this->logger->info( sprintf( 'Order %d: Invoice shipping line "%s" - Shipping tax is not configured (null/empty). No tax will be added.', $order_id, $line['name'] ), 'api' );
-						}
-					} else {
-						// For non-shipping lines: prioritize configured default tax from settings
-						if ( ! empty( $default_tax_id ) ) {
-							$tax_id_int = absint( $default_tax_id );
-							if ( $tax_id_int > 0 ) {
-								$tax_ids[] = $tax_id_int;
-								$this->logger->info( sprintf( 'Order %d: Invoice line "%s" - Using configured default tax ID: %d', $order_id, $line['name'], $tax_id_int ), 'api' );
-							}
-						}
-						
-						// If no configured tax, get taxes from sale order line
-						if ( empty( $tax_ids ) ) {
-							// Try tax_ids first (Odoo 19+), then tax_id (Odoo < 19)
-							if ( ! empty( $line['tax_ids'] ) ) {
-								foreach ( $line['tax_ids'] as $tax ) {
-									$tax_ids[] = is_array( $tax ) ? $tax[0] : $tax;
-								}
-							} elseif ( ! empty( $line['tax_id'] ) ) {
-								foreach ( $line['tax_id'] as $tax ) {
-									$tax_ids[] = is_array( $tax ) ? $tax[0] : $tax;
-								}
-							}
-							
-							if ( ! empty( $tax_ids ) ) {
-								$this->logger->info( sprintf( 'Order %d: Invoice line "%s" - Using taxes from sale order line: %s', $order_id, $line['name'], implode( ', ', $tax_ids ) ), 'api' );
-							}
-						}
-					}
-					
-					// For invoices (out_invoice), we use invoice_line_ids with product/quantity/price
-					// Odoo will automatically handle accounts and debit/credit
-					$line_data = array(
-						'product_id' => $product_id,
-						'name' => $line['name'],
-						'quantity' => $line['product_uom_qty'],
-						'price_unit' => $line['price_unit'],
-					);
-					
-					// For shipping lines with null shipping_tax_id, DO NOT link to sale order line
-					// This prevents Odoo from automatically inheriting taxes from the sale order line
-					if ( $is_shipping_line && empty( $shipping_tax_id ) ) {
-						$this->logger->info( sprintf( 'Order %d: Invoice shipping line "%s" - NOT linking to sale order line to prevent tax inheritance', $order_id, $line['name'] ), 'api' );
-					} else {
-						// Link to sale order line for non-shipping lines or shipping lines with tax configured
-						$line_data['sale_line_ids'] = array( array( 6, 0, array( $sale_line_id ) ) );
-					}
-					
-					// Transfer discount from sale order line to invoice line
-					if ( isset( $line['discount'] ) && $line['discount'] > 0 ) {
-						$line_data['discount'] = (float) $line['discount'];
-						$this->logger->info( sprintf( 'Order %d: Invoice line "%s" - Transferring discount %.2f%% from sale order line', $order_id, $line['name'], $line['discount'] ), 'api' );
-					}
-					
-					if ( $product_uom ) {
-						$line_data['product_uom_id'] = $product_uom;
-					}
-					
-					// Add taxes to invoice line (invoice lines use tax_ids field)
-					// For shipping lines with null shipping_tax_id, explicitly clear taxes to prevent inheritance from sale order line AND product defaults
-					if ( $is_shipping_line && empty( $shipping_tax_id ) ) {
-						// CRITICAL: Explicitly set tax_ids to empty array to prevent Odoo from:
-						// 1. Inheriting taxes from sale order line (we already don't link via sale_line_ids)
-						// 2. Using product default taxes (which Odoo applies automatically if tax_ids is not set)
-						$line_data['tax_ids'] = array( array( 6, 0, array() ) );
-						$this->logger->info( sprintf( 'Order %d: Invoice shipping line "%s" - Explicitly cleared taxes (shipping tax is null/empty). Product ID: %d', $order_id, $line['name'], $product_id ), 'api' );
-					} elseif ( ! empty( $tax_ids ) ) {
-						$line_data['tax_ids'] = array( array( 6, 0, $tax_ids ) );
-						$this->logger->info( sprintf( 'Order %d: Invoice line "%s" - Added %d tax(es): %s', $order_id, $line['name'], count( $tax_ids ), implode( ', ', $tax_ids ) ), 'api' );
-					} else {
-						// For non-shipping lines, let Odoo use product default taxes if available
-						$this->logger->warning( sprintf( 'Order %d: Invoice line "%s" - No taxes found. Odoo will use product default taxes if available.', $order_id, $line['name'] ), 'api' );
-					}
-					
-					$invoice_lines[] = array( 0, 0, $line_data );
-					$this->logger->info( sprintf( 'Order %d: Invoice line linked to sale order line ID: %d', $order_id, $sale_line_id ), 'api' );
-				}
-			}
-		}
-		
-		// Get journal_id from settings or find default sales journal
-		$journal_id = null;
-		$invoice_journal_setting = get_option( 'erp7sync_invoice_journal', '' );
-		if ( ! empty( $invoice_journal_setting ) ) {
-			$journal_id = absint( $invoice_journal_setting );
-			$this->logger->info( sprintf( 'Order %d: Using configured invoice journal ID: %d', $order_id, $journal_id ), 'api' );
-		} else {
-			// Search for default sales journal using search_read helper method
-			$journal_conditions = array(
-				array( 'type', '=', 'sale' ),
-				array( 'company_id', '=', $company_id ? $company_id : 1 ),
-			);
-			$journals = $this->search_read( 'account.journal', $journal_conditions, array( 'id', 'name' ), 1 );
-			
-			if ( ! is_wp_error( $journals ) && ! empty( $journals ) ) {
-				$journal_id = is_array( $journals[0]['id'] ) ? $journals[0]['id'][0] : $journals[0]['id'];
-				$this->logger->info( sprintf( 'Order %d: Found default sales journal ID: %d', $order_id, $journal_id ), 'api' );
-			} else {
-				$this->logger->warning( sprintf( 'Order %d: Could not find sales journal, using company default', $order_id ), 'api' );
-				// Fallback: use company's default sale journal (usually ID 1)
-				$journal_id = 1;
-			}
-		}
-		
-		// Format date (ensure it's in Y-m-d format)
-		$invoice_date = $date_order;
-		if ( ! empty( $invoice_date ) && strlen( $invoice_date ) > 10 ) {
-			// Extract date part if datetime
-			$invoice_date = substr( $invoice_date, 0, 10 );
-		}
-		if ( empty( $invoice_date ) ) {
-			$invoice_date = gmdate( 'Y-m-d' );
-		}
-		
-		// Validate required fields according to POSTMAN_EXAMPLES.md
-		if ( ! $currency_id ) {
-			// Try to get company's default currency as fallback
-			if ( $company_id ) {
-				$company_read = $this->call_method( 'res.company', 'read', array( array( $company_id ), array( 'currency_id' ) ) );
-				if ( ! is_wp_error( $company_read ) && ! empty( $company_read[0]['currency_id'] ) ) {
-					$currency_id = is_array( $company_read[0]['currency_id'] ) ? $company_read[0]['currency_id'][0] : $company_read[0]['currency_id'];
-					$this->logger->info( sprintf( 'Order %d: Using company default currency ID: %d', $order_id, $currency_id ), 'api' );
-				}
-			}
-			
-			// If still no currency, try to find default currency (usually ID 1 or 2)
-			if ( ! $currency_id ) {
-				$currency_search = $this->search_read( 'res.currency', array( array( 'active', '=', true ) ), array( 'id', 'name' ), 1, 0, 'id asc' );
-				if ( ! is_wp_error( $currency_search ) && ! empty( $currency_search ) ) {
-					$currency_id = is_array( $currency_search[0]['id'] ) ? $currency_search[0]['id'][0] : $currency_search[0]['id'];
-					$this->logger->info( sprintf( 'Order %d: Using default active currency ID: %d', $order_id, $currency_id ), 'api' );
-				}
-			}
-			
-			if ( ! $currency_id ) {
-				$this->logger->error( sprintf( 'Order %d: Currency ID is required but not found in sale order or company', $order_id ), 'api' );
-				return new WP_Error( 'missing_currency', __( 'Currency ID is required for invoice creation', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-			}
-		}
-		
-		// Prepare invoice data with required fields (following POSTMAN_EXAMPLES.md pattern)
-		// Note: sale_order_ids is NOT a valid field on account.move
-		// Linking is done via:
-		// 1. invoice_origin (stores sale order name)
-		// 2. sale_line_ids on each invoice line (links to sale.order.line)
-		// The sale.order.invoice_ids field is computed automatically from sale_line_ids
-		$invoice_data = array(
-			'move_type' => 'out_invoice', // Customer invoice (not journal entry)
-			'partner_id' => $partner_id,
-			'invoice_origin' => $order_name, // Origin document reference (links to sale order)
-			'invoice_date' => $invoice_date,
-			'date' => $invoice_date, // Required field
-			'journal_id' => $journal_id, // Required field
-			'currency_id' => $currency_id, // Required field (per POSTMAN_EXAMPLES.md)
-			'invoice_line_ids' => $invoice_lines, // Invoice lines with sale_line_ids already set
-		);
-		
-		// Add company if available
-		if ( $company_id ) {
-			$invoice_data['company_id'] = $company_id;
-		}
-		
-		// Add optional fields from settings if configured
-		$invoice_payment_term = get_option( 'erp7sync_invoice_payment_term', '' );
-		if ( ! empty( $invoice_payment_term ) ) {
-			$invoice_data['invoice_payment_term_id'] = absint( $invoice_payment_term );
-		}
-		
-		// Add state as draft (following the example pattern)
-		$invoice_data['state'] = 'draft';
-		
-		// Validate that we have invoice lines
-		if ( empty( $invoice_lines ) ) {
-			$this->logger->error( sprintf( 'Order %d: No valid invoice lines to create invoice', $order_id ), 'api' );
-			return new WP_Error( 'no_valid_lines', __( 'No valid invoice lines found', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-		
-		// Add optional fields from settings if configured
-		$fiscal_position = get_option( 'erp7sync_fiscal_position', '' );
-		if ( ! empty( $fiscal_position ) ) {
-			$invoice_data['fiscal_position_id'] = absint( $fiscal_position );
-		}
-		
-		// Add invoice_date_due if available (can use same as invoice_date or calculate from payment terms)
-		$invoice_data['invoice_date_due'] = $invoice_date;
-		
-		// Log invoice data before creation (especially tax_ids for shipping lines)
-		$this->logger->info( sprintf( 'Order %d: ========== INVOICE DATA BEFORE CREATION ==========', $order_id ), 'api' );
-		foreach ( $invoice_lines as $idx => $invoice_line ) {
-			$line_data = isset( $invoice_line[2] ) ? $invoice_line[2] : array();
-			$line_name = $line_data['name'] ?? 'Unknown';
-			$line_tax_ids = isset( $line_data['tax_ids'] ) ? $line_data['tax_ids'] : 'NOT SET';
-			$has_sale_line_ids = isset( $line_data['sale_line_ids'] ) ? 'YES' : 'NO';
-			$this->logger->info( sprintf( 'Order %d: Invoice line %d: "%s" - tax_ids: %s, sale_line_ids: %s', 
-				$order_id, 
-				$idx + 1, 
-				$line_name, 
-				is_array( $line_tax_ids ) ? wp_json_encode( $line_tax_ids ) : $line_tax_ids,
-				$has_sale_line_ids
-			), 'api' );
-		}
-		$this->logger->info( sprintf( 'Order %d: ========== END INVOICE DATA ==========', $order_id ), 'api' );
-		
-		// Create invoice via account.move using call_method
-		$this->logger->info( sprintf( 'Order %d: Creating account.move with %d lines...', $order_id, count( $invoice_lines ) ), 'api' );
-		$invoice_result = $this->call_method( 'account.move', 'create', array( $invoice_data ) );
-		
-		if ( is_wp_error( $invoice_result ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to create invoice via account.move: %s', $order_id, $invoice_result->get_error_message() ), 'api' );
-			return $invoice_result;
-		}
-		
-		// Extract invoice ID from result. Depending on the Odoo version / JSON-2
-		// endpoint, create returns: a bare ID, [ID], a record {id: N, ...}, or a
-		// record list [{id: N, ...}].
-		$invoice_id = null;
-		if ( is_array( $invoice_result ) && ! empty( $invoice_result ) ) {
-			if ( isset( $invoice_result[0] ) ) {
-				$first      = $invoice_result[0];
-				$invoice_id = ( is_array( $first ) && isset( $first['id'] ) ) ? $first['id'] : $first;
-			} elseif ( isset( $invoice_result['id'] ) ) {
-				$invoice_id = $invoice_result['id'];
-			}
-		} else {
-			$invoice_id = $invoice_result;
-		}
-		
-		if ( empty( $invoice_id ) || ! is_numeric( $invoice_id ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to extract invoice ID from result: %s', $order_id, wp_json_encode( $invoice_result ) ), 'api' );
-			return new WP_Error( 'no_invoice_id', __( 'Failed to extract invoice ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-		
-		$this->logger->info( sprintf( 'Order %d: ✓ Invoice created successfully via account.move (Invoice ID: %d)', $order_id, $invoice_id ), 'api' );
-		
-		// For shipping lines with null shipping_tax_id, verify and fix taxes after creation
-		// Sometimes Odoo applies product default taxes even when tax_ids is set to empty
-		if ( ! empty( $order_default_shipping_product ) && empty( $shipping_tax_id ) ) {
-			$this->logger->info( sprintf( 'Order %d: Verifying shipping line taxes in invoice %d...', $order_id, $invoice_id ), 'api' );
-			
-			// Search for invoice lines using search_read
-			$invoice_lines_read = $this->search_read( 'account.move.line', 
-				array( array( 'move_id', '=', $invoice_id ) ), 
-				array( 'id', 'product_id', 'name', 'tax_ids', 'display_type' ) 
-			);
-			
-			if ( ! is_wp_error( $invoice_lines_read ) && ! empty( $invoice_lines_read ) ) {
-				foreach ( $invoice_lines_read as $inv_line ) {
-					// Skip section/note lines
-					if ( ! empty( $inv_line['display_type'] ) ) {
-						continue;
-					}
-					
-					$inv_product_id = is_array( $inv_line['product_id'] ) ? $inv_line['product_id'][0] : $inv_line['product_id'];
-					if ( ! empty( $inv_product_id ) ) {
-						$inv_product_sku = $product_skus_map[ $inv_product_id ] ?? '';
-						if ( ! empty( $inv_product_sku ) && $inv_product_sku === $order_default_shipping_product ) {
-							// This is a shipping line - check if it has taxes
-							$inv_tax_ids = array();
-							if ( ! empty( $inv_line['tax_ids'] ) ) {
-								foreach ( $inv_line['tax_ids'] as $tax ) {
-									$inv_tax_ids[] = is_array( $tax ) ? $tax[0] : $tax;
-								}
-							}
-							
-							if ( ! empty( $inv_tax_ids ) ) {
-								// Shipping line has taxes but shouldn't - clear them
-								$this->logger->warning( sprintf( 'Order %d: Invoice shipping line "%s" (ID: %d) has taxes %s but shipping_tax_id is null. Clearing taxes...', 
-									$order_id, 
-									$inv_line['name'], 
-									$inv_line['id'],
-									implode( ', ', $inv_tax_ids )
-								), 'api' );
-								
-								$update_result = $this->update_record( 'account.move.line', $inv_line['id'], array( 
-									'tax_ids' => array( array( 6, 0, array() ) ) 
-								) );
-								
-								if ( is_wp_error( $update_result ) ) {
-									$this->logger->error( sprintf( 'Order %d: Failed to clear taxes from shipping line: %s', $order_id, $update_result->get_error_message() ), 'api' );
-								} else {
-									$this->logger->info( sprintf( 'Order %d: ✓ Cleared taxes from invoice shipping line "%s"', $order_id, $inv_line['name'] ), 'api' );
-								}
-							} else {
-								$this->logger->info( sprintf( 'Order %d: ✓ Invoice shipping line "%s" correctly has no taxes', $order_id, $inv_line['name'] ), 'api' );
-							}
-						}
-					}
-				}
-			}
-		}
-		
-		// Invoice is linked to sale order via:
-		// 1. invoice_origin (stores sale order name - already set during creation)
-		// 2. sale_line_ids on each invoice line (links to sale.order.line - already set during creation)
-		// The sale.order.invoice_ids field is computed automatically from sale_line_ids
-		$this->logger->info( sprintf( 'Order %d: Invoice %d linked to sale order %s (ID: %d) via invoice_origin and sale_line_ids', $order_id, $invoice_id, $order_name, $odoo_order_id ), 'api' );
-		
-		// Optionally ensure the invoice appears in sale.order.invoice_ids (computed field, but we can trigger it)
-		// This is usually automatic when sale_line_ids is set, but we'll verify the link exists
-		$verify_link = $this->call_method( 'sale.order', 'read', array( array( $odoo_order_id ), array( 'invoice_ids' ) ) );
-		if ( ! is_wp_error( $verify_link ) && ! empty( $verify_link[0]['invoice_ids'] ) ) {
-			$linked_invoices = is_array( $verify_link[0]['invoice_ids'] ) ? $verify_link[0]['invoice_ids'] : array( $verify_link[0]['invoice_ids'] );
-			$invoice_found = false;
-			foreach ( $linked_invoices as $inv_id ) {
-				$inv_id_val = is_array( $inv_id ) ? $inv_id[0] : $inv_id;
-				if ( absint( $inv_id_val ) === absint( $invoice_id ) ) {
-					$invoice_found = true;
+		$erp7sync_status_key = 'wc-' . $erp7sync_status_raw;
+		$erp7sync_paid_statuses = $unified_settings['order_invoice_paid_for_statuses'] ?? array();
+		$erp7sync_in_payment_statuses = $unified_settings['order_invoice_in_payment_for_statuses'] ?? array();
+		$erp7sync_mark_paid = ( $unified_settings['order_mark_invoice_paid'] ?? 'no' ) === 'yes';
+		$erp7sync_auto_pay = ( $unified_settings['order_auto_register_payment'] ?? 'no' ) === 'yes';
+
+		$erp7sync_should_pay = $erp7sync_auto_pay;
+		if ( $erp7sync_mark_paid ) {
+			foreach ( array( $erp7sync_paid_statuses, $erp7sync_in_payment_statuses ) as $erp7sync_list ) {
+				if ( is_array( $erp7sync_list )
+					&& ( in_array( $erp7sync_status_key, $erp7sync_list, true ) || in_array( $erp7sync_status_raw, $erp7sync_list, true ) ) ) {
+					$erp7sync_should_pay = true;
 					break;
 				}
 			}
-			if ( $invoice_found ) {
-				$this->logger->info( sprintf( 'Order %d: ✓ Invoice %d confirmed in sale.order.invoice_ids', $order_id, $invoice_id ), 'api' );
-			} else {
-				$this->logger->warning( sprintf( 'Order %d: Invoice %d not yet in sale.order.invoice_ids (may need refresh)', $order_id, $invoice_id ), 'api' );
-			}
 		}
-		
+		if ( $erp7sync_should_pay ) {
+			$erp7sync_invoice_payload['register_payment'] = true;
+		}
+
+		$erp7sync_invoice_response = $this->middleware_request( 'POST', '/orders/' . $odoo_order_id . '/invoice', $erp7sync_invoice_payload );
+
+		if ( is_wp_error( $erp7sync_invoice_response ) ) {
+			$this->logger->error(
+				sprintf( 'Order %d: invoice creation failed — %s', $order_id, $erp7sync_invoice_response->get_error_message() ),
+				'api'
+			);
+			return $erp7sync_invoice_response;
+		}
+
+		$erp7sync_invoice_data = isset( $erp7sync_invoice_response['data'] ) && is_array( $erp7sync_invoice_response['data'] )
+			? $erp7sync_invoice_response['data']
+			: array();
+		$invoice_id = isset( $erp7sync_invoice_data['invoice_id'] ) ? absint( $erp7sync_invoice_data['invoice_id'] ) : 0;
+
+		if ( ! $invoice_id ) {
+			$erp7sync_reason = isset( $erp7sync_invoice_response['message'] ) ? (string) $erp7sync_invoice_response['message'] : __( 'Odoo created no invoice', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			$this->logger->error( sprintf( 'Order %d: %s', $order_id, $erp7sync_reason ), 'api' );
+			return new WP_Error( 'invoice_not_created', $erp7sync_reason );
+		}
+
+		$this->logger->info(
+			sprintf(
+				'Order %1$d: Odoo invoice %2$s created (id %3$d, %4$s); sale order is now "%5$s"',
+				$order_id,
+				isset( $erp7sync_invoice_data['name'] ) ? (string) $erp7sync_invoice_data['name'] : '?',
+				$invoice_id,
+				isset( $erp7sync_invoice_data['state'] ) ? (string) $erp7sync_invoice_data['state'] : '?',
+				isset( $erp7sync_invoice_data['sale_order_invoice_status'] ) ? (string) $erp7sync_invoice_data['sale_order_invoice_status'] : '?'
+			),
+			'api'
+		);
+
+		if ( $erp7sync_should_pay ) {
+			$this->logger->info(
+				sprintf(
+					'Order %1$d: payment registered on invoice %2$d; Odoo reports payment_state "%3$s"',
+					$order_id,
+					$invoice_id,
+					isset( $erp7sync_invoice_data['payment_state'] ) ? (string) $erp7sync_invoice_data['payment_state'] : '?'
+				),
+				'api'
+			);
+		}
+
 		// Store invoice ID in WooCommerce order meta (for tracking and future reference)
 		erp7sync_update_order_meta( $order, '_erp7sync_invoice_id', $invoice_id );
 		$this->logger->info( sprintf( 'Order %d: Invoice ID %d stored in WooCommerce order meta', $order_id, $invoice_id ), 'api' );
 		
-		// Post the invoice (change from draft to posted)
-		$this->logger->info( sprintf( 'Order %d: Posting invoice %d...', $order_id, $invoice_id ), 'api' );
-		$post_result = $this->call_method( 'account.move', 'action_post', array( array( $invoice_id ) ) );
-		if ( is_wp_error( $post_result ) ) {
-			$this->logger->warning( sprintf( 'Order %d: Failed to post invoice: %s', $order_id, $post_result->get_error_message() ), 'api' );
-		} else {
-			$this->logger->info( sprintf( 'Order %d: ✓ Invoice posted successfully (status changed from draft to posted)', $order_id ), 'api' );
-		}
-		
-		// Check if invoice should be marked as paid, in payment, or auto-register payment
-		$order_mark_invoice_paid = ( $unified_settings['order_mark_invoice_paid'] ?? 'no' ) === 'yes';
-		$order_auto_register_payment = ( $unified_settings['order_auto_register_payment'] ?? 'no' ) === 'yes';
-		$order_invoice_paid_for_statuses = $unified_settings['order_invoice_paid_for_statuses'] ?? array();
-		$order_invoice_in_payment_for_statuses = $unified_settings['order_invoice_in_payment_for_statuses'] ?? array();
-		$status_key = 'wc-' . $order_status;
-		
-		// Check if this status should mark invoice as paid
-		$should_mark_paid = false;
-		if ( $order_mark_invoice_paid ) {
-			if ( in_array( $status_key, $order_invoice_paid_for_statuses, true ) || in_array( $order_status, $order_invoice_paid_for_statuses, true ) ) {
-				$should_mark_paid = true;
-			}
-		}
-		
-		// Check if this status should mark invoice as in payment
-		$should_mark_in_payment = false;
-		if ( $order_mark_invoice_paid ) {
-			if ( in_array( $status_key, $order_invoice_in_payment_for_statuses, true ) || in_array( $order_status, $order_invoice_in_payment_for_statuses, true ) ) {
-				$should_mark_in_payment = true;
-			}
-		}
-		
-		// Priority: Paid > In Payment > Auto-register
-		if ( $should_mark_paid ) {
-			// Register payment (marks invoice as paid)
-			$this->logger->info( sprintf( 'Order %d: Status "%s" is configured to mark invoice as paid. Registering payment...', $order_id, $order_status ), 'api' );
-			$payment_result = $this->register_invoice_payment( $order, $invoice_id, $odoo_order_id, $unified_settings );
-			if ( is_wp_error( $payment_result ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Failed to register payment: %s', $order_id, $payment_result->get_error_message() ), 'api' );
-			} else {
-				$this->logger->info( sprintf( 'Order %d: ✓ Payment registered successfully for invoice %d (invoice marked as paid)', $order_id, $invoice_id ), 'api' );
-			}
-		} elseif ( $should_mark_in_payment ) {
-			// Mark invoice as in payment (without registering payment)
-			$this->logger->info( sprintf( 'Order %d: Status "%s" is configured to mark invoice as in payment. Setting invoice state...', $order_id, $order_status ), 'api' );
-			$in_payment_result = $this->mark_invoice_in_payment( $order, $invoice_id, $odoo_order_id );
-			if ( is_wp_error( $in_payment_result ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Failed to mark invoice as in payment: %s', $order_id, $in_payment_result->get_error_message() ), 'api' );
-			} else {
-				$this->logger->info( sprintf( 'Order %d: ✓ Invoice %d marked as in payment successfully', $order_id, $invoice_id ), 'api' );
-			}
-		} elseif ( $order_auto_register_payment ) {
-			// Auto-register payment for all invoices (if enabled, regardless of status)
-			$this->logger->info( sprintf( 'Order %d: Auto-register payment is enabled. Registering payment...', $order_id ), 'api' );
-			$payment_result = $this->register_invoice_payment( $order, $invoice_id, $odoo_order_id, $unified_settings );
-			if ( is_wp_error( $payment_result ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Failed to register payment: %s', $order_id, $payment_result->get_error_message() ), 'api' );
-			} else {
-				$this->logger->info( sprintf( 'Order %d: ✓ Payment registered successfully for invoice %d (auto-register enabled)', $order_id, $invoice_id ), 'api' );
-			}
-		}
+		// No action_post here: the service posts it as part of creating it, and
+		// posting an already-posted move is an error in Odoo.
+
+		// Payment was handled with the invoice above.
 
 		return true;
 	}
 
-	/**
-	 * Register payment for an invoice using account.payment.register wizard.
-	 * Maps WooCommerce payment gateway to Odoo journal.
-	 *
-	 * @param WC_Order $order WooCommerce order object.
-	 * @param int       $invoice_id Odoo invoice ID.
-	 * @param int       $odoo_order_id Odoo sale order ID.
-	 * @param array     $unified_settings Unified settings array.
-	 * @return bool|WP_Error True on success, WP_Error on failure.
-	 */
-	private function register_invoice_payment( $order, $invoice_id, $odoo_order_id, $unified_settings ) {
-		$order_id = $order->get_id();
-		
-		// Read invoice to get amount and currency
-		$invoice_read = $this->call_method( 'account.move', 'read', array( 
-			array( $invoice_id ), 
-			array( 'amount_total', 'amount_residual', 'currency_id', 'partner_id', 'company_id', 'state' ) 
-		) );
-		
-		if ( is_wp_error( $invoice_read ) || empty( $invoice_read[0] ) ) {
-			/* translators: %s: error message */
-			return new WP_Error( 'invoice_read_failed', sprintf( __( 'Failed to read invoice: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), is_wp_error( $invoice_read ) ? $invoice_read->get_error_message() : 'Unknown error' ) );
-		}
-		
-		$invoice = $invoice_read[0];
-		
-		// Check if invoice is posted
-		if ( $invoice['state'] !== 'posted' ) {
-			$this->logger->warning( sprintf( 'Order %d: Invoice %d is not posted (state: %s), cannot register payment', $order_id, $invoice_id, $invoice['state'] ), 'api' );
-			return new WP_Error( 'invoice_not_posted', __( 'Invoice must be posted before registering payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-		
-		// Get payment amount (use residual if available, otherwise total)
-		$amount_residual = is_array( $invoice['amount_residual'] ) ? floatval( $invoice['amount_residual'][0] ?? $invoice['amount_residual'] ) : floatval( $invoice['amount_residual'] ?? 0 );
-		$amount_total = is_array( $invoice['amount_total'] ) ? floatval( $invoice['amount_total'][0] ?? $invoice['amount_total'] ) : floatval( $invoice['amount_total'] ?? 0 );
-		$payment_amount = $amount_residual > 0 ? $amount_residual : $amount_total;
-		
-		if ( $payment_amount <= 0 ) {
-			$this->logger->info( sprintf( 'Order %d: Invoice %d has no residual amount, already paid', $order_id, $invoice_id ), 'api' );
-			return true; // Already paid
-		}
-		
-		// Get payment gateway from WooCommerce order
-		$payment_gateway_id = $order->get_payment_method();
-		$payment_gateway_title = $order->get_payment_method_title();
-		
-		$this->logger->info( sprintf( 'Order %d: Payment gateway: %s (%s)', $order_id, $payment_gateway_title, $payment_gateway_id ), 'api' );
-		
-		// Get journal ID from payment gateway mapping
-		$journal_id = $this->get_journal_for_payment_gateway( $payment_gateway_id, $invoice, $unified_settings );
-		
-		if ( is_wp_error( $journal_id ) ) {
-			return $journal_id;
-		}
-		
-		// Get payment method ID for the journal (first available payment method)
-		$payment_method_id = $this->get_payment_method_for_journal( $journal_id, $invoice );
-		
-		if ( is_wp_error( $payment_method_id ) ) {
-			$this->logger->warning( sprintf( 'Order %d: Could not get payment method for journal %d: %s', $order_id, $journal_id, $payment_method_id->get_error_message() ), 'api' );
-			// Continue without payment method - Odoo may use default
-		}
-		
-		// Prepare payment registration wizard data
-		$currency_id = is_array( $invoice['currency_id'] ) ? $invoice['currency_id'][0] : $invoice['currency_id'];
-		$partner_id = is_array( $invoice['partner_id'] ) ? $invoice['partner_id'][0] : $invoice['partner_id'];
-		$company_id = is_array( $invoice['company_id'] ) ? $invoice['company_id'][0] : $invoice['company_id'];
-		
-		$payment_date = gmdate( 'Y-m-d' ); // Use current date or order date
-		$order_date = $order->get_date_paid();
-		if ( $order_date ) {
-			$payment_date = $order_date->date( 'Y-m-d' );
-		} elseif ( $order->get_date_created() ) {
-			$payment_date = $order->get_date_created()->date( 'Y-m-d' );
-		}
-		
-		$wizard_vals = array(
-			'journal_id' => $journal_id,
-			'amount' => $payment_amount,
-			'payment_date' => $payment_date,
-			'currency_id' => $currency_id,
-			'partner_id' => $partner_id,
-			'communication' => sprintf( 'Payment for WooCommerce Order #%d via %s', $order_id, $payment_gateway_title ),
-		);
-		
-		if ( $payment_method_id && ! is_wp_error( $payment_method_id ) ) {
-			$wizard_vals['payment_method_id'] = $payment_method_id;
-		}
-		
-		// Create payment registration wizard with context
-		$this->logger->info( sprintf( 'Order %d: Creating payment registration wizard for invoice %d (amount: %s, journal: %d)...', $order_id, $invoice_id, $payment_amount, $journal_id ), 'api' );
-		
-		$context = array(
-			'active_model' => 'account.move',
-			'active_ids' => array( $invoice_id ),
-		);
-		
-		$wizard_result = $this->call_method( 'account.payment.register', 'create', array( $wizard_vals ), array( 'context' => $context ) );
-		
-		if ( is_wp_error( $wizard_result ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to create payment registration wizard: %s', $order_id, $wizard_result->get_error_message() ), 'api' );
-			return $wizard_result;
-		}
-		
-		$wizard_id = is_array( $wizard_result ) ? ( isset( $wizard_result[0] ) ? $wizard_result[0] : $wizard_result ) : $wizard_result;
-		
-		if ( empty( $wizard_id ) || ! is_numeric( $wizard_id ) ) {
-			$this->logger->error( sprintf( 'Order %d: Invalid wizard ID returned: %s', $order_id, wp_json_encode( $wizard_result ) ), 'api' );
-			return new WP_Error( 'invalid_wizard_id', __( 'Failed to create payment registration wizard', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-		
-		// Execute payment registration
-		$this->logger->info( sprintf( 'Order %d: Executing payment registration (wizard ID: %d)...', $order_id, $wizard_id ), 'api' );
-		$payment_result = $this->call_method( 'account.payment.register', 'action_create_payments', array( array( $wizard_id ) ) );
-		
-		if ( is_wp_error( $payment_result ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to execute payment registration: %s', $order_id, $payment_result->get_error_message() ), 'api' );
-			return $payment_result;
-		}
-		
-		$this->logger->info( sprintf( 'Order %d: ✓ Payment registered successfully (wizard ID: %d, result: %s)', $order_id, $wizard_id, wp_json_encode( $payment_result ) ), 'api' );
-		
-		return true;
-	}
 
-	/**
-	 * Mark invoice as "in payment" in Odoo (without registering payment).
-	 * Sets invoice state to 'in_payment' which indicates payment is expected but not yet received.
-	 *
-	 * @param WC_Order $order WooCommerce order object.
-	 * @param int      $invoice_id Odoo invoice ID.
-	 * @param int      $odoo_order_id Odoo sale order ID.
-	 * @return bool|WP_Error True on success, WP_Error on failure.
-	 */
-	private function mark_invoice_in_payment( $order, $invoice_id, $odoo_order_id ) {
-		$order_id = $order->get_id();
-		
-		// Read invoice to check current state
-		$invoice_read = $this->call_method( 'account.move', 'read', array( 
-			array( $invoice_id ), 
-			array( 'state', 'amount_residual', 'amount_total' ) 
-		) );
-		
-		if ( is_wp_error( $invoice_read ) || empty( $invoice_read[0] ) ) {
-			/* translators: %s: error message */
-			return new WP_Error( 'invoice_read_failed', sprintf( __( 'Failed to read invoice: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), is_wp_error( $invoice_read ) ? $invoice_read->get_error_message() : 'Unknown error' ) );
-		}
-		
-		$invoice = $invoice_read[0];
-		$current_state = $invoice['state'];
-		
-		// Invoice must be posted before we can set it to in_payment
-		if ( $current_state !== 'posted' ) {
-			$this->logger->warning( sprintf( 'Order %d: Invoice %d is not posted (state: %s), cannot mark as in payment', $order_id, $invoice_id, $current_state ), 'api' );
-			return new WP_Error( 'invoice_not_posted', __( 'Invoice must be posted before marking as in payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-		
-		// Check if invoice is already paid
-		$amount_residual = is_array( $invoice['amount_residual'] ) ? floatval( $invoice['amount_residual'][0] ?? $invoice['amount_residual'] ) : floatval( $invoice['amount_residual'] ?? 0 );
-		if ( $amount_residual <= 0 ) {
-			$this->logger->info( sprintf( 'Order %d: Invoice %d has no residual amount, already paid (state: %s)', $order_id, $invoice_id, $current_state ), 'api' );
-			return true; // Already paid
-		}
-		
-		// Set invoice state to 'in_payment'
-		// In Odoo, we can set the state directly using write() if the invoice is in 'posted' state
-		$this->logger->info( sprintf( 'Order %d: Setting invoice %d state to "in_payment"...', $order_id, $invoice_id ), 'api' );
-		
-		$update_result = $this->update_record( 'account.move', $invoice_id, array( 'state' => 'in_payment' ) );
-		
-		if ( is_wp_error( $update_result ) ) {
-			// If direct write fails, try using action_invoice_register_payment method (if available)
-			$this->logger->warning( sprintf( 'Order %d: Direct state update failed: %s. Trying alternative method...', $order_id, $update_result->get_error_message() ), 'api' );
-			
-			// Alternative: Try to use action_invoice_register_payment (creates payment but doesn't reconcile)
-			// This is a fallback - some Odoo versions may not allow direct state change
-			// For now, we'll log the error and return it
-			return $update_result;
-		}
-		
-		// Verify the state was updated
-		$verify_read = $this->call_method( 'account.move', 'read', array( 
-			array( $invoice_id ), 
-			array( 'state' ) 
-		) );
-		
-		if ( ! is_wp_error( $verify_read ) && ! empty( $verify_read[0] ) ) {
-			$new_state = $verify_read[0]['state'];
-			if ( $new_state === 'in_payment' ) {
-				$this->logger->info( sprintf( 'Order %d: ✓ Invoice %d state successfully set to "in_payment"', $order_id, $invoice_id ), 'api' );
-				return true;
-			} else {
-				$this->logger->warning( sprintf( 'Order %d: Invoice %d state is "%s" (expected "in_payment"). Update may have been restricted by Odoo workflow.', $order_id, $invoice_id, $new_state ), 'api' );
-				// Still return true as we attempted the update
-				return true;
-			}
-		}
-		
-		return true;
-	}
 
 	/**
 	 * Get Odoo journal ID for a WooCommerce payment gateway.
@@ -3210,6 +2871,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$refund_id = isset( $refund_data['woo_refund_id'] ) ? absint( $refund_data['woo_refund_id'] ) : 0;
+
+		// Settings the credit note needs: the same sale tax the invoice used.
+		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
+		$unified_settings = is_array( $unified_settings ) ? $unified_settings : array();
+		$default_tax_id   = $unified_settings['default_tax'] ?? '';
 		$order_id = isset( $refund_data['woo_order_id'] ) ? absint( $refund_data['woo_order_id'] ) : 0;
 		$odoo_order_id = isset( $refund_data['odoo_order_id'] ) ? absint( $refund_data['odoo_order_id'] ) : 0;
 
@@ -3337,6 +3003,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$quantity = abs( floatval( $refund_item['quantity'] ?? 1 ) );
 				$price_unit = abs( floatval( $refund_item['total'] ?? $refund_item['subtotal'] ?? 0 ) ) / max( $quantity, 1 );
 
+				// Credit the tax too. This used to send no tax_ids at all — the
+				// comment above said Odoo would "handle taxes automatically", but
+				// with no taxes on the line Odoo charges none: a refund of 1,554.30
+				// (1,413 + 141.30 tax) posted a credit note for 1,413 and left the
+				// customer 141.30 short against an invoice that had charged it.
+				//
+				// The configured sale tax is the same one the invoice lines carry,
+				// so the credit reverses exactly what was billed.
+				if ( empty( $tax_ids ) && ! empty( $default_tax_id ) ) {
+					$tax_ids = array( absint( $default_tax_id ) );
+				}
+
 				$line_data = array(
 					'product_id' => $product_id,
 					'name' => sprintf( 'Refund: %s', $product_name ),
@@ -3344,6 +3022,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					'price_unit' => $price_unit,
 					'product_uom_id' => $product_uom_id,
 				);
+
+				if ( ! empty( $tax_ids ) ) {
+					$line_data['tax_ids'] = array( array( 6, 0, array_map( 'absint', $tax_ids ) ) );
+				}
 
 				// Try to link refunded line back to sale order line (best-effort)
 				$sale_line_ids = $this->search_records(
@@ -3439,11 +3121,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$credit_note_lines[] = array(
 					0,
 					0,
-					array(
-						/* translators: %d: WooCommerce order ID */
-						'name'       => sprintf( __( 'Refund for order #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ),
-						'quantity'   => 1,
-						'price_unit' => $refund_amount,
+					array_merge(
+						array(
+							/* translators: %d: WooCommerce order ID */
+							'name'       => sprintf( __( 'Refund for order #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ),
+							'quantity'   => 1,
+							'price_unit' => $refund_amount,
+						),
+						// An amount-only refund is a gross figure that already
+						// includes tax, so this line must not be taxed again.
+						array()
 					),
 				);
 			}
@@ -3517,6 +3204,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			} else {
 				$this->logger->info( sprintf( 'Order %d: ✓ Credit note posted successfully', $order_id ), 'api' );
 			}
+		}
+
+		// Remember which credit note this refund became.
+		//
+		// The guard at the top of this method checks _erp7sync_refund_id and
+		// returns early if it is set — but nothing ever wrote it, so every
+		// re-run created another credit note. One WooCommerce refund produced
+		// RINV/26-27/0001 and RINV/26-27/0002 against the same invoice.
+		if ( $refund && is_a( $refund, 'WC_Order_Refund' ) ) {
+			$refund->update_meta_data( '_erp7sync_refund_id', (string) $credit_note_id );
+			$refund->update_meta_data( '_erp7sync_refund_synced_date', current_time( 'mysql' ) );
+			$refund->save();
 		}
 
 		// Optionally reconcile with original invoice
@@ -3594,7 +3293,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$odoo_product_id = get_post_meta( $parent_id, '_odoo_product_id', true );
 
 		if ( ! empty( $odoo_product_id ) && is_numeric( $odoo_product_id ) ) {
-			return absint( $odoo_product_id );
+			// _odoo_product_id holds a product.template id, but every caller
+			// feeds this into a product.product field (credit note lines, the
+			// sale.order.line lookup). Handing back the template made Odoo
+			// reject the whole credit note with "Record does not exist".
+			$variant_id = $this->resolve_variant_id_from_template(
+				absint( $odoo_product_id ),
+				$product,
+				$wc_variation_id > 0 ? $wc_variation_id : $wc_product_id
+			);
+			if ( $variant_id ) {
+				return $variant_id;
+			}
 		}
 
 		return false;
@@ -3831,8 +3541,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $odoo_variant_id;
 		}
 
+		// Only the template is mapped (the usual case for a simple product —
+		// nothing writes _odoo_variation_id for those). Returning it here put a
+		// product.template id into product_id, which is a product.product field:
+		// Odoo answered "Record does not exist" for every export as soon as the
+		// two id sequences diverged, and matched the wrong product while they
+		// still happened to line up. Resolve the template's variant instead.
 		if ( $odoo_template_id ) {
-			return $odoo_template_id;
+			$resolved = $this->resolve_variant_id_from_template( $odoo_template_id, $product, $woo_variation_id ? $woo_variation_id : $woo_product_id );
+			if ( $resolved ) {
+				return $resolved;
+			}
 		}
 
 		// Fallback: search by SKU.
@@ -3862,6 +3581,78 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		return null;
+	}
+
+	/**
+	 * Resolve the product.product (variant) id for a product.template id.
+	 *
+	 * Order lines reference variants, but most of the plugin stores template ids
+	 * in _odoo_product_id. A single-variant template has exactly one answer; a
+	 * multi-variant one is disambiguated by SKU.
+	 *
+	 * @param int             $template_id  Odoo product.template id.
+	 * @param WC_Product|null $product      Woo product, used for its SKU.
+	 * @param int             $cache_post_id Post to cache the result on (0 to skip).
+	 * @return int Variant id, or 0 when it cannot be resolved.
+	 */
+	private function resolve_variant_id_from_template( $template_id, $product = null, $cache_post_id = 0 ) {
+		$template_id = absint( $template_id );
+		if ( ! $template_id ) {
+			return 0;
+		}
+
+		$sku = ( $product && is_callable( array( $product, 'get_sku' ) ) ) ? (string) $product->get_sku() : '';
+
+		// With a SKU, ask for that exact variant — the only safe choice when the
+		// template has several.
+		if ( '' !== $sku ) {
+			$exact = $this->search_read(
+				'product.product',
+				array(
+					array( 'product_tmpl_id', '=', $template_id ),
+					array( $this->get_sku_mapping_field(), '=', sanitize_text_field( $sku ) ),
+				),
+				array( 'id' ),
+				1
+			);
+			if ( ! is_wp_error( $exact ) && ! empty( $exact[0]['id'] ) ) {
+				return $this->cache_resolved_variant_id( absint( $exact[0]['id'] ), $cache_post_id );
+			}
+		}
+
+		$variants = $this->search_read( 'product.product', array( array( 'product_tmpl_id', '=', $template_id ) ), array( 'id' ), 2 );
+		if ( is_wp_error( $variants ) || empty( $variants[0]['id'] ) ) {
+			// Stale mapping (template deleted, or a leftover from another Odoo
+			// database). Let the caller fall through to the SKU search.
+			$this->logger->warning(
+				sprintf( 'Odoo template %d has no variants — the stored mapping is stale. Falling back to a SKU lookup.', $template_id ),
+				'api'
+			);
+			return 0;
+		}
+
+		if ( count( $variants ) > 1 ) {
+			$this->logger->warning(
+				sprintf( 'Odoo template %d has multiple variants and the item has no SKU to pick one; using variant %d.', $template_id, absint( $variants[0]['id'] ) ),
+				'api'
+			);
+		}
+
+		return $this->cache_resolved_variant_id( absint( $variants[0]['id'] ), $cache_post_id );
+	}
+
+	/**
+	 * Remember a resolved variant id so the lookup happens once per product.
+	 *
+	 * @param int $variant_id Odoo product.product id.
+	 * @param int $post_id    Woo product/variation post id.
+	 * @return int The variant id, unchanged.
+	 */
+	private function cache_resolved_variant_id( $variant_id, $post_id ) {
+		if ( $variant_id && $post_id ) {
+			update_post_meta( absint( $post_id ), '_odoo_variation_id', $variant_id );
+		}
+		return $variant_id;
 	}
 
 	/**
@@ -3977,8 +3768,21 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		
 		if ( ! $product_id ) {
-			$this->logger->warning( sprintf( 'Created template %d but could not find product variant. Template ID will be used.', $template_id ), 'api' );
-			return $template_id;
+			$product_id = $this->resolve_variant_id_from_template( $template_id );
+		}
+
+		if ( ! $product_id ) {
+			// Never hand back a template id: order lines reference
+			// product.product, so Odoo would reject the whole order with
+			// "Record does not exist" and name a product nobody can find.
+			return new WP_Error(
+				'variant_not_resolved',
+				sprintf(
+					/* translators: %d: Odoo product template id */
+					__( 'Created discount product template %d but could not resolve its variant.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$template_id
+				)
+			);
 		}
 
 		$this->logger->info( sprintf( 'Discount product created successfully: template=%d, variant=%d, SKU="%s"', $template_id, $product_id, $sku ), 'api' );
@@ -4065,8 +3869,20 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		
 		if ( ! $product_id ) {
-			$this->logger->warning( sprintf( 'Created template %d but could not find product variant. Template ID will be used.', $template_id ), 'api' );
-			return $template_id;
+			$product_id = $this->resolve_variant_id_from_template( $template_id );
+		}
+
+		if ( ! $product_id ) {
+			// See create_or_get_discount_product(): a template id in product_id
+			// fails the entire order export, so say so instead.
+			return new WP_Error(
+				'variant_not_resolved',
+				sprintf(
+					/* translators: %d: Odoo product template id */
+					__( 'Created shipping product template %d but could not resolve its variant.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$template_id
+				)
+			);
 		}
 
 		$this->logger->info( sprintf( 'Shipping product created successfully: template=%d, variant=%d, SKU="%s"', $template_id, $product_id, $sku ), 'api' );
@@ -4140,8 +3956,20 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		if ( ! $product_id ) {
-			$this->logger->warning( sprintf( 'Created template %d but could not find product variant. Using template ID.', $template_id ), 'api' );
-			return $template_id;
+			$product_id = $this->resolve_variant_id_from_template( $template_id );
+		}
+
+		if ( ! $product_id ) {
+			// See create_or_get_discount_product(): a template id in product_id
+			// fails the entire order export, so say so instead.
+			return new WP_Error(
+				'variant_not_resolved',
+				sprintf(
+					/* translators: %d: Odoo product template id */
+					__( 'Created service product template %d but could not resolve its variant.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$template_id
+				)
+			);
 		}
 
 		$this->logger->info( sprintf( 'Shipping service product created: variant=%d, name="%s", SKU="%s"', $product_id, $product_name, $sku ), 'api' );
@@ -4557,8 +4385,21 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					'ids' => $this->extract_ids_from_params( $params ),
 				);
 				$read_options = $this->extract_options_from_params( $params );
+				$read_fields  = array();
 				if ( isset( $read_options['fields'] ) && is_array( $read_options['fields'] ) ) {
-					$payload['fields'] = array_map( 'sanitize_text_field', $read_options['fields'] );
+					$read_fields = $read_options['fields'];
+				} elseif ( is_array( $read_options ) && ! empty( $read_options ) && ! $this->is_assoc_array( $read_options ) ) {
+					// Every caller in this plugin writes read( [ids], ['a','b'] ) —
+					// a bare list of field names, not [ 'fields' => [...] ]. Only the
+					// latter was recognised, so no field list ever reached Odoo and
+					// every read returned the full record: 18 fields where one was
+					// wanted, including image_1920, which on a catalogue with real
+					// photos is the entire base64 image per row.
+					$read_fields = $read_options;
+				}
+				$read_fields = array_values( array_filter( array_map( 'sanitize_text_field', (array) $read_fields ), 'strlen' ) );
+				if ( ! empty( $read_fields ) ) {
+					$payload['fields'] = $read_fields;
 				}
 				break;
 			case 'create':
@@ -4698,18 +4539,28 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return array();
 		}
 
-		if ( isset( $params[0] ) && is_array( $params[0] ) ) {
-			$first = $params[0];
-			if ( $this->is_assoc_array( $first ) ) {
-				return $first;
-			}
-
-			if ( isset( $first[ $index ] ) && is_array( $first[ $index ] ) ) {
-				return $first[ $index ];
-			}
+		if ( ! isset( $params[0] ) || ! is_array( $params[0] ) ) {
+			return array();
 		}
 
-		return array();
+		$first = $params[0];
+
+		// call_method( $model, $method, array( $vals ) )
+		if ( $this->is_assoc_array( $first ) ) {
+			return $first;
+		}
+
+		// Nested: array( array( $ids, $vals ) ) — $params[0][0] is the id list,
+		// the same signal extract_ids_from_params() keys off.
+		if ( isset( $first[0] ) && is_array( $first[0] ) ) {
+			return ( isset( $first[ $index ] ) && is_array( $first[ $index ] ) ) ? $first[ $index ] : array();
+		}
+
+		// Flat: array( $ids, $vals ) — $params[0] is the id list itself, so the
+		// vals sit at the top level. Reading only inside $params[0] here sent
+		// Odoo an empty vals dict, which it accepts and answers `true` to, so
+		// the write looked like it succeeded and changed nothing.
+		return ( isset( $params[ $index ] ) && is_array( $params[ $index ] ) ) ? $params[ $index ] : array();
 	}
 
 	/**
@@ -5573,7 +5424,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// one imported product = one product credit (server-enforced).
 		$this->set_intent_header( 'X-ERP7-Import-Product', (string) absint( $template_id ) );
 		try {
-			return $this->import_product_internal( $template_id, $warehouses, $quantity_type, 1 );
+			// Run direct, never queued. X-Queue: 1 makes the connector answer
+			// 202 { success: true, queued: true, message: "Job queued. Poll …" }
+			// with no `data`, and every caller of this method reads the record
+			// out of the response straight away — none of them polls the job.
+			// Inventory sync therefore logged "Product N fetch failed: Job
+			// queued. Poll GET /api/queue/jobs/…" for all 1,019 products and
+			// updated nothing. Same reasoning as the callmethod note above:
+			// a queued RPC response is not a record.
+			return $this->import_product_internal( $template_id, $warehouses, $quantity_type, 0 );
 		} finally {
 			$this->clear_intent_header( 'X-ERP7-Import-Product' );
 		}
@@ -5622,48 +5481,85 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$queue
 		);
 
-		if ( ! is_wp_error( $template_check ) && ! empty( $template_check ) && isset( $template_check ) ) {
-			return $template_check;
-		}
+		// A successful read here only establishes that the id IS a template.
+		// Returning it was the bug: callers got a bare product.template read —
+		// no stock, no variants, and no { success, data } envelope — so every
+		// product that actually existed was reported as "fetch failed" by
+		// inventory sync. Fall through to the full import instead.
+		$erp7sync_is_template = ( ! is_wp_error( $template_check ) && ! empty( $template_check ) && isset( $template_check[0]['id'] ) );
 
-		$this->logger->debug(
-			sprintf( 'ID %d is not a product.template, checking if it is a product.product (variant) ID', $template_id ),
-			'api'
-		);
-
-		$variant_check = $this->call_method(
-			'product.product',
-			'read',
-			array(
-				array( $template_id ),
-				array( 'fields' => array( 'id', 'name', 'default_code', 'barcode', 'list_price', 'standard_price', 'qty_available', 'type', 'categ_id', 'description', 'description_sale', 'active' ) ),
-			),
-			array(),
-			$queue
-		);
-
-		if ( ! is_wp_error( $variant_check ) && ! empty( $variant_check ) && isset( $variant_check[0]['product_tmpl_id'] ) ) {
-			$variant_data       = $variant_check[0];
-			$actual_template_id = is_array( $variant_data['product_tmpl_id'] )
-				? absint( $variant_data['product_tmpl_id'][0] )
-				: absint( $variant_data['product_tmpl_id'] );
-
-			if ( $actual_template_id && $actual_template_id !== $template_id ) {
-				$template_id = $actual_template_id;
-			}
-		} else {
-			$this->logger->error(
-				sprintf( 'ID %d is neither a valid product.template nor product.product ID', $template_id ),
+		if ( ! $erp7sync_is_template ) {
+			$this->logger->debug(
+				sprintf( 'ID %d is not a product.template, checking if it is a product.product (variant) ID', $template_id ),
 				'api'
 			);
-			return new WP_Error(
-				'invalid_product_id',
-				sprintf(
-					/* translators: %d: Odoo product template or variant ID */
-					__( 'ID %d is not a valid product template or variant ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-					$template_id
-				)
+
+			$variant_check = $this->call_method(
+				'product.product',
+				'read',
+				array(
+					array( $template_id ),
+					// product_tmpl_id is the whole point of this read — the branch
+					// below resolves the variant to its template through it. It was
+					// missing from the field list, so the isset() check never passed
+					// and every variant id fell through to "not a valid product
+					// template or variant ID". Products mapped only by variant id
+					// (order-line auto-creation does exactly that) could not be
+					// imported or inventory-synced at all.
+					array( 'fields' => array( 'id', 'name', 'default_code', 'barcode', 'list_price', 'standard_price', 'qty_available', 'type', 'categ_id', 'description', 'description_sale', 'active', 'product_tmpl_id' ) ),
+				),
+				array(),
+				$queue
 			);
+
+			if ( ! is_wp_error( $variant_check ) && ! empty( $variant_check ) && isset( $variant_check[0]['product_tmpl_id'] ) ) {
+				$variant_data       = $variant_check[0];
+				$actual_template_id = is_array( $variant_data['product_tmpl_id'] )
+					? absint( $variant_data['product_tmpl_id'][0] )
+					: absint( $variant_data['product_tmpl_id'] );
+
+				if ( $actual_template_id && $actual_template_id !== $template_id ) {
+					$template_id = $actual_template_id;
+				}
+			} else {
+				// "The read came back empty" and "the read failed" are different
+				// answers, and only the first one means the id is wrong. A DNS
+				// blip or a 500 from Odoo made both reads return WP_Error, and
+				// this branch then reported the record as non-existent:
+				//
+				//   JSON-2 error 500 for product.template/read (getaddrinfo ENOTFOUND)
+				//   -> "ID 247 is neither a valid product.template nor product.product ID"
+				//
+				// while templates 247, 407 and 410 were all present in Odoo.
+				// "Invalid id" reads as permanent, so the caller drops the
+				// product instead of retrying — the transient classifier never
+				// sees the real error. Propagate the original failure instead.
+				$erp7sync_read_error = is_wp_error( $template_check ) ? $template_check : ( is_wp_error( $variant_check ) ? $variant_check : null );
+				if ( $erp7sync_read_error ) {
+					$this->logger->warning(
+						sprintf(
+							'Could not read Odoo product %d: %s. Treating as a temporary failure, not an invalid id.',
+							$template_id,
+							$erp7sync_read_error->get_error_message()
+						),
+						'api'
+					);
+					return $erp7sync_read_error;
+				}
+
+				$this->logger->error(
+					sprintf( 'ID %d is neither a valid product.template nor product.product ID', $template_id ),
+					'api'
+				);
+				return new WP_Error(
+					'invalid_product_id',
+					sprintf(
+						/* translators: %d: Odoo product template or variant ID */
+						__( 'ID %d is not a valid product template or variant ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$template_id
+					)
+				);
+			}
 		}
 
 		return $this->import_product_via_callmethod( $template_id, $warehouses, $quantity_type, $queue );
@@ -7505,6 +7401,127 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$query    = http_build_query( $payload, '', '&', PHP_QUERY_RFC3986 );
 		$endpoint = '/products/' . $template_id . '/stock' . ( $query ? ( '?' . $query ) : '' );
 		return $this->middleware_request( 'GET', $endpoint, array(), 1 );
+	}
+
+	/**
+	 * Read stock for MANY templates in one request.
+	 *
+	 * The per-template endpoint costs a full Odoo round trip each — measured at
+	 * ~400ms with almost no variance, so the trip, not the work, is the cost. The
+	 * service answers a whole batch from a single Odoo read, which turns a
+	 * catalogue sync from N round trips into a handful.
+	 *
+	 * @param int[]  $template_ids  Odoo product.template IDs.
+	 * @param array  $warehouses    Warehouse IDs to scope quantities to.
+	 * @param string $quantity_type Quantity field to read.
+	 * @return array|WP_Error Connector response (job id when queued).
+	 */
+	/**
+	 * Read MANY product templates for import in one request.
+	 *
+	 * The per-template path costs about eight Odoo round trips per product — the
+	 * template, its variants, attribute lines, attribute values and a pricelist
+	 * lookup. The service answers a whole batch from two reads instead, and omits
+	 * products this plugin cannot import (variable products whose variants have no
+	 * default_code), so their payloads — base64 images included — never cross the
+	 * wire only to be refused here.
+	 *
+	 * @param int[] $template_ids Odoo product.template IDs.
+	 * @return array|WP_Error Connector response (job id when queued).
+	 */
+	/**
+	 * Odoo write_date at the last successful import, keyed by Odoo template id.
+	 *
+	 * Only products that already carry their image are listed: a matching
+	 * write_date on a product with no image would skip the one fetch that would
+	 * have given it one.
+	 *
+	 * @param int[] $template_ids Odoo template ids being imported.
+	 * @return array<string,string> template id => write_date
+	 */
+	protected function collect_image_state_for_templates( array $template_ids ) {
+		global $wpdb;
+		if ( empty( $template_ids ) ) {
+			return array();
+		}
+		$ids_sql = implode( ',', array_map( 'absint', $template_ids ) );
+
+		// One query: the mapping, the stored write_date and whether a featured
+		// image exists. Doing this per product would be 3 meta reads each.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+		$rows = $wpdb->get_results(
+			"SELECT tpl.meta_value AS template_id, wd.meta_value AS write_date
+			 FROM {$wpdb->postmeta} tpl
+			 INNER JOIN {$wpdb->postmeta} wd
+			     ON wd.post_id = tpl.post_id AND wd.meta_key = '_erp7sync_odoo_write_date'
+			 INNER JOIN {$wpdb->postmeta} img
+			     ON img.post_id = tpl.post_id AND img.meta_key = '_thumbnail_id' AND img.meta_value <> ''
+			 WHERE tpl.meta_key = '_odoo_product_id'
+			   AND tpl.meta_value IN ({$ids_sql})
+			   AND wd.meta_value <> ''",
+			ARRAY_A
+		);
+
+		$state = array();
+		foreach ( (array) $rows as $row ) {
+			$tid = absint( $row['template_id'] );
+			if ( $tid > 0 ) {
+				$state[ (string) $tid ] = sanitize_text_field( (string) $row['write_date'] );
+			}
+		}
+		return $state;
+	}
+
+	public function import_products_bulk( $template_ids ) {
+		$template_ids = is_array( $template_ids ) ? array_values( array_unique( array_filter( array_map( 'absint', $template_ids ) ) ) ) : array();
+		if ( empty( $template_ids ) ) {
+			return new WP_Error( 'invalid_template_ids', __( 'No valid product template IDs provided', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// Ask for images only when the store imports them. Odoo returns image_1920
+		// as base64, so a batch of 25 can be tens of megabytes — worth fetching
+		// when it is wanted, worth never touching when it is not.
+		$include_images = 'yes' === erp7sync_get_setting( 'product_import_include_images', 'yes' );
+
+		// Images are the most expensive thing this integration moves: Odoo returns
+		// them base64, so re-fetching one that has not changed wastes the transfer
+		// and the Odoo response time even though WordPress will discard it.
+		//
+		// Tell the connector what we already hold — the Odoo write_date at the last
+		// successful import, for products that actually have their image — so it can
+		// read the templates (cheap) and then fetch images only for the ones whose
+		// write_date has moved. The comparison has to happen there, because until
+		// the templates are read nobody knows the current write_date.
+		$image_state = array();
+		if ( $include_images ) {
+			$image_state = $this->collect_image_state_for_templates( $template_ids );
+		}
+
+		return $this->middleware_request(
+			'POST',
+			'/products/import/bulk',
+			array(
+				'template_ids'   => $template_ids,
+				'include_images' => $include_images,
+				'image_state'    => (object) $image_state,
+			),
+			1
+		);
+	}
+
+	public function import_inventory_bulk( $template_ids, $warehouses = array(), $quantity_type = 'available' ) {
+		$template_ids = is_array( $template_ids ) ? array_values( array_unique( array_filter( array_map( 'absint', $template_ids ) ) ) ) : array();
+		if ( empty( $template_ids ) ) {
+			return new WP_Error( 'invalid_template_ids', __( 'No valid product template IDs provided', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$payload = array(
+			'template_ids'  => $template_ids,
+			'warehouses'    => is_array( $warehouses ) ? array_values( array_filter( array_map( 'absint', $warehouses ) ) ) : array(),
+			'quantity_type' => is_string( $quantity_type ) ? $quantity_type : 'available',
+		);
+
+		return $this->middleware_request( 'POST', '/products/stock/bulk', $payload, 1 );
 	}
 
 

@@ -179,7 +179,16 @@ class ERP7Sync_Product_Sync {
 				update_post_meta( $product_id, '_odoo_synced_date', current_time( 'mysql' ) );
 
 				// Store Odoo product ID if provided.
-				if ( isset( $result['data']['odoo_product_id'] ) ) {
+				//
+				// Prefer the explicit template id: this meta means TEMPLATE, and a
+				// simple product is created in Odoo as a product.product, so the
+				// service's odoo_product_id can be a VARIANT id on older builds.
+				if ( isset( $result['data']['odoo_template_id'] ) && absint( $result['data']['odoo_template_id'] ) > 0 ) {
+					update_post_meta( $product_id, '_odoo_product_id', sanitize_text_field( (string) absint( $result['data']['odoo_template_id'] ) ) );
+					if ( isset( $result['data']['odoo_variant_id'] ) && absint( $result['data']['odoo_variant_id'] ) > 0 ) {
+						update_post_meta( $product_id, '_odoo_variation_id', sanitize_text_field( (string) absint( $result['data']['odoo_variant_id'] ) ) );
+					}
+				} elseif ( isset( $result['data']['odoo_product_id'] ) ) {
 					update_post_meta( $product_id, '_odoo_product_id', sanitize_text_field( $result['data']['odoo_product_id'] ) );
 				}
 
@@ -348,7 +357,7 @@ class ERP7Sync_Product_Sync {
 	 * @param string $context Import context (e.g., 'order_import' to auto-generate SKU if missing).
 	 * @return int|WP_Error WooCommerce product ID or error.
 	 */
-	public function import_from_odoo( $odoo_product_data, $context = '' ) {
+	public function import_from_odoo( $odoo_product_data, $context = '', $retrying_sku = false ) {
 		if ( empty( $odoo_product_data ) || ! is_array( $odoo_product_data ) ) {
 			return new WP_Error( 'invalid_data', __( 'Invalid product data from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
@@ -557,6 +566,29 @@ class ERP7Sync_Product_Sync {
 				return $existing_product_id;
 			}
 
+			// Odoo stamps write_date on every change. If it has not moved since the
+			// last import of this product, re-applying the same values would only
+			// burn a WooCommerce product save — which is the expensive half of an
+			// import: term updates, lookup-table writes and cache invalidation.
+			//
+			// Deliberately does not touch which records are fetched from Odoo; this
+			// only avoids the local write.
+			if ( $existing_product_id && (bool) apply_filters( 'erp7sync_import_skip_unchanged', true ) ) {
+				$erp7sync_incoming_written = isset( $odoo_product_data['write_date'] )
+					? trim( (string) $odoo_product_data['write_date'] )
+					: '';
+				if ( '' !== $erp7sync_incoming_written ) {
+					$erp7sync_last_written = (string) get_post_meta( $existing_product_id, '_erp7sync_odoo_write_date', true );
+					if ( '' !== $erp7sync_last_written && $erp7sync_last_written === $erp7sync_incoming_written ) {
+						$this->logger->info(
+							sprintf( 'Product %d unchanged in Odoo since %s — no WooCommerce update needed', $existing_product_id, $erp7sync_incoming_written ),
+							'product-import'
+						);
+						return $existing_product_id;
+					}
+				}
+			}
+
 			// Prepare product data.
 			$product_name = isset( $odoo_product_data['name'] ) ? sanitize_text_field( $odoo_product_data['name'] ) : '';
 			if ( empty( $product_name ) ) {
@@ -700,6 +732,15 @@ class ERP7Sync_Product_Sync {
 			update_post_meta( $product_id, '_odoo_synced', 'yes' );
 			update_post_meta( $product_id, '_odoo_synced_date', current_time( 'mysql' ) );
 
+			// The local copy is now complete, so it is safe to export again. Order
+			// import marks the placeholders it creates, and the export worker
+			// refuses those — otherwise a parent holding one of four variants
+			// would replace the template's attribute lines in Odoo and destroy
+			// the rest.
+			if ( function_exists( 'erp7sync_clear_partial_order_import_flag' ) ) {
+				erp7sync_clear_partial_order_import_flag( $product_id );
+			}
+
 			// Log import with variant count if applicable.
 			if ( $is_variable && $variants_created > 0 ) {
 				$this->logger->info(
@@ -718,9 +759,41 @@ class ERP7Sync_Product_Sync {
 				update_post_meta( $product_id, '_odoo_variants_created', $variants_created );
 			}
 
+			// Baseline for the next import. Recorded only here, after the product
+			// has actually been written, so a failure part-way cannot make the
+			// product look up to date and get skipped forever.
+			if ( isset( $odoo_product_data['write_date'] ) && '' !== trim( (string) $odoo_product_data['write_date'] ) ) {
+				update_post_meta( $product_id, '_erp7sync_odoo_write_date', trim( (string) $odoo_product_data['write_date'] ) );
+			}
+
 			return $product_id;
 
 		} catch ( Exception $e ) {
+			// WooCommerce rejects a SKU that is already in wc_product_meta_lookup.
+			// When the matching product still exists that is a genuine duplicate,
+			// but the row can also outlive the product — deleting products without
+			// going through wp_delete_post() leaves the lookup table behind, and
+			// every future import of that SKU then fails permanently against a
+			// product that is not there. Clear the orphans and try once more.
+			$erp7sync_sku = isset( $odoo_product_data['default_code'] ) ? (string) $odoo_product_data['default_code'] : '';
+			if ( '' !== $erp7sync_sku
+				&& ! $retrying_sku
+				&& erp7sync_is_orphan_sku_lookup_error( $e->getMessage() )
+			) {
+				$erp7sync_cleared = erp7sync_clear_orphan_sku_lookup( $erp7sync_sku );
+				if ( $erp7sync_cleared > 0 ) {
+					$this->logger->warning(
+						sprintf(
+							'SKU %1$s was held by %2$d stale lookup row(s) for deleted product(s); cleared and retrying import.',
+							$erp7sync_sku,
+							$erp7sync_cleared
+						),
+						'product-import'
+					);
+					return $this->import_from_odoo( $odoo_product_data, $context, true );
+				}
+			}
+
 			$this->logger->error(
 				'Error importing product from Odoo: ' . $e->getMessage(),
 				'product-import'
@@ -728,6 +801,7 @@ class ERP7Sync_Product_Sync {
 			return new WP_Error( 'import_exception', $e->getMessage() );
 		}
 	}
+
 
 	/**
 	 * Set featured image for a Woo product from Odoo base64 image.
@@ -811,6 +885,47 @@ class ERP7Sync_Product_Sync {
 	 * @param int $odoo_category_id Odoo category ID.
 	 * @return void
 	 */
+	/**
+	 * Drop WooCommerce's default category once a real one has been assigned.
+	 *
+	 * WooCommerce puts every product with no category into the default term
+	 * ("Uncategorized"). A product is created before its Odoo category is known,
+	 * so it lands there first; the category import then APPENDS, which is
+	 * deliberate — replacing would wipe categories a shop owner set by hand.
+	 * The side effect is that the placeholder stays alongside the real category,
+	 * and the product shows up under Uncategorized in the storefront and admin.
+	 *
+	 * Only removed when a real category was actually assigned, and never when
+	 * Odoo's own category genuinely maps to the default term.
+	 *
+	 * @param int   $product_id Product ID.
+	 * @param array $term_ids   Term IDs just assigned.
+	 * @return void
+	 */
+	private function remove_default_category_if_categorised( $product_id, $term_ids ) {
+		$default_id = (int) get_option( 'default_product_cat', 0 );
+		if ( ! $default_id || empty( $term_ids ) ) {
+			return;
+		}
+
+		$term_ids = array_map( 'absint', (array) $term_ids );
+		if ( in_array( $default_id, $term_ids, true ) ) {
+			// Odoo really did map to this term; leave it alone.
+			return;
+		}
+
+		$current = wp_get_object_terms( $product_id, 'product_cat', array( 'fields' => 'ids' ) );
+		if ( is_wp_error( $current ) || ! in_array( $default_id, array_map( 'absint', $current ), true ) ) {
+			return;
+		}
+
+		wp_remove_object_terms( $product_id, $default_id, 'product_cat' );
+		$this->logger->debug(
+			sprintf( 'Removed default category from product %d after assigning Odoo categories', $product_id ),
+			'product-import'
+		);
+	}
+
 	private function import_product_category( $product_id, $odoo_category_id ) {
 		if ( empty( $odoo_category_id ) || $odoo_category_id <= 0 ) {
 			$this->logger->warning(
@@ -928,6 +1043,8 @@ class ERP7Sync_Product_Sync {
 			);
 			return;
 		}
+
+		$this->remove_default_category_if_categorised($product_id, $term_ids);
 
 		update_post_meta($product_id, '_odoo_category_id', $odoo_category_id);
 
@@ -2229,8 +2346,8 @@ class ERP7Sync_Product_Sync {
 				);
 			}
 
-			// Always set price for new variations
-			// For existing variations: always update when using sales price (no pricelist), or if update_price setting allows
+			// New variations always get a price (they have none yet).
+			// Existing variations are only repriced when Price Sync is enabled.
 			$should_set_price = false;
 			if ( $variant_price > 0 ) {
 				if ( ! $existing_variation_id ) {
@@ -2247,28 +2364,24 @@ class ERP7Sync_Product_Sync {
 						),
 						'product-import'
 					);
-				} elseif ( ! $has_pricelist_setting ) {
-					// No pricelist configured - ALWAYS update price from sales price
-					$should_set_price = true;
-					$old_price = $variation->get_regular_price();
-					$this->logger->info(
-						sprintf( 
-							'Updating price from %.2f to %.2f (from %s) for EXISTING variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured, using sales price',
-							$old_price,
-							$variant_price,
-							$price_source,
-							$variation_odoo_id,
-							$variation_odoo_id,
-							$variation_sku
-						),
-						'product-import'
-					);
 				} elseif ( $update_price ) {
-					// Pricelist configured and update_price setting is enabled
+					// Existing variation: only when the merchant enabled Price Sync.
+					//
+					// This used to have an earlier branch that overwrote the price
+					// whenever NO pricelist was configured, on the reasoning that the
+					// Odoo sales price was then the only source. But "no pricelist"
+					// is the default configuration, so in practice the Price Sync
+					// setting was ignored for every variation of every variable
+					// product — the checkbox only did anything once a pricelist was
+					// selected. An import then silently rewrote merchant-set
+					// variation prices with Odoo's, which is how 302 variable
+					// products here ended up with every variation at the same price.
+					// Simple products (see set_regular_price in import_product) have
+					// always honoured this setting; the two paths now agree.
 					$should_set_price = true;
 					$old_price = $variation->get_regular_price();
 					$this->logger->info(
-						sprintf( 
+						sprintf(
 							'Updating price from %.2f to %.2f (from %s) for EXISTING variation %d (Odoo ID: %d, SKU: %s) - update_price setting enabled',
 							$old_price,
 							$variant_price,
@@ -2281,12 +2394,12 @@ class ERP7Sync_Product_Sync {
 					);
 				} else {
 					$this->logger->debug(
-						sprintf( 
-							'Skipping price update for existing variation %d (Odoo ID: %d, SKU: %s) - pricelist configured (%s) and update_price setting is disabled',
+						sprintf(
+							'Skipping price update for existing variation %d (Odoo ID: %d, SKU: %s) - Price Sync is disabled (pricelist: %s)',
 							$variation_odoo_id,
 							$variation_odoo_id,
 							$variation_sku,
-							$selected_pricelist
+							$selected_pricelist ? $selected_pricelist : 'none'
 						),
 						'product-import'
 					);
@@ -2344,7 +2457,41 @@ class ERP7Sync_Product_Sync {
 			$variation->set_status( $is_active ? 'publish' : 'private' );
 
 			// Save variation.
-			$variation_id = $variation->save();
+			//
+			// Same orphan-SKU hazard as products: WooCommerce checks uniqueness
+			// against wc_product_meta_lookup, which can retain rows for deleted
+			// variations. Left unhandled this throws out of the whole variable
+			// product, losing every remaining variation with it.
+			try {
+				$variation_id = $variation->save();
+			} catch ( Exception $variation_error ) {
+				$variation_id = 0;
+				if ( '' !== (string) $variation_sku
+					&& function_exists( 'erp7sync_is_orphan_sku_lookup_error' )
+					&& erp7sync_is_orphan_sku_lookup_error( $variation_error->getMessage() )
+					&& erp7sync_clear_orphan_sku_lookup( $variation_sku ) > 0
+				) {
+					$this->logger->warning(
+						sprintf( 'Variation SKU %s was held by stale lookup rows for deleted variations; cleared and retrying.', $variation_sku ),
+						'product-import'
+					);
+					try {
+						$variation_id = $variation->save();
+					} catch ( Exception $variation_retry_error ) {
+						$this->logger->error(
+							sprintf( 'Failed saving variation (SKU: %1$s) after clearing stale lookup rows: %2$s', $variation_sku, $variation_retry_error->getMessage() ),
+							'product-import'
+						);
+						continue;
+					}
+				} else {
+					$this->logger->error(
+						sprintf( 'Failed saving variation (SKU: %1$s): %2$s', $variation_sku, $variation_error->getMessage() ),
+						'product-import'
+					);
+					continue;
+				}
+			}
 
 			if ( $variation_id ) {
 				// Additional Product Data: store variation meta (barcode/cost) when enabled.

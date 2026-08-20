@@ -507,10 +507,11 @@ function erp7sync_log_item( $context, $message, $outcome = 'success' ) {
 	if ( null === $logger ) {
 		$logger = new ERP7Sync_Logger();
 	}
-	// Failures go in as errors so they keep their existing prominence and the
-	// WooCommerce mirror; the rest are the plain activity trail.
+	// Per-item failures get their own type rather than 'error'. They rank the
+	// same, so they still persist at every log level, but the Logs tab can tell
+	// "this product could not be imported" apart from "the plugin broke".
 	if ( 'failed' === $outcome ) {
-		$logger->error( $message, $context );
+		$logger->failed( $message, $context );
 		return;
 	}
 	$logger->activity( $message, $context );
@@ -748,6 +749,42 @@ function erp7sync_realtime_queue_type() {
 }
 
 /**
+ * Label for a flow, resolving the realtime flow's shared label at read time.
+ *
+ * @param string $key    Flow key.
+ * @param array  $config Flow config.
+ * @return string
+ */
+function erp7sync_flow_label( $key, $config ) {
+	if ( 'realtime_sync' === $key ) {
+		return erp7sync_realtime_flow_label();
+	}
+	return isset( $config['label'] ) ? (string) $config['label'] : '';
+}
+
+/**
+ * Human label for whatever the realtime flow is currently running.
+ *
+ * The realtime options are shared by three different runs, so a fixed label
+ * mislabels two of them — an inventory run reported itself as "Product sync" in
+ * the progress widget, which reads as the wrong sync being active.
+ *
+ * @return string Translated label.
+ */
+function erp7sync_realtime_flow_label() {
+	switch ( (string) get_option( 'erp7sync_realtime_sync_type', '' ) ) {
+		case 'export':
+			return __( 'Product export', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		case 'inventory':
+			return __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		case 'products':
+			return __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		default:
+			return __( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+}
+
+/**
  * Guess the Odoo database name from an instance URL.
  *
  * Odoo Online serves one database per subdomain, so https://acme.odoo.com is
@@ -793,6 +830,185 @@ function erp7sync_suggest_database_from_url( $url ) {
  *
  * @return float microtime deadline.
  */
+/**
+ * First-run timestamp for a scheduled sync, aligned to the next boundary.
+ *
+ * WordPress schedules from whatever timestamp you hand it, and passing time()
+ * means the run is due immediately — so saving settings kicked off a full sync
+ * on the next page load. That surprises people: choosing "hourly" reads as
+ * "every hour from the top of the hour", not "right now, then hourly".
+ *
+ * The boundary is measured from local midnight, so the cadence lines up with
+ * the clock a store owner reads:
+ *
+ *   hourly      -> the next full hour        (17:22 -> 18:00)
+ *   twicedaily  -> the next 00:00 or 12:00   (17:22 -> 00:00)
+ *   daily       -> tomorrow at 00:00
+ *
+ * Only user-facing sync schedules use this. The queue dispatcher and the
+ * cleanup jobs still start immediately: those are plumbing, and delaying them
+ * would strand work that is already queued.
+ *
+ * @param string $recurrence WP schedule name (hourly, twicedaily, daily, ...).
+ * @return int Unix timestamp for the first run.
+ */
+/**
+ * Whether a sync flow is switched on at all.
+ *
+ * The master switch, not the schedule. A store that turns a flow off expects
+ * nothing to sync — but only the cron handlers checked, so the queue worker
+ * carried on dispatching rows every minute for flows the store had disabled.
+ *
+ * Cron-only settings (order_export_cron_enabled, order_import_enabled) are
+ * deliberately NOT consulted here: those govern whether the flow runs on a
+ * timer, so a manual "sync now" must still work while they are off.
+ *
+ * @param string $type Queue type constant, e.g. ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT.
+ * @return bool True when work of this type may be queued and processed.
+ */
+function erp7sync_flow_enabled( $type ) {
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	$settings = is_array( $settings ) ? $settings : array();
+
+	$on = static function ( $key, $default ) use ( $settings ) {
+		return ( isset( $settings[ $key ] ) ? $settings[ $key ] : $default ) === 'yes';
+	};
+
+	switch ( (string) $type ) {
+		case 'order_export':
+			// Master direction switch, then the order-sync feature itself.
+			$enabled = $on( 'order_wc_to_odoo_enabled', 'yes' )
+				&& ( $on( 'order_sync_enabled', 'no' ) || $on( 'order_export_enabled', 'no' ) );
+			break;
+
+		case 'order_import':
+			$enabled = $on( 'order_odoo_to_wc_enabled', 'yes' );
+			break;
+
+		case 'customer_export':
+			$enabled = $on( 'customer_export_enabled', 'no' );
+			break;
+
+		case 'customer_import':
+			// Its own switch, and a legacy standalone option rather than a key in
+			// the unified settings — that is where the Import tab writes it.
+			$enabled = 'yes' === get_option( 'erp7sync_import_customers', 'no' )
+				|| (bool) get_option( 'erp7sync_import_customers', false );
+			break;
+
+		case 'product_export':
+		case 'product_import':
+			$enabled = $on( 'product_sync_enabled', 'yes' );
+			break;
+
+		case 'inventory_sync':
+			$enabled = $on( 'inventory_sync_enabled', 'yes' );
+			break;
+
+		default:
+			// Unknown types are not the place to invent policy.
+			$enabled = true;
+			break;
+	}
+
+	/**
+	 * Filter whether a sync flow is enabled.
+	 *
+	 * @param bool   $enabled Whether the flow may run.
+	 * @param string $type    Queue type.
+	 */
+	return (bool) apply_filters( 'erp7sync_flow_enabled', $enabled, $type );
+}
+
+/**
+ * Whether a product is an order-import placeholder that must not be exported.
+ *
+ * Order import creates a product when a sale line references something
+ * WooCommerce does not have. For a variable product that copy is partial by
+ * construction — it holds the one variant the order mentioned, not the four
+ * Odoo has. Sending it back replaces the template's attribute lines in Odoo and
+ * destroys the variants that never reached WooCommerce.
+ *
+ * A full product import of the template clears the flag (see
+ * erp7sync_clear_partial_order_import_flag), because at that point the local
+ * copy is complete.
+ *
+ * @param int $product_id WooCommerce product id.
+ * @return bool
+ */
+function erp7sync_is_partial_order_import_product( $product_id ) {
+	$product_id = absint( $product_id );
+	if ( ! $product_id ) {
+		return false;
+	}
+
+	$source = get_post_meta( $product_id, '_erp7sync_import_source', true );
+	if ( 'order_import' !== $source ) {
+		return false;
+	}
+
+	/**
+	 * Filter the partial-copy verdict.
+	 *
+	 * A store that deliberately curates these products in WooCommerce may want
+	 * them exported anyway.
+	 *
+	 * @param bool $is_partial  Whether the product is an incomplete copy.
+	 * @param int  $product_id  WooCommerce product id.
+	 */
+	return (bool) apply_filters( 'erp7sync_is_partial_order_import_product', true, $product_id );
+}
+
+/**
+ * Mark a product as complete after a full import, so it may be exported again.
+ *
+ * @param int $product_id WooCommerce product id.
+ * @return void
+ */
+function erp7sync_clear_partial_order_import_flag( $product_id ) {
+	$product_id = absint( $product_id );
+	if ( ! $product_id ) {
+		return;
+	}
+	if ( 'order_import' === get_post_meta( $product_id, '_erp7sync_import_source', true ) ) {
+		update_post_meta( $product_id, '_erp7sync_import_source', 'product_import' );
+	}
+}
+
+function erp7sync_next_schedule_start( $recurrence ) {
+	$schedules = wp_get_schedules();
+	$interval  = isset( $schedules[ $recurrence ]['interval'] ) ? (int) $schedules[ $recurrence ]['interval'] : 0;
+
+	// Unknown schedule: an hour is a safer guess than "now".
+	if ( $interval < 1 ) {
+		return time() + HOUR_IN_SECONDS;
+	}
+
+	$now = time();
+
+	try {
+		$midnight = new DateTimeImmutable( 'today', wp_timezone() );
+		$start    = $midnight->getTimestamp();
+	} catch ( Exception $e ) {
+		return $now + $interval;
+	}
+
+	// Sub-minute schedules have no meaningful boundary to wait for.
+	if ( $interval < MINUTE_IN_SECONDS ) {
+		return $now + $interval;
+	}
+
+	$elapsed = max( 0, $now - $start );
+	$next    = $start + ( ( (int) floor( $elapsed / $interval ) + 1 ) * $interval );
+
+	// Guard against a clock/DST edge putting the boundary in the past.
+	while ( $next <= $now ) {
+		$next += $interval;
+	}
+
+	return $next;
+}
+
 function erp7sync_api_queue_run_deadline() {
 	if ( class_exists( 'ERP7Sync_Cron' ) && ERP7Sync_Cron::$run_deadline > 0.0 ) {
 		return (float) ERP7Sync_Cron::$run_deadline;
@@ -811,6 +1027,60 @@ function erp7sync_api_queue_run_deadline() {
  * @param string $message Failure message reported by the service.
  * @return bool
  */
+/**
+ * Remove wc_product_meta_lookup rows for a SKU whose product no longer exists.
+ *
+ * WooCommerce enforces SKU uniqueness against that lookup table, not against the
+ * posts table. Deleting products by any route that skips wp_delete_post() —
+ * a direct SQL delete, some bulk-delete plugins — leaves the lookup rows behind,
+ * and every later attempt to create a product with one of those SKUs fails
+ * permanently against a product that is not there.
+ *
+ * Only orphans are removed: a row survives whenever its product_id still
+ * resolves to a post, so a SKU held by a real product is never freed and genuine
+ * duplicates keep failing as they should.
+ *
+ * @param string $sku Product or variation SKU.
+ * @return int Rows removed.
+ */
+function erp7sync_clear_orphan_sku_lookup( $sku ) {
+	global $wpdb;
+	$sku = trim( (string) $sku );
+	if ( '' === $sku ) {
+		return 0;
+	}
+
+	$table = $wpdb->prefix . 'wc_product_meta_lookup';
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery -- targeted repair of a WooCommerce lookup table; nothing caches it.
+	$exists = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) );
+	if ( $exists !== $table ) {
+		return 0;
+	}
+
+	$deleted = $wpdb->query(
+		$wpdb->prepare(
+			"DELETE l FROM {$table} l
+			LEFT JOIN {$wpdb->posts} p ON p.ID = l.product_id
+			WHERE l.sku = %s AND p.ID IS NULL",
+			$sku
+		)
+	);
+	// phpcs:enable WordPress.DB.DirectDatabaseQuery
+
+	return false === $deleted ? 0 : (int) $deleted;
+}
+
+/**
+ * Whether a save failed because a SKU is held by rows for deleted products.
+ *
+ * @param string $message Exception message from a WooCommerce save.
+ * @return bool
+ */
+function erp7sync_is_orphan_sku_lookup_error( $message ) {
+	return '' !== (string) $message && false !== stripos( (string) $message, 'already present in the lookup table' );
+}
+
 function erp7sync_is_transient_sync_failure( $message ) {
 	$message = strtolower( trim( (string) $message ) );
 	if ( '' === $message ) {
@@ -831,6 +1101,27 @@ function erp7sync_is_transient_sync_failure( $message ) {
 		'connection reset',
 		'econnreset',
 		'etimedout',
+		// The connector lost the job rather than rejecting it: a worker restart,
+		// deploy or crash makes the queue reclaim it as "stalled". That says
+		// nothing about the product, but it was treated as a permanent failure —
+		// restarting the connector mid-run silently killed 20 valid products at
+		// attempts=0, with no retry.
+		'stalled',
+		'econnrefused',
+		'failed to connect',
+		'socket hang up',
+		'epipe',
+		// DNS. A momentary resolver failure says nothing about the product, but
+		// it failed 193 valid rows outright in one two-minute blip because the
+		// message did not match anything above.
+		'enotfound',
+		'getaddrinfo',
+		'eai_again',
+		'dns',
+		// TLS/network transients worth another go.
+		'ehostunreach',
+		'enetunreach',
+		'econnaborted',
 	);
 	foreach ( $patterns as $pattern ) {
 		if ( false !== strpos( $message, $pattern ) ) {
@@ -920,7 +1211,7 @@ function erp7sync_finalize_completed_syncs() {
 
 		$just_done[] = array(
 			'key'    => $key,
-			'label'  => $config['label'],
+			'label'  => erp7sync_flow_label( $key, $config ),
 			'total'  => $done + $failed,
 			'synced' => $done,
 			'failed' => $failed,
@@ -974,7 +1265,7 @@ function erp7sync_get_active_syncs() {
 			continue;
 		}
 
-		$label      = $config['label'];
+		$label      = erp7sync_flow_label( $key, $config );
 		$queue_type = $config['queue_type'];
 		if ( 'realtime_sync' === $key ) {
 			$queue_type   = erp7sync_realtime_queue_type();
@@ -1171,13 +1462,13 @@ function erp7sync_stop_sync_flow( $flow ) {
 
 	if ( class_exists( 'ERP7Sync_Logger' ) ) {
 		$logger = new ERP7Sync_Logger();
-		$logger->warning( sprintf( 'Sync stopped by admin: %s (%d queued items cancelled).', $config['label'], $deleted ), 'queue' );
+		$logger->warning( sprintf( 'Sync stopped by admin: %s (%d queued items cancelled).', erp7sync_flow_label( $flow, $config ), $deleted ), 'queue' );
 	}
 
 	return array(
 		'stopped' => true,
 		'deleted' => $deleted,
-		'label'   => $config['label'],
+		'label'   => erp7sync_flow_label( $flow, $config ),
 	);
 }
 
@@ -2007,6 +2298,125 @@ function erp7sync_is_service_quota_error( $error ) {
 }
 
 /**
+ * One-line summary of a finished sync run.
+ *
+ * "100 imported, 1 failed" leaves the reader to add up what the run was
+ * supposed to do. Stating the total makes the shortfall obvious at a glance,
+ * and matches the progress the store watched while it ran:
+ *
+ *   Product import finished: 100 of 101 synced · 1 failed
+ *   Order import finished: 1000 of 1000 synced
+ *
+ * @param string $label  Flow name, already translated, e.g. "Product import".
+ * @param int    $done   Items that synced.
+ * @param int    $failed Items that failed.
+ * @return string
+ */
+function erp7sync_sync_summary_message( $label, $done, $failed, $skipped = 0 ) {
+	$done    = max( 0, (int) $done );
+	$failed  = max( 0, (int) $failed );
+	$skipped = max( 0, (int) $skipped );
+	$total   = $done + $failed;
+
+	// `$done` counts rows that finished, and a record skipped because nothing
+	// changed finishes without touching Odoo. Reporting those as "synced"
+	// overstates the run: on a stable catalogue almost every product is skipped,
+	// so the line would claim a thousand syncs for a few minutes of no work.
+	if ( $skipped > 0 ) {
+		$synced = max( 0, $done - $skipped );
+		if ( $failed < 1 ) {
+			return sprintf(
+				/* translators: 1: flow name, 2: number actually synced, 3: number unchanged, 4: total */
+				__( '%1$s finished: %2$d synced, %3$d unchanged (of %4$d)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$label,
+				$synced,
+				$skipped,
+				$total
+			);
+		}
+		return sprintf(
+			/* translators: 1: flow name, 2: number synced, 3: number unchanged, 4: total, 5: number failed */
+			__( '%1$s finished: %2$d synced, %3$d unchanged (of %4$d) · %5$d failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			$label,
+			$synced,
+			$skipped,
+			$total,
+			$failed
+		);
+	}
+
+	if ( $failed < 1 ) {
+		return sprintf(
+			/* translators: 1: flow name, 2: number synced, 3: total */
+			__( '%1$s finished: %2$d of %3$d synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			$label,
+			$done,
+			$total
+		);
+	}
+
+	return sprintf(
+		/* translators: 1: flow name, 2: number synced, 3: total, 4: number failed */
+		_n(
+			'%1$s finished: %2$d of %3$d synced · %4$d failed',
+			'%1$s finished: %2$d of %3$d synced · %4$d failed',
+			$failed,
+			'erp7-solutions-sync-for-odoo-and-woocommerce'
+		),
+		$label,
+		$done,
+		$total,
+		$failed
+	);
+}
+
+/**
+ * Find the Odoo record a log line is about, and link to it.
+ *
+ * "Product import FAILED: Odoo template 895 — 4 of 4 variant(s) have no
+ * internal reference" tells an admin what is wrong but leaves them to search
+ * Odoo for record 895 by hand, for every failure in the list. The id is right
+ * there in the message; this turns it into a link.
+ *
+ * Ids are read from the message rather than stored per row so it works for
+ * every line already in the log, not only ones written from now on.
+ *
+ * @param string $message Log message.
+ * @return array{url: string, label: string}|null Link, or null when there is nothing to link to.
+ */
+function erp7sync_log_odoo_link( $message ) {
+	$message = (string) $message;
+	if ( '' === $message ) {
+		return null;
+	}
+
+	// Most specific first: a line naming a variant should link to the variant.
+	$patterns = array(
+		array( '/\bOdoo variant:?\s*(\d+)/i', 'product.product', __( 'Open variant in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( '/\bvariant\s+(\d+)\b/i', 'product.product', __( 'Open variant in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( '/\bOdoo template\s+(\d+)/i', 'product.template', __( 'Open product in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( '/\btemplate\s+(\d+)\b/i', 'product.template', __( 'Open product in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( '/\b(?:Odoo )?sale order\s+(\d+)/i', 'sale.order', __( 'Open order in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( '/\(Odoo ID:\s*(\d+)\)/i', 'product.template', __( 'Open product in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+	);
+
+	foreach ( $patterns as $pattern ) {
+		if ( preg_match( $pattern[0], $message, $matches ) ) {
+			$url = erp7sync_get_odoo_record_url( absint( $matches[1] ), $pattern[1] );
+			if ( '' !== $url ) {
+				return array(
+					'url'   => $url,
+					'label' => $pattern[2],
+				);
+			}
+			return null;
+		}
+	}
+
+	return null;
+}
+
+/**
  * Build a link to a record in the Odoo web UI.
  *
  * Odoo 17+ uses the new-style /odoo/{app}/{id} URLs for sale orders; older
@@ -2033,6 +2443,12 @@ function erp7sync_get_odoo_record_url( $record_id, $model = 'sale.order' ) {
 
 	if ( $version >= 17 && 'sale.order' === $model ) {
 		$url = $base . '/odoo/sales/' . $record_id;
+	} elseif ( $version >= 17 && 'product.template' === $model ) {
+		$url = $base . '/odoo/products/' . $record_id;
+	} elseif ( $version >= 17 && 'product.product' === $model ) {
+		// Variants have no /odoo/... route of their own; the form URL opens the
+		// variant record directly and modern Odoo honours it.
+		$url = $base . '/web#id=' . $record_id . '&model=product.product&view_type=form';
 	} else {
 		$url = $base . '/web#id=' . $record_id . '&model=' . rawurlencode( $model ) . '&view_type=form';
 	}
@@ -3487,4 +3903,122 @@ function erp7sync_get_quota_remaining( $bucket ) {
 		return null;
 	}
 	return max( 0, (int) $usage['buckets'][ $bucket ]['remaining'] );
+}
+
+/**
+ * Clear every trace of the previous realtime run before starting a new one.
+ *
+ * The progress panel reads a family of shared options. Starting a run reset some
+ * of them but not all, so a new run inherited the last one's completion time,
+ * failure count, summary and — worst — its stop flag, which cancels the new run
+ * the instant it starts. The visible symptom was a full progress bar and the
+ * previous run's log lines on a run that had not sent anything yet.
+ *
+ * @param string $type       Realtime run type: export | products | inventory | customers.
+ * @param string $started_at Optional run start, 'Y-m-d H:i:s' in site time. Pass the
+ *                           moment BEFORE the first row was queued when the caller
+ *                           enqueues first and resets afterwards. Progress is scoped
+ *                           to rows with created_at >= this stamp, so a stamp taken
+ *                           after enqueueing silently drops every row queued in the
+ *                           preceding second(s): a 1,029-row import stamped one second
+ *                           late counted 111 rows, none of them finished, and the bar
+ *                           sat at 0% for the whole run.
+ * @return void
+ */
+function erp7sync_reset_realtime_run( $type = '', $started_at = '' ) {
+	$started_at = is_string( $started_at ) && '' !== $started_at ? $started_at : current_time( 'mysql' );
+	update_option( 'erp7sync_realtime_sync_started_at', $started_at, false );
+	update_option( 'erp7sync_realtime_sync_logs', array(), false );
+	update_option( 'erp7sync_realtime_sync_processed', 0, false );
+	update_option( 'erp7sync_realtime_sync_failed', 0, false );
+	update_option( 'erp7sync_realtime_sync_skipped', 0, false );
+	update_option( 'erp7sync_realtime_sync_summary', array(), false );
+
+	// Leftovers that actively break the new run rather than just misreport it.
+	delete_option( 'erp7sync_realtime_sync_stop' );
+	delete_option( 'erp7sync_realtime_sync_completed_at' );
+
+	if ( '' !== $type ) {
+		update_option( 'erp7sync_realtime_sync_type', sanitize_key( $type ), false );
+	}
+}
+
+/**
+ * Whether another product-side flow is mid-run, so a scheduled one should wait.
+ *
+ * Product export, product import and inventory sync all move the same records
+ * through the same connector and the same Odoo rate budget. Running two at once
+ * does not just halve the throughput: an import can overwrite a product the
+ * export has not finished sending, and both compete for the request ceiling, so
+ * both finish slower than either would alone.
+ *
+ * A scheduled run has no deadline — it can simply wait for the next tick. A
+ * manual run cannot, so the cron yields to it rather than the other way round.
+ *
+ * Counts queue rows rather than reading a running flag: the flags are shared
+ * options and have proven easy to leave stale.
+ *
+ * @param string $except Queue type to ignore, so a flow never blocks itself.
+ * @return string Queue type that is busy, or '' when the coast is clear.
+ */
+function erp7sync_product_flow_busy( $except = '' ) {
+	if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		return '';
+	}
+	$types = array(
+		ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT,
+		ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT,
+		ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC,
+	);
+	foreach ( $types as $type ) {
+		if ( $type === $except ) {
+			continue;
+		}
+		if ( erp7sync_queue_outstanding( $type ) > 0 ) {
+			return $type;
+		}
+	}
+
+	// A manual run that has queued nothing yet still counts as in progress.
+	if ( get_option( 'erp7sync_realtime_sync_running', false ) ) {
+		$realtime = function_exists( 'erp7sync_realtime_queue_type' ) ? erp7sync_realtime_queue_type() : '';
+		if ( $realtime && $realtime !== $except ) {
+			return $realtime;
+		}
+	}
+
+	return '';
+}
+
+/**
+ * Hash the *content* of an export payload, ignoring Odoo identity fields.
+ *
+ * The payload carries the Odoo ids a product maps to, and those ids arrive from
+ * Odoo *after* the first successful export — the webhook writes them back. So a
+ * hash taken over the whole payload changes the moment the export succeeds, and
+ * the very next run sees every product as modified even though nothing about it
+ * changed. Every product got one free re-export, and a first-time sync of a
+ * catalogue cost two full passes instead of one.
+ *
+ * The ids say where the record lives in Odoo, not what we are telling Odoo about
+ * it, so they are excluded here. They are still sent — only the comparison
+ * ignores them.
+ *
+ * @param array $prepared Payload from prepare_product_data().
+ * @return string md5 of the content-only payload.
+ */
+function erp7sync_export_payload_hash( array $prepared ) {
+	unset( $prepared['odoo_template_id'], $prepared['odoo_variant_id'] );
+
+	if ( isset( $prepared['variations'] ) && is_array( $prepared['variations'] ) ) {
+		foreach ( $prepared['variations'] as $i => $variation ) {
+			if ( is_array( $variation ) ) {
+				unset( $variation['odoo_variation_id'] );
+				$prepared['variations'][ $i ] = $variation;
+			}
+		}
+	}
+
+	$encoded = wp_json_encode( $prepared );
+	return false === $encoded ? '' : md5( $encoded );
 }

@@ -796,7 +796,21 @@ function erp7sync_load_files() {
 		'background-process/class-odoo-wc-realtime-sync.php',
 	);
 
-	$load_admin_cron = is_admin() || ( defined( 'DOING_CRON' ) && DOING_CRON );
+	// REST counts too. Middleware callbacks arrive as REST requests, and applying
+	// one needs ERP7Sync_Product_Sync — which lived behind an admin-or-cron gate,
+	// so every product callback that landed outside those contexts failed with
+	// "Product sync class not loaded" and the import silently lost that product.
+	// wp_is_json_request()/REST_REQUEST are only reliable once the request is
+	// underway, so also match the plugin's own callback routes by path.
+	$erp7sync_is_rest = ( defined( 'REST_REQUEST' ) && REST_REQUEST )
+		|| ( function_exists( 'wp_is_json_request' ) && wp_is_json_request() );
+	if ( ! $erp7sync_is_rest && isset( $_SERVER['REQUEST_URI'] ) ) {
+		$erp7sync_uri     = esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ) );
+		$erp7sync_is_rest = ( false !== strpos( $erp7sync_uri, 'odoo-connector/v1' ) )
+			|| ( false !== strpos( $erp7sync_uri, 'rest_route=' ) && false !== strpos( $erp7sync_uri, 'odoo-connector' ) );
+	}
+
+	$load_admin_cron = is_admin() || ( defined( 'DOING_CRON' ) && DOING_CRON ) || $erp7sync_is_rest;
 
 	$includes = $core;
 	if ( $load_admin_cron ) {
@@ -848,6 +862,48 @@ function erp7sync_resolve_include_path( $file ) {
 		}
 	}
 	return null;
+}
+
+/**
+ * Load one of the admin/cron/REST-only classes on demand.
+ *
+ * The api-queue drain also runs on the `shutdown` hook of ordinary front-end
+ * requests — that is the fallback for stores whose WP-Cron never fires. Such a
+ * request is not admin, not cron and not REST, so the include gate above has
+ * not loaded ERP7Sync_Product_Sync, and applying a product-import row there
+ * failed the row with "Product sync class not loaded". The payload had already
+ * arrived from the middleware, so the product was simply lost.
+ *
+ * Loading on demand keeps these files off the front-end requests that do no
+ * sync work, instead of widening the gate for every page view.
+ *
+ * @param string $class_name Class to make available.
+ * @return bool True when the class is loaded.
+ */
+function erp7sync_ensure_class( $class_name ) {
+	if ( class_exists( $class_name ) ) {
+		return true;
+	}
+
+	$erp7sync_lazy_files = array(
+		'ERP7Sync_Product_Sync'   => 'class-odoo-wc-product-sync.php',
+		'ERP7Sync_Product_Import' => 'background-process/class-odoo-wc-product-import.php',
+		'ERP7Sync_Realtime_Sync'  => 'background-process/class-odoo-wc-realtime-sync.php',
+		'ERP7Sync_Middleware_API' => 'class-odoo-wc-middleware-api.php',
+	);
+
+	if ( ! isset( $erp7sync_lazy_files[ $class_name ] ) ) {
+		return false;
+	}
+
+	$erp7sync_file = erp7sync_resolve_include_path( $erp7sync_lazy_files[ $class_name ] );
+	if ( ! $erp7sync_file ) {
+		return false;
+	}
+
+	require_once $erp7sync_file;
+
+	return class_exists( $class_name );
 }
 
 /**
@@ -1830,6 +1886,501 @@ function erp7sync_handle_catalog_webhook_row_default( $row, $success, $data, $me
 	return null;
 }
 
+/**
+ * Index a product-export callback so each queue row can find its own result.
+ *
+ * A batched callback reports on every product in the request via `synced[]` and
+ * `errors[]`, both keyed by `woo_id`. Position is useless for matching: results
+ * are split across two arrays, so the Nth row is not the Nth entry.
+ *
+ * The connector derives woo_id as `woo_id || id || sku`, so an entry may be keyed
+ * by SKU when the payload carried no id. Keys are stringified for that reason.
+ *
+ * @param array $data Normalized webhook data.
+ * @param array $body Raw decoded webhook body.
+ * @return array{ok: array<string,array>, err: array<string,string>, shaped: bool}
+ *               shaped is false for legacy single-item callbacks that carry no
+ *               synced/errors arrays, which must keep working unchanged.
+ */
+function erp7sync_index_product_export_callback( $data, $body ) {
+	$data = is_array( $data ) ? $data : array();
+	$body = is_array( $body ) ? $body : array();
+
+	$synced = array();
+	$errors = array();
+	if ( isset( $data['synced'] ) && is_array( $data['synced'] ) ) {
+		$synced = $data['synced'];
+	} elseif ( isset( $body['data']['synced'] ) && is_array( $body['data']['synced'] ) ) {
+		$synced = $body['data']['synced'];
+	}
+	if ( isset( $data['errors'] ) && is_array( $data['errors'] ) ) {
+		$errors = $data['errors'];
+	} elseif ( isset( $body['data']['errors'] ) && is_array( $body['data']['errors'] ) ) {
+		$errors = $body['data']['errors'];
+	}
+
+	// array_key_exists, not isset/empty: an empty synced[] is a meaningful answer
+	// ("nothing succeeded"), while a missing key means the job never reported.
+	$shaped = array_key_exists( 'synced', $data ) || array_key_exists( 'errors', $data )
+		|| ( isset( $body['data'] ) && is_array( $body['data'] )
+			&& ( array_key_exists( 'synced', $body['data'] ) || array_key_exists( 'errors', $body['data'] ) ) );
+
+	$ok  = array();
+	$err = array();
+	foreach ( $synced as $entry ) {
+		if ( ! is_array( $entry ) || ! isset( $entry['woo_id'] ) ) {
+			continue;
+		}
+		$ok[ (string) $entry['woo_id'] ] = $entry;
+	}
+	foreach ( $errors as $entry ) {
+		if ( ! is_array( $entry ) || ! isset( $entry['woo_id'] ) ) {
+			continue;
+		}
+		$err[ (string) $entry['woo_id'] ] = isset( $entry['message'] ) ? (string) $entry['message'] : '';
+	}
+
+	return array( 'ok' => $ok, 'err' => $err, 'shaped' => (bool) $shaped );
+}
+
+/**
+ * Index a bulk product-import callback by template_id.
+ *
+ * Three outcomes arrive in one payload: `products` the store can import,
+ * `skipped` the service filtered out before building a payload, and `errors`
+ * for ids Odoo did not return. All are keyed by template_id — position means
+ * nothing once they are split across three arrays.
+ *
+ * @param array $data Normalized webhook data.
+ * @return array{ok: array<string,array>, skip: array<string,string>, err: array<string,string>, bulk: bool}
+ */
+function erp7sync_index_product_import_bulk_callback( $data ) {
+	$data = is_array( $data ) ? $data : array();
+	$ok   = array();
+	$skip = array();
+	$err  = array();
+
+	foreach ( ( isset( $data['products'] ) && is_array( $data['products'] ) ? $data['products'] : array() ) as $entry ) {
+		if ( ! is_array( $entry ) || ! isset( $entry['id'] ) ) {
+			continue;
+		}
+		$ok[ (string) absint( $entry['id'] ) ] = $entry;
+	}
+	foreach ( ( isset( $data['skipped'] ) && is_array( $data['skipped'] ) ? $data['skipped'] : array() ) as $entry ) {
+		if ( ! is_array( $entry ) || ! isset( $entry['template_id'] ) ) {
+			continue;
+		}
+		$count = isset( $entry['variant_ids'] ) && is_array( $entry['variant_ids'] ) ? count( $entry['variant_ids'] ) : 0;
+		$skip[ (string) absint( $entry['template_id'] ) ] = isset( $entry['message'] ) && '' !== $entry['message']
+			? (string) $entry['message']
+			: sprintf(
+				/* translators: %d: number of variants with no internal reference */
+				_n( '%d variant has no internal reference (default_code) in Odoo', '%d variants have no internal reference (default_code) in Odoo', max( 1, $count ), 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				max( 1, $count )
+			);
+	}
+	foreach ( ( isset( $data['errors'] ) && is_array( $data['errors'] ) ? $data['errors'] : array() ) as $entry ) {
+		if ( ! is_array( $entry ) || ! isset( $entry['template_id'] ) ) {
+			continue;
+		}
+		$err[ (string) absint( $entry['template_id'] ) ] = isset( $entry['message'] ) ? (string) $entry['message'] : '';
+	}
+
+	return array(
+		'ok'   => $ok,
+		'skip' => $skip,
+		'err'  => $err,
+		'bulk' => ! empty( $data['import_bulk'] ) || array_key_exists( 'products', $data ),
+	);
+}
+
+/**
+ * Apply one batched product-import callback across every row sharing its job id.
+ *
+ * Importable products are stored on their row and applied by the queue worker —
+ * creating a product with variations and images is far too much work to do
+ * inside a callback the service expects acknowledged within 15 seconds.
+ * Skipped and errored templates are finalized here, since that costs nothing.
+ *
+ * @param array               $rows      Queue rows sharing the job id.
+ * @param bool                $success   Top-level flag.
+ * @param array               $data      Normalized webhook data.
+ * @param string              $message   Top-level message.
+ * @param string              $job_id    Middleware job id.
+ * @param ERP7Sync_Api_Queue  $api_queue Queue.
+ * @param ERP7Sync_Logger     $logger    Logger.
+ * @return WP_REST_Response
+ */
+function erp7sync_handle_product_import_bulk_callback( $rows, $success, $data, $message, $job_id, $api_queue, $logger ) {
+	$index   = erp7sync_index_product_import_bulk_callback( $data );
+	$stored  = 0;
+	$skipped = 0;
+	$failed  = 0;
+	$retried = 0;
+
+	$final = array( ERP7Sync_Api_Queue::STATUS_COMPLETED, ERP7Sync_Api_Queue::STATUS_FAILED, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+
+	foreach ( $rows as $row ) {
+		$row_id = isset( $row['id'] ) ? (int) $row['id'] : 0;
+		if ( ! $row_id ) {
+			continue;
+		}
+		if ( isset( $row['status'] ) && in_array( $row['status'], $final, true ) ) {
+			continue;
+		}
+
+		$template_id = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
+		if ( ! $template_id ) {
+			$api_queue->mark_failed( $row_id, __( 'Invalid template_id in payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			$failed++;
+			continue;
+		}
+
+		$key = (string) $template_id;
+
+		if ( isset( $index['ok'][ $key ] ) ) {
+			if ( $api_queue->mark_webhook_received( $row_id, $index['ok'][ $key ], 'product_data' ) ) {
+				$stored++;
+			} else {
+				$api_queue->release_for_retry( $row_id, 30 );
+				$retried++;
+			}
+			continue;
+		}
+
+		if ( isset( $index['skip'][ $key ] ) ) {
+			// Not a transport failure: the product is real, this store just cannot
+			// key its variations. Record the reason the service gave rather than a
+			// generic message, so the log says what to fix in Odoo.
+			$api_queue->mark_failed( $row_id, sanitize_text_field( $index['skip'][ $key ] ) );
+			$skipped++;
+			if ( function_exists( 'erp7sync_log_item' ) ) {
+				erp7sync_log_item(
+					'product-import',
+					/* translators: 1: Odoo template id, 2: reason */
+					sprintf( __( 'Product import SKIPPED: Odoo template %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $index['skip'][ $key ] ),
+					'failed'
+				);
+			}
+			continue;
+		}
+
+		if ( isset( $index['err'][ $key ] ) ) {
+			$api_queue->mark_failed( $row_id, sanitize_text_field( $index['err'][ $key ] ) );
+			$failed++;
+			continue;
+		}
+
+		if ( ! $success ) {
+			$api_queue->mark_failed( $row_id, sanitize_text_field( (string) $message ) );
+			$failed++;
+			continue;
+		}
+
+		// Reported in none of the three lists: unresolved, so retry rather than guess.
+		$api_queue->release_for_retry( $row_id, 30 );
+		$retried++;
+	}
+
+	$logger->info(
+		sprintf( 'Product import bulk callback (job_id: %s): %d stored, %d skipped, %d failed, %d requeued', $job_id, $stored, $skipped, $failed, $retried ),
+		'product-import'
+	);
+
+	$res = new WP_REST_Response( array( 'success' => true, 'received' => true, 'rows' => $stored ), 200 );
+	$res->header( 'Content-Type', 'application/json' );
+	return $res;
+}
+
+/**
+ * Index a bulk inventory callback by template_id.
+ *
+ * The service answers a batch with results[] and errors[], both carrying their
+ * own template_id — position is meaningless because the two arrays split the
+ * batch between them.
+ *
+ * @param array $data Normalized webhook data (or a synchronous response's data).
+ * @return array{ok: array<string,array>, err: array<string,string>, bulk: bool}
+ */
+function erp7sync_index_inventory_bulk_callback( $data ) {
+	$data = is_array( $data ) ? $data : array();
+	$ok   = array();
+	$err  = array();
+
+	$results = isset( $data['results'] ) && is_array( $data['results'] ) ? $data['results'] : array();
+	$errors  = isset( $data['errors'] ) && is_array( $data['errors'] ) ? $data['errors'] : array();
+
+	foreach ( $results as $entry ) {
+		if ( ! is_array( $entry ) || ! isset( $entry['template_id'] ) ) {
+			continue;
+		}
+		// The apply helper expects the Odoo record itself, as the per-template
+		// endpoint returns it.
+		$ok[ (string) absint( $entry['template_id'] ) ] = isset( $entry['stock'] ) && is_array( $entry['stock'] ) ? $entry['stock'] : array();
+	}
+	foreach ( $errors as $entry ) {
+		if ( ! is_array( $entry ) || ! isset( $entry['template_id'] ) ) {
+			continue;
+		}
+		$err[ (string) absint( $entry['template_id'] ) ] = isset( $entry['message'] ) ? (string) $entry['message'] : '';
+	}
+
+	$bulk = ! empty( $data['bulk'] ) || array_key_exists( 'results', $data );
+
+	return array( 'ok' => $ok, 'err' => $err, 'bulk' => (bool) $bulk );
+}
+
+/**
+ * Apply one batched inventory callback to every row sharing its job id.
+ *
+ * Unlike product export, the WooCommerce write here is small — stock quantity
+ * and price on an already-loaded product — so it is applied inline rather than
+ * deferred, keeping the row lifecycle identical to the per-template path.
+ *
+ * @param array               $rows      Queue rows sharing the job id.
+ * @param bool                $success   Top-level flag.
+ * @param array               $data      Normalized webhook data.
+ * @param string              $message   Top-level message.
+ * @param string              $job_id    Middleware job id.
+ * @param ERP7Sync_Api_Queue  $api_queue Queue.
+ * @param ERP7Sync_Logger     $logger    Logger.
+ * @return WP_REST_Response
+ */
+function erp7sync_handle_inventory_bulk_callback( $rows, $success, $data, $message, $job_id, $api_queue, $logger ) {
+	$index     = erp7sync_index_inventory_bulk_callback( $data );
+	$done      = 0;
+	$failed    = 0;
+	$retried   = 0;
+	$skipped   = 0;
+
+	$final_statuses = array(
+		ERP7Sync_Api_Queue::STATUS_COMPLETED,
+		ERP7Sync_Api_Queue::STATUS_FAILED,
+	);
+
+	foreach ( $rows as $row ) {
+		$row_id = isset( $row['id'] ) ? (int) $row['id'] : 0;
+		if ( ! $row_id ) {
+			continue;
+		}
+		if ( isset( $row['status'] ) && in_array( $row['status'], $final_statuses, true ) ) {
+			$skipped++;
+			continue;
+		}
+
+		$template_id = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
+		if ( ! $template_id ) {
+			$api_queue->mark_failed( $row_id, __( 'Invalid template_id in payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			$failed++;
+			continue;
+		}
+
+		$key = (string) $template_id;
+		$us  = isset( $row['payload']['update_stock'] ) ? (bool) $row['payload']['update_stock'] : true;
+		$up  = isset( $row['payload']['update_price'] ) ? (bool) $row['payload']['update_price'] : true;
+
+		if ( isset( $index['ok'][ $key ] ) ) {
+			$applied = function_exists( 'erp7sync_apply_inventory_sync_data' )
+				? erp7sync_apply_inventory_sync_data( $template_id, $index['ok'][ $key ], $us, $up )
+				: new WP_Error( 'no_handler', 'Inventory apply handler unavailable' );
+			if ( is_wp_error( $applied ) ) {
+				$api_queue->mark_failed( $row_id, $applied->get_error_message() );
+				$failed++;
+			} else {
+				$api_queue->mark_completed( $row_id );
+				$done++;
+			}
+		} elseif ( isset( $index['err'][ $key ] ) ) {
+			$api_queue->mark_failed( $row_id, sanitize_text_field( $index['err'][ $key ] ) );
+			$failed++;
+		} elseif ( ! $success ) {
+			// Whole-job failure with no per-item detail.
+			$api_queue->mark_failed( $row_id, sanitize_text_field( (string) $message ) );
+			$failed++;
+		} else {
+			// Reported on neither list: unresolved, so retry rather than guess.
+			$api_queue->release_for_retry( $row_id, 30 );
+			$retried++;
+		}
+	}
+
+	// Progress. The per-template path does a read-modify-write per row; a batch
+	// does it ONCE for the whole set — N sequential option writes would be slower
+	// and, with two callbacks landing at the same time, would lose increments.
+	$settled = $done + $failed;
+	if ( $settled > 0 ) {
+		$processed = (int) get_option( 'erp7sync_realtime_sync_processed', 0 );
+		$remaining = (int) get_option( 'erp7sync_realtime_sync_remaining', 0 );
+		update_option( 'erp7sync_realtime_sync_processed', $processed + $settled );
+		if ( $remaining > 0 ) {
+			$remaining = max( 0, $remaining - $settled );
+			update_option( 'erp7sync_realtime_sync_remaining', $remaining );
+		}
+		if ( 0 === $remaining ) {
+			update_option( 'erp7sync_realtime_sync_running', false );
+			update_option( 'erp7sync_realtime_sync_completed_at', current_time( 'mysql' ) );
+		}
+		if ( $failed > 0 ) {
+			$prev_failed = (int) get_option( 'erp7sync_realtime_sync_failed', 0 );
+			update_option( 'erp7sync_realtime_sync_failed', $prev_failed + $failed );
+		}
+	}
+
+	if ( function_exists( 'erp7sync_append_realtime_sync_log' ) && $settled > 0 ) {
+		erp7sync_append_realtime_sync_log(
+			sprintf(
+				/* translators: 1: number applied, 2: number failed */
+				__( 'Stock/price updated for %1$d product(s), %2$d failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$done,
+				$failed
+			),
+			$failed > 0 ? 'warning' : 'info',
+			'inventory'
+		);
+	}
+
+	$logger->info(
+		sprintf( 'Inventory bulk callback (job_id: %s): %d applied, %d failed, %d requeued, %d already final', $job_id, $done, $failed, $retried, $skipped ),
+		'inventory-sync'
+	);
+
+	$res = new WP_REST_Response( array( 'success' => true, 'received' => true, 'applied' => $done ), 200 );
+	$res->header( 'Content-Type', 'application/json' );
+	return $res;
+}
+
+/**
+ * Apply one batched product-export callback to every row sharing its job id.
+ *
+ * Results are only STORED here, not applied to WooCommerce: the connector gives
+ * a callback 15 seconds to ack, and writing N products' meta (plus variations)
+ * inside the request would overrun that and make it retry — driving duplicate
+ * traffic into the fan-out. Rows move to webhook_received and the queue worker
+ * applies them, which is exactly how product import already works.
+ *
+ * @param array               $rows      Queue rows sharing the job id.
+ * @param bool                $success   Top-level result flag.
+ * @param array               $data      Normalized webhook data.
+ * @param string              $message   Top-level message.
+ * @param string              $job_id    Middleware job id.
+ * @param array               $body      Raw decoded body.
+ * @param ERP7Sync_Api_Queue  $api_queue Queue instance.
+ * @param ERP7Sync_Logger     $logger    Logger.
+ * @return WP_REST_Response
+ */
+function erp7sync_handle_product_export_batch_callback( $rows, $success, $data, $message, $job_id, $body, $api_queue, $logger ) {
+	// Fan-out is several UPDATEs, not one atomic write, so two concurrent
+	// deliveries of the same job could interleave. add_option() is atomic on the
+	// options table's unique key, which makes it a usable lock.
+	$lock_key  = 'erp7sync_wh_lock_' . md5( (string) $job_id );
+	$lock_held = add_option( $lock_key, time(), '', 'no' );
+	if ( ! $lock_held ) {
+		$held_since = (int) get_option( $lock_key, 0 );
+		// Take over a lock left behind by a fatal, rather than blocking forever.
+		if ( $held_since > 0 && ( time() - $held_since ) > 5 * MINUTE_IN_SECONDS ) {
+			delete_option( $lock_key );
+			$lock_held = add_option( $lock_key, time(), '', 'no' );
+		}
+		if ( ! $lock_held ) {
+			$logger->info( sprintf( 'Webhook callback: job_id %s already being processed (concurrent delivery)', $job_id ), 'queue' );
+			$res = new WP_REST_Response( array( 'success' => true, 'received' => true, 'already_processed' => true ), 200 );
+			$res->header( 'Content-Type', 'application/json' );
+			return $res;
+		}
+	}
+
+	$index    = erp7sync_index_product_export_callback( $data, $body );
+	$stored   = 0;
+	$skipped  = 0;
+	$retried  = 0;
+	$unmatched = array();
+
+	$final_statuses = array(
+		ERP7Sync_Api_Queue::STATUS_COMPLETED,
+		ERP7Sync_Api_Queue::STATUS_FAILED,
+		ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED,
+	);
+
+	foreach ( $rows as $queue_row ) {
+		$row_id = isset( $queue_row['id'] ) ? (int) $queue_row['id'] : 0;
+		if ( ! $row_id ) {
+			continue;
+		}
+		// Per row, never for the set: a redelivery that finds one row already
+		// finalized must still finalize the rest.
+		if ( isset( $queue_row['status'] ) && in_array( $queue_row['status'], $final_statuses, true ) ) {
+			$skipped++;
+			continue;
+		}
+
+		$product_id = isset( $queue_row['payload']['product_id'] ) ? absint( $queue_row['payload']['product_id'] ) : 0;
+		if ( ! $product_id ) {
+			$api_queue->mark_failed( $row_id, __( 'Invalid product_id in payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			continue;
+		}
+
+		$key = (string) $product_id;
+		$sku = '';
+		if ( function_exists( 'wc_get_product' ) ) {
+			$product = wc_get_product( $product_id );
+			if ( $product ) {
+				$sku = (string) $product->get_sku();
+			}
+		}
+
+		if ( ! $index['shaped'] ) {
+			// Whole-job outcome with no per-item detail (job threw, or an old
+			// connector). Apply the top-level verdict to every row.
+			$result = array( 'ok' => (bool) $success, 'error' => (string) $message );
+		} elseif ( isset( $index['ok'][ $key ] ) ) {
+			$result = array( 'ok' => true, 'item' => $index['ok'][ $key ] );
+		} elseif ( '' !== $sku && isset( $index['ok'][ $sku ] ) ) {
+			$result = array( 'ok' => true, 'item' => $index['ok'][ $sku ] );
+		} elseif ( isset( $index['err'][ $key ] ) ) {
+			$result = array( 'ok' => false, 'error' => $index['err'][ $key ] );
+		} elseif ( '' !== $sku && isset( $index['err'][ $sku ] ) ) {
+			$result = array( 'ok' => false, 'error' => $index['err'][ $sku ] );
+		} else {
+			// In neither list: unresolved, not failed. Retry with a short delay —
+			// release_for_retry() fails it once attempts run out, so it cannot spin.
+			$unmatched[] = $product_id;
+			$api_queue->release_for_retry( $row_id, 30 );
+			$retried++;
+			continue;
+		}
+
+		$result['job_id'] = (string) $job_id;
+		if ( $api_queue->mark_webhook_received( $row_id, $result, 'export_result' ) ) {
+			$stored++;
+		} else {
+			$api_queue->release_for_retry( $row_id, 30 );
+			$retried++;
+		}
+	}
+
+	delete_option( $lock_key );
+
+	$logger->info(
+		sprintf(
+			'Product export batch callback (job_id: %s): %d stored, %d already final, %d requeued%s',
+			$job_id,
+			$stored,
+			$skipped,
+			$retried,
+			$unmatched ? ' (no result for products: ' . implode( ',', array_slice( $unmatched, 0, 10 ) ) . ')' : ''
+		),
+		'queue'
+	);
+
+	// Ack immediately; the worker applies the stored results.
+	$res = new WP_REST_Response(
+		array( 'success' => true, 'received' => true, 'rows' => $stored ),
+		200
+	);
+	$res->header( 'Content-Type', 'application/json' );
+	return $res;
+}
+
 function erp7sync_handle_order_sync_webhook( $request ) {
 	$logger = new ERP7Sync_Logger();
 	$body   = $request->get_json_params();
@@ -1875,7 +2426,12 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 	$message    = $normalized['message'];
 
 	$api_queue = new ERP7Sync_Api_Queue();
-	$row       = $api_queue->get_row_by_middleware_job_id( $job_id, null );
+	// A batched request puts N rows under one job id, so the lookup returns a set.
+	// Rows are ordered by id, and every non-batched flow (both order types) still
+	// maps one row to one job — for those, $rows[0] is exactly the single row this
+	// used to fetch, so the logic below is unchanged for them.
+	$rows = $api_queue->get_rows_by_middleware_job_id( $job_id, null );
+	$row  = ! empty( $rows ) ? $rows[0] : null;
 
 	// Race: connector may callback before WP finishes mark_awaiting_webhook(job_id).
 	// Fall back to active order_import row matching odoo_order_id from payload.
@@ -1893,7 +2449,8 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 		if ( $odoo_order_id_fallback > 0 ) {
 			$fallback = $api_queue->get_active_order_import_by_odoo_id( $odoo_order_id_fallback );
 			if ( $fallback && ! empty( $fallback['type'] ) && ! empty( $fallback['payload'] ) && is_array( $fallback['payload'] ) ) {
-				$row = $fallback;
+				$row  = $fallback;
+				$rows = array( $row );
 				$api_queue->set_middleware_job_id( (int) $row['id'], $job_id );
 				$logger->info(
 					sprintf(
@@ -1946,6 +2503,44 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 		);
 		$res->header( 'Content-Type', 'application/json' );
 		return $res;
+	}
+
+	// Batched product export: one job id covers several rows, so the single-row
+	// idempotency check below cannot decide for the set — one finalized row must
+	// not short-circuit the others. Handled separately, and only for this type:
+	// both order flows remain one row per job and fall through unchanged.
+	// Batched inventory: one job id covers many templates. Entered on the payload
+	// shape rather than on row count, so a batch that happens to contain a single
+	// template is still read from results[] instead of being mistaken for a
+	// per-template response.
+	if ( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC === $row['type'] ) {
+		$inv_index = erp7sync_index_inventory_bulk_callback( $data );
+		if ( $inv_index['bulk'] ) {
+			return erp7sync_handle_inventory_bulk_callback( $rows, $success, $data, $message, $job_id, $api_queue, $logger );
+		}
+	}
+
+	// Batched product import: one job id covers many templates. Entered on the
+	// payload shape rather than row count, so a batch of one is still read from
+	// products[]/skipped[] instead of being mistaken for a single-template reply.
+	if ( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT === $row['type'] ) {
+		$imp_index = erp7sync_index_product_import_bulk_callback( $data );
+		if ( $imp_index['bulk'] ) {
+			return erp7sync_handle_product_import_bulk_callback( $rows, $success, $data, $message, $job_id, $api_queue, $logger );
+		}
+	}
+
+	if ( count( $rows ) > 1 && ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT === $row['type'] ) {
+		return erp7sync_handle_product_export_batch_callback(
+			$rows,
+			$success,
+			$data,
+			$message,
+			$job_id,
+			is_array( $body ) ? $body : array(),
+			$api_queue,
+			$logger
+		);
 	}
 
 	// Idempotency: middleware may retry webhooks; only skip when row is already finalized or deferred.

@@ -733,6 +733,23 @@ abstract class ERP7Sync_API_Base {
 			'type' => sanitize_text_field( $product->get_type() ),
 		);
 
+		// Tell the connector which Odoo records this product already is, so it can
+		// update them directly instead of rediscovering identity by SKU on every
+		// export. Absent for products never exported, which is the signal to fall
+		// back to the SKU search and create.
+		//
+		// Both ids matter: the template is what most meta records, but order lines
+		// and variant writes address product.product, and conflating the two has
+		// already broken this integration more than once.
+		$erp7sync_template_id = (string) get_post_meta( $product_id, '_odoo_product_id', true );
+		$erp7sync_variant_id  = (string) get_post_meta( $product_id, '_odoo_variation_id', true );
+		if ( '' !== $erp7sync_template_id && ctype_digit( $erp7sync_template_id ) ) {
+			$product_data['odoo_template_id'] = absint( $erp7sync_template_id );
+		}
+		if ( '' !== $erp7sync_variant_id && ctype_digit( $erp7sync_variant_id ) ) {
+			$product_data['odoo_variant_id'] = absint( $erp7sync_variant_id );
+		}
+
 		// Handle variable products with variations.
 		if ( $product->is_type( 'variable' ) ) {
 			$product_data['is_variable'] = true;
@@ -1180,11 +1197,27 @@ abstract class ERP7Sync_API_Base {
 				}
 				
 				// Try to get stored Odoo ID from order item meta or product meta.
-				$stored_odoo_id = erp7sync_get_order_meta( $order, '_odoo_product_id_' . $woo_product_id, true );
+				//
+				// The ORDER ITEM comes first, because it is the only copy that
+				// survives the product being deleted — and a deleted product is
+				// precisely why we are in this branch. Order import writes these
+				// ids onto every line it creates, so an order whose products were
+				// removed (a catalogue rebuild, say) still knows what it sold.
+				// Reading them from the product post instead meant every line was
+				// skipped and the export failed with "no valid line items" for
+				// orders that were perfectly exportable.
+				$stored_odoo_id         = $item->get_meta( '_erp7sync_product_id', true );
+				$stored_odoo_variant_id = $item->get_meta( '_erp7sync_variation_id', true );
+
 				if ( empty( $stored_odoo_id ) ) {
-				$stored_odoo_id = function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_product_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_product_id', true );
+					$stored_odoo_id = erp7sync_get_order_meta( $order, '_odoo_product_id_' . $woo_product_id, true );
 				}
-			$stored_odoo_variant_id = function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_variation_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_variation_id', true );
+				if ( empty( $stored_odoo_id ) ) {
+					$stored_odoo_id = function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_product_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_product_id', true );
+				}
+				if ( empty( $stored_odoo_variant_id ) ) {
+					$stored_odoo_variant_id = function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_variation_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_variation_id', true );
+				}
 				
 				// Try to find product in Odoo by SKU or stored Odoo ID.
 				$odoo_product_id = null;

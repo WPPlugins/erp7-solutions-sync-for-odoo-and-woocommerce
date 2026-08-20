@@ -334,21 +334,70 @@ function erp7sync_process_product_import_queue_row( $row, $job_id = '' ) {
 		? $row['payload']['product_data']
 		: null;
 
+	// These two failures used to update the queue row and return silently. The
+	// reason was recorded in error_message, which the Logs tab does not read, so
+	// a run could report dozens of failures with nothing in the log to explain
+	// them — the queue knew why and the only surface an admin looks at did not.
 	if ( ! $template_id || empty( $product_data ) ) {
-		$api_queue->mark_failed( $row['id'], __( 'Missing product data for import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		return new WP_Error( 'missing_product_data', __( 'Missing product data for import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		$erp7sync_msg = __( 'Missing product data for import', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		$api_queue->mark_failed( $row['id'], $erp7sync_msg );
+		if ( function_exists( 'erp7sync_log_item' ) ) {
+			erp7sync_log_item(
+				'product-import',
+				/* translators: 1: Odoo template id, 2: reason */
+				sprintf( __( 'Product import FAILED: Odoo template %1$s — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id ? $template_id : '?', $erp7sync_msg ),
+				'failed'
+			);
+		}
+		return new WP_Error( 'missing_product_data', $erp7sync_msg );
 	}
 
-	if ( ! class_exists( 'ERP7Sync_Product_Sync' ) ) {
-		$api_queue->mark_failed( $row['id'], __( 'Product sync class not loaded', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		return new WP_Error( 'missing_product_sync', __( 'Product sync class not loaded', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	// Loaded on demand: this row can be applied from the shutdown drain of a
+	// plain front-end request, which the include gate does not treat as admin,
+	// cron or REST.
+	$erp7sync_have_sync = function_exists( 'erp7sync_ensure_class' )
+		? erp7sync_ensure_class( 'ERP7Sync_Product_Sync' )
+		: class_exists( 'ERP7Sync_Product_Sync' );
+
+	if ( ! $erp7sync_have_sync ) {
+		$erp7sync_msg = __( 'Product sync class not loaded', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		$api_queue->mark_failed( $row['id'], $erp7sync_msg );
+		if ( function_exists( 'erp7sync_log_item' ) ) {
+			erp7sync_log_item(
+				'product-import',
+				/* translators: 1: Odoo template id, 2: reason */
+				sprintf( __( 'Product import FAILED: Odoo template %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, $erp7sync_msg ),
+				'failed'
+			);
+		}
+		return new WP_Error( 'missing_product_sync', $erp7sync_msg );
 	}
 
 	$product_sync = new ERP7Sync_Product_Sync();
 	$imported_id  = $product_sync->import_from_odoo( $product_data );
 	if ( is_wp_error( $imported_id ) ) {
 		$api_queue->mark_failed( $row['id'], $imported_id->get_error_message() );
-		$logger->error(
+
+		// A per-item failure, not a fault in the plugin: this product cannot be
+		// imported (no SKU, no internal reference on a variant) and the store
+		// owner fixes it in Odoo. Logged as 'failed' so it appears under the
+		// Failed filter — which is where the dashboard's "N failed" link points.
+		// While this used error(), that link opened an empty list.
+		if ( function_exists( 'erp7sync_log_item' ) ) {
+			erp7sync_log_item(
+				'product-import',
+				sprintf(
+					/* translators: 1: Odoo template id, 2: reason */
+					__( 'Product import FAILED: Odoo template %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$template_id,
+					$imported_id->get_error_message()
+				),
+				'failed'
+			);
+		}
+
+		// Keep the technical line (with the job id) for debugging.
+		$logger->debug(
 			sprintf( 'Product import: template %d failed (job_id: %s) - %s', $template_id, (string) $job_id, $imported_id->get_error_message() ),
 			'product-import'
 		);
@@ -476,6 +525,75 @@ function erp7sync_maybe_finalize_product_import_run() {
  * @param ERP7Sync_Logger    $logger    Logger.
  * @return WP_REST_Response
  */
+/**
+ * Reduce an Odoo record id to a positive integer.
+ *
+ * Odoo's `create` answers with a LIST of ids when given a list of values, so an
+ * id can reach us as array(1234) rather than 1234. Casting that straight to a
+ * string yields the literal "Array", which looks stored but matches nothing on
+ * the next sync.
+ *
+ * @param mixed $value Raw id from a middleware payload.
+ * @return int Positive id, or 0 when unreadable.
+ */
+function erp7sync_scalar_odoo_id( $value ) {
+	if ( is_array( $value ) ) {
+		$value = reset( $value );
+	}
+	if ( is_scalar( $value ) ) {
+		return absint( $value );
+	}
+	return 0;
+}
+
+/**
+ * Apply a product-export result that a batched callback stored on the row.
+ *
+ * A batched callback only records each row's slice and acks (see
+ * erp7sync_handle_product_export_batch_callback) so it can answer inside the
+ * connector's 15s window. This runs later, in the queue worker, and does the
+ * WooCommerce writes.
+ *
+ * Deliberately delegates to erp7sync_pro_dispatch_catalog_webhook() rather than
+ * repeating it: meta, variant mappings, transient-retry handling, progress
+ * counters and logs then stay identical between the single and batched paths.
+ *
+ * @param array $row Queue row reserved from webhook_received (payload decoded).
+ * @return void
+ */
+function erp7sync_process_product_export_queue_row( $row ) {
+	$api_queue = new ERP7Sync_Api_Queue();
+	$logger    = new ERP7Sync_Logger();
+
+	$result = isset( $row['payload']['export_result'] ) && is_array( $row['payload']['export_result'] )
+		? $row['payload']['export_result']
+		: null;
+
+	if ( null === $result ) {
+		$api_queue->mark_failed( (int) $row['id'], __( 'Batch callback stored no result for this product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		return;
+	}
+
+	$ok      = ! empty( $result['ok'] );
+	$item    = isset( $result['item'] ) && is_array( $result['item'] ) ? $result['item'] : array();
+	$message = isset( $result['error'] ) ? (string) $result['error'] : '';
+	$job_id  = isset( $result['job_id'] ) ? (string) $result['job_id'] : '';
+
+	// $item is the connector's per-product `synced` entry, so it carries
+	// odoo_product_id and variant_mappings exactly where the single-item path
+	// expects to find them.
+	erp7sync_pro_dispatch_catalog_webhook(
+		$row,
+		$ok,
+		$item,
+		$message,
+		$job_id,
+		array( 'data' => $item ),
+		$api_queue,
+		$logger
+	);
+}
+
 function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message, $job_id, $body, $api_queue, $logger ) {
 	if ( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT === $row['type'] ) {
 		$product_id = isset( $row['payload']['product_id'] ) ? absint( $row['payload']['product_id'] ) : 0;
@@ -495,8 +613,32 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			$api_queue->mark_completed( $row['id'] );
 			update_post_meta( $product_id, '_odoo_synced', 'yes' );
 			update_post_meta( $product_id, '_odoo_synced_date', current_time( 'mysql' ) );
-			if ( ! empty( $data['odoo_product_id'] ) ) {
-				update_post_meta( $product_id, '_odoo_product_id', sanitize_text_field( (string) $data['odoo_product_id'] ) );
+			// Odoo's create returns a LIST of ids when called with a list, so this
+			// can arrive as array(1234). Casting that to a string stores the
+			// literal "Array": the product exists in Odoo but can never be matched
+			// again, and the next export creates a duplicate instead of updating.
+			// _odoo_product_id means TEMPLATE. Prefer the explicit template id.
+			//
+			// A "simple" product is created in Odoo as a product.product — a
+			// variant — and the service used to return only that id, so the
+			// store filed a variant id under the template key. Every later
+			// lookup then searched product.template for an id that belongs to a
+			// variant: a silent mismatch where the two id spaces overlap, and a
+			// dead end where they do not.
+			$odoo_template_id = erp7sync_scalar_odoo_id( isset( $data['odoo_template_id'] ) ? $data['odoo_template_id'] : null );
+			$odoo_product_id  = erp7sync_scalar_odoo_id( isset( $data['odoo_product_id'] ) ? $data['odoo_product_id'] : null );
+			$odoo_variant_id  = erp7sync_scalar_odoo_id( isset( $data['odoo_variant_id'] ) ? $data['odoo_variant_id'] : null );
+
+			if ( $odoo_template_id ) {
+				update_post_meta( $product_id, '_odoo_product_id', (string) $odoo_template_id );
+			} elseif ( $odoo_product_id ) {
+				// Older service build: no template id available, keep the previous
+				// behaviour rather than storing nothing.
+				update_post_meta( $product_id, '_odoo_product_id', (string) $odoo_product_id );
+			}
+
+			if ( $odoo_variant_id ) {
+				update_post_meta( $product_id, '_odoo_variation_id', (string) $odoo_variant_id );
 			}
 			$var_map_count = 0;
 			if ( function_exists( 'erp7sync_apply_variant_mappings_from_product_export_webhook' ) ) {
@@ -504,13 +646,45 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			}
 			delete_post_meta( $product_id, '_odoo_sync_error' );
 			delete_post_meta( $product_id, '_odoo_sync_error_date' );
+
+			// Odoo accepted this payload, so the hash recorded at dispatch becomes
+			// the baseline future runs compare against. Promoted only here: storing
+			// it at dispatch would let a failed export mark the product "in sync".
+			$erp7sync_pending_hash = (string) get_post_meta( $product_id, '_erp7sync_export_hash_pending', true );
+			if ( '' !== $erp7sync_pending_hash ) {
+				update_post_meta( $product_id, '_erp7sync_export_hash', $erp7sync_pending_hash );
+				delete_post_meta( $product_id, '_erp7sync_export_hash_pending' );
+			}
 			$log_msg = sprintf( '✓ Product %d exported (webhook)', $product_id );
 			if ( $var_map_count > 0 ) {
 				$log_msg .= sprintf( ' — %d variation(s) mapped to Odoo', $var_map_count );
 			}
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => $log_msg, 'type' => 'info' );
 			$logger->info( sprintf( 'Product export webhook: product %d completed (job_id: %s)', $product_id, $job_id ), 'product' );
-		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ) ) ) {
+
+			// Durable per-product trail for the Logs tab.
+			//
+			// Everything above this line is either info level — dropped unless
+			// log_level is 'debug' — or the realtime buffer, which holds 100
+			// entries and is wiped when the next run starts. So a finished
+			// export left no record at all: 1,329 "Product import SUCCESS"
+			// rows against 6 mentioning export, and no way to answer "was this
+			// product exported, and when?" once the panel had moved on. Import
+			// has always written this line; export now matches it.
+			if ( function_exists( 'erp7sync_log_item' ) ) {
+				$erp7sync_export_name = function_exists( 'get_the_title' ) ? (string) get_the_title( (int) $product_id ) : '';
+				$erp7sync_export_tpl  = (string) get_post_meta( $product_id, '_odoo_product_id', true );
+				erp7sync_log_item(
+					'product-export',
+					'' !== $erp7sync_export_name
+						/* translators: 1: product name, 2: WooCommerce product id, 3: Odoo template id */
+						? sprintf( __( 'Product export SUCCESS: %1$s (WooCommerce #%2$s → Odoo template %3$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_export_name, (string) $product_id, '' !== $erp7sync_export_tpl ? $erp7sync_export_tpl : '?' )
+						/* translators: 1: WooCommerce product id, 2: Odoo template id */
+						: sprintf( __( 'Product export SUCCESS: WooCommerce #%1$s → Odoo template %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), (string) $product_id, '' !== $erp7sync_export_tpl ? $erp7sync_export_tpl : '?' ),
+					'success'
+				);
+			}
+		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ), $message, false ) ) {
 			// Temporary (rate limit / timeout): retry rather than discard, and
 			// don't stamp a sync error on the product for something that is
 			// about to be attempted again.
@@ -525,6 +699,22 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			update_post_meta( $product_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( '✗ Product %d failed (webhook): %s', $product_id, $message ), 'type' => 'error' );
 			$logger->error( sprintf( 'Product export webhook: product %d failed (job_id: %s) - %s', $product_id, $job_id, $message ), 'product' );
+
+			// Per-item failure, in the same plain language as the success line.
+			// 'failed' ranks with 'error' so it always persists, but keeps "this
+			// product could not be exported" distinct from a plugin fault.
+			if ( function_exists( 'erp7sync_log_item' ) ) {
+				$erp7sync_failed_name = function_exists( 'get_the_title' ) ? (string) get_the_title( (int) $product_id ) : '';
+				erp7sync_log_item(
+					'product-export',
+					'' !== $erp7sync_failed_name
+						/* translators: 1: product name, 2: WooCommerce product id, 3: reason */
+						? sprintf( __( 'Product export FAILED: %1$s (WooCommerce #%2$s) — %3$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_failed_name, (string) $product_id, $message )
+						/* translators: 1: WooCommerce product id, 2: reason */
+						: sprintf( __( 'Product export FAILED: WooCommerce #%1$s — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), (string) $product_id, $message ),
+					'failed'
+				);
+			}
 		}
 
 		// Trim logs and save.
@@ -598,7 +788,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				erp7sync_decrement_product_import_remaining();
 				erp7sync_maybe_finalize_product_import_run();
 			}
-		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ) ) ) {
+		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ), $message, false ) ) {
 			// Rate limits and timeouts are temporary: Odoo (or the service in
 			// front of it) is asking us to slow down, not telling us this
 			// product cannot be imported. Marking the row failed here threw the
@@ -695,7 +885,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 					);
 				}
 			}
-		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ) ) ) {
+		} elseif ( erp7sync_is_transient_sync_failure( $message ) && $api_queue->release_for_retry( $row['id'], erp7sync_transient_retry_delay( $message ), $message, false ) ) {
 			// Temporary: retry instead of counting it as a failed item.
 			if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
 				wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
@@ -791,3 +981,223 @@ function erp7sync_pro_handle_catalog_webhook( $response, $row, $success, $data, 
 // the real import runs, and every result is logged twice.
 add_filter( 'erp7sync_handle_catalog_webhook_row', 'erp7sync_pro_handle_catalog_webhook', 10, 9 );
 add_filter( 'erp7sync_handle_pro_webhook_row', 'erp7sync_pro_handle_catalog_webhook', 10, 9 );
+
+/**
+ * Create or update a WooCommerce customer from an Odoo partner.
+ *
+ * Matched on email, which is the only field both systems agree on: a partner
+ * without one is skipped rather than guessed at, and an existing user is
+ * updated in place so a re-run never duplicates people.
+ *
+ * Odoo keeps delivery and invoice addresses as child contacts rather than
+ * columns on the partner, so WooCommerce's shipping address comes from the
+ * `delivery` child when one exists and falls back to the contact's own address
+ * when it does not — which is what a shop expects: ship to where they told you.
+ *
+ * @param int   $partner_id Odoo res.partner id.
+ * @param array $partner    Partner record.
+ * @param array $children   Child contacts (delivery / invoice), if any.
+ * @return int|WP_Error WordPress user id.
+ */
+function erp7sync_apply_customer_import_data( $partner_id, array $partner, array $children = array() ) {
+	$partner_id = absint( $partner_id );
+	$email      = isset( $partner['email'] ) ? sanitize_email( (string) $partner['email'] ) : '';
+
+	if ( ! $partner_id ) {
+		return new WP_Error( 'invalid_partner', __( 'Invalid Odoo partner id', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+	if ( '' === $email || ! is_email( $email ) ) {
+		return new WP_Error( 'no_email', __( 'Odoo partner has no usable email address', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+
+	$name       = isset( $partner['name'] ) ? sanitize_text_field( (string) $partner['name'] ) : '';
+	$parts      = preg_split( '/\s+/', trim( $name ), 2 );
+	$first_name = $parts[0] ?? '';
+	$last_name  = $parts[1] ?? '';
+
+	// Existing user first: by the Odoo id we stored last time, then by email.
+	$existing = get_users(
+		array(
+			'meta_key'   => '_erp7sync_partner_id',
+			'meta_value' => (string) $partner_id,
+			'number'     => 1,
+			'fields'     => 'ID',
+		)
+	);
+	$user_id = ! empty( $existing ) ? (int) $existing[0] : 0;
+
+	if ( ! $user_id ) {
+		$by_email = get_user_by( 'email', $email );
+		$user_id  = $by_email ? (int) $by_email->ID : 0;
+	}
+
+	if ( ! $user_id ) {
+		$login = sanitize_user( current( explode( '@', $email ) ), true );
+		if ( '' === $login || username_exists( $login ) ) {
+			$login = $login . '-' . $partner_id;
+		}
+		$user_id = wp_insert_user(
+			array(
+				'user_login' => $login,
+				'user_email' => $email,
+				'user_pass'  => wp_generate_password( 20 ),
+				'first_name' => $first_name,
+				'last_name'  => $last_name,
+				'role'       => 'customer',
+			)
+		);
+		if ( is_wp_error( $user_id ) ) {
+			return $user_id;
+		}
+	} else {
+		wp_update_user(
+			array(
+				'ID'         => $user_id,
+				'first_name' => $first_name,
+				'last_name'  => $last_name,
+			)
+		);
+	}
+
+	$user_id = (int) $user_id;
+
+	// Pick the source for each WooCommerce address. Odoo's `type` on a child
+	// contact says what it is for: 'invoice' -> billing, 'delivery' -> shipping.
+	$invoice_src  = $partner;
+	$delivery_src = $partner;
+	foreach ( $children as $child ) {
+		if ( ! is_array( $child ) ) {
+			continue;
+		}
+		$type = isset( $child['type'] ) ? (string) $child['type'] : '';
+		if ( 'invoice' === $type ) {
+			$invoice_src = $child;
+		} elseif ( 'delivery' === $type ) {
+			$delivery_src = $child;
+		}
+	}
+
+	erp7sync_write_customer_address( $user_id, 'billing', $invoice_src, $first_name, $last_name, $email );
+	erp7sync_write_customer_address( $user_id, 'shipping', $delivery_src, $first_name, $last_name, '' );
+
+	update_user_meta( $user_id, '_erp7sync_partner_id', (string) $partner_id );
+	update_user_meta( $user_id, '_odoo_customer_id', (string) $partner_id );
+	update_user_meta( $user_id, '_erp7sync_imported', 'yes' );
+	update_user_meta( $user_id, '_erp7sync_synced_date', current_time( 'mysql' ) );
+
+	return $user_id;
+}
+
+/**
+ * Write one WooCommerce address block from an Odoo partner-shaped record.
+ *
+ * Country and state arrive from Odoo as display names ("India", "Gujarat") but
+ * WooCommerce stores codes. Writing the name into a code field leaves an
+ * address that looks right in the admin and fails at checkout and in tax
+ * lookups, so a value that does not resolve is left unset instead.
+ *
+ * @param int    $user_id    WordPress user id.
+ * @param string $prefix     'billing' or 'shipping'.
+ * @param array  $src        Partner or child-contact record.
+ * @param string $first_name First name.
+ * @param string $last_name  Last name.
+ * @param string $email      Email, billing only (WooCommerce has no shipping email).
+ * @return void
+ */
+function erp7sync_write_customer_address( $user_id, $prefix, array $src, $first_name, $last_name, $email = '' ) {
+	$prefix = ( 'shipping' === $prefix ) ? 'shipping' : 'billing';
+
+	$fields = array(
+		$prefix . '_first_name' => $first_name,
+		$prefix . '_last_name'  => $last_name,
+		$prefix . '_address_1'  => isset( $src['street'] ) && $src['street'] ? sanitize_text_field( (string) $src['street'] ) : '',
+		$prefix . '_address_2'  => isset( $src['street2'] ) && $src['street2'] ? sanitize_text_field( (string) $src['street2'] ) : '',
+		$prefix . '_city'       => isset( $src['city'] ) && $src['city'] ? sanitize_text_field( (string) $src['city'] ) : '',
+		$prefix . '_postcode'   => isset( $src['zip'] ) && $src['zip'] ? sanitize_text_field( (string) $src['zip'] ) : '',
+		$prefix . '_phone'      => isset( $src['phone'] ) && $src['phone'] ? sanitize_text_field( (string) $src['phone'] ) : '',
+	);
+	if ( 'billing' === $prefix && '' !== $email ) {
+		$fields['billing_email'] = $email;
+	}
+
+	foreach ( $fields as $key => $value ) {
+		if ( '' !== $value ) {
+			update_user_meta( $user_id, $key, $value );
+		}
+	}
+
+	$country = ( isset( $src['country_id'] ) && is_array( $src['country_id'] ) ) ? (string) $src['country_id'][1] : '';
+	$state   = ( isset( $src['state_id'] ) && is_array( $src['state_id'] ) ) ? (string) $src['state_id'][1] : '';
+
+	if ( '' === $country || ! function_exists( 'WC' ) ) {
+		return;
+	}
+
+	$code = array_search( $country, WC()->countries->get_countries(), true );
+	if ( ! $code ) {
+		return;
+	}
+	update_user_meta( $user_id, $prefix . '_country', $code );
+
+	if ( '' === $state ) {
+		return;
+	}
+	$states = WC()->countries->get_states( $code );
+	if ( ! is_array( $states ) || empty( $states ) ) {
+		return;
+	}
+
+	$state_code = erp7sync_match_state_code( $state, $states );
+	if ( $state_code ) {
+		update_user_meta( $user_id, $prefix . '_state', $state_code );
+	}
+}
+
+/**
+ * Resolve an Odoo state name to a WooCommerce state code.
+ *
+ * Odoo's display name carries the country: "Gujarat (IN)". WooCommerce lists it
+ * as "Gujarat", so an exact match finds nothing and the address arrives with no
+ * state — which breaks tax rates and shipping zones that key on it.
+ *
+ * Tried in order: exact name, name with the trailing "(XX)" stripped, the code
+ * itself (some records store "GJ"), then a case-insensitive comparison.
+ *
+ * @param string $state  State name or code from Odoo.
+ * @param array  $states code => name map from WooCommerce.
+ * @return string|false State code, or false when nothing matches.
+ */
+function erp7sync_match_state_code( $state, array $states ) {
+	$state = trim( (string) $state );
+	if ( '' === $state ) {
+		return false;
+	}
+
+	$exact = array_search( $state, $states, true );
+	if ( $exact ) {
+		return $exact;
+	}
+
+	// "Gujarat (IN)" -> "Gujarat"
+	$stripped = trim( preg_replace( '/\s*\([A-Za-z]{2,3}\)$/', '', $state ) );
+	if ( '' !== $stripped && $stripped !== $state ) {
+		$hit = array_search( $stripped, $states, true );
+		if ( $hit ) {
+			return $hit;
+		}
+	}
+
+	// Already a code?
+	if ( isset( $states[ strtoupper( $state ) ] ) ) {
+		return strtoupper( $state );
+	}
+
+	$needle = strtolower( $stripped ?: $state );
+	foreach ( $states as $code => $name ) {
+		if ( strtolower( (string) $name ) === $needle ) {
+			return $code;
+		}
+	}
+
+	return false;
+}

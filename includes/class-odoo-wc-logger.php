@@ -56,12 +56,17 @@ class ERP7Sync_Logger {
 		}
 
 		// Define log level priorities ('success' and 'activity' rank like 'info').
+		// 'failed' ranks with 'error' on purpose: it is a different KIND of event
+		// (an item the store could not sync, not a fault in the plugin), but it
+		// still has to survive a store that has turned the log level down to
+		// errors only — otherwise import failures become invisible.
 		$levels = array(
 			'debug'    => 0,
 			'info'     => 1,
 			'success'  => 1,
 			'activity' => 1,
 			'warning'  => 2,
+			'failed'   => 3,
 			'error'    => 3,
 		);
 		if ( ! isset( $levels[ $type ] ) ) {
@@ -81,7 +86,7 @@ class ERP7Sync_Logger {
 		// default log level — otherwise a store owner who has not enabled debug
 		// sees only a single "completed: N imported" line and no record of what
 		// actually synced.
-		$persist_to_db = in_array( $type, array( 'success', 'activity', 'warning', 'error' ), true )
+		$persist_to_db = in_array( $type, array( 'success', 'activity', 'warning', 'failed', 'error' ), true )
 			|| ( 'debug' === $log_level && in_array( $type, array( 'info', 'debug' ), true ) );
 		if ( ! $persist_to_db ) {
 			return;
@@ -153,11 +158,42 @@ class ERP7Sync_Logger {
 			}
 		}
 
-		// Also log to WooCommerce logger for errors.
-		if ( 'error' === $type && class_exists( 'WC_Logger' ) ) {
+		// Mirror into WooCommerce's own log files — but only with debug mode on.
+		//
+		// This used to copy every error row unconditionally. A store's own data
+		// problems (a variant with no internal reference, a SKU already taken)
+		// are reported in this plugin's Logs tab, where the owner is looking;
+		// duplicating each one into wc-logs writes a second file per day that
+		// nobody reads and that nothing prunes. On a large import that is tens
+		// of thousands of lines of disk for no added information.
+		//
+		// The WooCommerce mirror is a debugging aid — for the times a developer
+		// needs plugin logs alongside WooCommerce's own — so it follows the
+		// debug-mode switch. Note the fallbacks above deliberately stay
+		// unconditional: those fire when this table is unusable, and dropping
+		// them would mean losing the message entirely.
+		if ( in_array( $type, array( 'error', 'failed' ), true )
+			&& class_exists( 'WC_Logger' )
+			&& $this->is_debug_mode() ) {
 			$wc_logger = wc_get_logger();
 			$wc_logger->error( $message, array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
+	}
+
+	/**
+	 * Whether the store has debug mode switched on.
+	 *
+	 * @return bool
+	 */
+	private function is_debug_mode() {
+		if ( function_exists( 'erp7sync_get_setting' ) ) {
+			return (bool) erp7sync_get_setting( 'debug_mode', false );
+		}
+		$settings = get_option( 'erp7sync_integration_settings', array() );
+		if ( is_array( $settings ) && isset( $settings['debug_mode'] ) ) {
+			return (bool) $settings['debug_mode'];
+		}
+		return (bool) get_option( 'erp7sync_debug_mode', false );
 	}
 
 	/**
@@ -204,6 +240,23 @@ class ERP7Sync_Logger {
 	 */
 	public function error( $message, $context = '' ) {
 		$this->log( $message, 'error', $context );
+	}
+
+	/**
+	 * Record one item the store could not sync.
+	 *
+	 * Distinct from error(): nothing is broken here. The connection worked, the
+	 * data came back, and this one product/order simply cannot be applied — an
+	 * Odoo variant with no internal reference, a SKU already taken. Store owners
+	 * read those as "fix this record", not "the plugin is failing", and a Logs
+	 * tab that paints them the same red as a dead connection buries the
+	 * failures that do need attention.
+	 *
+	 * @param string $message Log message.
+	 * @param string $context Log context.
+	 */
+	public function failed( $message, $context = '' ) {
+		$this->log( $message, 'failed', $context );
 	}
 
 	/**

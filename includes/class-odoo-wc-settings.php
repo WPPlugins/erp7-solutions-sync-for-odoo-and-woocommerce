@@ -2014,9 +2014,35 @@ class ERP7Sync_Settings {
 			}
 		}
 
+		// Scheduled syncs belong to the connection that was replaced.
+		//
+		// Leaving them in place means the next tick runs against credentials
+		// that no longer exist — and if the fields were emptied to disconnect,
+		// it keeps firing against nothing at all. Clearing them also lets the
+		// schedules be rebuilt from the current settings: ERP7Sync_Cron and
+		// ERP7Sync_Pro_Cron only ever schedule a hook that is not already
+		// scheduled, so a stored timestamp otherwise outlives every later
+		// change of frequency.
+		//
+		// Nothing is rescheduled here. schedule_events() runs on the next admin
+		// request and returns early while the connection is invalid, so a
+		// deleted connection simply stays unscheduled — and a repaired one
+		// starts fresh, on the next boundary rather than immediately.
+		$erp7sync_sync_hooks = array(
+			'erp7sync_sync_products',
+			'erp7sync_sync_customers',
+			'erp7sync_sync_stock',
+			'erp7sync_sync_price',
+			'erp7sync_sync_orders',
+			'erp7sync_import_orders',
+		);
+		foreach ( $erp7sync_sync_hooks as $erp7sync_hook ) {
+			wp_clear_scheduled_hook( $erp7sync_hook );
+		}
+
 		if ( class_exists( 'ERP7Sync_Logger' ) ) {
 			$erp7sync_logger = new ERP7Sync_Logger();
-			$erp7sync_logger->info( 'Connection settings changed (' . implode( ', ', $erp7sync_changed ) . ') — cached remote data cleared.', 'api' );
+			$erp7sync_logger->info( 'Connection settings changed (' . implode( ', ', $erp7sync_changed ) . ') — cached remote data cleared and scheduled syncs unscheduled.', 'api' );
 		}
 
 		return true;
@@ -4465,7 +4491,7 @@ class ERP7Sync_Settings {
 
 		$logger = new ERP7Sync_Logger();
 
-		// Clear all logs (non-AJAX — same pattern as Test Logger; more reliable than admin-ajax).
+		// Clear all logs (non-AJAX — more reliable than admin-ajax).
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
 		if ( isset( $_GET['clear_logs'] ) && isset( $_GET['_wpnonce'] ) ) {
 			$nonce = sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) );
@@ -4488,29 +4514,6 @@ class ERP7Sync_Settings {
 			echo '</p></div>';
 		}
 
-		// Test logging if requested.
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified below
-		if ( isset( $_GET['test_logging'] ) && isset( $_GET['_wpnonce'] ) ) {
-			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified below
-			$nonce = isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '';
-			if ( wp_verify_nonce( $nonce, 'test_logging' ) ) {
-				$test_result = $logger->test_logging();
-				$test_message = $test_result['message'];
-				$test_class = ( $test_result['table_exists'] && $test_result['insert_works'] && $test_result['read_works'] ) ? 'notice-success' : 'notice-error';
-
-				// Try to write a test log.
-				$logger->info( 'Test log entry created from logs tab', 'order' );
-
-				echo '<div class="notice ' . esc_attr( $test_class ) . ' is-dismissible"><p>';
-				echo '<strong>' . esc_html__( 'Logger Test Results:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong><br>';
-				echo esc_html( $test_message ) . '<br>';
-				if ( ! empty( $test_result['errors'] ) ) {
-					echo '<strong>' . esc_html__( 'Errors:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong> ' . esc_html( implode( ', ', $test_result['errors'] ) );
-				}
-				echo '</p></div>';
-			}
-		}
-
 		$page = isset( $_GET['paged'] ) ? absint( wp_unslash( $_GET['paged'] ) ) : 1;
 		$filter_type = isset( $_GET['log_type'] ) ? sanitize_text_field( wp_unslash( $_GET['log_type'] ) ) : '';
 		$filter_context = isset( $_GET['log_context'] ) ? sanitize_text_field( wp_unslash( $_GET['log_context'] ) ) : '';
@@ -4524,14 +4527,6 @@ class ERP7Sync_Settings {
 		?>
 		<div class="wc-odoo-logs">
 			<h2><?php esc_html_e( 'Sync Logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-			
-			<div style="margin: 20px 0; padding: 15px; background: #fff; border: 1px solid #ccd0d4; border-radius: 4px;">
-				<h3 style="margin-top: 0;"><?php esc_html_e( 'Diagnostics', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-				<p><?php esc_html_e( 'If you don\'t see any logs, click the button below to test if logging is working.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-				<a href="<?php echo esc_url( wp_nonce_url( add_query_arg( 'test_logging', '1' ), 'test_logging' ) ); ?>" class="button">
-				<?php esc_html_e( 'Test Logger', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-				</a>
-			</div>
 			
 			<div class="tablenav top">
 				<div class="alignleft actions">
@@ -4564,6 +4559,7 @@ class ERP7Sync_Settings {
 						<option value="info" <?php selected( $filter_type, 'info' ); ?>><?php esc_html_e( 'Info', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="activity" <?php selected( $filter_type, 'activity' ); ?>><?php esc_html_e( 'Sync activity', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="success" <?php selected( $filter_type, 'success' ); ?>><?php esc_html_e( 'Success', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+						<option value="failed" <?php selected( $filter_type, 'failed' ); ?>><?php esc_html_e( 'Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="error" <?php selected( $filter_type, 'error' ); ?>><?php esc_html_e( 'Error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 						<option value="warning" <?php selected( $filter_type, 'warning' ); ?>><?php esc_html_e( 'Warning', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 					</select>
@@ -4675,6 +4671,20 @@ class ERP7Sync_Settings {
 									<td><span class="sync-type-badge sync-type-<?php echo esc_attr( $log->log_context ); ?>"><?php echo esc_html( $erp7sync_ctx_name ); ?></span></td>
 									<td class="erp7sync-log-message">
 										<?php echo esc_html( $erp7sync_message['text'] ); ?>
+										<?php
+										// A failure names the Odoo record that needs fixing; link straight
+										// to it, so an admin is not searching Odoo by id for every row.
+										$erp7sync_odoo_link = ( in_array( $log->log_type, array( 'failed', 'error', 'warning' ), true ) && function_exists( 'erp7sync_log_odoo_link' ) )
+											? erp7sync_log_odoo_link( $log->log_message )
+											: null;
+										?>
+										<?php if ( $erp7sync_odoo_link ) : ?>
+											<a class="erp7sync-log-odoo-link" href="<?php echo esc_url( $erp7sync_odoo_link['url'] ); ?>" target="_blank" rel="noopener noreferrer">
+												<?php echo esc_html( $erp7sync_odoo_link['label'] ); ?>
+												<span class="dashicons dashicons-external" aria-hidden="true"></span>
+												<span class="screen-reader-text"><?php esc_html_e( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+											</a>
+										<?php endif; ?>
 										<?php if ( ! empty( $erp7sync_message['raw'] ) ) : ?>
 											<details class="erp7sync-log-raw">
 												<summary><?php esc_html_e( 'Technical details', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></summary>
@@ -4893,7 +4903,16 @@ class ERP7Sync_Settings {
 					'order_invoice_paid_for_statuses' => isset( $_POST['erp7sync_order_invoice_paid_for_statuses'] ) && is_array( $_POST['erp7sync_order_invoice_paid_for_statuses'] ) ? array_map( 'sanitize_text_field', wp_unslash( $_POST['erp7sync_order_invoice_paid_for_statuses'] ) ) : array(),
 					'order_auto_register_payment' => isset( $_POST['erp7sync_order_auto_register_payment'] ) ? 'yes' : 'no',
 					'payment_gateway_journal_mapping' => isset( $_POST['erp7sync_payment_gateway_journal_mapping'] ) && is_array( $_POST['erp7sync_payment_gateway_journal_mapping'] ) ? array_map( 'absint', wp_unslash( $_POST['erp7sync_payment_gateway_journal_mapping'] ) ) : array(),
-					'order_invoice_in_payment_for_statuses' => isset( $_POST['erp7sync_order_invoice_in_payment_for_statuses'] ) && is_array( $_POST['erp7sync_order_invoice_in_payment_for_statuses'] ) ? array_map( 'sanitize_text_field', wp_unslash( $_POST['erp7sync_order_invoice_in_payment_for_statuses'] ) ) : array(),
+					// The In Payment list no longer has its own inputs — the form posts a
+					// single payment-status list. Clear the old key on save so the two
+					// cannot drift apart; the merged list above is the one that counts.
+					'order_invoice_in_payment_for_statuses' => array(),
+					// Auto-Register Payment is gone from the UI: it did exactly what
+					// ticking every status in the list above does, and the two could
+					// contradict each other (auto on, no statuses ticked, everything
+					// still paid). Anyone who had it on keeps the behaviour, expressed
+					// as statuses they can now see and change.
+					'order_auto_register_payment' => 'no',
 					'order_refund_sync_enabled' => isset( $_POST['erp7sync_order_refund_sync_enabled'] ) ? 'yes' : 'no',
 					'order_refund_auto_post' => isset( $_POST['erp7sync_order_refund_auto_post'] ) ? 'yes' : 'no',
 					'order_refund_auto_reconcile' => isset( $_POST['erp7sync_order_refund_auto_reconcile'] ) ? 'yes' : 'no',
@@ -4963,10 +4982,10 @@ class ERP7Sync_Settings {
 				// (Previously this unconditionally cleared the hook, which silently
 				// killed scheduled exports after any Orders-tab save.)
 				wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
-				$erp7sync_export_cron_on = ( $settings['order_export_cron_enabled'] ?? 'yes' ) === 'yes'
+				$erp7sync_export_cron_on = ( $settings['order_export_cron_enabled'] ?? 'no' ) === 'yes'
 					&& ( $settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
 				if ( $erp7sync_export_cron_on ) {
-					wp_schedule_event( time() + MINUTE_IN_SECONDS, $settings['order_export_frequency'] ?? 'hourly', 'erp7sync_sync_orders' );
+					wp_schedule_event( erp7sync_next_schedule_start( $settings['order_export_frequency'] ?? 'hourly' ), $settings['order_export_frequency'] ?? 'hourly', 'erp7sync_sync_orders' );
 					$logger->info( sprintf( 'Scheduled order export enabled (frequency: %s)', $settings['order_export_frequency'] ?? 'hourly' ), 'order' );
 				} else {
 					$logger->info( 'Scheduled order export disabled', 'order' );
@@ -4999,7 +5018,7 @@ class ERP7Sync_Settings {
 		$order_import_enabled = ( $unified_settings['order_import_enabled'] ?? 'no' ) === 'yes';
 		$order_import_frequency = $unified_settings['order_import_frequency'] ?? 'hourly';
 		$order_import_batch_size = absint( $unified_settings['order_import_batch_size'] ?? 50 );
-		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'yes' ) === 'yes';
+		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'no' ) === 'yes';
 		$order_export_frequency = $unified_settings['order_export_frequency'] ?? 'hourly';
 		$export_on_checkout = ( $unified_settings['order_export_on_checkout'] ?? 'no' ) === 'yes';
 		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? 'no' ) === 'yes';
@@ -5025,6 +5044,17 @@ class ERP7Sync_Settings {
 		$order_mark_invoice_paid = ( $unified_settings['order_mark_invoice_paid'] ?? 'no' ) === 'yes';
 		$order_auto_register_payment = ( $unified_settings['order_auto_register_payment'] ?? 'no' ) === 'yes';
 		$payment_gateway_journal_mapping = $unified_settings['payment_gateway_journal_mapping'] ?? array();
+		$order_force_invoice_date_to_order_date = ( $unified_settings['order_force_invoice_date_to_order_date'] ?? 'no' ) === 'yes';
+		// Statuses worth offering. Invoicing a cancelled, failed, refunded or
+		// draft order is a mistake in every store we have seen, and listing them
+		// invites the tick. Filterable for the store that disagrees.
+		$erp7sync_invoiceable_statuses = apply_filters(
+			'erp7sync_invoiceable_order_statuses',
+			array_intersect_key(
+				wc_get_order_statuses(),
+				array_flip( array( 'wc-pending', 'wc-processing', 'wc-on-hold', 'wc-completed' ) )
+			)
+		);
 		// Handle backward compatibility: convert old order_invoice_paid_for to new separate settings
 		$old_invoice_paid_for = $unified_settings['order_invoice_paid_for'] ?? null;
 		if ( $old_invoice_paid_for !== null && ! isset( $unified_settings['order_invoice_paid_for_statuses'] ) ) {
@@ -5047,6 +5077,17 @@ class ERP7Sync_Settings {
 			$order_invoice_in_payment_for_statuses = is_array( $order_invoice_in_payment_for_statuses_raw ) ? $order_invoice_in_payment_for_statuses_raw : array();
 		}
 
+		// Auto-Register Payment used to mean "pay every invoice, whatever the
+		// status". The control is gone; a store that had it on sees every offered
+		// status ticked instead — same behaviour, now visible and editable.
+		//
+		// This must run AFTER the back-compat block above, which re-reads the
+		// status lists straight from the settings and would otherwise undo it.
+		if ( $order_auto_register_payment ) {
+			$order_mark_invoice_paid = true;
+			$order_invoice_paid_for_statuses = array_keys( $erp7sync_invoiceable_statuses );
+		}
+
 		$order_refund_sync_enabled = ( $unified_settings['order_refund_sync_enabled'] ?? 'no' ) === 'yes';
 		$order_refund_auto_post = ( $unified_settings['order_refund_auto_post'] ?? 'yes' ) === 'yes';
 		$order_refund_auto_reconcile = ( $unified_settings['order_refund_auto_reconcile'] ?? 'no' ) === 'yes';
@@ -5056,7 +5097,6 @@ class ERP7Sync_Settings {
 		$order_status_sync_payment = ( $unified_settings['order_status_sync_payment'] ?? 'no' ) === 'yes';
 		$order_auto_validate = ( $unified_settings['order_auto_validate'] ?? 'no' ) === 'yes';
 		$order_auto_confirm_shipment = ( $unified_settings['order_auto_confirm_shipment'] ?? 'no' ) === 'yes';
-		$order_force_invoice_date_to_order_date = ( $unified_settings['order_force_invoice_date_to_order_date'] ?? 'no' ) === 'yes';
 		$order_creation_state = $unified_settings['order_creation_state'] ?? 'quotation';
 		$order_sync_by_status = $unified_settings['order_sync_by_status'] ?? 'all';
 		$order_sync_tax_included = ( $unified_settings['order_sync_tax_included'] ?? 'no' ) === 'yes';
@@ -5520,7 +5560,7 @@ class ERP7Sync_Settings {
 								<?php if ( $erp7sync_next_export ) : ?>
 									<p>
 										<strong><?php esc_html_e( 'Next Run:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-										<?php echo esc_html( date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $erp7sync_next_export ) ); ?>
+										<?php echo esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $erp7sync_next_export ) ); ?>
 									</p>
 									<p class="description"><?php esc_html_e( 'The cron job is scheduled and will run automatically.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 								<?php elseif ( $order_export_cron_enabled ) : ?>
@@ -5547,11 +5587,11 @@ class ERP7Sync_Settings {
 						<td>
 							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_export_invoice" name="erp7sync_order_export_invoice" value="1" <?php checked( $order_export_invoice ); ?>>
-								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically create and export invoices in Odoo for imported WooCommerce orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Create an invoice in Odoo when a WooCommerce order reaches one of these statuses. Orders that came from Odoo are left alone.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 							<div id="erp7sync_order_invoice_create_for_options" style="margin-top: 10px; <?php echo $order_export_invoice ? '' : 'display: none;'; ?>">
 								<?php
-								$order_statuses = wc_get_order_statuses();
+								$order_statuses = $erp7sync_invoiceable_statuses;
 								?>
 								<fieldset>
 									<legend class="screen-reader-text"><?php esc_html_e( 'Create Invoice For Order Statuses', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></legend>
@@ -5566,67 +5606,61 @@ class ERP7Sync_Settings {
 									<p class="description">
 										<?php esc_html_e( 'Select which WooCommerce order statuses should trigger invoice creation in Odoo. Invoices will only be created for orders with the selected statuses.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									</p>
+									<p class="description">
+										<?php esc_html_e( 'Odoo decides what can be invoiced. A product set to invoice on delivered quantities cannot be invoiced until it ships — those orders are skipped and the reason is recorded in the log.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+									</p>
+									<label class="erp7sync-check-label" style="margin-top: 10px;">
+										<input type="checkbox" id="erp7sync_order_force_invoice_date_to_order_date" name="erp7sync_order_force_invoice_date_to_order_date" value="1" <?php checked( $order_force_invoice_date_to_order_date ); ?>>
+										<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Date the invoice with the order date instead of today', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+									</label>
 								</fieldset>
 							</div>
 						</td>
 					</tr>
-					<tr>
+					<tr id="erp7sync_register_payment_row" style="<?php echo $order_export_invoice ? '' : 'display: none;'; ?>">
 						<th scope="row">
-							<label for="erp7sync_order_mark_invoice_paid"><?php esc_html_e( 'Mark Invoice as Paid / In Payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+							<label for="erp7sync_order_mark_invoice_paid"><?php esc_html_e( 'Register Payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
 							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_mark_invoice_paid" name="erp7sync_order_mark_invoice_paid" value="1" <?php checked( $order_mark_invoice_paid ); ?>>
-								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Auto-register payment or mark invoice as paid upon import. Enable payment registration to auto-reconcile; supports mapping WooCommerce payment gateways to Odoo journals', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Register a payment against the invoice in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 							<div id="erp7sync_order_invoice_paid_for_options" style="margin-top: 10px; <?php echo $order_mark_invoice_paid ? '' : 'display: none;'; ?>">
 								<?php
-								$order_statuses = wc_get_order_statuses();
+								// One list, not two.
+								//
+								// This used to offer "Mark as Paid" and "Mark as In Payment" as
+								// separate status lists, but Odoo has only one action —
+								// registering a payment — and decides the resulting state
+								// itself: In Payment until the payment is reconciled with a
+								// bank statement, Paid afterwards. Two lists promised a choice
+								// the system cannot make, so a store ticking "Paid" could get
+								// an invoice reading "In Payment" and think the setting was
+								// broken. Values saved under either old list still apply.
+								$erp7sync_pay_statuses = array_values( array_unique( array_merge(
+									is_array( $order_invoice_paid_for_statuses ) ? $order_invoice_paid_for_statuses : array(),
+									is_array( $order_invoice_in_payment_for_statuses ) ? $order_invoice_in_payment_for_statuses : array()
+								) ) );
 								?>
-								<div style="margin-bottom: 20px;">
+								<fieldset>
+									<legend class="screen-reader-text"><?php esc_html_e( 'Register Payment For Order Statuses', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></legend>
 									<label style="display: block; font-weight: 600; margin-bottom: 8px;">
-										<?php esc_html_e( 'Mark Invoice as Paid on Odoo for these statuses:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+										<?php esc_html_e( 'Register the payment when an order reaches these statuses:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									</label>
-									<div class="erp7sync-scroll-box erp7sync-scroll-box--short erp7sync-check-list">
+									<div class="erp7sync-scroll-box erp7sync-check-list">
 										<?php foreach ( $order_statuses as $status_key => $status_label ) : ?>
 											<label>
-												<input type="checkbox" name="erp7sync_order_invoice_paid_for_statuses[]" value="<?php echo esc_attr( $status_key ); ?>" <?php checked( in_array( $status_key, $order_invoice_paid_for_statuses, true ) ); ?>>
+												<input type="checkbox" name="erp7sync_order_invoice_paid_for_statuses[]" value="<?php echo esc_attr( $status_key ); ?>" <?php checked( in_array( $status_key, $erp7sync_pay_statuses, true ) ); ?>>
 												<?php echo esc_html( $status_label ); ?>
 											</label>
 										<?php endforeach; ?>
 									</div>
 									<p class="description">
-										<?php esc_html_e( 'Select which WooCommerce order statuses should trigger marking invoices as paid in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+										<?php esc_html_e( 'Odoo shows the invoice as "In Payment" until the payment is reconciled against a bank statement, and "Paid" after. That step happens in Odoo, not here.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									</p>
-								</div>
-								<div>
-									<label style="display: block; font-weight: 600; margin-bottom: 8px;">
-										<?php esc_html_e( 'Mark Invoice as In Payment on Odoo for these statuses:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-									</label>
-									<div class="erp7sync-scroll-box erp7sync-scroll-box--short erp7sync-check-list">
-										<?php foreach ( $order_statuses as $status_key => $status_label ) : ?>
-											<label>
-												<input type="checkbox" name="erp7sync_order_invoice_in_payment_for_statuses[]" value="<?php echo esc_attr( $status_key ); ?>" <?php checked( in_array( $status_key, $order_invoice_in_payment_for_statuses, true ) ); ?>>
-												<?php echo esc_html( $status_label ); ?>
-											</label>
-										<?php endforeach; ?>
-									</div>
-									<p class="description">
-										<?php esc_html_e( 'Select which WooCommerce order statuses should trigger marking invoices as in payment in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-									</p>
-								</div>
+								</fieldset>
 							</div>
-						</td>
-					</tr>
-					<tr>
-						<th scope="row">
-							<label for="erp7sync_order_auto_register_payment"><?php esc_html_e( 'Auto-Register Payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
-						</th>
-						<td>
-							<label class="erp7sync-check-label">
-								<input type="checkbox" id="erp7sync_order_auto_register_payment" name="erp7sync_order_auto_register_payment" value="1" <?php checked( $order_auto_register_payment ); ?>>
-								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Automatically register payment for all invoices upon creation (regardless of order status). This will create payment records and reconcile invoices in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-							</label>
 						</td>
 					</tr>
 					<tr>
@@ -5953,7 +5987,7 @@ class ERP7Sync_Settings {
 								<td>
 									<p>
 										<strong><?php esc_html_e( 'Next Run:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong> 
-										<?php echo esc_html( date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $next_scheduled ) ); ?>
+										<?php echo esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $next_scheduled ) ); ?>
 									</p>
 									<p class="description"><?php esc_html_e( 'The cron job is scheduled and will run automatically.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 								</td>
@@ -8133,7 +8167,26 @@ class ERP7Sync_Settings {
 		$product->set_price( (string) $price );
 		$product->set_status( 'publish' );
 		$product->set_catalog_visibility( 'visible' );
-		$product->save();
+
+		// A SKU can be held by wc_product_meta_lookup rows whose product was
+		// deleted without going through wp_delete_post(). Unhandled, that throws
+		// out of an order import over an index row rather than a real conflict.
+		try {
+			$product->save();
+		} catch ( Exception $e ) {
+			if ( '' === $sku
+				|| ! function_exists( 'erp7sync_is_orphan_sku_lookup_error' )
+				|| ! erp7sync_is_orphan_sku_lookup_error( $e->getMessage() )
+				|| erp7sync_clear_orphan_sku_lookup( $sku ) < 1
+			) {
+				return false;
+			}
+			try {
+				$product->save();
+			} catch ( Exception $retry_error ) {
+				return false;
+			}
+		}
 		$pid = $product->get_id();
 
 		if ( $odoo_template_id > 0 ) {

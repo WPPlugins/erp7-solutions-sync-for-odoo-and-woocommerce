@@ -4,7 +4,7 @@ Tags: odoo, erp, order-sync, inventory-sync, accounting
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.2.3
+Stable tag: 2.2.4
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -171,6 +171,16 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 6. WooCommerce order screen — the Odoo sale order and invoice linked directly from the order
 
 == Changelog ==
+
+= 2.2.4 =
+* Fixed - Variations of a variable product all took the parent's price in Odoo, so only the cheapest variation was priced correctly; each variation now carries its own price
+* Fixed - Product import returned no usable data, so inventory runs reported every product as failed and updated nothing
+* Fixed - Importing overwrote variation prices in WooCommerce even with Price Sync switched off; the setting is now respected for variations as it always was for simple products
+* Fixed - Products mapped to Odoo by variant reference could not be imported at all
+* Fixed - A temporary network or Odoo error during import was reported as "not a valid product ID", so the product was dropped instead of retried
+* Fixed - Progress showed 0% for an entire run, or opened at 100% with the previous run's result, when a new sync was started
+* Added - Product export now writes a per-product line to the Logs tab, as product import already did, including the Odoo record each product landed in
+* Changed - Product export and inventory sync ask Odoo for variant data in batches, roughly halving the number of requests a catalogue sync makes
 
 = 2.2.3 =
 * Fixed - Variations exported to Odoo stored the wrong Odoo variant reference, which could send stock and price updates to the wrong Odoo record; affected variations are cleared on update and re-linked on the next sync

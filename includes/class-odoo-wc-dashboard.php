@@ -138,6 +138,30 @@ class ERP7Sync_Dashboard {
 						</div>
 					</div>
 				</div>
+
+				<?php
+				// Next scheduled run. Scheduled syncs are invisible otherwise: when
+				// nothing appears to be happening there is no way to tell "waiting for
+				// the next run" from "broken", which is the single most common reading
+				// of a quiet sync screen.
+				$erp7sync_next = $this->get_next_scheduled_sync();
+				?>
+				<div class="wc-odoo-stat-card">
+					<div style="display: flex; align-items: center; justify-content: space-between;">
+						<div>
+							<h3 id="next-sync-time"><?php echo esc_html( $erp7sync_next['when'] ); ?></h3>
+							<p>
+								<?php esc_html_e( 'Next Scheduled Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+								<?php if ( '' !== $erp7sync_next['detail'] ) : ?>
+									<br /><small><?php echo esc_html( $erp7sync_next['detail'] ); ?></small>
+								<?php endif; ?>
+							</p>
+						</div>
+						<div class="wc-odoo-stat-icon" style="background: <?php echo esc_attr( $erp7sync_next['warn'] ? '#d63638' : '#2271b1' ); ?>;">
+							<span class="dashicons <?php echo esc_attr( $erp7sync_next['warn'] ? 'dashicons-warning' : 'dashicons-calendar-alt' ); ?>" style="font-size: 24px;"></span>
+						</div>
+					</div>
+				</div>
 			</div>
 
 			<?php $this->render_upgrade_card(); ?>
@@ -244,6 +268,102 @@ class ERP7Sync_Dashboard {
 	 * Upgrade card shown to free stores between the stats and recent syncs:
 	 * usage meters for the three monthly buckets + a CTA to the Plans tab.
 	 */
+	/**
+	 * Soonest upcoming scheduled sync, described for the dashboard.
+	 *
+	 * WordPress has no real scheduler: due events only fire when someone loads a
+	 * page. On a quiet store that can be a long time, and the sync screen then
+	 * looks broken rather than idle. Reporting an overdue event as overdue —
+	 * instead of a time that has already passed — is the difference between "it
+	 * is waiting for traffic" and "something is wrong".
+	 *
+	 * @return array{when:string, detail:string, warn:bool}
+	 */
+	private function get_next_scheduled_sync() {
+		// Data syncs only. erp7sync_process_queue is deliberately excluded: it runs
+		// every minute, so it would always be the soonest and the card would read
+		// "Queue drain, in 44 seconds" forever — never answering the question an
+		// admin is actually asking, which is when their products and orders move.
+		// That hook is used below as the health signal instead.
+		$hooks = array(
+			'erp7sync_sync_products'  => __( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'erp7sync_sync_orders'    => __( 'Order sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'erp7sync_sync_stock'     => __( 'Stock sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'erp7sync_sync_customers' => __( 'Customer sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'erp7sync_sync_price'     => __( 'Price sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		);
+
+		$soonest = 0;
+		$label   = '';
+		foreach ( $hooks as $hook => $hook_label ) {
+			$ts = wp_next_scheduled( $hook );
+			if ( ! $ts ) {
+				continue;
+			}
+			if ( 0 === $soonest || $ts < $soonest ) {
+				$soonest = (int) $ts;
+				$label   = $hook_label;
+			}
+		}
+
+		// The every-minute drain is the honest indicator of whether WordPress is
+		// running scheduled work at all. If that is badly overdue, nothing else
+		// will run on time either, whatever the next sync claims.
+		$drain = wp_next_scheduled( 'erp7sync_process_queue' );
+		if ( $drain && $drain < ( time() - 300 ) ) {
+			return array(
+				'when'   => __( 'Cron not running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: %s: how long the queue drain has been overdue */
+				'detail' => sprintf(
+					__( 'Queue drain overdue by %s — WordPress cron only runs when your site gets traffic, so scheduled syncs are stalled', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					human_time_diff( $drain, time() )
+				),
+				'warn'   => true,
+			);
+		}
+
+		if ( 0 === $soonest ) {
+			return array(
+				'when'   => __( 'Not scheduled', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'detail' => __( 'No sync is scheduled — save settings to reschedule', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'warn'   => true,
+			);
+		}
+
+		$now  = time();
+		// wp_date(), not date_i18n(): wp_next_scheduled() returns a real Unix
+		// timestamp, and date_i18n() expects one that already has the site offset
+		// applied — feeding it a true UTC value prints UTC no matter what timezone
+		// the store is set to.
+		$time = wp_date( get_option( 'time_format' ), $soonest );
+
+		// Overdue by more than a couple of minutes means the scheduler is not
+		// running, not that the event is imminent.
+		if ( $soonest < ( $now - 120 ) ) {
+			return array(
+				'when'   => __( 'Overdue', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: 1: sync name, 2: how long it has been due */
+				'detail' => sprintf(
+					__( '%1$s due %2$s ago — WordPress cron only runs when your site gets traffic', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$label,
+					human_time_diff( $soonest, $now )
+				),
+				'warn'   => true,
+			);
+		}
+
+		return array(
+			'when' => $time,
+			/* translators: 1: sync name, 2: time until it runs */
+			'detail' => sprintf(
+				__( '%1$s, in %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$label,
+				human_time_diff( $now, max( $soonest, $now ) )
+			),
+			'warn' => false,
+		);
+	}
+
 	private function render_upgrade_card() {
 		$usage   = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
 		$buckets = ( is_array( $usage ) && ! empty( $usage['buckets'] ) && is_array( $usage['buckets'] ) ) ? $usage['buckets'] : array();
