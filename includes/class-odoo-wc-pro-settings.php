@@ -344,9 +344,12 @@ class ERP7Sync_Pro_Settings {
 					$unified_settings['product_import_include_description'] = isset( $_POST['erp7sync_product_import_include_description'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_include_images'] = isset( $_POST['erp7sync_product_import_include_images'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_include_other_data'] = isset( $_POST['erp7sync_product_import_include_other_data'] ) ? 'yes' : 'no';
+					$unified_settings['product_import_ecommerce_description'] = isset( $_POST['erp7sync_product_import_ecommerce_description'] ) ? 'yes' : 'no';
+					$unified_settings['product_import_ecommerce_gallery'] = isset( $_POST['erp7sync_product_import_ecommerce_gallery'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_exclude_categories'] = $exclude_categories;
 					$unified_settings['product_export_images'] = isset( $_POST['erp7sync_product_export_images'] ) ? 'yes' : 'no';
 					$unified_settings['product_export_images_update'] = isset( $_POST['erp7sync_product_export_images_update'] ) ? 'yes' : 'no';
+					$unified_settings['product_export_categories'] = isset( $_POST['erp7sync_product_export_categories'] ) ? 'yes' : 'no';
 
 					// Update cron schedule for product sync
 				wp_clear_scheduled_hook( 'erp7sync_sync_products' );
@@ -426,8 +429,17 @@ class ERP7Sync_Pro_Settings {
 		$import_attributes_as = $unified_settings['product_import_attributes_as'] ?? ( ( $unified_settings['product_import_attributes'] ?? 'no' ) === 'yes' ? 'global' : 'local' );
 		$exclude_categories = $unified_settings['product_import_exclude_categories'] ?? array();
 		$include_description = ( $unified_settings['product_import_include_description'] ?? 'yes' ) === 'yes';
+		$import_ecommerce_description = ( $unified_settings['product_import_ecommerce_description'] ?? 'no' ) === 'yes';
+		$import_ecommerce_gallery = ( $unified_settings['product_import_ecommerce_gallery'] ?? 'no' ) === 'yes';
+		// Written by the eCommerce import job's fields_get probe. Absent means it has
+		// not run yet, which is not the same as the module being missing.
+		$ecommerce_probe = get_transient( 'erp7sync_odoo_ecommerce_fields' );
+		$ecommerce_module_missing = is_array( $ecommerce_probe )
+			&& '' === ( $ecommerce_probe['description'] ?? '' )
+			&& '' === ( $ecommerce_probe['gallery'] ?? '' );
 		$export_images = ( $unified_settings['product_export_images'] ?? 'yes' ) === 'yes';
 		$export_images_update = ( $unified_settings['product_export_images_update'] ?? 'yes' ) === 'yes';
+		$export_categories = ( $unified_settings['product_export_categories'] ?? 'yes' ) === 'yes';
 
 		// Inventory sync specific settings
 		$inventory_sync_warehouses = $unified_settings['inventory_sync_warehouses'] ?? array();
@@ -737,6 +749,25 @@ class ERP7Sync_Pro_Settings {
 						</td>
 					</tr>
 					<tr>
+						<th scope="row"><?php esc_html_e( 'Odoo eCommerce Data', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+						<td>
+							<fieldset>
+								<label style="display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px;">
+									<input type="checkbox" id="erp7sync_product_import_ecommerce_description" name="erp7sync_product_import_ecommerce_description" value="1" <?php checked( $import_ecommerce_description ); ?>>
+									<span><?php esc_html_e( 'Import eCommerce Description', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								</label><br>
+								<label style="display: inline-flex; align-items: center; gap: 8px;">
+									<input type="checkbox" id="erp7sync_product_import_ecommerce_gallery" name="erp7sync_product_import_ecommerce_gallery" value="1" <?php checked( $import_ecommerce_gallery ); ?>>
+									<span><?php esc_html_e( 'Import eCommerce Media (product gallery)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								</label>
+								<p class="description"><?php esc_html_e( 'Requires the eCommerce (Website Sale) module in Odoo. The description replaces the WooCommerce long description; the media replaces the WooCommerce product gallery, in Odoo\'s order. The featured image still comes from the product image.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<?php if ( $ecommerce_module_missing ) : ?>
+									<p class="description" style="margin-top: 4px; color: #d63638;"><?php esc_html_e( 'This Odoo database has no eCommerce description or product media fields — the eCommerce (Website Sale) module does not look installed. These two settings are skipped until it is.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<?php endif; ?>
+							</fieldset>
+						</td>
+					</tr>
+					<tr>
 						<th scope="row">
 							<label for="erp7sync_product_import_exclude_categories"><?php esc_html_e( 'Exclude Products by Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
@@ -750,6 +781,17 @@ class ERP7Sync_Pro_Settings {
 							</select>
 							<p class="description"><?php esc_html_e( 'Select categories to exclude from product import. Products in these categories will not be imported.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'Tip: Use Ctrl+click (Windows/Linux) or Cmd+click (Mac) to select or deselect multiple items.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_product_export_categories"><?php esc_html_e( 'Export Product Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_product_export_categories" name="erp7sync_product_export_categories" value="1" <?php checked( $export_categories ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Create missing Odoo categories from WooCommerce (including parents) and set the product\'s Odoo category after export. Off leaves Odoo categories untouched.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
 						</td>
 					</tr>
 					<tr>
@@ -3887,6 +3929,7 @@ class ERP7Sync_Pro_Settings {
 		update_option( 'erp7sync_realtime_sync_remaining', $total );
 		update_option( 'erp7sync_realtime_sync_processed', 0 );
 		update_option( 'erp7sync_realtime_sync_logs', array() );
+		update_option( 'erp7sync_product_export_category_refresh_pending', 1, false );
 
 		$this->add_realtime_log( $logs, 'Starting product export to Odoo (queued)...', 'info' );
 		$this->add_realtime_log( $logs, sprintf( 'Found %d products to export', $total ), 'info' );

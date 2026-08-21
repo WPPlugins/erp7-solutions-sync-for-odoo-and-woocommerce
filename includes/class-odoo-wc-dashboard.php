@@ -487,37 +487,8 @@ class ERP7Sync_Dashboard {
 			);
 		}
 
-		// Get last sync time — only from actual sync activity (orders, products,
-		// customers, inventory). Connection tests, cache refreshes, and bootstrap
-		// logs must not count: a freshly connected store has never synced.
-		$sync_contexts = apply_filters(
-			'erp7sync_dashboard_sync_log_contexts',
-			array(
-				'order',
-				'order-import',
-				'order-export',
-				'product',
-				'product-import',
-				'product-export',
-				'customer',
-				'customer-import',
-				'customer-export',
-				'inventory',
-				'stock',
-				'price',
-			)
-		);
-		$log_table            = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
-		$context_placeholders = implode( ', ', array_fill( 0, count( $sync_contexts ), '%s' ) );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Read-only query on the plugin's own escaped log table; placeholders built from a fixed list.
-		$last_sync_time = $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT MAX(log_time) FROM `{$log_table}` WHERE log_type != 'debug' AND log_context IN ( {$context_placeholders} )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				$sync_contexts
-			)
-		);
-		$last_sync = $last_sync_time
-			? human_time_diff( strtotime( $last_sync_time ), current_time( 'timestamp' ) ) . ' ' . __( 'ago', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+		$last_sync = function_exists( 'erp7sync_get_last_sync_label' )
+			? erp7sync_get_last_sync_label()
 			: __( 'Never', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 
 		return array(

@@ -50,7 +50,9 @@ class ERP7Sync_Pro_Cron {
 	 */
 	public function process_pro_queues_in_dispatcher( $has_more ) {
 		$has_more = $this->process_api_queue_products( false ) || $has_more;
+		$has_more = $this->process_api_queue_product_export_extras( false ) || $has_more;
 		$has_more = $this->process_api_queue_product_import( false ) || $has_more;
+		$has_more = $this->process_api_queue_product_import_extras( false ) || $has_more;
 		$has_more = $this->process_api_queue_inventory_sync( false ) || $has_more;
 		$has_more = $this->process_api_queue_customers( false ) || $has_more;
 		$has_more = $this->process_api_queue_customer_import( false ) || $has_more;
@@ -557,6 +559,10 @@ class ERP7Sync_Pro_Cron {
 
 		$did_work = false;
 
+		if ( ! $this->maybe_refresh_product_category_mappings( $middleware_api ) ) {
+			return true;
+		}
+
 		// Apply results a batched callback stored on rows. The callback only
 		// records each row's slice so it can ack inside the connector's 15s
 		// window; the WooCommerce writes happen here. Same split product import
@@ -758,6 +764,7 @@ class ERP7Sync_Pro_Cron {
 						'message' => sprintf( '↷ Product %d unchanged since last sync — skipped', $unchanged_id ),
 						'type'    => 'info',
 					);
+					$this->queue_product_export_extras_for_mapped_product( (int) $unchanged_id, false );
 					// Counted separately so the closing line can say how much of the
 					// run was real work. These rows complete without touching Odoo,
 					// so reporting them as "synced" overstates what happened.
@@ -844,6 +851,290 @@ class ERP7Sync_Pro_Cron {
 		return ( $pending > 0 || $to_apply > 0 );
 	}
 
+	/**
+	 * One-time-per-run Odoo category tree refresh. False means retry next tick and do not dispatch products.
+	 *
+	 * @param ERP7Sync_API_JSON2 $api API client.
+	 * @return bool
+	 */
+	private function maybe_refresh_product_category_mappings( $api ) {
+		if ( ! get_option( 'erp7sync_product_export_category_refresh_pending', false ) ) {
+			return true;
+		}
+		if ( function_exists( 'erp7sync_get_setting' ) && 'yes' !== erp7sync_get_setting( 'product_export_categories', 'yes' ) ) {
+			delete_option( 'erp7sync_product_export_category_refresh_pending' );
+			return true;
+		}
+		if ( ! $api || ! method_exists( $api, 'refresh_product_category_mappings' ) ) {
+			return true;
+		}
+
+		$lock = 'erp7sync_product_export_category_refresh_lock';
+		if ( get_transient( $lock ) ) {
+			return false;
+		}
+		set_transient( $lock, 1, 120 );
+
+		try {
+			$result = $api->refresh_product_category_mappings();
+		} catch ( Exception $e ) {
+			delete_transient( $lock );
+			if ( $this->logger ) {
+				$this->logger->warning( 'Category mapping refresh exception: ' . $e->getMessage(), 'product' );
+			}
+			return false;
+		}
+		delete_transient( $lock );
+
+		if ( is_wp_error( $result ) ) {
+			if ( $this->logger ) {
+				$this->logger->warning( 'Category mapping refresh failed: ' . $result->get_error_message(), 'product' );
+			}
+			return false;
+		}
+
+		delete_option( 'erp7sync_product_export_category_refresh_pending' );
+		if ( $this->logger ) {
+			$this->logger->info( sprintf( 'Category mapping refresh complete: %d WooCommerce term(s) mapped.', (int) $result ), 'product' );
+		}
+		return true;
+	}
+
+	/**
+	 * Enqueue extras for a product that already has `_odoo_product_id`.
+	 *
+	 * @param int  $product_id           Woo product ID.
+	 * @param bool $template_was_created Whether the Odoo template was just created.
+	 * @return void
+	 */
+	private function queue_product_export_extras_for_mapped_product( $product_id, $template_was_created = false ) {
+		$product_id  = absint( $product_id );
+		$template_id = $product_id ? absint( get_post_meta( $product_id, '_odoo_product_id', true ) ) : 0;
+		if ( ! $template_id || ! function_exists( 'erp7sync_queue_product_export_extras' ) ) {
+			return;
+		}
+		erp7sync_queue_product_export_extras( $product_id, $template_id, $template_was_created );
+	}
+
+	/**
+	 * Process post-export extras (categ_id + featured image). JSON-2 writes, queue=0.
+	 *
+	 * @param bool $reschedule Whether to chain another dispatcher tick.
+	 * @return bool Whether more extras work remains.
+	 */
+	public function process_api_queue_product_export_extras( $reschedule = true ) {
+		if ( function_exists( 'erp7sync_flow_enabled' )
+			&& ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT_EXTRAS ) ) {
+			return false;
+		}
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return false;
+		}
+
+		$api_queue  = new ERP7Sync_Api_Queue();
+		$batch_size = max( 1, min( 20, (int) apply_filters( 'erp7sync_product_export_extras_per_tick', 5 ) ) );
+		$rows       = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT_EXTRAS, $batch_size );
+		if ( empty( $rows ) ) {
+			$pending = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT_EXTRAS, ERP7Sync_Api_Queue::STATUS_PENDING );
+			return $pending > 0;
+		}
+
+		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
+			if ( $this->logger ) {
+				$this->logger->error( 'Product export extras: ERP7Sync_API_JSON2 not loaded', 'product' );
+			}
+			return false;
+		}
+		$api = new ERP7Sync_API_JSON2();
+
+		foreach ( $rows as $row ) {
+			$product_id            = isset( $row['payload']['product_id'] ) ? absint( $row['payload']['product_id'] ) : 0;
+			$template_id           = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
+			$template_was_created  = ! empty( $row['payload']['template_was_created'] );
+
+			if ( ! $product_id || ! $template_id ) {
+				$api_queue->mark_failed( $row['id'], __( 'Invalid product_id or template_id in extras payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				continue;
+			}
+
+			$product = wc_get_product( $product_id );
+			if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
+				$api_queue->mark_failed( $row['id'], __( 'Product not found for export extras', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				continue;
+			}
+
+			$result = $api->apply_product_export_extras( $product, $template_id, $template_was_created );
+			if ( is_wp_error( $result ) ) {
+				$message = $result->get_error_message();
+				if ( $this->logger ) {
+					$this->logger->warning(
+						sprintf( 'Product export extras: product %d template %d — %s', $product_id, $template_id, $message ),
+						'product'
+					);
+				}
+				if ( function_exists( 'erp7sync_is_transient_sync_failure' ) && erp7sync_is_transient_sync_failure( $message ) ) {
+					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ), $message, false );
+				} else {
+					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ), $message, true );
+				}
+				continue;
+			}
+
+			$api_queue->mark_completed( $row['id'] );
+			if ( $this->logger ) {
+				$this->logger->info(
+					sprintf( 'Product export extras completed for product %d (template %d).', $product_id, $template_id ),
+					'product'
+				);
+			}
+		}
+
+		$pending = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT_EXTRAS, ERP7Sync_Api_Queue::STATUS_PENDING );
+		if ( $reschedule && $pending > 0 ) {
+			$this->schedule_api_queue_all( 5 );
+		}
+		return $pending > 0;
+	}
+
+	/**
+	 * Process the deferred Odoo eCommerce import (description + gallery).
+	 *
+	 * Deliberately asymmetric with the export-extras worker: this type is NOT a
+	 * member of erp7sync_product_flow_busy(), so outstanding rows here can never
+	 * hold up a product import — but the reverse gate below means these rows sit
+	 * still until the import, export and inventory queues have drained. That is
+	 * what makes the eCommerce work run *after* the product import rather than
+	 * competing with it for the Odoo rate budget.
+	 *
+	 * @param bool $reschedule Whether to chain another dispatcher tick.
+	 * @return bool Whether more eCommerce import work remains.
+	 */
+	public function process_api_queue_product_import_extras( $reschedule = true ) {
+		if ( function_exists( 'erp7sync_flow_enabled' )
+			&& ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS ) ) {
+			return false;
+		}
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return false;
+		}
+
+		$api_queue = new ERP7Sync_Api_Queue();
+		$pending   = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS, ERP7Sync_Api_Queue::STATUS_PENDING );
+
+		// Stand aside while any product flow is still moving.
+		if ( function_exists( 'erp7sync_product_flow_busy' ) ) {
+			$busy = erp7sync_product_flow_busy( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS );
+			if ( '' !== $busy ) {
+				return $pending > 0;
+			}
+		}
+
+		$batch_size = max( 1, min( 100, (int) apply_filters( 'erp7sync_product_import_extras_per_tick', 50 ) ) );
+		$rows       = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS, $batch_size );
+		if ( empty( $rows ) ) {
+			return $pending > 0;
+		}
+
+		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
+			if ( $this->logger ) {
+				$this->logger->error( 'Product import extras: ERP7Sync_API_JSON2 not loaded', 'product-import' );
+			}
+			return false;
+		}
+		$api = new ERP7Sync_API_JSON2();
+
+		// One read tells us which of this batch have anything worth fetching.
+		// On a typical catalogue almost none do, and those get closed out below
+		// without a single further Odoo call.
+		$batch_templates = array();
+		foreach ( $rows as $row ) {
+			$tid = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
+			if ( $tid ) {
+				$batch_templates[] = $tid;
+			}
+		}
+
+		$needs_extras = $api->filter_templates_needing_import_extras( $batch_templates );
+		if ( is_wp_error( $needs_extras ) ) {
+			// Detection failed: fall back to the per-product path rather than
+			// wrongly closing rows that may well have content.
+			if ( $this->logger ) {
+				$this->logger->warning(
+					'Product import extras: batch detection failed, falling back per product — ' . $needs_extras->get_error_message(),
+					'product-import'
+				);
+			}
+			$needs_extras = array();
+		}
+
+		foreach ( $rows as $row ) {
+			$product_id  = isset( $row['payload']['product_id'] ) ? absint( $row['payload']['product_id'] ) : 0;
+			$template_id = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
+
+			if ( ! $product_id || ! $template_id ) {
+				$api_queue->mark_failed( $row['id'], __( 'Invalid product_id or template_id in eCommerce import payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				continue;
+			}
+
+			$product = wc_get_product( $product_id );
+			if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
+				$api_queue->mark_failed( $row['id'], __( 'Product not found for eCommerce import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				continue;
+			}
+
+			// Odoo has nothing for this product. Skip unless a previous run left
+			// a gallery here — that has to be cleared, and clearing is local.
+			if ( isset( $needs_extras[ $template_id ] ) && false === $needs_extras[ $template_id ]
+				&& '' === (string) get_post_meta( $product_id, '_erp7sync_gallery_signature', true ) ) {
+				$api_queue->mark_completed( $row['id'] );
+				continue;
+			}
+
+			if ( function_exists( 'erp7sync_set_import_extras_activity' ) ) {
+				erp7sync_set_import_extras_activity(
+					sprintf(
+						/* translators: %s: product name. */
+						__( 'Importing "%s"', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$product->get_name()
+					)
+				);
+			}
+
+			$result = $api->apply_product_import_extras( $product, $template_id );
+			if ( is_wp_error( $result ) ) {
+				$message = $result->get_error_message();
+				if ( $this->logger ) {
+					$this->logger->warning(
+						sprintf( 'Product import extras: product %d template %d — %s', $product_id, $template_id, $message ),
+						'product-import'
+					);
+				}
+				if ( function_exists( 'erp7sync_is_transient_sync_failure' ) && erp7sync_is_transient_sync_failure( $message ) ) {
+					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ), $message, false );
+				} else {
+					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ), $message, true );
+				}
+				continue;
+			}
+
+			$api_queue->mark_completed( $row['id'] );
+			if ( $this->logger ) {
+				$this->logger->info(
+					sprintf( 'Media import row completed for product %d (template %d).', $product_id, $template_id ),
+					'product-import'
+				);
+			}
+		}
+
+		$pending = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS, ERP7Sync_Api_Queue::STATUS_PENDING );
+		if ( 0 === $pending && function_exists( 'erp7sync_set_import_extras_activity' ) ) {
+			erp7sync_set_import_extras_activity( '' );
+		}
+		if ( $reschedule && $pending > 0 ) {
+			$this->schedule_api_queue_all( 5 );
+		}
+		return $pending > 0;
+	}
 
 	/**
 	 * Process API request queue for product import (Odoo -> WooCommerce).

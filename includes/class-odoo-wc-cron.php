@@ -1328,7 +1328,7 @@ class ERP7Sync_Cron {
 			$this->logger->info( 'API queue cleanup cron scheduled (every 2 hours)', 'queue' );
 		}
 
-		// Schedule log pruning (daily) - deletes odoo_logs rows older than 30 days
+		// Schedule log pruning (daily) — default keep 7 days.
 		if ( ! wp_next_scheduled( 'erp7sync_cleanup_logs' ) ) {
 			wp_schedule_event( time(), 'daily', 'erp7sync_cleanup_logs' );
 			$this->logger->info( 'Log pruning cron scheduled (daily)', 'cron' );
@@ -1883,9 +1883,16 @@ class ERP7Sync_Cron {
 	 * @return void
 	 */
 	public function cleanup_old_logs() {
-		$deleted = $this->logger->clear_old_logs( 30 );
+		$days = (int) apply_filters( 'erp7sync_log_retention_days', 7 );
+		if ( $days < 1 ) {
+			$days = 7;
+		}
+		$deleted = $this->logger->clear_old_logs( $days );
 		if ( $deleted ) {
-			$this->logger->info( sprintf( 'Log pruning: deleted %d log entries older than 30 days', (int) $deleted ), 'cron' );
+			$this->logger->info(
+				sprintf( 'Log pruning: deleted %d log entries older than %d days', (int) $deleted, $days ),
+				'cron'
+			);
 		}
 	}
 

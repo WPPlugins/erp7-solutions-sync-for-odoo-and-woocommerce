@@ -563,6 +563,7 @@ class ERP7Sync_Product_Sync {
 					sprintf( 'Product %d already exists and update is disabled', $existing_product_id ),
 					'product-import'
 				);
+				$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id );
 				return $existing_product_id;
 			}
 
@@ -584,6 +585,7 @@ class ERP7Sync_Product_Sync {
 							sprintf( 'Product %d unchanged in Odoo since %s — no WooCommerce update needed', $existing_product_id, $erp7sync_incoming_written ),
 							'product-import'
 						);
+						$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id );
 						return $existing_product_id;
 					}
 				}
@@ -766,6 +768,8 @@ class ERP7Sync_Product_Sync {
 				update_post_meta( $product_id, '_erp7sync_odoo_write_date', trim( (string) $odoo_product_data['write_date'] ) );
 			}
 
+			$this->maybe_queue_ecommerce_extras( $product_id, $odoo_id );
+
 			return $product_id;
 
 		} catch ( Exception $e ) {
@@ -833,42 +837,46 @@ class ERP7Sync_Product_Sync {
 			return;
 		}
 
-		$binary = base64_decode( $image_b64, true );
-		if ( false === $binary || '' === $binary ) {
+		$filename  = 'odoo-product-' . ( $odoo_id ? absint( $odoo_id ) : absint( $product_id ) ) . '.jpg';
+		$title     = 'Odoo Product ' . ( $odoo_id ? absint( $odoo_id ) : absint( $product_id ) );
+		$attach_id = erp7sync_sideload_base64_image( $image_b64, $filename, $product_id, $title );
+		if ( is_wp_error( $attach_id ) ) {
 			return;
-		}
-
-		if ( ! function_exists( 'wp_generate_attachment_metadata' ) ) {
-			require_once ABSPATH . 'wp-admin/includes/image.php';
-		}
-
-		$filename = 'odoo-product-' . ( $odoo_id ? absint( $odoo_id ) : absint( $product_id ) ) . '.jpg';
-		$upload = wp_upload_bits( $filename, null, $binary );
-		if ( ! empty( $upload['error'] ) || empty( $upload['file'] ) ) {
-			return;
-		}
-
-		$file_path = $upload['file'];
-		$filetype  = wp_check_filetype( $file_path, null );
-		$attachment = array(
-			'post_mime_type' => $filetype['type'] ? $filetype['type'] : 'image/jpeg',
-			'post_title'     => $odoo_id ? ( 'Odoo Product ' . absint( $odoo_id ) ) : ( 'Odoo Product ' . absint( $product_id ) ),
-			'post_content'   => '',
-			'post_status'    => 'inherit',
-		);
-
-		$attach_id = wp_insert_attachment( $attachment, $file_path, $product_id );
-		if ( ! $attach_id || is_wp_error( $attach_id ) ) {
-			return;
-		}
-
-		$attach_data = wp_generate_attachment_metadata( $attach_id, $file_path );
-		if ( is_array( $attach_data ) ) {
-			wp_update_attachment_metadata( $attach_id, $attach_data );
 		}
 
 		set_post_thumbnail( $product_id, $attach_id );
 		update_post_meta( $product_id, '_odoo_image_hash', $hash );
+	}
+
+	/**
+	 * Queue the Odoo eCommerce description + gallery for this product.
+	 *
+	 * Runs as its own queue row rather than inline: the eCommerce gallery is
+	 * base64 and would otherwise make every import wait on megabytes of image
+	 * data. Called from every successful exit of import_from_odoo(), including
+	 * the two skip paths, so switching the settings on backfills a catalogue
+	 * that has already been imported.
+	 *
+	 * @param int $product_id WooCommerce product ID.
+	 * @param int $odoo_id    Odoo product.template ID.
+	 * @return void
+	 */
+	private function maybe_queue_ecommerce_extras( $product_id, $odoo_id ) {
+		if ( ! function_exists( 'erp7sync_queue_product_import_extras' ) ) {
+			return;
+		}
+
+		$product_id = absint( $product_id );
+		$odoo_id    = absint( $odoo_id );
+		if ( ! $odoo_id && $product_id ) {
+			$odoo_id = absint( get_post_meta( $product_id, '_odoo_product_id', true ) );
+		}
+
+		if ( ! $product_id || ! $odoo_id ) {
+			return;
+		}
+
+		erp7sync_queue_product_import_extras( $product_id, $odoo_id );
 	}
 
 	/**

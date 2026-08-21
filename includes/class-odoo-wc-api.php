@@ -600,6 +600,24 @@ class ERP7Sync_API {
 	}
 
 	/**
+	 * Fetch Odoo sales teams (crm.team).
+	 *
+	 * The cache manager resolves entities against THIS class, not the backend,
+	 * so a backend-only method leaves the entity permanently uncached and its
+	 * dropdown empty.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @return array|WP_Error Array of sales teams or WP_Error on failure.
+	 */
+	public function get_sales_teams( $company_id = null ) {
+		$backend = $this->get_backend();
+		if ( ! method_exists( $backend, 'get_sales_teams' ) ) {
+			return new WP_Error( 'unsupported', __( 'Sales teams are not available on this connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		return $backend->get_sales_teams( $company_id );
+	}
+
+	/**
 	 * Fetch analytic accounts/cost centers.
 	 *
 	 * @param int|null $company_id Company ID to filter by.

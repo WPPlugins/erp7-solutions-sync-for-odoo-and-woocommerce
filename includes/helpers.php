@@ -249,6 +249,13 @@ function erp7sync_sync_flows() {
 			'prefix'     => 'erp7sync_product_import',
 			'queue_type' => 'product_import',
 		),
+		'product_import_extras' => array(
+			'label'      => __( 'Importing media', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'flag'       => 'erp7sync_product_import_extras_running',
+			'flag_type'  => 'option',
+			'prefix'     => 'erp7sync_product_import_extras',
+			'queue_type' => 'product_import_extras',
+		),
 		'customer_export' => array(
 			'label'      => __( 'Customer export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'flag'       => 'erp7sync_customer_export_running',
@@ -897,7 +904,9 @@ function erp7sync_flow_enabled( $type ) {
 			break;
 
 		case 'product_export':
+		case 'product_export_extras':
 		case 'product_import':
+		case 'product_import_extras':
 			$enabled = $on( 'product_sync_enabled', 'yes' );
 			break;
 
@@ -1087,6 +1096,16 @@ function erp7sync_is_transient_sync_failure( $message ) {
 		return false;
 	}
 	$patterns = array(
+		// An expired or missing session is recoverable by re-authenticating, which
+		// middleware_request now does on 401. Anything that still reaches here —
+		// a token that aged out between the check and the send, say — deserves
+		// another attempt rather than a permanent FAILED against the order: a long
+		// export can easily outlive its token, and 789 orders were written off for
+		// exactly that reason.
+		'token has expired',
+		'token is missing',
+		'jwt expired',
+		'please login again',
 		'too many requests',
 		'rate limit',
 		'rate-limited',
@@ -1318,10 +1337,26 @@ function erp7sync_get_active_syncs() {
 			$seen_queue_types[ $queue_type ] = count( $active );
 		}
 
+		// The eCommerce flow deliberately stands aside while any product flow is
+		// still moving, so listing it then would park a 0% bar under the import
+		// for its whole run. Stay out of the widget until it can actually work;
+		// the flag is untouched, so it still finalizes normally afterwards.
+		$note = '';
+		if ( 'product_import_extras' === $key ) {
+			$blocking = function_exists( 'erp7sync_product_flow_busy' )
+				? erp7sync_product_flow_busy( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS )
+				: '';
+			if ( '' !== $blocking ) {
+				continue;
+			}
+			$note = (string) get_option( 'erp7sync_product_import_extras_activity', '' );
+		}
+
 		$active[] = array(
 			'key'           => $key,
 			'keys'          => array( $key ),
 			'label'         => $label,
+			'note'          => $note,
 			'total'         => $total,
 			'completed'     => $completed,
 			'remaining'     => $remaining,
@@ -3566,6 +3601,7 @@ function erp7sync_render_sync_widget() {
 			stopAll.hidden = syncs.length < 2;
 			body.innerHTML = syncs.map( function( s ) {
 				var notes = [];
+				if ( s.note ) { notes.push( s.note ); }
 				if ( s.failed > 0 ) { notes.push( i18n.failed.replace( '%d', s.failed ) ); }
 				if ( s.quota_skipped > 0 ) { notes.push( i18n.skipped.replace( '%d', s.quota_skipped ) ); }
 				return '<div class="erp7sync-sw__row">' +
@@ -3967,6 +4003,7 @@ function erp7sync_product_flow_busy( $except = '' ) {
 	}
 	$types = array(
 		ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT,
+		ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT_EXTRAS,
 		ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT,
 		ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC,
 	);
@@ -4021,4 +4058,247 @@ function erp7sync_export_payload_hash( array $prepared ) {
 
 	$encoded = wp_json_encode( $prepared );
 	return false === $encoded ? '' : md5( $encoded );
+}
+
+/**
+ * Queue post-export category + featured-image work after a product has an Odoo template id.
+ *
+ * Independent of `_erp7sync_export_hash`: skip-unchanged product bodies still
+ * enqueue extras so a re-run backfills images/categories the old exporter skipped.
+ *
+ * @param int  $product_id           WooCommerce product ID.
+ * @param int  $template_id          Odoo product.template ID.
+ * @param bool $template_was_created Whether Odoo just created this template.
+ * @return int|false Queue row ID or false.
+ */
+function erp7sync_queue_product_export_extras( $product_id, $template_id, $template_was_created = false ) {
+	$product_id  = absint( $product_id );
+	$template_id = absint( $template_id );
+	if ( ! $product_id || ! $template_id || ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		return false;
+	}
+
+	$api_queue = new ERP7Sync_Api_Queue();
+	$row_id    = $api_queue->enqueue(
+		ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT_EXTRAS,
+		array(
+			'product_id'           => $product_id,
+			'template_id'          => $template_id,
+			'template_was_created' => $template_was_created ? 1 : 0,
+		)
+	);
+
+	if ( $row_id && ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+		wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
+	}
+
+	return $row_id;
+}
+
+/**
+ * Whether either half of the Odoo eCommerce import is switched on.
+ *
+ * Both halves need the Odoo eCommerce (Website Sale) module, so they are opt-in
+ * and default to off.
+ *
+ * @return bool
+ */
+function erp7sync_ecommerce_import_enabled() {
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	$settings = is_array( $settings ) ? $settings : array();
+
+	$description = ( isset( $settings['product_import_ecommerce_description'] ) ? $settings['product_import_ecommerce_description'] : 'no' ) === 'yes';
+	$gallery     = ( isset( $settings['product_import_ecommerce_gallery'] ) ? $settings['product_import_ecommerce_gallery'] : 'no' ) === 'yes';
+
+	return $description || $gallery;
+}
+
+/**
+ * Queue the Odoo eCommerce description + gallery import for a product.
+ *
+ * The eCommerce gallery is base64 and can run to several megabytes per product,
+ * so it must never ride along inside the product import itself. This defers it
+ * to its own queue row, drained after the import queue has emptied.
+ *
+ * Deliberately independent of `_erp7sync_odoo_write_date`: products the main
+ * import skips as unchanged still enqueue, so switching either setting on
+ * backfills a catalogue that was already imported.
+ *
+ * @param int $product_id  WooCommerce product ID.
+ * @param int $template_id Odoo product.template ID.
+ * @return int|false Queue row ID, or false when nothing was queued.
+ */
+function erp7sync_queue_product_import_extras( $product_id, $template_id ) {
+	$product_id  = absint( $product_id );
+	$template_id = absint( $template_id );
+	if ( ! $product_id || ! $template_id || ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		return false;
+	}
+
+	if ( ! erp7sync_ecommerce_import_enabled() ) {
+		return false;
+	}
+
+	$api_queue = new ERP7Sync_Api_Queue();
+	$row_id    = $api_queue->enqueue(
+		ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS,
+		array(
+			'product_id'  => $product_id,
+			'template_id' => $template_id,
+		)
+	);
+
+	if ( $row_id ) {
+		// Lights up the global sync widget. Cleared generically by
+		// erp7sync_finalize_completed_syncs() once the queue drains.
+		update_option( 'erp7sync_product_import_extras_running', 1, false );
+	}
+
+	if ( $row_id && ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+		wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
+	}
+
+	return $row_id;
+}
+
+/**
+ * Report what the eCommerce import is doing right now, for the sync widget.
+ *
+ * One option write per queue row rather than per image: the detail is for a
+ * human watching a progress bar, and a per-image write would be real churn on
+ * a large catalogue for something nobody could read at that speed.
+ *
+ * @param string $text Short human-readable activity, or '' to clear.
+ * @return void
+ */
+function erp7sync_set_import_extras_activity( $text ) {
+	$text = sanitize_text_field( (string) $text );
+	if ( '' === $text ) {
+		delete_option( 'erp7sync_product_import_extras_activity' );
+		return;
+	}
+	update_option( 'erp7sync_product_import_extras_activity', $text, false );
+}
+
+/**
+ * Rename an image file to match the format its bytes actually are.
+ *
+ * Falls back to the supplied name whenever the format cannot be read, or when
+ * WordPress would not accept the detected extension as an upload.
+ *
+ * @param string $binary   Decoded image bytes.
+ * @param string $filename Proposed file name.
+ * @return string File name, possibly with a corrected extension.
+ */
+function erp7sync_retype_image_filename( $binary, $filename ) {
+	$signatures = array(
+		'jpg'  => "\xFF\xD8\xFF",
+		'png'  => "\x89PNG\r\n\x1A\n",
+		'gif'  => 'GIF8',
+		'bmp'  => 'BM',
+	);
+
+	$extension = '';
+	foreach ( $signatures as $candidate => $magic ) {
+		if ( 0 === strncmp( $binary, $magic, strlen( $magic ) ) ) {
+			$extension = $candidate;
+			break;
+		}
+	}
+
+	// RIFF containers name their format at byte 8.
+	if ( '' === $extension && 0 === strncmp( $binary, 'RIFF', 4 ) && 'WEBP' === substr( $binary, 8, 4 ) ) {
+		$extension = 'webp';
+	}
+
+	// ISO base media (AVIF/HEIC) declare their brand at byte 4.
+	if ( '' === $extension && 'ftyp' === substr( $binary, 4, 4 ) ) {
+		$brand = substr( $binary, 8, 4 );
+		if ( 'avif' === $brand ) {
+			$extension = 'avif';
+		} elseif ( in_array( $brand, array( 'heic', 'heix', 'mif1' ), true ) ) {
+			$extension = 'heic';
+		}
+	}
+
+	if ( '' === $extension ) {
+		return $filename;
+	}
+
+	$renamed = preg_replace( '/\.[A-Za-z0-9]+$/', '', $filename ) . '.' . $extension;
+
+	// Only adopt it if WordPress will actually take that extension; otherwise
+	// the upload fails outright, which is worse than a mislabelled file.
+	$checked = wp_check_filetype( $renamed );
+
+	return empty( $checked['type'] ) ? $filename : $renamed;
+}
+
+/**
+ * Turn an Odoo base64 image into a WordPress attachment.
+ *
+ * Extracted from the featured-image import so the eCommerce gallery can reuse
+ * exactly the same decode/upload/attach sequence rather than repeating it.
+ *
+ * @param string $image_b64      Base64 payload straight from Odoo.
+ * @param string $filename       Desired file name, including extension.
+ * @param int    $parent_post_id Post the attachment is parented to.
+ * @param string $title          Attachment title; defaults to the file name.
+ * @return int|WP_Error Attachment ID, or WP_Error on failure.
+ */
+function erp7sync_sideload_base64_image( $image_b64, $filename, $parent_post_id, $title = '' ) {
+	$image_b64 = is_string( $image_b64 ) ? $image_b64 : '';
+	if ( '' === $image_b64 ) {
+		return new WP_Error( 'empty_image', __( 'No image data supplied.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+
+	$binary = base64_decode( $image_b64, true );
+	if ( false === $binary || '' === $binary ) {
+		return new WP_Error( 'undecodable_image', __( 'Odoo image data could not be decoded.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+
+	// Odoo hands back whatever was uploaded to it — very often WebP or PNG, not
+	// JPEG. Naming the file from the caller's guess produced a WebP called .jpg
+	// served as image/jpeg, which browsers sniff past but CDNs, image
+	// optimisers and WordPress's own mime checks do not.
+	$filename = erp7sync_retype_image_filename( $binary, $filename );
+
+	if ( ! function_exists( 'wp_upload_bits' ) ) {
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+	}
+	if ( ! function_exists( 'wp_generate_attachment_metadata' ) ) {
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+	}
+
+	$upload = wp_upload_bits( $filename, null, $binary );
+	if ( ! empty( $upload['error'] ) ) {
+		return new WP_Error( 'upload_failed', (string) $upload['error'] );
+	}
+
+	$file_path = isset( $upload['file'] ) ? $upload['file'] : '';
+	if ( '' === $file_path || ! file_exists( $file_path ) ) {
+		return new WP_Error( 'upload_missing', __( 'Uploaded image file could not be found.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+
+	$filetype   = wp_check_filetype( basename( $file_path ), null );
+	$attachment = array(
+		'post_mime_type' => ! empty( $filetype['type'] ) ? $filetype['type'] : 'image/jpeg',
+		'post_title'     => '' !== (string) $title
+			? sanitize_text_field( $title )
+			: sanitize_file_name( pathinfo( $file_path, PATHINFO_FILENAME ) ),
+		'post_content'   => '',
+		'post_status'    => 'inherit',
+	);
+
+	$attach_id = wp_insert_attachment( $attachment, $file_path, absint( $parent_post_id ) );
+	if ( is_wp_error( $attach_id ) || ! $attach_id ) {
+		return is_wp_error( $attach_id )
+			? $attach_id
+			: new WP_Error( 'attachment_failed', __( 'Could not create the WordPress attachment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+
+	$attach_data = wp_generate_attachment_metadata( $attach_id, $file_path );
+	wp_update_attachment_metadata( $attach_id, $attach_data );
+
+	return (int) $attach_id;
 }

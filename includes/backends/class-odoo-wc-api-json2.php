@@ -25,6 +25,33 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	private $_odoo_states_map_cache = array();
 
 	/**
+	 * Request-level Odoo product.category index: id => row.
+	 *
+	 * @var array<int,array>
+	 */
+	protected $erp7sync_odoo_categories_by_id = array();
+
+	/**
+	 * Request-level lookup: "lowercase-name|parent_id" => Odoo category id.
+	 *
+	 * @var array<string,int>
+	 */
+	protected $erp7sync_odoo_categories_by_key = array();
+
+	/**
+	 * Odoo root product.category id (parent_id empty), typically "All".
+	 *
+	 * @var int
+	 */
+
+	/**
+	 * Request-level Woo term_id => Odoo category id.
+	 *
+	 * @var array<int,int>
+	 */
+	protected $erp7sync_term_odoo_cache = array();
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct() {
@@ -499,14 +526,29 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		// Retry transient upstream errors with exponential backoff before giving up.
+		// Do not retry "Invalid field" — that is a bad payload, not a blip, and
+		// repeating it four times only fills connector logs.
 		if ( in_array( $status_code, array( 500, 502, 503, 504 ), true ) && $retry_count < 3 ) {
-			$delay = min( 2 ** $retry_count, 8 );
-			$this->logger->warning(
-				sprintf( 'JSON-2 got %d for %s/%s. Retrying in %ds (attempt %d/3)', $status_code, $model, $method, $delay, $retry_count + 1 ),
-				'api'
-			);
-			sleep( $delay );
-			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+			$probe = '';
+			if ( is_array( $body ) ) {
+				if ( isset( $body['error']['message'] ) ) {
+					$probe = $body['error']['message'];
+				} elseif ( isset( $body['error'] ) && is_string( $body['error'] ) ) {
+					$probe = $body['error'];
+				} elseif ( isset( $body['message'] ) ) {
+					$probe = $body['message'];
+				}
+			}
+			$is_invalid_field = is_string( $probe ) && false !== stripos( $probe, 'Invalid field' );
+			if ( ! $is_invalid_field ) {
+				$delay = min( 2 ** $retry_count, 8 );
+				$this->logger->warning(
+					sprintf( 'JSON-2 got %d for %s/%s. Retrying in %ds (attempt %d/3)', $status_code, $model, $method, $delay, $retry_count + 1 ),
+					'api'
+				);
+				sleep( $delay );
+				return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+			}
 		}
 
 		if ( $status_code >= 400 ) {
@@ -4179,7 +4221,32 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( $cached_field_name !== null ) {
 			return $cached_field_name;
 		}
-		
+
+		// The answer is a property of the Odoo version, not of this order, and
+		// the version is already known — so normally nothing needs asking.
+		//
+		// static caching only lasts one PHP request, and every order in a queue
+		// run is its own request, so this probed on every single order: two
+		// fields_get calls each (the second asks for EVERY field on
+		// sale.order.line, because the two-field form had failed), against a
+		// 4 req/s budget, for an answer that cannot change between orders.
+		$erp7sync_version_info = $this->get_effective_odoo_version();
+		$erp7sync_major        = isset( $erp7sync_version_info['major'] ) ? absint( $erp7sync_version_info['major'] ) : 0;
+		if ( $erp7sync_major > 0 ) {
+			// Renamed in Odoo 19: sale.order.line.tax_id became tax_ids.
+			$cached_field_name = $erp7sync_major >= 19 ? 'tax_ids' : 'tax_id';
+			return $cached_field_name;
+		}
+
+		// Version unknown: fall back to asking Odoo, but remember the answer
+		// across requests so it costs one call per install, not one per order.
+		$erp7sync_probe_key = 'erp7sync_sol_tax_field';
+		$erp7sync_remembered = get_transient( $erp7sync_probe_key );
+		if ( 'tax_ids' === $erp7sync_remembered || 'tax_id' === $erp7sync_remembered ) {
+			$cached_field_name = $erp7sync_remembered;
+			return $cached_field_name;
+		}
+
 		// Try to check fields_get to see which field exists
 		// fields_get can take an array of field names or empty array for all fields
 		$fields = $this->call_method( 'sale.order.line', 'fields_get', array( array( 'tax_id', 'tax_ids' ) ) );
@@ -4201,10 +4268,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// Check which field exists
 			if ( isset( $fields['tax_ids'] ) ) {
 				$cached_field_name = 'tax_ids'; // Odoo 19+
+				set_transient( $erp7sync_probe_key, 'tax_ids', WEEK_IN_SECONDS );
 				$this->logger->info( 'Detected Odoo 19+ format: using tax_ids field for sale.order.line', 'api' );
 				return 'tax_ids';
 			} elseif ( isset( $fields['tax_id'] ) ) {
 				$cached_field_name = 'tax_id'; // Odoo < 19
+				set_transient( $erp7sync_probe_key, 'tax_id', WEEK_IN_SECONDS );
 				$this->logger->info( 'Detected Odoo < 19 format: using tax_id field for sale.order.line', 'api' );
 				return 'tax_id';
 			}
@@ -4792,7 +4861,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param int    $queue   1 to add X-Queue header.
 	 * @return array|WP_Error
 	 */
-	protected function middleware_request( $method, $endpoint, $data = array(), $queue = 0 ) {
+	protected function middleware_request( $method, $endpoint, $data = array(), $queue = 0, $retry_count = 0 ) {
 		// Ensure token.
 		if ( empty( $this->token ) ) {
 			$this->token = get_option( 'erp7sync_api_token', '' );
@@ -4849,6 +4918,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$status_code = wp_remote_retrieve_response_code( $response );
 		$body        = json_decode( wp_remote_retrieve_body( $response ), true );
+
+		// A token that expired mid-run is not a failure of this order.
+		//
+		// json2_request has always re-authenticated on 401; this path did not, so
+		// once the JWT aged out every remaining order came back "Your token has
+		// expired. Please login again" and was recorded as permanently FAILED —
+		// 789 queued orders can outlive a token easily, and the message is not one
+		// the transient classifier recognises, so none of them were retried.
+		//
+		// Bounded at one re-auth: if a fresh token is refused as well, the problem
+		// is the credentials, and retrying would only spin.
+		if ( 401 === $status_code && $retry_count < 1 ) {
+			$this->logger->info( 'Middleware returned 401; clearing token and re-authenticating once', 'api' );
+			$this->token = '';
+			delete_option( 'erp7sync_api_token' );
+			return $this->middleware_request( $method, $endpoint, $data, $queue, $retry_count + 1 );
+		}
 
 		if ( $status_code >= 400 ) {
 			$message = ( is_array( $body ) && isset( $body['message'] ) ) ? $body['message'] : __( 'API request failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
@@ -4970,6 +5056,44 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * Fetch Odoo sales teams (crm.team).
+	 *
+	 * Added so the Orders tab can offer a list instead of a free-text box. The
+	 * connector runs the saved value through normalizeId() and writes it to
+	 * sale.order.team_id, so only a numeric id ever worked — a typed team name,
+	 * which is exactly what the field's placeholder invited, resolved to null
+	 * and the order was created with no team at all.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @return array|WP_Error Array of sales teams or WP_Error on failure.
+	 */
+	public function get_sales_teams( $company_id = null ) {
+		$conditions = array();
+
+		if ( ! empty( $company_id ) ) {
+			$conditions[] = array( 'company_id', '=', absint( $company_id ) );
+		}
+
+		$records = $this->search_read( 'crm.team', $conditions, array( 'id', 'name', 'company_id' ), 250 );
+
+		if ( is_wp_error( $records ) ) {
+			return $records;
+		}
+
+		$items = array();
+
+		foreach ( $records as $record ) {
+			$items[] = array(
+				'id'      => isset( $record['id'] ) ? absint( $record['id'] ) : 0,
+				'name'    => isset( $record['name'] ) ? sanitize_text_field( $record['name'] ) : '',
+				'company' => $this->format_many2one_value( isset( $record['company_id'] ) ? $record['company_id'] : null ),
+			);
+		}
+
+		return $this->prepare_success_response( $items );
+	}
+
+	/**
 	 * Fetch price lists.
 	 *
 	 * @param int|null $company_id Company ID to filter by.
@@ -5040,8 +5164,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Note: account.account doesn't have company_id field in Odoo 19.0.
 		// We'll filter by company after fetching if needed.
 
-		// Start with safe fields that exist in all Odoo versions.
-		$fields = array( 'id', 'name', 'code', 'internal_type', 'internal_group', 'account_type' );
+		// internal_type was removed in Odoo 16. Requesting it on 16+ returns
+		// "Invalid field" (often as HTTP 500), then json2_request retries the
+		// same payload three more times. JSON-2 is 19+, so default to omitting it.
+		$version = $this->get_effective_odoo_version();
+		$major   = isset( $version['major'] ) ? (int) $version['major'] : 0;
+		$fields  = array( 'id', 'name', 'code', 'internal_group', 'account_type' );
+		if ( $major > 0 && $major < 16 ) {
+			$fields[] = 'internal_type';
+		}
 		$missing_company_field = true; // company_id doesn't exist on account.account.
 		$records = $this->search_read( 'account.account', $conditions, $fields, 500 );
 
@@ -5049,17 +5180,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$message = $records->get_error_message();
 			$needs_retry = false;
 
-			// Try without internal_type if it fails.
-			if ( false !== strpos( $message, 'internal_type' ) ) {
-				$fields = array( 'id', 'name', 'code', 'internal_group', 'account_type' );
+			// Drop a field Odoo rejected, then retry once (not the HTTP 500 loop).
+			if ( false !== strpos( $message, 'internal_type' ) || false !== strpos( $message, 'internal_group' ) ) {
+				$fields = array( 'id', 'name', 'code', 'account_type' );
 				$needs_retry = true;
 			}
 
-			// Try with minimal fields if still failing.
 			if ( $needs_retry ) {
 				$records = $this->search_read( 'account.account', $conditions, $fields, 500 );
 				if ( is_wp_error( $records ) ) {
-					// Last resort: just id and name.
 					$fields = array( 'id', 'name', 'code' );
 					$records = $this->search_read( 'account.account', $conditions, $fields, 500 );
 				}
@@ -7540,31 +7669,31 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param WC_Product $product              WooCommerce product.
 	 * @param int        $template_id          Odoo product.template ID.
 	 * @param bool       $template_was_created Whether the template was just created.
-	 * @return void
+	 * @return true|WP_Error True when written or skipped; WP_Error when a write was needed and failed.
 	 */
 	protected function maybe_export_product_image( $product, $template_id, $template_was_created ) {
 		if ( ! $product || ! $template_id ) {
-			return;
+			return true;
 		}
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		if ( ( $unified_settings['product_export_images'] ?? 'yes' ) !== 'yes' ) {
-			return;
+			return true;
 		}
 		$update_on_reexport = ( $unified_settings['product_export_images_update'] ?? 'yes' ) === 'yes';
 		if ( ! $template_was_created && ! $update_on_reexport ) {
-			return;
+			return true;
 		}
 
 		$attachment_id = (int) $product->get_image_id();
 		if ( $attachment_id <= 0 ) {
-			return; // No featured image.
+			return true; // No featured image.
 		}
 
 		// Skip when this exact attachment was already exported (unless the
 		// template is brand new — a fresh template always needs its image).
 		$exported_meta_key = '_erp7sync_exported_image_id';
 		if ( ! $template_was_created && (int) get_post_meta( $product->get_id(), $exported_meta_key, true ) === $attachment_id ) {
-			return;
+			return true;
 		}
 
 		$file = get_attached_file( $attachment_id );
@@ -7580,16 +7709,30 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		if ( empty( $data ) ) {
 			$this->logger->warning( sprintf( '[Image] Could not read featured image (attachment %d) for product %d; skipping image export.', $attachment_id, $product->get_id() ), 'api' );
-			return;
+			return new WP_Error(
+				'image_unreadable',
+				sprintf( 'Could not read featured image (attachment %d) for product %d', $attachment_id, $product->get_id() )
+			);
+		}
+
+		$data = $this->maybe_shrink_image_payload( $data );
+		$max  = max( 1024, (int) apply_filters( 'erp7sync_product_export_image_max_bytes', 4 * 1024 * 1024 ) );
+		if ( strlen( $data ) > $max ) {
+			$this->logger->warning(
+				sprintf( '[Image] Featured image (attachment %d) for product %d is still too large after resize (%d bytes); skipping.', $attachment_id, $product->get_id(), strlen( $data ) ),
+				'api'
+			);
+			return true;
 		}
 
 		$write = $this->update_record( 'product.template', $template_id, array( 'image_1920' => base64_encode( $data ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Odoo expects base64 image payloads.
 		if ( is_wp_error( $write ) ) {
 			$this->logger->warning( sprintf( '[Image] Failed to set image on template %d: %s', $template_id, $write->get_error_message() ), 'api' );
-			return;
+			return $write;
 		}
 		update_post_meta( $product->get_id(), $exported_meta_key, $attachment_id );
 		$this->logger->info( sprintf( '[Image] Exported featured image (attachment %d) to template %d.', $attachment_id, $template_id ), 'api' );
+		return true;
 	}
 
 
@@ -7719,9 +7862,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'template_id' => $template_id,
 		);
 
-		// Product image export: separate call (keeps the main payload small and
-		// old Odoo instances safe), governed by the Products-tab settings.
-		$this->maybe_export_product_image( $product, $template_id, $template_was_created );
+		// Category + featured image run as a background extras job so this
+		// synchronous product write is not blocked by image upload.
+		if ( function_exists( 'erp7sync_queue_product_export_extras' ) ) {
+			erp7sync_queue_product_export_extras( $product->get_id(), (int) $template_id, $template_was_created );
+		}
 
 		// Proof data – variant CREATE (product.product create). For variant use lst_price only; do not set list_price.
 		// Example create payload: array( 'product_tmpl_id' => $template_id, 'lst_price' => 29.99, 'default_code' => 'SKU-001', 'barcode' => '', 'standard_price' => 0 );
@@ -8231,6 +8376,1202 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		$this->logger->info( sprintf( '[Stock] Success: created quant %d for variant %d, qty %d', $created_id, $product_variant_id, $qty ), 'product' );
 		return true;
+	}
+
+	/**
+	 * Apply post-export extras: category write then featured image.
+	 *
+	 * JSON-2 writes stay synchronous (queue = 0). The extras queue row is the
+	 * async layer. Failures must not fail the original product_export row.
+	 *
+	 * @param WC_Product $product              WooCommerce product.
+	 * @param int        $template_id          Odoo product.template ID.
+	 * @param bool       $template_was_created Whether Odoo just created this template.
+	 * @return true|WP_Error
+	 */
+	public function apply_product_export_extras( $product, $template_id, $template_was_created ) {
+		$template_id = absint( $template_id );
+		if ( ! $product || ! $template_id ) {
+			return new WP_Error( 'invalid_extras', __( 'Product and Odoo template ID are required for export extras.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$category = $this->maybe_export_product_category( $product, $template_id );
+		if ( is_wp_error( $category ) ) {
+			return $category;
+		}
+
+		$image = $this->maybe_export_product_image( $product, $template_id, (bool) $template_was_created );
+		if ( is_wp_error( $image ) ) {
+			return $image;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Which eCommerce fields this Odoo database actually has.
+	 *
+	 * `description_ecommerce` and the extra-media gallery come from the Odoo
+	 * eCommerce (Website Sale) module, so they are simply absent on databases
+	 * that do not have it installed. Probe once and remember the answer:
+	 * fields_get is a free read, but it is not free enough to run per product.
+	 *
+	 * The field was called `website_description` before Odoo 17, so both names
+	 * are asked for and whichever exists wins.
+	 *
+	 * @param bool $force Ignore the cached answer and re-probe.
+	 * @return array|WP_Error array( 'description' => field|'', 'gallery' => field|'' )
+	 */
+	public function detect_ecommerce_fields( $force = false ) {
+		$cache_key = 'erp7sync_odoo_ecommerce_fields';
+
+		if ( ! $force ) {
+			$cached = get_transient( $cache_key );
+			if ( is_array( $cached ) && array_key_exists( 'description', $cached ) && array_key_exists( 'gallery', $cached ) ) {
+				return $cached;
+			}
+		}
+
+		$candidates = array( 'description_ecommerce', 'website_description', 'product_template_image_ids' );
+
+		$fields = $this->call_method( 'product.template', 'fields_get', array( $candidates ) );
+		if ( is_wp_error( $fields ) ) {
+			// Some Odoo builds reject the filtered form; asking for everything is
+			// heavier but definitive.
+			$fields = $this->call_method( 'product.template', 'fields_get', array() );
+		}
+
+		if ( is_wp_error( $fields ) ) {
+			// A connection problem is not the same as a missing module — do not
+			// cache it, and let the caller retry.
+			return $fields;
+		}
+
+		$fields = is_array( $fields ) ? $fields : array();
+
+		$detected = array(
+			'description' => '',
+			'gallery'     => '',
+		);
+
+		if ( isset( $fields['description_ecommerce'] ) ) {
+			$detected['description'] = 'description_ecommerce';
+		} elseif ( isset( $fields['website_description'] ) ) {
+			$detected['description'] = 'website_description';
+		}
+
+		if ( isset( $fields['product_template_image_ids'] ) ) {
+			$detected['gallery'] = 'product_template_image_ids';
+		}
+
+		set_transient( $cache_key, $detected, 12 * HOUR_IN_SECONDS );
+
+		if ( '' === $detected['description'] && '' === $detected['gallery'] ) {
+			$this->logger->warning(
+				'Odoo has neither an eCommerce description field nor a product image gallery — the eCommerce (Website Sale) module does not look installed.',
+				'product-import'
+			);
+		}
+
+		return $detected;
+	}
+
+	/**
+	 * Which of these templates actually have eCommerce content to import.
+	 *
+	 * The per-product path costs two Odoo reads even when a product has neither
+	 * a description nor gallery media, which on a full catalogue is thousands of
+	 * calls to discover that almost nothing needs doing. One batched read
+	 * answers the same question for a whole tick, so only the handful with real
+	 * content pay for the detailed work.
+	 *
+	 * @param array $template_ids Odoo product.template IDs.
+	 * @return array|WP_Error template_id => bool, or WP_Error if the read failed.
+	 */
+	public function filter_templates_needing_import_extras( $template_ids ) {
+		$template_ids = array_values( array_unique( array_filter( array_map( 'absint', (array) $template_ids ) ) ) );
+		if ( empty( $template_ids ) ) {
+			return array();
+		}
+
+		$fields = $this->detect_ecommerce_fields();
+		if ( is_wp_error( $fields ) ) {
+			return $fields;
+		}
+
+		$settings = get_option( 'erp7sync_integration_settings', array() );
+		$settings = is_array( $settings ) ? $settings : array();
+		$want_description = 'yes' === ( isset( $settings['product_import_ecommerce_description'] ) ? $settings['product_import_ecommerce_description'] : 'no' );
+		$want_gallery     = 'yes' === ( isset( $settings['product_import_ecommerce_gallery'] ) ? $settings['product_import_ecommerce_gallery'] : 'no' );
+
+		$read = array( 'id' );
+		if ( $want_description && '' !== $fields['description'] ) {
+			$read[] = $fields['description'];
+		}
+		if ( $want_gallery && '' !== $fields['gallery'] ) {
+			$read[] = $fields['gallery'];
+		}
+
+		// Nothing enabled, or the module is absent: no template needs anything.
+		if ( 1 === count( $read ) ) {
+			return array_fill_keys( $template_ids, false );
+		}
+
+		$rows = $this->call_method(
+			'product.template',
+			'read',
+			array( $template_ids, array( 'fields' => $read ) )
+		);
+
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		// A template Odoo did not return no longer exists; nothing to import.
+		$needs = array_fill_keys( $template_ids, false );
+
+		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+			$tid = isset( $row['id'] ) ? absint( $row['id'] ) : 0;
+			if ( ! $tid ) {
+				continue;
+			}
+
+			$has = false;
+			if ( $want_description && '' !== $fields['description']
+				&& isset( $row[ $fields['description'] ] )
+				&& is_string( $row[ $fields['description'] ] )
+				&& '' !== trim( $row[ $fields['description'] ] ) ) {
+				$has = true;
+			}
+			if ( ! $has && $want_gallery && '' !== $fields['gallery'] && ! empty( $row[ $fields['gallery'] ] ) ) {
+				$has = true;
+			}
+
+			$needs[ $tid ] = $has;
+		}
+
+		return $needs;
+	}
+
+	/**
+	 * Apply the deferred Odoo eCommerce import: description then gallery.
+	 *
+	 * Runs from its own queue row, after the product import has already written
+	 * the product. Nothing here is allowed to fail the import that produced it.
+	 *
+	 * @param WC_Product $product     WooCommerce product.
+	 * @param int        $template_id Odoo product.template ID.
+	 * @return true|WP_Error
+	 */
+	public function apply_product_import_extras( $product, $template_id ) {
+		$template_id = absint( $template_id );
+		if ( ! $product || ! $template_id ) {
+			return new WP_Error( 'invalid_import_extras', __( 'Product and Odoo template ID are required for eCommerce import extras.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$settings = get_option( 'erp7sync_integration_settings', array() );
+		$settings = is_array( $settings ) ? $settings : array();
+
+		$want_description = 'yes' === ( isset( $settings['product_import_ecommerce_description'] ) ? $settings['product_import_ecommerce_description'] : 'no' );
+		$want_gallery     = 'yes' === ( isset( $settings['product_import_ecommerce_gallery'] ) ? $settings['product_import_ecommerce_gallery'] : 'no' );
+
+		if ( ! $want_description && ! $want_gallery ) {
+			return true;
+		}
+
+		$fields = $this->detect_ecommerce_fields();
+		if ( is_wp_error( $fields ) ) {
+			return $fields;
+		}
+
+		if ( $want_description && '' !== $fields['description'] ) {
+			$result = $this->maybe_import_ecommerce_description( $product, $template_id, $fields['description'] );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+		}
+
+		if ( $want_gallery && '' !== $fields['gallery'] ) {
+			$result = $this->maybe_import_ecommerce_gallery( $product, $template_id );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Copy Odoo's eCommerce description into the WooCommerce long description.
+	 *
+	 * This is the copy Odoo shows shoppers on its own website, so it outranks
+	 * `description` (an internal note on most databases), which the main import
+	 * already wrote. An empty value in Odoo changes nothing: the existing
+	 * description stands rather than being blanked.
+	 *
+	 * @param WC_Product $product     WooCommerce product.
+	 * @param int        $template_id Odoo product.template ID.
+	 * @param string     $field       Detected Odoo field name.
+	 * @return true|WP_Error
+	 */
+	protected function maybe_import_ecommerce_description( $product, $template_id, $field ) {
+		$rows = $this->call_method(
+			'product.template',
+			'read',
+			array(
+				array( $template_id ),
+				array( 'fields' => array( $field ) ),
+			)
+		);
+
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		// Odoo sends boolean false for an empty HTML field.
+		$html = ( is_array( $rows ) && isset( $rows[0][ $field ] ) && is_string( $rows[0][ $field ] ) )
+			? $rows[0][ $field ]
+			: '';
+
+		if ( '' === trim( $html ) ) {
+			return true;
+		}
+
+		$clean = wp_kses_post( $html );
+		$hash  = md5( $clean );
+
+		$product_id = $product->get_id();
+
+		// Compare against what the product actually shows, not against what was
+		// last fetched: the main product import rewrites the long description
+		// from Odoo `description` on every run, so a fetch-only hash would skip
+		// the re-apply and leave the internal note in place.
+		if ( hash_equals( md5( (string) $product->get_description() ), $hash ) ) {
+			update_post_meta( $product_id, '_erp7sync_ecommerce_desc_hash', $hash );
+			return true;
+		}
+
+		$product->set_description( $clean );
+		$product->save();
+		update_post_meta( $product_id, '_erp7sync_ecommerce_desc_hash', $hash );
+
+		$this->logger->activity(
+			sprintf( 'eCommerce description imported: %1$s (WooCommerce #%2$d, Odoo template %3$d)', get_the_title( $product_id ), $product_id, $template_id ),
+			'product-import'
+		);
+
+		return true;
+	}
+
+	/**
+	 * Replace the WooCommerce gallery with Odoo's eCommerce extra media.
+	 *
+	 * Odoo is the source of truth: the gallery ends up as exactly the Odoo
+	 * images, in Odoo's sequence order. Images are base64 and are the expensive
+	 * part of this job, so they are only fetched once the cheap listing shows
+	 * something actually changed, and then only a few at a time.
+	 *
+	 * @param WC_Product $product     WooCommerce product.
+	 * @param int        $template_id Odoo product.template ID.
+	 * @return true|WP_Error
+	 */
+	protected function maybe_import_ecommerce_gallery( $product, $template_id ) {
+		$product_id = $product->get_id();
+		$max_images = max( 1, (int) apply_filters( 'erp7sync_gallery_max_images', 20 ) );
+
+		// Cheap pass: ids, order and write stamps only — no image bytes.
+		$listing = $this->search_read(
+			'product.image',
+			array(
+				array( 'product_tmpl_id', '=', $template_id ),
+			),
+			array( 'id', 'name', 'sequence', 'write_date' ),
+			$max_images,
+			0,
+			'sequence asc, id asc'
+		);
+
+		if ( is_wp_error( $listing ) ) {
+			return $listing;
+		}
+
+		$listing = is_array( $listing ) ? $listing : array();
+
+		$fingerprint = array();
+		foreach ( $listing as $row ) {
+			$fingerprint[] = array(
+				absint( isset( $row['id'] ) ? $row['id'] : 0 ),
+				isset( $row['sequence'] ) ? (int) $row['sequence'] : 0,
+				isset( $row['write_date'] ) ? (string) $row['write_date'] : '',
+			);
+		}
+
+		$signature = md5( (string) wp_json_encode( $fingerprint ) );
+		$previous  = (string) get_post_meta( $product_id, '_erp7sync_gallery_signature', true );
+
+		if ( '' !== $previous && hash_equals( $previous, $signature ) ) {
+			$expected = get_post_meta( $product_id, '_erp7sync_gallery_attachment_ids', true );
+			$expected = is_array( $expected ) ? array_map( 'absint', $expected ) : array();
+			$current  = array_map( 'absint', (array) $product->get_gallery_image_ids() );
+
+			// Odoo has not moved and the product still carries what we built.
+			if ( $expected === $current ) {
+				return true;
+			}
+		}
+
+		// Odoo has no extra media. Only clear the gallery if a previous run of
+		// this job set it — never wipe a gallery a shop owner built by hand.
+		if ( empty( $listing ) ) {
+			if ( '' === $previous ) {
+				return true;
+			}
+
+			$this->clear_imported_gallery( $product );
+			update_post_meta( $product_id, '_erp7sync_gallery_signature', $signature );
+
+			return true;
+		}
+
+		$previous_map = get_post_meta( $product_id, '_erp7sync_gallery_map', true );
+		$previous_map = is_array( $previous_map ) ? $previous_map : array();
+
+		// Only fetch the bytes for images that are new or have changed.
+		$needed = array();
+		foreach ( $listing as $row ) {
+			$odoo_image_id = absint( isset( $row['id'] ) ? $row['id'] : 0 );
+			if ( ! $odoo_image_id ) {
+				continue;
+			}
+
+			$known = isset( $previous_map[ $odoo_image_id ] ) ? $previous_map[ $odoo_image_id ] : null;
+			$stamp = isset( $row['write_date'] ) ? (string) $row['write_date'] : '';
+
+			$reusable = is_array( $known )
+				&& ! empty( $known['attachment'] )
+				&& isset( $known['write_date'] )
+				&& (string) $known['write_date'] === $stamp
+				&& 'attachment' === get_post_type( absint( $known['attachment'] ) );
+
+			if ( ! $reusable ) {
+				$needed[] = $odoo_image_id;
+			}
+		}
+
+		$blobs = array();
+		if ( ! empty( $needed ) ) {
+			if ( function_exists( 'erp7sync_set_import_extras_activity' ) ) {
+				erp7sync_set_import_extras_activity(
+					sprintf(
+						/* translators: 1: number of images, 2: product name. */
+						_n(
+							'Fetching %1$d image for "%2$s"',
+							'Fetching %1$d images for "%2$s"',
+							count( $needed ),
+							'erp7-solutions-sync-for-odoo-and-woocommerce'
+						),
+						count( $needed ),
+						$product->get_name()
+					)
+				);
+			}
+
+			$chunk_size = max( 1, (int) apply_filters( 'erp7sync_gallery_image_chunk', 5 ) );
+			foreach ( array_chunk( $needed, $chunk_size ) as $slice ) {
+				$rows = $this->call_method(
+					'product.image',
+					'read',
+					array(
+						$slice,
+						array( 'fields' => array( 'id', 'image_1920' ) ),
+					)
+				);
+
+				if ( is_wp_error( $rows ) ) {
+					return $rows;
+				}
+
+				foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+					$row_id = absint( isset( $row['id'] ) ? $row['id'] : 0 );
+					if ( $row_id && isset( $row['image_1920'] ) && is_string( $row['image_1920'] ) && '' !== $row['image_1920'] ) {
+						$blobs[ $row_id ] = $row['image_1920'];
+					}
+				}
+			}
+		}
+
+		$max_bytes   = max( 1024, (int) apply_filters( 'erp7sync_gallery_image_max_bytes', 8 * 1024 * 1024 ) );
+		$new_map     = array();
+		$gallery_ids = array();
+		$wanted      = array_flip( $needed );
+
+		// An image that was wanted but did not make it into the gallery must not
+		// be recorded as done, or the signature check would skip it forever.
+		$incomplete = false;
+
+		foreach ( $listing as $row ) {
+			$odoo_image_id = absint( isset( $row['id'] ) ? $row['id'] : 0 );
+			if ( ! $odoo_image_id ) {
+				continue;
+			}
+
+			$stamp = isset( $row['write_date'] ) ? (string) $row['write_date'] : '';
+			$known = isset( $previous_map[ $odoo_image_id ] ) ? $previous_map[ $odoo_image_id ] : null;
+
+			// Unchanged and still present: keep the attachment we already made.
+			if ( ! isset( $blobs[ $odoo_image_id ] ) && is_array( $known ) && ! empty( $known['attachment'] ) ) {
+				$attachment_id = absint( $known['attachment'] );
+				if ( 'attachment' === get_post_type( $attachment_id ) ) {
+					// Wanted fresh bytes but got none — keep the old picture
+					// rather than dropping it, and come back for it next time.
+					if ( isset( $wanted[ $odoo_image_id ] ) ) {
+						$incomplete = true;
+					}
+					$new_map[ $odoo_image_id ] = array(
+						'attachment' => $attachment_id,
+						'write_date' => $stamp,
+					);
+					$gallery_ids[] = $attachment_id;
+					continue;
+				}
+			}
+
+			if ( ! isset( $blobs[ $odoo_image_id ] ) ) {
+				$incomplete = true;
+				continue;
+			}
+
+			$decoded_size = (int) ( strlen( $blobs[ $odoo_image_id ] ) * 3 / 4 );
+			if ( $decoded_size > $max_bytes ) {
+				$this->logger->warning(
+					sprintf(
+						'Skipped Odoo gallery image %1$d for product %2$d: %3$d bytes exceeds the %4$d byte ceiling.',
+						$odoo_image_id,
+						$product_id,
+						$decoded_size,
+						$max_bytes
+					),
+					'product-import'
+				);
+				$incomplete = true;
+				continue;
+			}
+
+			$name     = isset( $row['name'] ) ? sanitize_text_field( (string) $row['name'] ) : '';
+			$filename = 'odoo-product-' . $template_id . '-img-' . $odoo_image_id . '.jpg';
+
+			$attachment_id = erp7sync_sideload_base64_image(
+				$blobs[ $odoo_image_id ],
+				$filename,
+				$product_id,
+				'' !== $name ? $name : ( 'Odoo Product ' . $template_id . ' image ' . $odoo_image_id )
+			);
+
+			if ( is_wp_error( $attachment_id ) ) {
+				$this->logger->warning(
+					sprintf(
+						'Could not attach Odoo gallery image %1$d for product %2$d: %3$s',
+						$odoo_image_id,
+						$product_id,
+						$attachment_id->get_error_message()
+					),
+					'product-import'
+				);
+				$incomplete = true;
+				continue;
+			}
+
+			$new_map[ $odoo_image_id ] = array(
+				'attachment' => (int) $attachment_id,
+				'write_date' => $stamp,
+			);
+			$gallery_ids[] = (int) $attachment_id;
+		}
+
+		$product->set_gallery_image_ids( $gallery_ids );
+		$product->save();
+
+		$this->delete_superseded_gallery_attachments( $product_id, $previous_map, $new_map );
+
+		update_post_meta( $product_id, '_erp7sync_gallery_map', $new_map );
+		update_post_meta( $product_id, '_erp7sync_gallery_attachment_ids', $gallery_ids );
+
+		if ( $incomplete ) {
+			// Leave the signature stale so the next pass tries the stragglers.
+			delete_post_meta( $product_id, '_erp7sync_gallery_signature' );
+		} else {
+			update_post_meta( $product_id, '_erp7sync_gallery_signature', $signature );
+		}
+
+		$this->logger->activity(
+			sprintf(
+				/* translators: 1: image count, 2: product name, 3: product id, 4: template id */
+				_n(
+					'%1$d gallery image imported: %2$s (WooCommerce #%3$d, Odoo template %4$d)',
+					'%1$d gallery images imported: %2$s (WooCommerce #%3$d, Odoo template %4$d)',
+					count( $gallery_ids ),
+					'erp7-solutions-sync-for-odoo-and-woocommerce'
+				),
+				count( $gallery_ids ),
+				get_the_title( $product_id ),
+				$product_id,
+				$template_id
+			),
+			'product-import'
+		);
+
+		return true;
+	}
+
+	/**
+	 * Empty a gallery this job previously filled.
+	 *
+	 * @param WC_Product $product WooCommerce product.
+	 * @return void
+	 */
+	protected function clear_imported_gallery( $product ) {
+		$product_id   = $product->get_id();
+		$previous_map = get_post_meta( $product_id, '_erp7sync_gallery_map', true );
+		$previous_map = is_array( $previous_map ) ? $previous_map : array();
+
+		$product->set_gallery_image_ids( array() );
+		$product->save();
+
+		$this->delete_superseded_gallery_attachments( $product_id, $previous_map, array() );
+
+		update_post_meta( $product_id, '_erp7sync_gallery_map', array() );
+		update_post_meta( $product_id, '_erp7sync_gallery_attachment_ids', array() );
+	}
+
+	/**
+	 * Remove attachments this job created that the new gallery no longer uses.
+	 *
+	 * Scoped to attachments recorded in our own map and still parented to the
+	 * product, so a picture the shop owner uploaded by hand is never touched.
+	 *
+	 * @param int   $product_id   WooCommerce product ID.
+	 * @param array $previous_map Old odoo_image_id => attachment map.
+	 * @param array $new_map      New odoo_image_id => attachment map.
+	 * @return void
+	 */
+	protected function delete_superseded_gallery_attachments( $product_id, $previous_map, $new_map ) {
+		if ( ! apply_filters( 'erp7sync_gallery_delete_orphans', true, $product_id ) ) {
+			return;
+		}
+
+		$keep = array();
+		foreach ( $new_map as $entry ) {
+			if ( ! empty( $entry['attachment'] ) ) {
+				$keep[ absint( $entry['attachment'] ) ] = true;
+			}
+		}
+
+		foreach ( $previous_map as $entry ) {
+			$attachment_id = ! empty( $entry['attachment'] ) ? absint( $entry['attachment'] ) : 0;
+			if ( ! $attachment_id || isset( $keep[ $attachment_id ] ) ) {
+				continue;
+			}
+
+			if ( 'attachment' !== get_post_type( $attachment_id ) ) {
+				continue;
+			}
+
+			if ( absint( wp_get_post_parent_id( $attachment_id ) ) !== absint( $product_id ) ) {
+				continue;
+			}
+
+			if ( absint( get_post_thumbnail_id( $product_id ) ) === $attachment_id ) {
+				continue;
+			}
+
+			wp_delete_attachment( $attachment_id, true );
+		}
+	}
+
+	/**
+	 * Refresh Woo ↔ Odoo product.category mappings once per export run.
+	 *
+	 * Fetches the Odoo tree (paginated), repairs stale `_odoo_category_id` term
+	 * meta, creates missing parents then children, and fills request cache.
+	 *
+	 * @return int|WP_Error Number of Woo terms mapped, or error.
+	 */
+	public function refresh_product_category_mappings() {
+		if ( function_exists( 'erp7sync_get_setting' ) && 'yes' !== erp7sync_get_setting( 'product_export_categories', 'yes' ) ) {
+			return 0;
+		}
+
+		$records = $this->fetch_all_odoo_product_categories();
+		if ( is_wp_error( $records ) ) {
+			return $records;
+		}
+
+		$this->index_odoo_product_categories( $records );
+
+		$terms = get_terms(
+			array(
+				'taxonomy'   => 'product_cat',
+				'hide_empty' => false,
+				'number'     => 0,
+			)
+		);
+		if ( is_wp_error( $terms ) ) {
+			return $terms;
+		}
+		if ( empty( $terms ) || ! is_array( $terms ) ) {
+			return 0;
+		}
+
+		$mapped = 0;
+		foreach ( $this->order_woo_terms_parent_first( $terms ) as $term ) {
+			$result = $this->resolve_or_create_odoo_category_for_term( $term, $this->expected_odoo_parent_for_woo_term( $term ) );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+			if ( $result ) {
+				++$mapped;
+			}
+		}
+
+		return $mapped;
+	}
+
+	/**
+	 * Mapped Odoo category id for a Woo term. Term meta + request cache. No API.
+	 *
+	 * @param int $term_id WooCommerce product_cat term ID.
+	 * @return int
+	 */
+	public function get_mapped_odoo_category_id( $term_id ) {
+		$term_id = absint( $term_id );
+		if ( ! $term_id ) {
+			return 0;
+		}
+		if ( isset( $this->erp7sync_term_odoo_cache[ $term_id ] ) ) {
+			return (int) $this->erp7sync_term_odoo_cache[ $term_id ];
+		}
+		$odoo_id = absint( get_term_meta( $term_id, '_odoo_category_id', true ) );
+		if ( $odoo_id ) {
+			$this->erp7sync_term_odoo_cache[ $term_id ] = $odoo_id;
+		}
+		return $odoo_id;
+	}
+
+	/**
+	 * Deepest assigned Woo category (skip default Uncategorized when another exists).
+	 *
+	 * @param WC_Product $product Product.
+	 * @return int Term ID or 0.
+	 */
+	public function resolve_product_export_leaf_term( $product ) {
+		if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
+			return 0;
+		}
+
+		$ids = array_map( 'absint', (array) $product->get_category_ids() );
+		$ids = array_values( array_filter( $ids ) );
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+
+		$default_id  = (int) get_option( 'default_product_cat', 0 );
+		$non_default = array_values(
+			array_filter(
+				$ids,
+				static function ( $id ) use ( $default_id ) {
+					return $id && (int) $id !== $default_id;
+				}
+			)
+		);
+		$candidates = ! empty( $non_default ) ? $non_default : array();
+		if ( empty( $candidates ) ) {
+			return 0;
+		}
+
+		$best       = 0;
+		$best_depth = -1;
+		foreach ( $candidates as $term_id ) {
+			$ancestors = get_ancestors( $term_id, 'product_cat' );
+			$depth     = is_array( $ancestors ) ? count( $ancestors ) : 0;
+			if ( $depth > $best_depth || ( $depth === $best_depth && ( 0 === $best || $term_id < $best ) ) ) {
+				$best_depth = $depth;
+				$best       = $term_id;
+			}
+		}
+
+		return $best;
+	}
+
+	/**
+	 * Write product.template categ_id from the persisted Woo mapping.
+	 *
+	 * @param WC_Product $product     Product.
+	 * @param int        $template_id Odoo template ID.
+	 * @return true|WP_Error
+	 */
+	protected function maybe_export_product_category( $product, $template_id ) {
+		if ( function_exists( 'erp7sync_get_setting' ) && 'yes' !== erp7sync_get_setting( 'product_export_categories', 'yes' ) ) {
+			return true;
+		}
+
+		$leaf_id = $this->resolve_product_export_leaf_term( $product );
+		if ( ! $leaf_id ) {
+			return true;
+		}
+
+		$odoo_id = $this->get_mapped_odoo_category_id( $leaf_id );
+		if ( ! $odoo_id || $this->category_chain_needs_repair( $leaf_id ) ) {
+			$odoo_id = $this->ensure_category_chain_mapped( $leaf_id );
+		}
+		if ( ! $odoo_id ) {
+			$this->logger->warning(
+				sprintf( '[Category] No Odoo mapping for Woo term %d on product %d; skipping categ_id write.', $leaf_id, $product->get_id() ),
+				'api'
+			);
+			return new WP_Error(
+				'category_unmapped',
+				sprintf( 'No Odoo category mapping for WooCommerce term %d', $leaf_id )
+			);
+		}
+
+		$current = absint( get_post_meta( $product->get_id(), '_odoo_category_id', true ) );
+		if ( $current === (int) $odoo_id ) {
+			return true;
+		}
+
+		$write = $this->update_record( 'product.template', $template_id, array( 'categ_id' => (int) $odoo_id ) );
+		if ( is_wp_error( $write ) ) {
+			$this->logger->warning(
+				sprintf( '[Category] Failed to set categ_id %d on template %d: %s', $odoo_id, $template_id, $write->get_error_message() ),
+				'api'
+			);
+			return $write;
+		}
+
+		update_post_meta( $product->get_id(), '_odoo_category_id', (int) $odoo_id );
+		$this->logger->info(
+			sprintf( '[Category] Set template %d categ_id to %d (Woo term %d) for product %d.', $template_id, $odoo_id, $leaf_id, $product->get_id() ),
+			'api'
+		);
+		return true;
+	}
+
+	/**
+	 * Map a single Woo term chain (parents then leaf). Used when bulk refresh did not run.
+	 *
+	 * @param int $term_id Woo term ID.
+	 * @return int Odoo category ID or 0.
+	 */
+	/**
+	 * Whether a term's mapped Odoo parents disagree with the Woo hierarchy.
+	 *
+	 * Reads term meta only — no Odoo call — so the per-product export path can
+	 * ask this for free and pay for the full fetch-and-repair pass only when
+	 * something is actually wrong. Legacy rows are detectable this way: a
+	 * top-level Woo category filed under a guessed root recorded that root as
+	 * its parent, where the expected parent is now 0.
+	 *
+	 * @param int $term_id Leaf product_cat term id.
+	 * @return bool
+	 */
+	protected function category_chain_needs_repair( $term_id ) {
+		$term_id = absint( $term_id );
+		if ( ! $term_id ) {
+			return false;
+		}
+
+		$chain = array_merge( array_reverse( get_ancestors( $term_id, 'product_cat' ) ), array( $term_id ) );
+		foreach ( $chain as $tid ) {
+			if ( ! $this->get_mapped_odoo_category_id( $tid ) ) {
+				return true; // Never mapped: the chain has to be built anyway.
+			}
+
+			$term = get_term( $tid, 'product_cat' );
+			if ( ! $term || is_wp_error( $term ) ) {
+				continue;
+			}
+
+			$expected = absint( $this->expected_odoo_parent_for_woo_term( $term ) );
+			$recorded = absint( get_term_meta( $tid, '_odoo_category_parent_id', true ) );
+			if ( $expected !== $recorded ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	public function ensure_category_chain_mapped( $term_id ) {
+		$term_id = absint( $term_id );
+		if ( ! $term_id ) {
+			return 0;
+		}
+
+		if ( empty( $this->erp7sync_odoo_categories_by_id ) ) {
+			$fetched = $this->fetch_all_odoo_product_categories();
+			if ( is_wp_error( $fetched ) ) {
+				$this->logger->warning( '[Category] Could not fetch Odoo categories for lazy map: ' . $fetched->get_error_message(), 'api' );
+				return 0;
+			}
+			$this->index_odoo_product_categories( $fetched );
+		}
+
+		// get_ancestors() returns closest-parent-first, so only that half is
+		// reversed. Reversing the merged array instead put the leaf first, and
+		// expected_odoo_parent_for_woo_term() only *looks up* a mapped parent —
+		// it never creates one — so every child was written with no parent.
+		$chain = array_merge( array_reverse( get_ancestors( $term_id, 'product_cat' ) ), array( $term_id ) );
+		$last  = 0;
+		foreach ( $chain as $tid ) {
+			$term = get_term( $tid, 'product_cat' );
+			if ( ! $term || is_wp_error( $term ) ) {
+				continue;
+			}
+			$result = $this->resolve_or_create_odoo_category_for_term( $term, $this->expected_odoo_parent_for_woo_term( $term ) );
+			if ( is_wp_error( $result ) || ! $result ) {
+				return 0;
+			}
+			$last = (int) $result;
+		}
+
+		return $last;
+	}
+
+	/**
+	 * Paginated search_read of product.category.
+	 *
+	 * @return array|WP_Error
+	 */
+	protected function fetch_all_odoo_product_categories() {
+		$page   = max( 50, min( 500, (int) apply_filters( 'erp7sync_product_category_fetch_page_size', 250 ) ) );
+		$offset = 0;
+		$all    = array();
+
+		do {
+			$batch = $this->search_read(
+				'product.category',
+				array(),
+				array( 'id', 'name', 'parent_id' ),
+				$page,
+				$offset
+			);
+			if ( is_wp_error( $batch ) ) {
+				return $batch;
+			}
+			if ( ! is_array( $batch ) || empty( $batch ) ) {
+				break;
+			}
+			foreach ( $batch as $row ) {
+				$all[] = $row;
+			}
+			$got     = count( $batch );
+			$offset += $got;
+		} while ( $got >= $page );
+
+		return $all;
+	}
+
+	/**
+	 * Build in-memory Odoo category indexes for this request.
+	 *
+	 * @param array $records Odoo product.category rows.
+	 * @return void
+	 */
+	protected function index_odoo_product_categories( array $records ) {
+		$this->erp7sync_odoo_categories_by_id  = array();
+		$this->erp7sync_odoo_categories_by_key = array();
+
+		foreach ( $records as $row ) {
+			if ( ! is_array( $row ) ) {
+				continue;
+			}
+			$id = isset( $row['id'] ) ? absint( $row['id'] ) : 0;
+			if ( ! $id ) {
+				continue;
+			}
+			$this->erp7sync_odoo_categories_by_id[ $id ] = $row;
+			$name   = isset( $row['name'] ) ? (string) $row['name'] : '';
+			$parent = $this->parse_odoo_many2one_id( isset( $row['parent_id'] ) ? $row['parent_id'] : null );
+			$this->erp7sync_odoo_categories_by_key[ $this->odoo_category_index_key( $name, $parent ) ] = $id;
+		}
+	}
+
+	/**
+	 * Expected Odoo parent id for a Woo term. 0 means top level in Odoo.
+	 *
+	 * A top-level Woo category is top-level in Odoo too. This used to return
+	 * whichever parentless Odoo category happened to be indexed first, on the
+	 * assumption that Odoo has a single "All" root — but product.category
+	 * allows many top-level records (Deliveries, Donations, Expenses, Goods,
+	 * Services...), so the "root" was really just the first row of an unordered
+	 * read, and every top-level Woo category ended up filed under it.
+	 *
+	 * @param WP_Term $term WooCommerce product_cat term.
+	 * @return int
+	 */
+	protected function expected_odoo_parent_for_woo_term( $term ) {
+		$woo_parent = isset( $term->parent ) ? absint( $term->parent ) : 0;
+		if ( $woo_parent > 0 ) {
+			return $this->get_mapped_odoo_category_id( $woo_parent );
+		}
+		return 0;
+	}
+
+	/**
+	 * Find or create the Odoo category for one Woo term and persist term meta.
+	 *
+	 * @param WP_Term $term             Woo term.
+	 * @param int     $expected_parent  Odoo parent id (0 = Odoo root / false).
+	 * @return int|WP_Error
+	 */
+	protected function resolve_or_create_odoo_category_for_term( $term, $expected_parent ) {
+		$term_id = isset( $term->term_id ) ? absint( $term->term_id ) : 0;
+		if ( ! $term_id ) {
+			return 0;
+		}
+
+		$expected_parent = absint( $expected_parent );
+		$stored          = $this->get_mapped_odoo_category_id( $term_id );
+		if ( $stored && isset( $this->erp7sync_odoo_categories_by_id[ $stored ] ) ) {
+			$row           = $this->erp7sync_odoo_categories_by_id[ $stored ];
+			$actual_parent = $this->parse_odoo_many2one_id( isset( $row['parent_id'] ) ? $row['parent_id'] : null );
+			$stored_name   = isset( $row['name'] ) ? (string) $row['name'] : (string) $term->name;
+
+			if ( $actual_parent === $expected_parent ) {
+				$this->persist_category_term_mapping( $term_id, $stored, $stored_name, $actual_parent );
+				return $stored;
+			}
+
+			// The mapping is right but the category sits in the wrong place —
+			// typically filed under whichever top-level category an older build
+			// mistook for the Odoo root. Move the record we already own instead
+			// of falling through and creating a second copy of the same name.
+			$repair = $this->update_record(
+				'product.category',
+				$stored,
+				array( 'parent_id' => $expected_parent > 0 ? $expected_parent : false )
+			);
+
+			if ( ! is_wp_error( $repair ) ) {
+				// Re-key the local index: the lookup key embeds the parent, so
+				// leaving the old entry would re-match this category to its
+				// former position later in the same run.
+				unset( $this->erp7sync_odoo_categories_by_key[ $this->odoo_category_index_key( $stored_name, $actual_parent ) ] );
+				$row['parent_id'] = $expected_parent ? array( $expected_parent, '' ) : false;
+				$this->erp7sync_odoo_categories_by_id[ $stored ]                                                  = $row;
+				$this->erp7sync_odoo_categories_by_key[ $this->odoo_category_index_key( $stored_name, $expected_parent ) ] = $stored;
+
+				$this->persist_category_term_mapping( $term_id, $stored, $stored_name, $expected_parent );
+				$this->logger->info(
+					sprintf(
+						'[Category] Re-parented Odoo category %1$d "%2$s" from %3$d to %4$d for Woo term %5$d.',
+						$stored,
+						$stored_name,
+						$actual_parent,
+						$expected_parent,
+						$term_id
+					),
+					'api'
+				);
+				return $stored;
+			}
+
+			$this->logger->warning(
+				sprintf(
+					'[Category] Could not re-parent Odoo category %1$d "%2$s" (%3$d -> %4$d): %5$s',
+					$stored,
+					$stored_name,
+					$actual_parent,
+					$expected_parent,
+					$repair->get_error_message()
+				),
+				'api'
+			);
+		}
+
+		$key = $this->odoo_category_index_key( (string) $term->name, $expected_parent );
+		if ( isset( $this->erp7sync_odoo_categories_by_key[ $key ] ) ) {
+			$found = (int) $this->erp7sync_odoo_categories_by_key[ $key ];
+			$row   = isset( $this->erp7sync_odoo_categories_by_id[ $found ] ) ? $this->erp7sync_odoo_categories_by_id[ $found ] : array();
+			$this->persist_category_term_mapping(
+				$term_id,
+				$found,
+				isset( $row['name'] ) ? (string) $row['name'] : (string) $term->name,
+				$expected_parent
+			);
+			return $found;
+		}
+
+		$vals = array(
+			'name' => sanitize_text_field( (string) $term->name ),
+		);
+		if ( $expected_parent > 0 ) {
+			$vals['parent_id'] = $expected_parent;
+		}
+
+		$created = $this->create_record( 'product.category', $vals );
+		if ( is_wp_error( $created ) ) {
+			$this->logger->warning(
+				sprintf( '[Category] Failed creating Odoo category "%s": %s', $term->name, $created->get_error_message() ),
+				'api'
+			);
+			return $created;
+		}
+
+		$created = absint( $created );
+		if ( ! $created ) {
+			return new WP_Error( 'category_create_failed', sprintf( 'Odoo did not return an id for category "%s"', $term->name ) );
+		}
+
+		$this->erp7sync_odoo_categories_by_id[ $created ] = array(
+			'id'        => $created,
+			'name'      => (string) $term->name,
+			'parent_id' => $expected_parent ? array( $expected_parent, '' ) : false,
+		);
+		$this->erp7sync_odoo_categories_by_key[ $key ] = $created;
+		$this->persist_category_term_mapping( $term_id, $created, (string) $term->name, $expected_parent );
+		$this->logger->info( sprintf( '[Category] Created Odoo category %d "%s" (parent %d) for Woo term %d.', $created, $term->name, $expected_parent, $term_id ), 'api' );
+
+		return $created;
+	}
+
+	/**
+	 * Persist Woo term → Odoo category mapping (shared with import's `_odoo_category_id`).
+	 *
+	 * @param int    $term_id          Woo term ID.
+	 * @param int    $odoo_id          Odoo product.category ID.
+	 * @param string $odoo_name        Odoo category name.
+	 * @param int    $odoo_parent_id   Odoo parent id (0 = root).
+	 * @return void
+	 */
+	protected function persist_category_term_mapping( $term_id, $odoo_id, $odoo_name, $odoo_parent_id ) {
+		$term_id        = absint( $term_id );
+		$odoo_id        = absint( $odoo_id );
+		$odoo_parent_id = absint( $odoo_parent_id );
+		if ( ! $term_id || ! $odoo_id ) {
+			return;
+		}
+
+		update_term_meta( $term_id, '_odoo_category_id', $odoo_id );
+		update_term_meta( $term_id, '_odoo_category_name', sanitize_text_field( $odoo_name ) );
+		update_term_meta( $term_id, '_odoo_category_parent_id', $odoo_parent_id );
+		$this->erp7sync_term_odoo_cache[ $term_id ] = $odoo_id;
+	}
+
+	/**
+	 * Parent-first order so children are mapped after their Woo parents.
+	 *
+	 * @param array $terms WP_Term list.
+	 * @return array
+	 */
+	protected function order_woo_terms_parent_first( array $terms ) {
+		$by_id = array();
+		foreach ( $terms as $term ) {
+			if ( isset( $term->term_id ) ) {
+				$by_id[ (int) $term->term_id ] = $term;
+			}
+		}
+
+		$ordered = array();
+		$seen    = array();
+		$visit   = static function ( $tid ) use ( &$visit, &$seen, &$ordered, $by_id ) {
+			$tid = (int) $tid;
+			if ( isset( $seen[ $tid ] ) || ! isset( $by_id[ $tid ] ) ) {
+				return;
+			}
+			$seen[ $tid ] = true;
+			$parent       = isset( $by_id[ $tid ]->parent ) ? (int) $by_id[ $tid ]->parent : 0;
+			if ( $parent > 0 ) {
+				$visit( $parent );
+			}
+			$ordered[] = $by_id[ $tid ];
+		};
+
+		foreach ( $by_id as $tid => $_term ) {
+			$visit( $tid );
+		}
+
+		return $ordered;
+	}
+
+	/**
+	 * @param mixed $value Odoo many2one value.
+	 * @return int
+	 */
+	protected function parse_odoo_many2one_id( $value ) {
+		if ( empty( $value ) || false === $value ) {
+			return 0;
+		}
+		if ( is_array( $value ) ) {
+			return isset( $value[0] ) ? absint( $value[0] ) : 0;
+		}
+		return absint( $value );
+	}
+
+	/**
+	 * @param string $name   Category name.
+	 * @param int    $parent Odoo parent id.
+	 * @return string
+	 */
+	protected function odoo_category_index_key( $name, $parent ) {
+		return strtolower( trim( (string) $name ) ) . '|' . absint( $parent );
+	}
+
+	/**
+	 * Shrink oversized image bytes to a 1920px long edge so JSON-2 write stays under timeout/size limits.
+	 *
+	 * @param string $data Raw image bytes.
+	 * @return string
+	 */
+	protected function maybe_shrink_image_payload( $data ) {
+		$max = max( 1024, (int) apply_filters( 'erp7sync_product_export_image_max_bytes', 4 * 1024 * 1024 ) );
+		if ( ! is_string( $data ) || strlen( $data ) <= $max || ! function_exists( 'wp_get_image_editor' ) ) {
+			return $data;
+		}
+
+		$tmp = function_exists( 'wp_tempnam' ) ? wp_tempnam( 'erp7sync-img' ) : '';
+		if ( ! $tmp ) {
+			return $data;
+		}
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Temp file for image editor.
+		if ( false === file_put_contents( $tmp, $data ) ) {
+			return $data;
+		}
+
+		$editor = wp_get_image_editor( $tmp );
+		if ( is_wp_error( $editor ) ) {
+			wp_delete_file( $tmp );
+			return $data;
+		}
+
+		$size = $editor->get_size();
+		$w    = isset( $size['width'] ) ? (int) $size['width'] : 0;
+		$h    = isset( $size['height'] ) ? (int) $size['height'] : 0;
+		$long = max( $w, $h );
+		if ( $long > 1920 ) {
+			if ( $w >= $h ) {
+				$editor->resize( 1920, null, false );
+			} else {
+				$editor->resize( null, 1920, false );
+			}
+		}
+
+		$saved = $editor->save( $tmp );
+		if ( is_wp_error( $saved ) || empty( $saved['path'] ) || ! file_exists( $saved['path'] ) ) {
+			wp_delete_file( $tmp );
+			return $data;
+		}
+
+		$shrunk = file_get_contents( $saved['path'] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Temp resized file.
+		if ( ! empty( $saved['path'] ) ) {
+			wp_delete_file( $saved['path'] );
+		}
+		if ( $tmp !== $saved['path'] && file_exists( $tmp ) ) {
+			wp_delete_file( $tmp );
+		}
+
+		return ( is_string( $shrunk ) && '' !== $shrunk ) ? $shrunk : $data;
 	}
 
 }

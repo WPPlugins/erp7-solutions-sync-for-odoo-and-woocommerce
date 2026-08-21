@@ -4,7 +4,7 @@ Tags: odoo, erp, order-sync, inventory-sync, accounting
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.2.4
+Stable tag: 2.2.5
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -171,6 +171,17 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 6. WooCommerce order screen — the Odoo sale order and invoice linked directly from the order
 
 == Changelog ==
+
+= 2.2.5 =
+* Added - Odoo's eCommerce description and product media can now be imported into WooCommerce; both are opt-in on the Product Sync tab and require the eCommerce (Website Sale) module in Odoo. The media becomes the WooCommerce product gallery, in Odoo's own order, and the featured image is unchanged
+* Added - Sales team is chosen from the teams that exist in Odoo instead of typing the name by hand
+* Added - A progress row for the media import, so a large catalogue shows what is still to come
+* Fixed - Top-level WooCommerce categories were filed under whichever Odoo category happened to be read first (often "Deliveries") rather than being created as top-level categories in Odoo
+* Fixed - Nested WooCommerce categories exported flat, because each category was created before its parent existed
+* Fixed - A category left in the wrong place stayed there on re-export, and a duplicate was created alongside it; the existing category is now moved to the correct parent
+* Fixed - Images taken from Odoo were always saved with a .jpg name even when the file was WebP or PNG, which broke image optimisers, CDNs and WordPress's own file checks
+* Changed - Product categories and the featured image are exported on their own queue after the product itself, so image uploads no longer hold up a catalogue export
+* Improved - The media import checks a whole batch of products in one request instead of two requests per product, so catalogues where few products have media finish in seconds rather than minutes
 
 = 2.2.4 =
 * Fixed - Variations of a variable product all took the parent's price in Odoo, so only the cheapest variation was priced correctly; each variation now carries its own price

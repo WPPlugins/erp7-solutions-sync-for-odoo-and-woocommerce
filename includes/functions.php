@@ -666,6 +666,10 @@ function erp7sync_create_tables() {
  * Migrate logs table to add missing columns
  */
 function erp7sync_migrate_logs_table() {
+	if ( '1' === (string) get_option( 'erp7sync_logs_context_column', '' ) ) {
+		return;
+	}
+
 	global $wpdb;
 	$table_name = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
 
@@ -697,9 +701,117 @@ function erp7sync_migrate_logs_table() {
 		$wpdb->query(
 			"ALTER TABLE `{$table_name}` ADD COLUMN log_context varchar(100) DEFAULT '' NOT NULL AFTER log_type"
 		);
+		$column_exists = $wpdb->get_results(
+			$wpdb->prepare(
+				"SHOW COLUMNS FROM `{$table_name}` LIKE %s",
+				'log_context'
+			)
+		);
+	}
+
+	if ( ! empty( $column_exists ) ) {
+		update_option( 'erp7sync_logs_context_column', '1', false );
 	}
 
 	// phpcs:enable
+}
+
+/**
+ * Log contexts that count as real sync activity for the Dashboard "Last Sync" card.
+ *
+ * @return string[]
+ */
+function erp7sync_dashboard_sync_log_contexts() {
+	return apply_filters(
+		'erp7sync_dashboard_sync_log_contexts',
+		array(
+			'order',
+			'order-import',
+			'order-export',
+			'product',
+			'product-import',
+			'product-export',
+			'customer',
+			'customer-import',
+			'customer-export',
+			'inventory',
+			'stock',
+			'price',
+		)
+	);
+}
+
+/**
+ * Record the time of the latest product/order/customer sync for the Dashboard.
+ *
+ * @param string $context Log context.
+ * @param string $type    Log type.
+ * @return void
+ */
+function erp7sync_touch_last_sync( $context = '', $type = '' ) {
+	if ( 'debug' === $type || '' === $context ) {
+		return;
+	}
+	if ( ! in_array( $context, erp7sync_dashboard_sync_log_contexts(), true ) ) {
+		return;
+	}
+	update_option( 'erp7sync_last_sync_at', current_time( 'mysql' ), false );
+}
+
+/**
+ * One-time backfill of erp7sync_last_sync_at from existing log rows.
+ *
+ * @return string MySQL datetime or empty string.
+ */
+function erp7sync_backfill_last_sync_from_logs() {
+	global $wpdb;
+
+	$stored = get_option( 'erp7sync_last_sync_at', '' );
+	if ( ! empty( $stored ) ) {
+		return (string) $stored;
+	}
+
+	$contexts = erp7sync_dashboard_sync_log_contexts();
+	if ( empty( $contexts ) ) {
+		return '';
+	}
+
+	$table_name           = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
+	$context_placeholders = implode( ', ', array_fill( 0, count( $contexts ), '%s' ) );
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Read-only one-time backfill on the plugin log table.
+	$last_sync_time = $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT MAX(log_time) FROM `{$table_name}` WHERE log_type != %s AND log_context IN ( {$context_placeholders} )",
+			array_merge( array( 'debug' ), $contexts )
+		)
+	);
+
+	if ( ! empty( $last_sync_time ) ) {
+		update_option( 'erp7sync_last_sync_at', $last_sync_time, false );
+		return (string) $last_sync_time;
+	}
+
+	return '';
+}
+
+/**
+ * Human-readable last sync label for the Dashboard card (no log-table scan).
+ *
+ * @return string
+ */
+function erp7sync_get_last_sync_label() {
+	$at = (string) get_option( 'erp7sync_last_sync_at', '' );
+	if ( '' === $at ) {
+		$at = erp7sync_backfill_last_sync_from_logs();
+	}
+	if ( '' === $at ) {
+		return __( 'Never', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+	$ts = strtotime( $at );
+	if ( ! $ts ) {
+		return __( 'Never', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+	return human_time_diff( $ts, current_time( 'timestamp' ) ) . ' ' . __( 'ago', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 }
 
 /**

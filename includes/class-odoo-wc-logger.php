@@ -98,39 +98,12 @@ class ERP7Sync_Logger {
 			return;
 		}
 
-		// Check if table exists.
-		$table_exists = $wpdb->get_var(
-			$wpdb->prepare(
-				'SHOW TABLES LIKE %s',
-				$this->table_name
-			)
-		);
-
-		if ( ! $table_exists ) {
-			// Table doesn't exist, try to create it.
-			if ( function_exists( 'erp7sync_create_tables' ) ) {
-				erp7sync_create_tables();
+		if ( ! $this->ensure_log_table() ) {
+			if ( class_exists( 'WC_Logger' ) ) {
+				$wc_logger = wc_get_logger();
+				$wc_logger->error( "Odoo logs table doesn't exist: {$this->table_name}. Message: {$message}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
-
-			// Check again.
-			$table_exists = $wpdb->get_var(
-				$wpdb->prepare(
-					'SHOW TABLES LIKE %s',
-					$this->table_name
-				)
-			);
-
-			if ( ! $table_exists ) {
-				// Still doesn't exist, log to WooCommerce logger as fallback.
-				if ( class_exists( 'WC_Logger' ) ) {
-					$wc_logger = wc_get_logger();
-					$wc_logger->error( "Odoo logs table doesn't exist: {$this->table_name}. Message: {$message}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-				}
-				return;
-			}
-		} elseif ( function_exists( 'erp7sync_migrate_logs_table' ) ) {
-			// Table exists, check if it needs migration.
-			erp7sync_migrate_logs_table();
+			return;
 		}
 
 		$result = $wpdb->insert(
@@ -146,6 +119,9 @@ class ERP7Sync_Logger {
 
 		if ( false !== $result ) {
 			set_transient( $dedupe_key, 1, 60 );
+			if ( function_exists( 'erp7sync_touch_last_sync' ) ) {
+				erp7sync_touch_last_sync( $context, $type );
+			}
 		}
 
 		// Check if insert failed.
@@ -178,6 +154,54 @@ class ERP7Sync_Logger {
 			$wc_logger = wc_get_logger();
 			$wc_logger->error( $message, array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
+	}
+
+	/**
+	 * Confirm the logs table exists (and is migrated) without SHOW TABLES on every insert.
+	 *
+	 * @return bool
+	 */
+	private function ensure_log_table() {
+		static $ready = null;
+		if ( true === $ready ) {
+			return true;
+		}
+		if ( get_transient( 'erp7sync_odoo_logs_table_ok' ) ) {
+			$ready = true;
+			return true;
+		}
+
+		global $wpdb;
+
+		$table_exists = $wpdb->get_var(
+			$wpdb->prepare(
+				'SHOW TABLES LIKE %s',
+				$this->table_name
+			)
+		);
+
+		if ( ! $table_exists ) {
+			if ( function_exists( 'erp7sync_create_tables' ) ) {
+				erp7sync_create_tables();
+			}
+			$table_exists = $wpdb->get_var(
+				$wpdb->prepare(
+					'SHOW TABLES LIKE %s',
+					$this->table_name
+				)
+			);
+		} elseif ( function_exists( 'erp7sync_migrate_logs_table' ) ) {
+			erp7sync_migrate_logs_table();
+		}
+
+		if ( ! $table_exists ) {
+			$ready = false;
+			return false;
+		}
+
+		set_transient( 'erp7sync_odoo_logs_table_ok', 1, DAY_IN_SECONDS );
+		$ready = true;
+		return true;
 	}
 
 	/**
@@ -371,7 +395,7 @@ class ERP7Sync_Logger {
 	 * @param int $days Days to keep.
 	 * @return int|false Number of rows deleted, or false on error.
 	 */
-	public function clear_old_logs( $days = 30 ) {
+	public function clear_old_logs( $days = 7 ) {
 		global $wpdb;
 
 		$date = gmdate( 'Y-m-d H:i:s', strtotime( "-{$days} days" ) );

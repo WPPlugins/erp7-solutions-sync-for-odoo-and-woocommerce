@@ -109,6 +109,7 @@ class ERP7Sync_Settings {
 		add_action( 'wp_ajax_erp7sync_get_warehouses', array( $this, 'ajax_get_warehouses' ) );
 		add_action( 'wp_ajax_erp7sync_get_price_lists', array( $this, 'ajax_get_price_lists' ) );
 		add_action( 'wp_ajax_erp7sync_get_accounts', array( $this, 'ajax_get_accounts' ) );
+		add_action( 'wp_ajax_erp7sync_get_sales_teams', array( $this, 'ajax_get_sales_teams' ) );
 		add_action( 'wp_ajax_erp7sync_get_taxes', array( $this, 'ajax_get_taxes' ) );
 		add_action( 'wp_ajax_erp7sync_get_journals', array( $this, 'ajax_get_journals' ) );
 		add_action( 'wp_ajax_erp7sync_get_fiscal_positions', array( $this, 'ajax_get_fiscal_positions' ) );
@@ -2786,6 +2787,22 @@ class ERP7Sync_Settings {
 		$this->get_data_with_cache( 'accounts', 'get_accounts', __( 'Failed to fetch accounts.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $args );
 	}
 
+	/**
+	 * AJAX: Odoo sales teams for the Orders tab dropdown.
+	 */
+	public function ajax_get_sales_teams() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+		$args = array();
+		$company_id = isset( $_POST['company_id'] ) ? absint( wp_unslash( $_POST['company_id'] ) ) : 0;
+		if ( $company_id ) {
+			$args[] = $company_id;
+		}
+		$this->get_data_with_cache( 'sales_teams', 'get_sales_teams', __( 'Failed to fetch sales teams.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $args );
+	}
+
 		/**
 		 * AJAX handler for getting taxes.
 		 */
@@ -3106,7 +3123,7 @@ class ERP7Sync_Settings {
 
 		// For types that support filtering (journals, taxes, etc.), try cache first
 		// even when args are provided - we'll filter from cached full dataset.
-		$filterable_types = array( 'journals', 'tax_templates', 'fiscal_positions', 'warehouses', 'price_lists', 'accounts' );
+		$filterable_types = array( 'journals', 'tax_templates', 'fiscal_positions', 'warehouses', 'price_lists', 'accounts', 'sales_teams' );
 		$can_filter_from_cache = in_array( $type, $filterable_types, true ) && ! empty( $args );
 
 		// Explicit refresh (per-field refresh buttons): re-fetch from Odoo and
@@ -3825,6 +3842,52 @@ class ERP7Sync_Settings {
 		 * @param int $company_id Company ID.
 		 * @return array Warehouse options array.
 		 */
+	/**
+	 * Sales team options for the Orders tab.
+	 *
+	 * Unlike warehouses, a crm.team may have no company set — those are shared
+	 * across companies in Odoo, so excluding them would hide the default "Sales"
+	 * team from every store that has one company.
+	 *
+	 * @param int $company_id Company to filter by.
+	 * @return array<int,string> id => label
+	 */
+	private function get_cached_sales_team_options( $company_id ) {
+		$results = array();
+
+		// Warm the cache on first use.
+		//
+		// get_cached_data_items() peeks: it returns what is already cached and
+		// never fetches. The older dropdowns get away with that because their
+		// entities have been cached for a long time, but a newly added one is
+		// cold, so the field rendered empty with no hint that anything was
+		// wrong — it just looked like Odoo had no sales teams. Fetch once, and
+		// the transient serves every later render.
+		$items = $this->get_cached_data_items( 'sales_teams' );
+		if ( empty( $items ) && class_exists( 'ERP7Sync_Cache_Manager' ) ) {
+			$fetched = ERP7Sync_Cache_Manager::get_data( 'sales_teams' );
+			if ( is_array( $fetched ) ) {
+				$items = $fetched;
+			}
+		}
+
+		foreach ( $items as $item ) {
+			$id = isset( $item['id'] ) ? absint( $item['id'] ) : 0;
+			if ( ! $id ) {
+				continue;
+			}
+			$item_company = $this->extract_many2one_id( isset( $item['company'] ) ? $item['company'] : null );
+			if ( $company_id && $item_company && $company_id !== $item_company ) {
+				continue;
+			}
+			/* translators: %d: Sales team ID */
+			$results[ $id ] = isset( $item['name'] ) && '' !== $item['name']
+				? $item['name']
+				: sprintf( __( 'Sales team #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $id );
+		}
+		return $results;
+	}
+
 	private function get_cached_warehouse_options( $company_id ) {
 		$results = array();
 		if ( ! $company_id ) {
@@ -5128,6 +5191,7 @@ class ERP7Sync_Settings {
 		// Get warehouses for dropdown
 		$selected_company = absint( $unified_settings['company'] ?? 0 );
 		$warehouse_options = $selected_company ? $this->get_cached_warehouse_options( $selected_company ) : array();
+		$sales_team_options = $this->get_cached_sales_team_options( $selected_company );
 
 		// Get progress.
 		$is_running = erp7sync_order_export_running();
@@ -5825,8 +5889,21 @@ class ERP7Sync_Settings {
 							<label for="erp7sync_order_sales_team"><?php esc_html_e( 'Sales Team Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<input type="text" id="erp7sync_order_sales_team" name="erp7sync_order_sales_team" value="<?php echo esc_attr( $order_sales_team ); ?>" class="regular-text" placeholder="WooCommerce Sales Team">
-							<p class="description"><?php esc_html_e( 'Assign imported orders to a specific Odoo sales team (e.g., "WooCommerce Sales Team")', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<select id="erp7sync_order_sales_team" name="erp7sync_order_sales_team" class="regular-text">
+								<option value=""><?php esc_html_e( 'No sales team', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+								<?php foreach ( $sales_team_options as $team_id => $team_label ) : ?>
+									<option value="<?php echo esc_attr( $team_id ); ?>" <?php selected( (string) $order_sales_team, (string) $team_id ); ?>>
+										<?php echo esc_html( $team_label ); ?>
+									</option>
+								<?php endforeach; ?>
+								<?php if ( '' !== $order_sales_team && ! isset( $sales_team_options[ (int) $order_sales_team ] ) ) : ?>
+									<?php /* A previously saved value that is not in the list — usually a team NAME typed into the old free-text box, which Odoo never accepted. Keep it visible so it can be seen and corrected rather than vanishing silently. */ ?>
+									<option value="<?php echo esc_attr( $order_sales_team ); ?>" selected>
+										<?php echo esc_html( sprintf( /* translators: %s: previously saved sales team value */ __( '%s (not found in Odoo)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_sales_team ) ); ?>
+									</option>
+								<?php endif; ?>
+							</select>
+							<p class="description"><?php esc_html_e( 'Assign exported orders to an Odoo sales team. Odoo matches on the team id, so this must be chosen from the list — a typed name is ignored.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 						</td>
 					</tr>
 					</table>

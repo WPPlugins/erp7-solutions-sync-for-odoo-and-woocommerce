@@ -22,7 +22,9 @@ class ERP7Sync_Api_Queue {
 	const TYPE_ORDER_EXPORT = 'order_export';
 	const TYPE_ORDER_IMPORT = 'order_import';
 	const TYPE_PRODUCT_EXPORT = 'product_export';
+	const TYPE_PRODUCT_EXPORT_EXTRAS = 'product_export_extras';
 	const TYPE_PRODUCT_IMPORT = 'product_import';
+	const TYPE_PRODUCT_IMPORT_EXTRAS = 'product_import_extras';
 	const TYPE_INVENTORY_SYNC = 'inventory_sync';
 	const TYPE_CUSTOMER_EXPORT = 'customer_export';
 	const TYPE_CUSTOMER_IMPORT = 'customer_import';

@@ -610,6 +610,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 		}
 
 		if ( $success ) {
+			$had_template = (string) get_post_meta( $product_id, '_odoo_product_id', true );
 			$api_queue->mark_completed( $row['id'] );
 			update_post_meta( $product_id, '_odoo_synced', 'yes' );
 			update_post_meta( $product_id, '_odoo_synced_date', current_time( 'mysql' ) );
@@ -654,6 +655,12 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			if ( '' !== $erp7sync_pending_hash ) {
 				update_post_meta( $product_id, '_erp7sync_export_hash', $erp7sync_pending_hash );
 				delete_post_meta( $product_id, '_erp7sync_export_hash_pending' );
+			}
+			if ( function_exists( 'erp7sync_queue_product_export_extras' ) ) {
+				$erp7sync_extras_tpl = absint( get_post_meta( $product_id, '_odoo_product_id', true ) );
+				if ( $erp7sync_extras_tpl ) {
+					erp7sync_queue_product_export_extras( $product_id, $erp7sync_extras_tpl, '' === $had_template );
+				}
 			}
 			$log_msg = sprintf( '✓ Product %d exported (webhook)', $product_id );
 			if ( $var_map_count > 0 ) {
