@@ -603,6 +603,63 @@ function erp7sync_deactivate() {
 	foreach ( $erp7sync_cron_hooks as $erp7sync_cron_hook ) {
 		wp_clear_scheduled_hook( $erp7sync_cron_hook );
 	}
+
+	// Tell the connector, fire-and-forget. Deactivation is often temporary
+	// (debugging, updates), so the connector only records a timestamp for it —
+	// the goodbye email is reserved for a real uninstall.
+	erp7sync_send_goodbye_ping( 'deactivated' );
+}
+
+/**
+ * Tell the connector the plugin was deactivated or uninstalled.
+ *
+ * The connector owns the goodbye email (it has SMTP and the store record);
+ * the store only reports the event. Runs from the deactivation hook and from
+ * uninstall.php, so it must work without the full plugin bootstrapped: only
+ * options and functions.php (which uninstall.php already requires).
+ *
+ * Silent on every failure — a dying plugin has no one to show an error to,
+ * and an uninstall must never be blocked by an unreachable service.
+ *
+ * @param string $reason   'deactivated' or 'uninstalled'.
+ * @param bool   $blocking Wait for the response. Uninstall passes true, because
+ *                         a non-blocking request can be torn down with the
+ *                         process before it is ever sent.
+ * @return void
+ */
+function erp7sync_send_goodbye_ping( $reason, $blocking = false ) {
+	$token = get_option( 'erp7sync_api_token', '' );
+	if ( ! is_string( $token ) || '' === $token ) {
+		return; // Never registered with the connector — nobody to notify.
+	}
+
+	$settings  = get_option( 'erp7sync_integration_settings', array() );
+	$saved_url = ( is_array( $settings ) && ! empty( $settings['api_url'] ) ) ? (string) $settings['api_url'] : '';
+	$base      = function_exists( 'erp7sync_resolve_connector_api_url' )
+		? erp7sync_resolve_connector_api_url( $saved_url )
+		: $saved_url;
+	if ( ! is_string( $base ) || '' === $base ) {
+		return;
+	}
+
+	wp_remote_post(
+		trailingslashit( $base ) . 'auth/goodbye',
+		array(
+			'timeout'  => $blocking ? 5 : 2,
+			'blocking' => (bool) $blocking,
+			'headers'  => array(
+				'Authorization' => 'Bearer ' . $token,
+				'Content-Type'  => 'application/json',
+			),
+			'body'     => wp_json_encode(
+				array(
+					'reason'      => sanitize_key( $reason ),
+					'domain'      => site_url(),
+					'admin_email' => get_option( 'admin_email' ),
+				)
+			),
+		)
+	);
 }
 
 /**
@@ -756,6 +813,71 @@ function erp7sync_touch_last_sync( $context = '', $type = '' ) {
 		return;
 	}
 	update_option( 'erp7sync_last_sync_at', current_time( 'mysql' ), false );
+	// Stored beside the timestamp so the Dashboard can say WHAT ran, not just
+	// when. The context was already being passed in and discarded.
+	update_option( 'erp7sync_last_sync_context', $context, false );
+}
+
+/**
+ * Human label for a sync log context.
+ *
+ * @param string $context Log context slug.
+ * @return string Empty when the slug has no label, so callers can omit the line.
+ */
+function erp7sync_sync_context_label( $context ) {
+	$labels = array(
+		'order'           => __( 'Order sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'order-import'    => __( 'Order import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'order-export'    => __( 'Order export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product'         => __( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product-import'  => __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product-export'  => __( 'Product export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customer'        => __( 'Customer sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customer-import' => __( 'Customer import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'customer-export' => __( 'Customer export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'inventory'       => __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'stock'           => __( 'Stock sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'price'           => __( 'Price sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	$labels = apply_filters( 'erp7sync_sync_context_labels', $labels );
+	return isset( $labels[ $context ] ) ? $labels[ $context ] : '';
+}
+
+/**
+ * Which sync last ran, as a human label.
+ *
+ * Falls back to the log table when the option has not been written yet, so a
+ * store that has been syncing since before this shipped still shows something
+ * rather than a blank line under "Last Sync".
+ *
+ * @return string Empty when nothing is known.
+ */
+function erp7sync_get_last_sync_context_label() {
+	$context = (string) get_option( 'erp7sync_last_sync_context', '' );
+
+	if ( '' === $context ) {
+		global $wpdb;
+		$contexts = erp7sync_dashboard_sync_log_contexts();
+		if ( empty( $contexts ) ) {
+			return '';
+		}
+		$table_name           = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
+		$context_placeholders = implode( ', ', array_fill( 0, count( $contexts ), '%s' ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Read-only backfill on the plugin log table.
+		$context = (string) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT log_context FROM `{$table_name}`
+				WHERE log_type != %s AND log_context IN ( {$context_placeholders} )
+				ORDER BY log_time DESC LIMIT 1",
+				array_merge( array( 'debug' ), $contexts )
+			)
+		);
+		if ( '' !== $context ) {
+			update_option( 'erp7sync_last_sync_context', $context, false );
+		}
+	}
+
+	return '' === $context ? '' : erp7sync_sync_context_label( $context );
 }
 
 /**
@@ -1043,7 +1165,7 @@ function erp7sync_wc_missing_notice() {
 			printf(
 				/* translators: 1: Plugin name, 2: WooCommerce link opening, 3: WooCommerce link closing */
 				esc_html__( '%1$s requires %2$sWooCommerce%3$s to be installed and active.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-				'<strong>' . esc_html__( 'ERP7 Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong>',
+				'<strong>' . esc_html__( 'Odoo Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong>',
 				'<a href="' . esc_url( admin_url( 'plugin-install.php?tab=search&s=WooCommerce' ) ) . '">',
 				'</a>'
 			);
@@ -1598,6 +1720,82 @@ function erp7sync_delete_plugin_data_for_site( $args = array() ) {
 	// phpcs:enable
 
 	return $deleted;
+}
+
+/**
+ * Remove every link between a WooCommerce record and an Odoo record.
+ *
+ * This is the sync state only — the ids and markers that say "this product is
+ * Odoo template 42". It deliberately does NOT touch settings, credentials, or
+ * merchant preferences such as `_exclude_from_odoo`, which survive a
+ * reconnection because they describe intent rather than a link.
+ *
+ * Why it exists: a store that repoints at a different Odoo database keeps ids
+ * that resolve to nothing there. The exporter then misses, falls back to a SKU
+ * search, and creates a duplicate — silently, once per product. On this store
+ * that was 2,329 products still carrying ids from a previous database.
+ *
+ * @return array Counts per table, for logging.
+ */
+function erp7sync_purge_odoo_record_links() {
+	global $wpdb;
+
+	$odoo     = $wpdb->esc_like( '_odoo_' ) . '%';
+	$erp7sync = $wpdb->esc_like( '_erp7sync_' ) . '%';
+	$counts   = array();
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Bulk cleanup of plugin-owned meta.
+	$counts['postmeta'] = (int) $wpdb->query(
+		$wpdb->prepare( "DELETE FROM {$wpdb->postmeta} WHERE meta_key LIKE %s OR meta_key LIKE %s", $odoo, $erp7sync )
+	);
+	$counts['usermeta'] = (int) $wpdb->query(
+		$wpdb->prepare( "DELETE FROM {$wpdb->usermeta} WHERE meta_key LIKE %s OR meta_key LIKE %s", $odoo, $erp7sync )
+	);
+	$counts['termmeta'] = (int) $wpdb->query(
+		$wpdb->prepare( "DELETE FROM {$wpdb->termmeta} WHERE meta_key LIKE %s OR meta_key LIKE %s", $odoo, $erp7sync )
+	);
+
+	$counts['order_meta'] = 0;
+	if ( class_exists( \Automattic\WooCommerce\Utilities\OrderUtil::class ) &&
+		\Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() ) {
+		$counts['order_meta'] = (int) $wpdb->query(
+			$wpdb->prepare( "DELETE FROM {$wpdb->prefix}wc_orders_meta WHERE meta_key LIKE %s OR meta_key LIKE %s", $odoo, $erp7sync )
+		);
+	}
+	// phpcs:enable
+
+	// Skip-unchanged hashes are part of the link: without clearing them a
+	// product could be skipped as "already exported" to a database that has
+	// never seen it.
+	delete_transient( 'erp7sync_synced_record_counts' );
+
+	// These are raw DELETEs, so WordPress's meta caches still hold the values
+	// just removed. Anything reading meta later in the same request — the very
+	// sync that follows a reconnection — would otherwise act on ids that no
+	// longer exist in the database.
+	$erp7sync_can_flush_group = function_exists( 'wp_cache_flush_group' )
+		&& function_exists( 'wp_cache_supports' ) && wp_cache_supports( 'flush_group' );
+
+	if ( $erp7sync_can_flush_group ) {
+		// 'orders' is WooCommerce's own group: an HPOS order is served from a
+		// cached WC_Order object, so deleting its meta rows is invisible to
+		// wc_get_order() until that group is dropped too.
+		foreach ( array( 'post_meta', 'user_meta', 'term_meta', 'orders' ) as $erp7sync_group ) {
+			wp_cache_flush_group( $erp7sync_group );
+		}
+	} else {
+		// No group-level flush available (no persistent object cache, or an old
+		// drop-in): clear everything rather than leave stale ids readable.
+		wp_cache_flush();
+	}
+
+	// WooCommerce keys its order caches by a prefix it can rotate; bumping it
+	// retires every cached order object regardless of the object cache in use.
+	if ( class_exists( 'WC_Cache_Helper' ) && method_exists( 'WC_Cache_Helper', 'invalidate_cache_group' ) ) {
+		WC_Cache_Helper::invalidate_cache_group( 'orders' );
+	}
+
+	return $counts;
 }
 
 /**

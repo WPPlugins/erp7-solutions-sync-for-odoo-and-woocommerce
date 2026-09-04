@@ -19,6 +19,7 @@
             this.bindLogManagement();
             this.loadCacheStatus();
             this.bindConfigurationDropdowns();
+            this.bindFieldMapping();
             this.bindOrderSyncSettings();
             this.bindLogPagination();
             this.initLastSyncTimer();
@@ -153,12 +154,17 @@
         bindConnectionTest: function() {
             const self = this;
             
-            $('#test-connection-btn, #header-test-connection').on('click', function(e) {
+            $('#test-connection-btn, #header-test-connection, #erp7sync-health-test-connection').on('click', function(e) {
                 e.preventDefault();
                 
                 const $button = $(this);
                 const $result = $('#connection-test-result');
                 const originalHtml = $button.html();
+
+                // The Health tab has no credentials form to read. Omitting
+                // `settings` makes the handler test the SAVED credentials, which
+                // is what that button means, and avoids re-persisting them.
+                const useSaved = $button.data('use-saved') == 1;
                 
                 // Read form values
                 const formData = {
@@ -174,7 +180,7 @@
                 // an API key only, and the version is auto-detected server-side —
                 // 16-18 sites missing a username get a clear error from the service.
                 const hasSavedPassword = $('#erp7sync_password').data('saved') == 1;
-                if (!formData.api_url || !formData.odoo_url || !formData.database || (!formData.password && !hasSavedPassword)) {
+                if (!useSaved && (!formData.api_url || !formData.odoo_url || !formData.database || (!formData.password && !hasSavedPassword))) {
                     self.showMessage($result, erp7sync_ajax.strings.error + ' Please fill in all required fields.', 'error');
                     return;
                 }
@@ -185,11 +191,16 @@
                 $.ajax({
                     url: erp7sync_ajax.ajax_url,
                     type: 'POST',
-                    data: {
-                        action: 'erp7sync_test_connection',
-                        nonce: erp7sync_ajax.nonce,
-                        settings: formData
-                    },
+                    data: useSaved
+                        ? {
+                            action: 'erp7sync_test_connection',
+                            nonce: erp7sync_ajax.nonce
+                        }
+                        : {
+                            action: 'erp7sync_test_connection',
+                            nonce: erp7sync_ajax.nonce,
+                            settings: formData
+                        },
                     success: function(response) {
                         self.hideLoading($button, originalHtml);
 
@@ -198,6 +209,12 @@
                             // Update the page in place (no reload): unlock nav tabs,
                             // flip the connection panel/badge, show the Odoo version.
                             self.applyConnectionState(true, response.data);
+                            // The Health overview's banner and stat cards are
+                            // rendered server-side, so re-read them once the
+                            // result has been on screen long enough to notice.
+                            if (useSaved) {
+                                setTimeout(function() { window.location.reload(); }, 1200);
+                            }
                         } else {
                             self.applyConnectionState(false, response.data || {});
                             let errorMessage = response.data.message || erp7sync_ajax.strings.connection_failed;
@@ -698,6 +715,190 @@
         /**
          * Bind configuration dropdown logic
          */
+        /**
+         * Field-mapping card: add/remove rows, refresh the Odoo field list, and
+         * enhance the pickers.
+         *
+         * Deliberately its own method rather than living in
+         * bindConfigurationDropdowns(), which returns early when the page has no
+         * select[data-source]. The mapping card sits on Sync defaults and does
+         * not own any of those, so sharing that function made every control here
+         * depend on an unrelated dropdown happening to be rendered nearby.
+         */
+        bindFieldMapping: function () {
+            const self = this;
+            const $cards = $('.erp7sync-field-map-card');
+
+            if (!$cards.length) {
+                return;
+            }
+
+            $cards.each(function () {
+                self.initOdooFieldSelects($(this));
+            });
+
+            // The switch decides both what is shown and what the sync applies;
+            // the server is the authority on the latter, this only keeps the
+            // card from displaying a table the merchant has turned off.
+            $(document).on('change', '.erp7sync-field-map-card input[name="erp7sync_field_map_enabled"]', function () {
+                var $card = $(this).closest('.erp7sync-field-map-card');
+                var on = $(this).is(':checked');
+
+                $card.find('.erp7sync-field-map__body').prop('hidden', !on);
+
+                // Rendered off, the card has no Odoo list to offer. Fetch one the
+                // first time it is switched on rather than making the merchant
+                // save and reload to see any fields.
+                if (on && !$card.find('select.erp7sync-map-odoo').length && !$card.data('erp7syncFetched')) {
+                    $card.data('erp7syncFetched', true);
+                    self.refreshOdooFields($card);
+                }
+            });
+
+            // "Fixed value" changes what the key column means and constrains the
+            // direction, so reflect both the moment the source changes rather
+            // than leaving a row that reads as something it is not.
+            $(document).on('change', '.erp7sync-map-source, select.erp7sync-map-odoo', function () {
+                self.applyMapSourceMode($(this).closest('.erp7sync-field-map__row'));
+            });
+            $cards.find('.erp7sync-field-map__row').each(function () {
+                self.applyMapSourceMode($(this));
+            });
+
+            $(document).on('click', '.erp7sync-field-map-add', function () {
+                var $card = $(this).closest('.erp7sync-field-map-card');
+                var $body = $card.find('.erp7sync-field-map');
+                var $last = $body.find('.erp7sync-field-map__row').last();
+                if (!$last.length) { return; }
+
+                // selectWoo replaces the <select> with its own markup, and a
+                // clone of that is inert. Tear it down to a plain <select>,
+                // clone that, then re-enhance both rows.
+                self.destroyOdooFieldSelects($last);
+                var $clone = $last.clone();
+                var nextIndex = Date.now();
+                $clone.find('select, input').each(function () {
+                    var name = $(this).attr('name');
+                    if (name) { $(this).attr('name', name.replace(/\[\d+\]/, '[' + nextIndex + ']')); }
+                    // A cloned row must start empty, or "Add mapping" silently
+                    // duplicates the row above it.
+                    if (this.tagName === 'INPUT') { $(this).val(''); }
+                    else { this.selectedIndex = 0; }
+                });
+                $body.append($clone);
+                self.applyMapSourceMode($clone);
+                self.initOdooFieldSelects($card);
+                $clone.find('select, input').first().trigger('focus');
+            });
+
+            $(document).on('click', '.erp7sync-map-remove', function () {
+                var $card = $(this).closest('.erp7sync-field-map-card');
+                var $body = $card.find('.erp7sync-field-map');
+                var $row = $(this).closest('.erp7sync-field-map__row');
+                if ($body.find('.erp7sync-field-map__row').length > 1) {
+                    self.destroyOdooFieldSelects($row);
+                    $row.remove();
+                } else {
+                    // Never remove the last row: emptying it is how a mapping is
+                    // cleared, and a table with no rows cannot be added to.
+                    $row.find('input').val('');
+                    $row.find('select').each(function () { this.selectedIndex = 0; });
+                    // selectWoo mirrors the <select> into its own markup, so it
+                    // has to be told the value changed.
+                    $row.find('select.erp7sync-map-odoo').trigger('change');
+                }
+            });
+
+            $(document).on('click', '.erp7sync-refresh-odoo-fields', function (e) {
+                e.preventDefault();
+                self.refreshOdooFields($(this).closest('.erp7sync-field-map-card'), $(this));
+            });
+        },
+
+        /**
+         * Puts one mapping row into the mode its source column implies.
+         *
+         * A fixed row carries a literal rather than a meta key, and can only
+         * travel outward — the server enforces both, this keeps the row from
+         * displaying choices that would be silently overridden on save.
+         */
+        applyMapSourceMode: function ($row) {
+            var $source = $row.find('.erp7sync-map-source');
+            if (!$source.length) {
+                return;
+            }
+
+            var fixed = $source.val() === 'fixed';
+            var $key = $row.find('input[name*="[wc]"]');
+            var $dir = $row.find('.erp7sync-map-direction');
+
+            $key.attr('placeholder', fixed
+                ? ($key.data('fixed-placeholder') || '')
+                : ($key.data('key-placeholder') || ''));
+
+            // Odoo discards a write to a non-stored field, so a row pointed at
+            // one can only travel inward — the mirror of the fixed-value rule.
+            var $chosen = $row.find('select.erp7sync-map-odoo option:selected');
+            var importOnly = !fixed && $chosen.length > 0 && $chosen.attr('data-writable') === '0';
+
+            $dir.find('option').each(function () {
+                if (fixed) {
+                    this.disabled = this.value !== 'export';
+                } else if (importOnly) {
+                    this.disabled = this.value !== 'import';
+                } else {
+                    this.disabled = false;
+                }
+            });
+            if (fixed) {
+                $dir.val('export');
+            } else if (importOnly) {
+                $dir.val('import');
+            }
+        },
+
+        /**
+         * Re-reads one card's Odoo field list and rebuilds its pickers.
+         */
+        refreshOdooFields: function ($card, $button) {
+            const self = this;
+            $button = $button && $button.length ? $button : $card.find('.erp7sync-refresh-odoo-fields');
+            var $status = $card.find('.erp7sync-odoo-fields-status');
+
+            if ($button.prop('disabled')) {
+                return;
+            }
+            $button.prop('disabled', true);
+            $status.text(erp7sync_ajax.strings.loading);
+
+            $.ajax({
+                url: erp7sync_ajax.ajax_url,
+                type: 'POST',
+                data: {
+                    action: 'erp7sync_refresh_odoo_fields',
+                    nonce: erp7sync_ajax.nonce,
+                    model: $button.data('model') || ''
+                },
+                success: function (response) {
+                    if (!response || !response.success || !response.data || !response.data.fields) {
+                        var msg = (response && response.data && response.data.message)
+                            ? response.data.message
+                            : erp7sync_ajax.strings.error;
+                        $status.text(msg);
+                        return;
+                    }
+                    self.applyOdooFieldList($card, response.data.fields, response.data.groups);
+                    $status.text(response.data.message || '');
+                },
+                error: function () {
+                    $status.text(erp7sync_ajax.strings.error);
+                },
+                complete: function () {
+                    $button.prop('disabled', false);
+                }
+            });
+        },
+
         bindConfigurationDropdowns: function() {
             const self = this;
             const $selects = $('select[data-source]');
@@ -804,6 +1005,9 @@
                 self.loadSelectOptions($('#erp7sync_price_list'), true, true);
             });
 
+            // ---- Custom field mapping: add / remove rows ------------------
+            // Row indexes only group each row's inputs; the save handler drops
+            // blanks and renumbers, so gaps from removed rows are harmless.
             $('#refresh-fiscal-positions-btn').on('click', function(e) {
                 e.preventDefault();
                 self.loadSelectOptions($('#erp7sync_fiscal_position'), true, true);
@@ -846,6 +1050,124 @@
                     self.loadSelectOptions($('#erp7sync_fiscal_position'), true, true);
                 }
             });
+        },
+
+        /**
+         * Turns the Odoo field pickers into searchable selectWoo dropdowns.
+         *
+         * selectWoo is WooCommerce's own select2 fork, already present in
+         * wp-admin, so the picker matches every other WooCommerce dropdown and
+         * the 90-entry list becomes type-ahead searchable. If WooCommerce is not
+         * providing it, this does nothing and the plain <select> remains — a
+         * longer list to scroll, but fully functional.
+         */
+        initOdooFieldSelects: function ($scope) {
+            if (!$.fn.selectWoo) {
+                return;
+            }
+            var placeholder = (erp7sync_ajax.strings && erp7sync_ajax.strings.search_odoo_fields) || '';
+
+            ($scope || $('.erp7sync-field-map-card')).find('select.erp7sync-map-odoo').each(function () {
+                var $select = $(this);
+                if ($select.data('select2')) {
+                    return;
+                }
+                $select.selectWoo({
+                    width: '100%',
+                    placeholder: $select.data('placeholder') || placeholder,
+                    allowClear: false
+                });
+            });
+        },
+
+        /**
+         * Returns the pickers in $scope to plain <select> elements.
+         */
+        destroyOdooFieldSelects: function ($scope) {
+            if (!$.fn.selectWoo || !$scope || !$scope.length) {
+                return;
+            }
+            $scope.find('select.erp7sync-map-odoo').each(function () {
+                if ($(this).data('select2')) {
+                    $(this).selectWoo('destroy');
+                }
+            });
+        },
+
+        /**
+         * Rebuilds every Odoo-field picker from a freshly fetched field list.
+         *
+         * Two shapes have to be handled. Normally each row holds a <select>,
+         * and only its options are replaced. But when the page was rendered
+         * while Odoo was unreachable the rows hold free-text inputs instead,
+         * and those are promoted to selects here — otherwise a successful
+         * refresh would report new fields the merchant still could not pick
+         * without reloading the page.
+         *
+         * A value already saved is always kept, even when the new list does not
+         * contain it: silently dropping a mapping on refresh would corrupt the
+         * configuration rather than describe it.
+         */
+        applyOdooFieldList: function ($card, fields, groups) {
+            // Grouped when Odoo told us which module declares each field; a single
+            // unnamed group otherwise, which renders as a plain flat list.
+            if (!groups || !Object.keys(groups).length) {
+                groups = { '': fields };
+            }
+
+            $card = ($card && $card.length) ? $card : $('.erp7sync-field-map-card').first();
+
+            // Tear the widgets down first: replaceWith() on an enhanced select
+            // leaves selectWoo's own markup orphaned next to the new one.
+            this.destroyOdooFieldSelects($card);
+
+            $card.find('.erp7sync-field-map__row').each(function () {
+                var $row = $(this);
+                var $select = $row.find('select.erp7sync-map-odoo');
+                var $input = $row.find('input[name*="[odoo]"]');
+                var fieldName = $select.length ? $select.attr('name') : $input.attr('name');
+                var current = $select.length ? ($select.val() || '') : ($input.val() || '');
+
+                if (!fieldName) {
+                    return;
+                }
+
+                var $fresh = $('<select/>', { name: fieldName, 'class': 'erp7sync-map-odoo' });
+                $fresh.append($('<option/>', { value: '', text: '\u2014 select \u2014' }));
+
+                Object.keys(groups).forEach(function (groupName) {
+                    var groupFields = groups[groupName] || {};
+                    var $target = groupName
+                        ? $('<optgroup/>', { label: groupName })
+                        : $fresh;
+
+                    Object.keys(groupFields).forEach(function (name) {
+                        $target.append($('<option/>', {
+                            value: name,
+                            text: name + ' \u00b7 ' + groupFields[name]
+                        }));
+                    });
+
+                    if (groupName) {
+                        $fresh.append($target);
+                    }
+                });
+
+                if (current && !Object.prototype.hasOwnProperty.call(fields, current)) {
+                    $fresh.append($('<option/>', { value: current, text: current }));
+                }
+                $fresh.val(current);
+
+                if ($select.length) {
+                    $select.replaceWith($fresh);
+                } else {
+                    $input.replaceWith($fresh);
+                }
+            });
+
+            // The old widgets described the old list; rebuild them over the new
+            // options so a refreshed picker is searchable straight away.
+            this.initOdooFieldSelects($card);
         },
 
         toggleFiscalPosition: function() {

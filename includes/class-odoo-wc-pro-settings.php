@@ -309,10 +309,22 @@ class ERP7Sync_Pro_Settings {
 				$is_product_sync_submit = isset( $_POST['submit_product_sync'] );
 				$is_inventory_sync_submit = isset( $_POST['submit_inventory_sync'] );
 
-				// Master toggle: product sync enabled/disabled (applies to product import only)
-				$unified_settings['product_sync_enabled'] = isset( $_POST['erp7sync_product_sync_enabled'] ) ? 'yes' : 'no';
-				// Master toggle: inventory sync enabled/disabled (stock sync, price sync)
-				$unified_settings['inventory_sync_enabled'] = isset( $_POST['erp7sync_inventory_sync_enabled'] ) ? 'yes' : 'no';
+				// Master toggles, each written only by the form that renders it.
+				//
+				// Product Sync and Inventory are separate sub-tabs with separate
+				// save buttons, but one handler. An unchecked checkbox posts
+				// nothing — and so does a checkbox that is not on the submitted
+				// page at all. Writing both toggles on every save therefore read
+				// the *absence* of the other tab's checkbox as the merchant
+				// having unticked it, so saving Inventory silently switched
+				// product import off, and vice versa. That also stopped the
+				// scheduled product import, which product_sync_enabled gates.
+				if ( $is_product_sync_submit ) {
+					$unified_settings['product_sync_enabled'] = isset( $_POST['erp7sync_product_sync_enabled'] ) ? 'yes' : 'no';
+				}
+				if ( $is_inventory_sync_submit ) {
+					$unified_settings['inventory_sync_enabled'] = isset( $_POST['erp7sync_inventory_sync_enabled'] ) ? 'yes' : 'no';
+				}
 
 				// Handle product sync settings
 				if ( $is_product_sync_submit ) {
@@ -347,9 +359,14 @@ class ERP7Sync_Pro_Settings {
 					$unified_settings['product_import_ecommerce_description'] = isset( $_POST['erp7sync_product_import_ecommerce_description'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_ecommerce_gallery'] = isset( $_POST['erp7sync_product_import_ecommerce_gallery'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_exclude_categories'] = $exclude_categories;
+					$unified_settings['auto_sync_products'] = isset( $_POST['erp7sync_auto_sync_products'] ) ? 'yes' : 'no';
+					update_option( 'erp7sync_auto_sync_products', $unified_settings['auto_sync_products'] );
 					$unified_settings['product_export_images'] = isset( $_POST['erp7sync_product_export_images'] ) ? 'yes' : 'no';
 					$unified_settings['product_export_images_update'] = isset( $_POST['erp7sync_product_export_images_update'] ) ? 'yes' : 'no';
 					$unified_settings['product_export_categories'] = isset( $_POST['erp7sync_product_export_categories'] ) ? 'yes' : 'no';
+					// Defaults to 'yes' on read, so an existing store that has never seen
+					// this control keeps sending price exactly as before.
+					$unified_settings['product_export_price'] = isset( $_POST['erp7sync_product_export_price'] ) ? 'yes' : 'no';
 
 					// Update cron schedule for product sync
 				wp_clear_scheduled_hook( 'erp7sync_sync_products' );
@@ -375,6 +392,11 @@ class ERP7Sync_Pro_Settings {
 						$inventory_sync_categories = array_map( 'absint', wp_unslash( $_POST['erp7sync_inventory_sync_categories'] ) );
 					}
 					
+					// Stock EXPORT lives on this sub-tab (Inventory -> Export to Odoo), so it
+					// must be saved by the inventory submit. It was previously written in the
+					// product-sync branch; leaving it there while rendering the control here
+					// would tick the box, save, and change nothing.
+					$unified_settings['product_export_stock'] = isset( $_POST['erp7sync_product_export_stock'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_update_stocks'] = isset( $_POST['erp7sync_product_import_update_stocks'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_update_price'] = isset( $_POST['erp7sync_product_import_update_price'] ) ? 'yes' : 'no';
 					$unified_settings['stock_override_manage_stock'] = isset( $_POST['erp7sync_stock_override_manage_stock'] ) ? 'yes' : 'no';
@@ -421,8 +443,42 @@ class ERP7Sync_Pro_Settings {
 		$import_update = ( $unified_settings['product_import_update'] ?? 'no' ) === 'yes';
 		$import_update_stocks = ( $unified_settings['product_import_update_stocks'] ?? 'no' ) === 'yes';
 		$import_update_price = ( $unified_settings['product_import_update_price'] ?? 'no' ) === 'yes';
-		// Manual Operations section visible when either master is on. Hide when both are off.
-		$show_manual_operations = $product_sync_enabled || $inventory_sync_enabled;
+		// Manual Operations is scoped to the sub-tab in view: the Inventory sub-tab
+		// shows inventory runs and their progress, Product Sync shows product runs.
+		// It used to show both sets of buttons on both sub-tabs, so a page about
+		// inventory offered "Import Products" and streamed whichever sync happened
+		// to be running — which made it impossible to tell what you were watching.
+		//
+		// $erp7sync_show_inventory is resolved further down, so the sub-tab is read
+		// directly here.
+		$erp7sync_subtab_now = class_exists( 'ERP7Sync_Settings' )
+			? ERP7Sync_Settings::resolve_subtab( 'products', true )
+			: 'sync';
+		$erp7sync_on_inventory_subtab = ( 'inventory' === $erp7sync_subtab_now );
+
+		// The export master. Gates the woocommerce_update_product hook that
+		// pushes a saved product to Odoo; defaults off, as it always has.
+		// Read here rather than further down because the button gating needs it.
+		$auto_export_products = ( $unified_settings['auto_sync_products'] ?? get_option( 'erp7sync_auto_sync_products', 'no' ) ) === 'yes';
+
+		// Each direction has its own master, so each gates its own button. Both
+		// buttons used to hang off the import master, which meant a store running
+		// export only saw the "enable a master" notice and no way to run an export
+		// — even though its master was on.
+		$show_product_import_manual = $product_sync_enabled && ! $erp7sync_on_inventory_subtab;
+		$show_product_export_manual = $auto_export_products && ! $erp7sync_on_inventory_subtab;
+		$show_product_manual   = $show_product_import_manual || $show_product_export_manual;
+		$show_inventory_manual = $inventory_sync_enabled && $erp7sync_on_inventory_subtab;
+		$show_manual_operations = $show_product_manual || $show_inventory_manual;
+
+		// Product Sync and Inventory are separate sub-tabs now. They still share
+		// one form and one Manual Operations panel, because they share the run
+		// buttons and each half has its own submit button, so only one save
+		// handler ever fires regardless of which half is on screen.
+		$erp7sync_subtab = class_exists( 'ERP7Sync_Settings' )
+			? ERP7Sync_Settings::resolve_subtab( 'products', true )
+			: 'sync';
+		$erp7sync_show_inventory = ( 'inventory' === $erp7sync_subtab );
 		$stock_override_manage_stock = ( $unified_settings['stock_override_manage_stock'] ?? 'no' ) === 'yes';
 		$import_categories = ( $unified_settings['product_import_categories'] ?? 'no' ) === 'yes';
 		// Backward compat: old product_import_attributes 'yes' = global.
@@ -440,6 +496,8 @@ class ERP7Sync_Pro_Settings {
 		$export_images = ( $unified_settings['product_export_images'] ?? 'yes' ) === 'yes';
 		$export_images_update = ( $unified_settings['product_export_images_update'] ?? 'yes' ) === 'yes';
 		$export_categories = ( $unified_settings['product_export_categories'] ?? 'yes' ) === 'yes';
+		$export_price = ( $unified_settings['product_export_price'] ?? 'yes' ) === 'yes';
+		$export_stock = ( $unified_settings['product_export_stock'] ?? 'yes' ) === 'yes';
 
 		// Inventory sync specific settings
 		$inventory_sync_warehouses = $unified_settings['inventory_sync_warehouses'] ?? array();
@@ -479,16 +537,18 @@ class ERP7Sync_Pro_Settings {
 			$queue_size = ERP7Sync_Queue::size( 'default' );
 			if ( $queue_size > 0 || $remaining > 0 ) {
 				// Ensure cron is scheduled
-				if ( ! wp_next_scheduled( 'erp7sync_process_queue' ) ) {
-					wp_schedule_event( time() + 5, 'every_minute', 'erp7sync_process_queue' );
-				}
+				// DISABLED with the queue-worker cron in class-odoo-wc-cron.php.
+				// if ( ! wp_next_scheduled( 'erp7sync_process_queue' ) ) {
+				// 	wp_schedule_event( time() + 5, 'every_minute', 'erp7sync_process_queue' );
+				// }
 				
 				// Trigger worker to continue processing jobs immediately
 				ERP7Sync_Queue::triggerWorker();
 				
 				// Also schedule an immediate run if there are many jobs
 				if ( $queue_size > 20 ) {
-					wp_schedule_single_event( time() + 5, 'erp7sync_process_queue' );
+					// DISABLED with the queue-worker cron.
+					// wp_schedule_single_event( time() + 5, 'erp7sync_process_queue' );
 					if ( ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
 						spawn_cron();
 					}
@@ -509,19 +569,29 @@ class ERP7Sync_Pro_Settings {
 		}
 
 		?>
-		<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=products' ) ); ?>">
+		<form method="post" action="<?php echo esc_url( erp7sync_admin_tab_url( 'products', $erp7sync_subtab ) ); ?>">
 			<?php wp_nonce_field( 'erp7sync_product_settings', 'erp7sync_product_settings_nonce' ); ?>
 			
 			<!-- Real-Time Sync & Manual Operations - Moved to Top -->
 			<div id="wc-odoo-manual-operations-section" class="wc-odoo-settings-section" style="margin: 20px 0; padding: 20px; background: linear-gradient(135deg, #f0f0f5 0%, #ffffff 100%); border: 2px solid #8c8f94; border-left: 5px solid #8c8f94; border-radius: 4px; box-shadow: 0 2px 4px rgba(140, 143, 148, 0.1); <?php echo $show_manual_operations ? '' : 'display: none;'; ?>">
 				<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px;">
 					<span class="dashicons dashicons-update" style="font-size: 24px; color: #8c8f94; width: 24px; height: 24px;"></span>
-					<h2 style="margin: 0; color: #8c8f94;"><?php esc_html_e( 'Manual Operations', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+					<h2 style="margin: 0; color: #8c8f94;"><?php
+					echo esc_html( $erp7sync_on_inventory_subtab
+						? __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						: __( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+					?></h2>
 				</div>
-				<p style="color: #666; margin-bottom: 20px;"><?php esc_html_e( 'Synchronize products and inventory in real-time, or perform manual import/export operations.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<p style="color: #666; margin-bottom: 20px;"><?php
+					echo esc_html( $erp7sync_on_inventory_subtab
+						? __( 'Run an inventory sync now, and watch its progress below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						: __( 'Run a product sync now, and watch progress below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+					?></p>
 				
 				<div style="display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap;">
-					<span id="wc-odoo-product-manual-btn-wrap" style="<?php echo $product_sync_enabled ? '' : 'display: none;'; ?>">
+					<?php // One wrapper per direction: each is shown by its own master, so a
+					// store running export only gets the Export button and nothing else. ?>
+					<span id="wc-odoo-product-import-btn-wrap" style="<?php echo $show_product_import_manual ? '' : 'display: none;'; ?>">
 					<button type="button" id="wc-odoo-realtime-sync-products-btn" class="button button-primary" 
 						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
@@ -529,7 +599,9 @@ class ERP7Sync_Pro_Settings {
 						<?php endif; ?>>
 						<?php esc_html_e( 'Import Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
-					<button type="button" id="wc-odoo-export-products-btn" class="button button-secondary" 
+					</span>
+					<span id="wc-odoo-product-export-btn-wrap" style="<?php echo $show_product_export_manual ? '' : 'display: none;'; ?>">
+					<button type="button" id="wc-odoo-export-products-btn" class="button <?php echo $show_product_import_manual ? 'button-secondary' : 'button-primary'; ?>" 
 						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
@@ -537,7 +609,7 @@ class ERP7Sync_Pro_Settings {
 						<?php esc_html_e( 'Export Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
 					</span>
-					<span id="wc-odoo-inventory-manual-btn-wrap" style="<?php echo $inventory_sync_enabled ? '' : 'display: none;'; ?>">
+					<span id="wc-odoo-inventory-manual-btn-wrap" style="<?php echo $show_inventory_manual ? '' : 'display: none;'; ?>">
 					<button type="button" id="wc-odoo-realtime-sync-inventory-btn" class="button button-primary" 
 						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
@@ -628,30 +700,41 @@ class ERP7Sync_Pro_Settings {
 			</div>
 			
 			<div id="wc-odoo-manual-operations-notice" class="notice notice-info" style="margin: 20px 0; <?php echo $show_manual_operations ? 'display: none;' : ''; ?>">
-				<p><?php esc_html_e( 'Enable “Product Sync” and/or “Enable Inventory Sync” to access Manual Operations (import/export and inventory buttons).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<?php // Name only the switches that live on the sub-tab in view. Telling
+				// someone on Product Sync to enable Inventory Sync sends them to a
+				// different screen for a button that would not appear on this one. ?>
+				<p><?php echo esc_html( $erp7sync_on_inventory_subtab
+					? __( 'Turn on “Enable Inventory Sync” to get the inventory run button.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					: __( 'Turn on “Enable Product Import” or “Enable Product Export” to get the matching Manual Operations button.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></p>
 			</div>
 			
 			<!-- Sync Settings - Two Column Layout -->
 			<div style="display: flex; gap: 20px; flex-wrap: wrap; margin: 20px 0;">
 				<!-- Product Sync Column -->
-				<div style="flex: 1; min-width: 300px; padding: 20px; background: #fff; border: 2px solid #2271b1; border-radius: 4px;">
-					<h2 style="margin-top: 0; padding-bottom: 10px; border-bottom: 2px solid #2271b1;"><?php esc_html_e( 'Product Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+				<?php if ( ! $erp7sync_show_inventory ) : ?>
+				<div class="erp7sync-sync-column">
+				<div id="wc-odoo-product-import-settings">
+				<div class="erp7sync-direction-grid">
+				<div class="erp7sync-subcard">
+					<div class="erp7sync-subcard__header">
+						<span class="dashicons dashicons-download" aria-hidden="true"></span>
+						<h3><?php esc_html_e( 'Import from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					</div>
+					<p class="erp7sync-subcard__intro"><?php esc_html_e( 'What the plugin pulls out of Odoo and writes into WooCommerce.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 				<table class="form-table">
-				
-					<tr>
+					<tr class="erp7sync-master-row">
 						<th scope="row">
-							<label for="erp7sync_product_sync_enabled"><?php esc_html_e( 'Enable Product Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+							<label for="erp7sync_product_sync_enabled"><?php esc_html_e( 'Enable Product Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
 							<label style="display: inline-flex; align-items: center; gap: 8px;">
 								<input type="checkbox" id="erp7sync_product_sync_enabled" name="erp7sync_product_sync_enabled" value="1" <?php checked( $product_sync_enabled ); ?>>
-								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Master switch for product import settings. Inventory Sync has its own master below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Master switch: allow product import from Odoo to WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</td>
 					</tr>
 				</table>
-				
-				<div id="wc-odoo-product-import-settings" style="<?php echo $product_sync_enabled ? '' : 'display: none;'; ?>">
+				<div id="wc-odoo-product-import-body"<?php echo $product_sync_enabled ? '' : ' style="display: none;"'; ?>>
 				<table class="form-table">
 					<tr>
 						<th scope="row">
@@ -705,6 +788,10 @@ class ERP7Sync_Pro_Settings {
 							</label>
 						</td>
 					</tr>
+				</table>
+				<details class="erp7sync-advanced">
+					<summary><?php esc_html_e( 'Show advanced options — categories, variant attributes, eCommerce data, exclusions', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></summary>
+				<table class="form-table">
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_product_import_categories"><?php esc_html_e( 'Import Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
@@ -783,6 +870,43 @@ class ERP7Sync_Pro_Settings {
 							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'Tip: Use Ctrl+click (Windows/Linux) or Cmd+click (Mac) to select or deselect multiple items.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 						</td>
 					</tr>
+				</table>
+				</details>
+				</div><!-- #wc-odoo-product-import-body -->
+				</div><!-- .erp7sync-subcard (import) -->
+
+				<div class="erp7sync-subcard">
+					<div class="erp7sync-subcard__header">
+						<span class="dashicons dashicons-upload" aria-hidden="true"></span>
+						<h3><?php esc_html_e( 'Export to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					</div>
+					<p class="erp7sync-subcard__intro"><?php esc_html_e( 'What the plugin sends from WooCommerce back to Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<table class="form-table">
+					<tr class="erp7sync-master-row">
+						<th scope="row">
+							<label for="erp7sync_auto_sync_products"><?php esc_html_e( 'Enable Product Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_auto_sync_products" name="erp7sync_auto_sync_products" value="1" <?php checked( $auto_export_products ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Master switch: send a product to Odoo whenever it is saved in WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+						</td>
+					</tr>
+				</table>
+				<div id="wc-odoo-product-export-body"<?php echo $auto_export_products ? '' : ' style="display: none;"'; ?>>
+				<table class="form-table">
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_product_export_price"><?php esc_html_e( 'Export Price', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_product_export_price" name="erp7sync_product_export_price" value="1" <?php checked( $export_price ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Send the WooCommerce regular and sale price to Odoo when a product is exported. Off leaves the Odoo price untouched, so pricing stays owned by Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+						</td>
+					</tr>
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_product_export_categories"><?php esc_html_e( 'Export Product Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
@@ -817,16 +941,28 @@ class ERP7Sync_Pro_Settings {
 						</td>
 					</tr>
 				</table>
+				</div><!-- #wc-odoo-product-export-body -->
+				</div><!-- .erp7sync-subcard (export) -->
+				</div><!-- .erp7sync-direction-grid -->
+
 				</div>
 
 				<?php submit_button( __( 'Save Product Sync Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'primary', 'submit_product_sync', false ); ?>
 			</div>
+				<?php endif; ?>
 			
-				<!-- Inventory Sync Column (separate from product import; always visible) -->
-				<div id="wc-odoo-inventory-sync-column" style="flex: 1; min-width: 300px; padding: 20px; background: #fff; border: 2px solid #2271b1; border-radius: 4px; height: fit-content;">
-					<h2 style="margin-top: 0; padding-bottom: 10px; border-bottom: 2px solid #2271b1;"><?php esc_html_e( 'Inventory Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+				<!-- Inventory Sync Column -->
+				<?php if ( $erp7sync_show_inventory ) : ?>
+				<div id="wc-odoo-inventory-sync-column" class="erp7sync-sync-column">
+					<div class="erp7sync-direction-grid">
+					<div class="erp7sync-subcard">
+						<div class="erp7sync-subcard__header">
+							<span class="dashicons dashicons-download" aria-hidden="true"></span>
+							<h3><?php esc_html_e( 'Import from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+						</div>
+						<p class="erp7sync-subcard__intro"><?php esc_html_e( 'Stock levels and prices pulled out of Odoo and written onto WooCommerce products.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 					<table class="form-table">
-						<tr>
+						<tr class="erp7sync-master-row">
 							<th scope="row">
 								<label for="erp7sync_inventory_sync_enabled"><?php esc_html_e( 'Enable Inventory Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 							</th>
@@ -998,8 +1134,41 @@ class ERP7Sync_Pro_Settings {
 					</table>
 					</div>
 					
+					</div><!-- .erp7sync-subcard (inventory import) -->
+
+					<div class="erp7sync-subcard">
+						<div class="erp7sync-subcard__header">
+							<span class="dashicons dashicons-upload" aria-hidden="true"></span>
+							<h3><?php esc_html_e( 'Export to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+						</div>
+						<p class="erp7sync-subcard__intro"><?php esc_html_e( 'What WooCommerce sends back to Odoo for stock.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						<table class="form-table">
+							<tr class="erp7sync-master-row">
+								<th scope="row">
+									<label for="erp7sync_product_export_stock"><?php esc_html_e( 'Export Stock', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+								</th>
+								<td>
+									<label style="display: inline-flex; align-items: center; gap: 8px;">
+										<input type="checkbox" id="erp7sync_product_export_stock" name="erp7sync_product_export_stock" value="1" <?php checked( $export_stock ); ?>>
+										<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Write the WooCommerce stock quantity into Odoo as an inventory adjustment when a product is exported. Off leaves Odoo\'s on-hand quantity untouched.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+									</label>
+								</td>
+							</tr>
+						</table>
+						<div class="erp7sync-subcard__empty">
+							<p class="description">
+								<?php esc_html_e( 'Stock is exported as part of PRODUCT export — on product save when Product export is on, or via Export Products. There is no separate stock-export schedule.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+							<p class="description">
+								<?php esc_html_e( 'Leave this off when Odoo owns stock. Import above pulls stock down every hour, so having both directions on lets the two overwrite each other.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+						</div>
+					</div><!-- .erp7sync-subcard (inventory export) -->
+					</div><!-- .erp7sync-direction-grid -->
+
 					<?php submit_button( __( 'Save Inventory Sync Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'primary', 'submit_inventory_sync', false ); ?>
 					</div>
+				<?php endif; ?>
 			</div>
 		</form>
 
@@ -1007,6 +1176,10 @@ class ERP7Sync_Pro_Settings {
 		jQuery(document).ready(function($) {
 			// Manual Operations visible when Product Sync master OR (Inventory Sync master + stock/price) is enabled (saved values)
 			var showManualOperations = <?php echo $show_manual_operations ? 'true' : 'false'; ?>;
+			// Which sub-tab this page is. The master toggles below re-show their own
+			// button group; without this they would re-introduce the other sub-tab's
+			// buttons that PHP deliberately left hidden.
+			var onInventorySubtab = <?php echo $erp7sync_on_inventory_subtab ? 'true' : 'false'; ?>;
 			var savedProductSyncEnabled = <?php echo $product_sync_enabled ? 'true' : 'false'; ?>;
 
 			function erp7syncEscapeHtml(str) {
@@ -1026,16 +1199,30 @@ class ERP7Sync_Pro_Settings {
 				}
 			}
 			
-			// Toggle Product Import Settings and Import/Export Products buttons (Inventory Sync is separate)
+			// Each master shows only its own button, so export-only and import-only
+			// stores each get exactly the one run button that applies to them.
+			function erp7syncUpdateProductManualButtons() {
+				if (onInventorySubtab) { return; }
+				var importOn = $('#erp7sync_product_sync_enabled').is(':checked');
+				var exportOn = $('#erp7sync_auto_sync_products').is(':checked');
+				$('#wc-odoo-product-import-btn-wrap').toggle(importOn);
+				$('#wc-odoo-product-export-btn-wrap').toggle(exportOn);
+				// Whichever button is alone is the primary action on the panel, so
+				// Export is promoted when Import is not on screen beside it.
+				$('#wc-odoo-export-products-btn')
+					.toggleClass('button-secondary', importOn)
+					.toggleClass('button-primary', !importOn);
+			}
+
+			// Toggle Product Import Settings and the Import Products button (Inventory Sync is separate)
 			function toggleProductImportSettings() {
 				var productSyncEnabled = $('#erp7sync_product_sync_enabled').is(':checked');
 				if (productSyncEnabled) {
-					$('#wc-odoo-product-import-settings').slideDown();
-					$('#wc-odoo-product-manual-btn-wrap').show();
+					$('#wc-odoo-product-import-body').slideDown();
 				} else {
-					$('#wc-odoo-product-import-settings').slideUp();
-					$('#wc-odoo-product-manual-btn-wrap').hide();
+					$('#wc-odoo-product-import-body').slideUp();
 				}
+				erp7syncUpdateProductManualButtons();
 				updateManualOperationsSectionVisibility();
 			}
 			
@@ -1050,12 +1237,30 @@ class ERP7Sync_Pro_Settings {
 				toggleProductImportSettings();
 			});
 
+			// Export master collapses its own card body, the same way the import
+			// master does. Kept separate so one direction never hides the other.
+			function toggleProductExportSettings() {
+				if ($('#erp7sync_auto_sync_products').is(':checked')) {
+					$('#wc-odoo-product-export-body').slideDown();
+				} else {
+					$('#wc-odoo-product-export-body').slideUp();
+				}
+				erp7syncUpdateProductManualButtons();
+				updateManualOperationsSectionVisibility();
+			}
+
+			toggleProductExportSettings();
+
+			$('#erp7sync_auto_sync_products').on('change', function() {
+				toggleProductExportSettings();
+			});
+
 			// Toggle Inventory Sync Settings and Import Inventories/Prices button based on Enable Inventory Sync checkbox
 			function toggleInventorySyncSettings() {
 				var inventorySyncEnabled = $('#erp7sync_inventory_sync_enabled').is(':checked');
 				if (inventorySyncEnabled) {
 					$('#wc-odoo-inventory-sync-settings').slideDown();
-					$('#wc-odoo-inventory-manual-btn-wrap').show();
+					if (onInventorySubtab) { $('#wc-odoo-inventory-manual-btn-wrap').show(); }
 				} else {
 					$('#wc-odoo-inventory-sync-settings').slideUp();
 					$('#wc-odoo-inventory-manual-btn-wrap').hide();
@@ -1064,7 +1269,10 @@ class ERP7Sync_Pro_Settings {
 			}
 			// Show Manual Operations section when at least one master is on; hide when both are off
 			function updateManualOperationsSectionVisibility() {
-				var productOn = $('#erp7sync_product_sync_enabled').is(':checked');
+				// Export counts too — gating the panel on the import master alone is
+				// what hid the Export button from export-only stores.
+				var productOn = $('#erp7sync_product_sync_enabled').is(':checked')
+					|| $('#erp7sync_auto_sync_products').is(':checked');
 				var inventoryOn = $('#erp7sync_inventory_sync_enabled').is(':checked');
 				if (productOn || inventoryOn) {
 					$('#wc-odoo-manual-operations-section').show();
@@ -2142,16 +2350,12 @@ class ERP7Sync_Pro_Settings {
 			</div>
 			
 			<!-- Customer Export Settings Section: WooCommerce → Odoo -->
-			<div class="wc-odoo-settings-section" style="margin: 20px 0; padding: 20px; background: #fff; border: 1px solid #ccd0d4; border-radius: 4px; box-shadow: 0 1px 1px rgba(0,0,0,.04);">
-				<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px;">
-					<span class="dashicons dashicons-groups" style="font-size: 24px; width: 24px; height: 24px;"></span>
-					<h2 style="margin: 0;"><?php esc_html_e( 'Customer Export to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+			<div class="wc-odoo-settings-section erp7sync-subcard">
+				<div class="erp7sync-subcard__header">
+					<span class="dashicons dashicons-upload" aria-hidden="true"></span>
+					<h3><?php esc_html_e( 'Customer export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
 				</div>
-				<div style="display: flex; align-items: center; gap: 8px; margin: 8px 0 15px 0; padding: 8px; background: #f6f7f7; border: 1px solid #dcdcde; border-radius: 4px; font-size: 13px;">
-					<span style="color: #666; font-weight: 600;"><?php esc_html_e( 'WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-					<span class="dashicons dashicons-arrow-right-alt" style="font-size: 18px;"></span>
-					<span style="color: #666; font-weight: 600;"><?php esc_html_e( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-				</div>
+				<p class="erp7sync-subcard__intro"><?php esc_html_e( 'WooCommerce → Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 				
 				<table class="form-table">
 					<tr>
@@ -2165,6 +2369,9 @@ class ERP7Sync_Pro_Settings {
 							</label>
 						</td>
 					</tr>
+				</table>
+				<div id="wc-odoo-customer-export-body"<?php echo $export_enabled ? '' : ' style="display: none;"'; ?>>
+				<table class="form-table">
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_customer_update_to_odoo_on_wc_update"><?php esc_html_e( 'Update Odoo when customer is updated', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
@@ -2182,25 +2389,42 @@ class ERP7Sync_Pro_Settings {
 							<label for="erp7sync_customer_export_roles"><?php esc_html_e( 'Sync These User Roles', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
-							<select id="erp7sync_customer_export_roles" name="erp7sync_customer_export_roles[]" multiple="multiple" style="width: 100%; min-height: 150px;">
+							<div class="erp7sync-pillset" id="erp7sync_customer_export_roles">
 								<?php foreach ( $all_roles as $role_key => $role_name ) : ?>
-									<option value="<?php echo esc_attr( $role_key ); ?>" <?php selected( in_array( $role_key, $export_roles, true ) ); ?>>
-										<?php echo esc_html( translate_user_role( $role_name ) ); ?>
-									</option>
+									<label class="erp7sync-pill">
+										<input type="checkbox" name="erp7sync_customer_export_roles[]" value="<?php echo esc_attr( $role_key ); ?>" <?php checked( in_array( $role_key, $export_roles, true ) ); ?>>
+										<span><?php echo esc_html( translate_user_role( $role_name ) ); ?></span>
+									</label>
 								<?php endforeach; ?>
-							</select>
-							<p class="description"><?php esc_html_e( 'Select which user roles should be synced to Odoo. Only users with selected roles will be exported.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'Tip: Use Ctrl+click (Windows/Linux) or Cmd+click (Mac) to select or deselect multiple items.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							</div>
+							<p class="description"><?php esc_html_e( 'Only users with the selected roles are exported.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 						</td>
 					</tr>
 				</table>
+				</div><!-- #wc-odoo-customer-export-body -->
 				
-			<?php submit_button( __( 'Save Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>
+			<?php submit_button( __( 'Save changes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>
 			</div>
 		</form>
 
 		<?php ob_start(); ?>
 		jQuery(document).ready(function($) {
+			// Nothing below the master can run while it is off, so collapse it
+			// rather than leaving dead controls interactive.
+			function toggleCustomerExportSettings() {
+				if ($('#erp7sync_customer_export_enabled').is(':checked')) {
+					$('#wc-odoo-customer-export-body').slideDown();
+				} else {
+					$('#wc-odoo-customer-export-body').slideUp();
+				}
+			}
+
+			toggleCustomerExportSettings();
+
+			$('#erp7sync_customer_export_enabled').on('change', function() {
+				toggleCustomerExportSettings();
+			});
+
 			$('#wc-odoo-export-customers-btn').on('click', function() {
 				var $btn = $(this);
 				$btn.prop('disabled', true).text('<?php esc_html_e( 'Starting...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
@@ -3396,19 +3620,29 @@ class ERP7Sync_Pro_Settings {
 		}
 		
 		// Get all synced products from WooCommerce.
-		$args = array(
-			'limit' => -1,
-			'status' => 'publish',
-			'meta_query' => array(
-				array(
-					'key' => '_odoo_synced',
-					'value' => 'yes',
-					'compare' => '=',
+		// get_posts(), not wc_get_products(): WC_Product_Query silently drops a
+		// raw meta_query, so this returned EVERY published product rather than
+		// only the synced ones — inventory runs then worked through products
+		// that had never been synced to Odoo at all.
+		$erp7sync_synced_ids = get_posts(
+			array(
+				'post_type'      => 'product',
+				'post_status'    => 'publish',
+				'posts_per_page' => -1,
+				'fields'         => 'ids',
+				'no_found_rows'  => true,
+				'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Selects the synced set; this is the filter.
+					array(
+						'key'     => '_odoo_synced',
+						'value'   => 'yes',
+						'compare' => '=',
+					),
 				),
-			),
+			)
 		);
 
-		$products = wc_get_products( $args );
+		// Back to product objects: everything downstream calls $product->get_id().
+		$products = array_values( array_filter( array_map( 'wc_get_product', $erp7sync_synced_ids ) ) );
 		$product_ids = array();
 		$logs = array();
 		$filtered_count = 0;
@@ -3600,6 +3834,20 @@ class ERP7Sync_Pro_Settings {
 
 		erp7sync_ajax_deny_unless_feature( 'products' );
 
+		// Retire flags whose run has already finished, before anything below
+		// reads them.
+		//
+		// Only the global widget's endpoint used to do this. The branch that
+		// follows trusts erp7sync_product_import_running and answers a flat
+		// 'running' => true, then returns — so it never reaches the code that
+		// would clear the flag. A finished import left the panel pinned at
+		// 100% with "Stop Sync" showing and "Import Products" locked, and the
+		// completion summary never printed, until some other screen happened
+		// to finalise the run.
+		if ( function_exists( 'erp7sync_finalize_completed_syncs' ) ) {
+			erp7sync_finalize_completed_syncs();
+		}
+
 		// Scheduled imports never touch the erp7sync_realtime_* options — only
 		// erp7sync_product_import_running — so everything below reports "not
 		// running" and the tab shows nothing while an import is plainly under
@@ -3658,6 +3906,19 @@ class ERP7Sync_Pro_Settings {
 		// empty) queue, reported as not running, and then had its `remaining`
 		// forced to 0 by the guard below — an empty progress bar while the queue
 		// was still full and the start buttons were still locked.
+		// ...and only when the run is ACTUALLY queue-driven.
+		//
+		// The realtime sync has two engines: API-queue rows (product import and
+		// export) and WP_Background_Process batches in wp_options (inventory).
+		// Reading the queue unconditionally meant a batch-driven inventory run was
+		// measured against an empty table, so count, remaining, processed and
+		// running were all rewritten to 0 on EVERY poll — a 0% bar and "[0/0]" in
+		// the log while the console visibly streamed stock updates, and `running`
+		// flapping to false under a live run.
+		$erp7sync_bg_batches = function_exists( 'erp7sync_background_batches_pending' )
+			? erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' )
+			: 0;
+
 		$realtime_queue = function_exists( 'erp7sync_realtime_queue_type' ) ? erp7sync_realtime_queue_type() : '';
 		if ( '' !== $realtime_queue && class_exists( 'ERP7Sync_Api_Queue' ) ) {
 			$api_queue = new ERP7Sync_Api_Queue();
@@ -3682,26 +3943,66 @@ class ERP7Sync_Pro_Settings {
 			$running   = $remaining > 0;
 			$processed = $completed_live + $failed;
 
-			update_option( 'erp7sync_realtime_sync_count', $total );
-			update_option( 'erp7sync_realtime_sync_remaining', $remaining );
-			update_option( 'erp7sync_realtime_sync_running', $running );
-			update_option( 'erp7sync_realtime_sync_processed', $processed );
-			update_option( 'erp7sync_realtime_sync_failed', $failed );
+			// Rows for this run mean it IS queue-driven, so these figures are the
+			// truth. No rows AND no batches means nothing is running, and writing
+			// zeros is equally correct — it is how a finished run settles.
+			if ( $total > 0 || 0 === $erp7sync_bg_batches ) {
+				update_option( 'erp7sync_realtime_sync_count', $total );
+				update_option( 'erp7sync_realtime_sync_remaining', $remaining );
+				update_option( 'erp7sync_realtime_sync_running', $running );
+				update_option( 'erp7sync_realtime_sync_processed', $processed );
+				update_option( 'erp7sync_realtime_sync_failed', $failed );
 
-			if ( ! $running && $total > 0 && ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT === $realtime_queue ) {
-				update_option( 'erp7sync_product_import_running', false );
-				update_option( 'erp7sync_product_import_remaining', 0 );
+				if ( ! $running && $total > 0 && ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT === $realtime_queue ) {
+					update_option( 'erp7sync_product_import_running', false );
+					update_option( 'erp7sync_product_import_remaining', 0 );
+				}
+			} else {
+				// Batch-driven: ERP7Sync_Realtime_Sync::task() already maintains
+				// count/processed/remaining as it works, so leave those alone —
+				// overwriting them from an unrelated queue is the bug. Only assert
+				// `running`, which must never read false while batches remain.
+				update_option( 'erp7sync_realtime_sync_running', true );
+
+				// The RESPONSE is built from these locals further down, so they have
+				// to be re-read from the options too. Leaving them at the queue's
+				// zeros fixed the stored values but still sent total:0/running:false
+				// to the browser — the bar would have stayed at 0% regardless.
+				// Remaining comes from the ITEMS actually queued, not from the
+				// remaining option: that option is decremented per item and drifts,
+				// and `processed` accumulates across runs, so comparing the two
+				// reports a finished run while work is still queued.
+				$remaining = function_exists( 'erp7sync_background_items_pending' )
+					? erp7sync_background_items_pending( 'odoo_wc_realtime_sync' )
+					: (int) get_option( 'erp7sync_realtime_sync_remaining', 0 );
+				$processed = (int) get_option( 'erp7sync_realtime_sync_processed', 0 );
+				$failed    = (int) get_option( 'erp7sync_realtime_sync_failed', 0 );
+				$total     = (int) get_option( 'erp7sync_realtime_sync_count', 0 );
+				// A stored total smaller than what is still queued is stale (or was
+				// zeroed by the bug this branch exists to fix). Fall back to a
+				// denominator that at least cannot be exceeded.
+				if ( $total < $remaining ) {
+					$total = $processed + $remaining;
+				}
+				$running = true;
+				update_option( 'erp7sync_realtime_sync_remaining', $remaining );
 			}
 		}
 
+		// These settle guards assume a queue-driven run, where `processed` and
+		// `total` describe the same set. A batch-driven run is already accurate
+		// above, and `processed` there spans several runs — so applying them would
+		// declare it finished the moment the accumulated counter passed the total.
+		$erp7sync_settle = ( 0 === $erp7sync_bg_batches );
+
 		// When sync is complete (not running), ensure remaining is 0
-		if ( ! $running && $remaining > 0 ) {
+		if ( $erp7sync_settle && ! $running && $remaining > 0 ) {
 			$remaining = 0;
 			update_option( 'erp7sync_realtime_sync_remaining', 0 );
 		}
 
 		// All items processed (including skipped): processed >= total means queue is done
-		if ( $total > 0 && $processed >= $total ) {
+		if ( $erp7sync_settle && $total > 0 && $processed >= $total ) {
 			$remaining = 0;
 			update_option( 'erp7sync_realtime_sync_remaining', 0 );
 			$running = false;

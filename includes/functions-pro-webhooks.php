@@ -418,6 +418,17 @@ function erp7sync_process_product_import_queue_row( $row, $job_id = '' ) {
 	}
 
 	$api_queue->mark_completed( $row['id'] );
+
+	// Record HOW this product arrived. The dashboard splits the catalogue into
+	// imported vs exported by looking for this marker and deriving the other
+	// half by subtraction, so a product that is linked but unmarked is reported
+	// as an EXPORT. Only order-line auto-creation used to set it, which is why a
+	// store that had only ever imported still read "0 imported, N exported".
+	$erp7sync_imported_post_id = absint( $imported_id );
+	if ( $erp7sync_imported_post_id ) {
+		update_post_meta( $erp7sync_imported_post_id, '_erp7sync_imported', 'yes' );
+	}
+
 	update_option( 'erp7sync_product_import_last_sync', current_time( 'mysql' ) );
 	$logger->info(
 		sprintf( 'Product import: template %d imported (WooCommerce ID: %s) (job_id: %s)', $template_id, (string) $imported_id, (string) $job_id ),

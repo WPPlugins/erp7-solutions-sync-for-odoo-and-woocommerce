@@ -205,7 +205,18 @@ class ERP7Sync_Middleware_API {
 		}
 
 		$url = $base_url . $path;
-		$url = add_query_arg( $params, $url );
+		// http_build_query, NOT add_query_arg. WordPress builds query strings via
+		// build_query(), which does not URL-encode values — so redirect_url and
+		// admin_url, which are themselves URLs carrying "&tab=...&erp7sync_cb=...",
+		// went onto the wire raw. The connector then parsed those inner params as
+		// its own and dropped them, so Stripe's success_url came back missing both
+		// the tab and the CSRF token. The checkout callback then failed its token
+		// check on every return: no success notice, no cache bust, and the store
+		// kept reporting the free plan until someone opened the Plans tab.
+		$query = http_build_query( $params, '', '&', PHP_QUERY_RFC3986 );
+		if ( '' !== $query ) {
+			$url .= ( false === strpos( $url, '?' ) ? '?' : '&' ) . $query;
+		}
 
 		$response = wp_remote_get(
 			$url,

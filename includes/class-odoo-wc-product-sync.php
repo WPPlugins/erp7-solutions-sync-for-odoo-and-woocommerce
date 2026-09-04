@@ -37,9 +37,42 @@ class ERP7Sync_Product_Sync {
 	private $logger;
 
 	/**
+	 * Whether the products-list column hooks have been registered.
+	 *
+	 * @var bool
+	 */
+	private static $list_column_hooked = false;
+
+	/**
 	 * Constructor.
 	 */
+	/**
+	 * True while import_from_odoo() runs anywhere in this request; sync_product()
+	 * checks it so an import can never trigger its own export write-back.
+	 *
+	 * @var bool
+	 */
+	public static $importing = false;
+
 	public function __construct() {
+		// Odoo template id column on the products list. Registered outside every
+		// sync-enabled branch below, for the same reason as the orders column: a
+		// product that already synced still has an Odoo record worth linking to
+		// after the flow is switched off, and the column is read-only either way.
+		//
+		// Guarded by a static because this class is constructed per job, per cron
+		// run and per AJAX handler. Without it the render callback would fire once
+		// per live instance and print the id repeatedly in a single cell.
+		if ( is_admin() && ! self::$list_column_hooked ) {
+			self::$list_column_hooked = true;
+			// manage_edit-{screen}_columns runs after manage_{post_type}_posts_columns,
+			// which is the one WooCommerce uses — so the SKU column this inserts
+			// itself beside is already present, whatever order the plugins loaded in.
+			add_filter( 'manage_edit-product_columns', array( $this, 'add_odoo_id_column' ) );
+			add_action( 'manage_product_posts_custom_column', array( $this, 'render_odoo_id_column' ), 10, 2 );
+			add_action( 'admin_head-edit.php', array( $this, 'print_odoo_id_column_style' ) );
+		}
+
 		$this->api = new ERP7Sync_API();
 		$this->logger = new ERP7Sync_Logger();
 
@@ -102,7 +135,8 @@ class ERP7Sync_Product_Sync {
 		set_transient( $sync_lock_key, true, 5 ); // Lock for 5 seconds.
 
 		// Skip outbound sync while an Odoo import is running to avoid loopback errors.
-		if ( get_option( 'erp7sync_product_import_running', false ) ||
+		if ( self::$importing ||
+			get_option( 'erp7sync_product_import_running', false ) ||
 			get_transient( 'erp7sync_import_in_progress' ) ) {
 			delete_transient( $sync_lock_key );
 			$this->logger->info( "Skipping product export for {$product_id} because import is running", 'product' );
@@ -362,6 +396,58 @@ class ERP7Sync_Product_Sync {
 			return new WP_Error( 'invalid_data', __( 'Invalid product data from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
+		// Every save below fires woocommerce_update_product(_variation); with the
+		// export master on, those hooks ran sync_product() and pushed each freshly
+		// imported product straight back to Odoo — measured at 45 HTTP round trips
+		// to import ONE 4-variation product. The erp7sync_import_in_progress
+		// transient only covers the cron and manual entry points, not the
+		// webhook-queue apply path, so the suppression lives here, where every
+		// path converges. Saved/restored (not set/cleared) because the SKU-retry
+		// path re-enters this function, and restored in a finally because the
+		// body only catches Exception — an escaping TypeError would otherwise
+		// leave the flag stuck true and silently suppress every later export in
+		// the request (the batch runner swallows Errors and keeps going).
+		$erp7sync_was_importing = self::$importing;
+		self::$importing        = true;
+		try {
+			return $this->import_from_odoo_body( $odoo_product_data, $context, $retrying_sku );
+		} finally {
+			// Every variation save queues a deferred PARENT sync that WooCommerce
+			// runs on the shutdown hook — after this flag is restored, which
+			// re-opened the export loopback for the parent (measured: a
+			// product.template.create fired at shutdown and duplicated the
+			// just-imported product in Odoo). Drain the queue here, while exports
+			// are still suppressed; the shutdown hook then finds it empty.
+			if ( class_exists( 'WC_Post_Data' ) && is_callable( array( 'WC_Post_Data', 'do_deferred_product_sync' ) ) ) {
+				try {
+					WC_Post_Data::do_deferred_product_sync();
+				} catch ( \Throwable $erp7sync_defer_error ) {
+					// A parent-sync failure must not replace the import's result.
+					$this->logger->warning( 'Deferred parent sync during import failed: ' . $erp7sync_defer_error->getMessage(), 'product-import' );
+				}
+				// WooCommerce's walker does NOT empty the queue it just processed
+				// (class-wc-post-data.php: do_deferred_product_sync walks the global
+				// and leaves it populated), so without this the shutdown hook re-ran
+				// the same parent syncs a second time — outside the flag window,
+				// which is precisely the leak the drain above exists to close.
+				// Everything queued has just been synced, so clearing loses nothing.
+				$GLOBALS['wc_deferred_product_sync'] = array();
+			}
+			self::$importing = $erp7sync_was_importing;
+		}
+	}
+
+	/**
+	 * Body of import_from_odoo(), split out so the export-suppression flag is
+	 * restored on every exit path.
+	 *
+	 * @param array  $odoo_product_data Odoo payload.
+	 * @param string $context           Import context label.
+	 * @param bool   $retrying_sku      Internal retry marker.
+	 * @return int|WP_Error
+	 */
+	private function import_from_odoo_body( $odoo_product_data, $context = '', $retrying_sku = false ) {
+
 		try {
 			// Get settings.
 			$update_products = erp7sync_get_setting( 'product_import_update', 'no' ) === 'yes';
@@ -541,6 +627,15 @@ class ERP7Sync_Product_Sync {
 			if ( ! $existing_product_id && $odoo_id ) {
 				$args = array(
 					'post_type' => 'product',
+					// 'any', not the get_posts() default of 'publish'. A product
+					// this importer marked draft (Odoo inactive) was invisible to
+					// its own lookup, so the next run created a second copy. It
+					// bites variable products hardest: their Odoo template has no
+					// default_code — that field is related to the single variant
+					// and is empty once there are two — so the SKU branch above
+					// never matches and this is the only thing preventing a
+					// duplicate.
+					'post_status' => 'any',
 					'meta_query' => array(
 						array(
 							'key' => '_odoo_product_id',
@@ -557,8 +652,58 @@ class ERP7Sync_Product_Sync {
 				}
 			}
 
+			// Still nothing, and this is a variable product: match on a VARIANT
+			// SKU and take its parent. Odoo keeps the SKUs on the variants, so
+			// this re-links a parent whose _odoo_product_id was lost — after a
+			// reconnection, a restore, or a manual edit — instead of importing
+			// the whole product a second time.
+			if ( ! $existing_product_id && ! empty( $variations ) && is_array( $variations ) ) {
+				foreach ( $variations as $erp7sync_variant ) {
+					$erp7sync_vsku = '';
+					if ( is_array( $erp7sync_variant ) ) {
+						$erp7sync_vsku = (string) ( $erp7sync_variant['default_code'] ?? $erp7sync_variant['sku'] ?? '' );
+					}
+					$erp7sync_vsku = trim( $erp7sync_vsku );
+					if ( '' === $erp7sync_vsku ) {
+						continue;
+					}
+
+					$erp7sync_vid = wc_get_product_id_by_sku( $erp7sync_vsku );
+					if ( ! $erp7sync_vid ) {
+						continue;
+					}
+
+					$erp7sync_parent = wp_get_post_parent_id( $erp7sync_vid );
+					$erp7sync_candidate = $erp7sync_parent ? (int) $erp7sync_parent : (int) $erp7sync_vid;
+					if ( 'product' !== get_post_type( $erp7sync_candidate ) ) {
+						continue;
+					}
+
+					// Only claim it when it is unclaimed or already ours — never
+					// steal a product that belongs to a different Odoo template.
+					$erp7sync_claimed = absint( get_post_meta( $erp7sync_candidate, '_odoo_product_id', true ) );
+					if ( $erp7sync_claimed && $erp7sync_claimed !== absint( $odoo_id ) ) {
+						continue;
+					}
+
+					$existing_product_id = $erp7sync_candidate;
+					$this->logger->info(
+						sprintf( 'Product import: matched Odoo template %d to WooCommerce #%d via variation SKU %s', absint( $odoo_id ), $existing_product_id, $erp7sync_vsku ),
+						'product-import'
+					);
+					break;
+				}
+			}
+
 			// If product exists and update is disabled, skip.
 			if ( $existing_product_id && ! $update_products ) {
+				// Record the link even though nothing else is updated. Matching
+				// and then discarding the result left a product with no
+				// _odoo_product_id, and a variable product has no template SKU
+				// to match on either — so the next import found nothing and
+				// created a second copy. Persisting it here makes the match
+				// durable, which is the whole point of having made it.
+				$this->remember_odoo_link( $existing_product_id, $odoo_id );
 				$this->logger->info(
 					sprintf( 'Product %d already exists and update is disabled', $existing_product_id ),
 					'product-import'
@@ -581,6 +726,10 @@ class ERP7Sync_Product_Sync {
 				if ( '' !== $erp7sync_incoming_written ) {
 					$erp7sync_last_written = (string) get_post_meta( $existing_product_id, '_erp7sync_odoo_write_date', true );
 					if ( '' !== $erp7sync_last_written && $erp7sync_last_written === $erp7sync_incoming_written ) {
+						// Same reasoning as the update-disabled branch above: the
+						// match is worth keeping even when the product itself
+						// needs no write.
+						$this->remember_odoo_link( $existing_product_id, $odoo_id );
 						$this->logger->info(
 							sprintf( 'Product %d unchanged in Odoo since %s — no WooCommerce update needed', $existing_product_id, $erp7sync_incoming_written ),
 							'product-import'
@@ -727,6 +876,27 @@ class ERP7Sync_Product_Sync {
 					$variants_created = $this->create_product_variations( $product_id, $variations, $odoo_product_data, $update_stocks, $update_price, $attributes_as, $include_other_data );
 				} else {
 					$this->set_product_attributes( $product_id, $odoo_product_data, $attributes_as );
+				}
+			}
+
+			// Store-defined field mappings, Odoo -> WooCommerce. Written before
+			// the sync markers below so a mapping failure cannot leave a product
+			// marked synced with its custom fields missing.
+			if ( function_exists( 'erp7sync_get_field_map_for' ) ) {
+				foreach ( erp7sync_get_field_map_for( 'product', 'import' ) as $erp7sync_row ) {
+					$erp7sync_odoo_key = $erp7sync_row['odoo'];
+					// Odoo omits fields it was not asked for; absent is not empty,
+					// so skip rather than blanking what WooCommerce already holds.
+					if ( ! array_key_exists( $erp7sync_odoo_key, $odoo_product_data ) ) {
+						continue;
+					}
+					erp7sync_write_mapped_value(
+						'product',
+						$product_id,
+						$erp7sync_row['wc'],
+						$odoo_product_data[ $erp7sync_odoo_key ],
+						$erp7sync_row['source']
+					);
 				}
 			}
 
@@ -1586,7 +1756,11 @@ class ERP7Sync_Product_Sync {
 				$template_value_ids = array_merge( $template_value_ids, $variation_data['product_template_attribute_value_ids'] );
 			}
 		}
-		$template_value_ids = array_unique( array_filter( $template_value_ids ) );
+		// array_values(): array_unique() and array_filter() both PRESERVE keys, so
+		// this list came out with gaps (0,1,3,4,8...). wp_json_encode() writes a
+		// gapped PHP array as a JSON *object*, and Odoo rejected the call with
+		// "Invalid falsy real id" because the missing indices read as false.
+		$template_value_ids = array_values( array_unique( array_filter( $template_value_ids ) ) );
 
 		// Map product.template.attribute.value IDs to product.attribute.value IDs and names.
 		$template_value_map = array(); // product.template.attribute.value id => ['name' => ..., 'attribute_id' => int, 'product_attribute_value_id' => int].
@@ -1813,6 +1987,7 @@ class ERP7Sync_Product_Sync {
 			}
 		}
 
+		$erp7sync_variation_taxonomies = array();
 		$missing_template_value_ids = array();
 		$missing_taxonomy_attr_ids = array();
 		$missing_term_values = array();
@@ -2130,6 +2305,9 @@ class ERP7Sync_Product_Sync {
 
 			// Set attributes on variation before saving.
 			if ( ! empty( $variation_attributes ) ) {
+				foreach ( array_keys( $variation_attributes ) as $erp7sync_vt ) {
+					$erp7sync_variation_taxonomies[ (string) $erp7sync_vt ] = true;
+				}
 				$variation->set_attributes( $variation_attributes );
 				// Only log at debug level to reduce log noise.
 				$this->logger->debug(
@@ -2415,6 +2593,12 @@ class ERP7Sync_Product_Sync {
 				
 				if ( $should_set_price ) {
 					$variation->set_regular_price( $variant_price );
+					// Sale price is deliberately NOT touched. The old post-save verify
+					// block looked like it cleared it, but it re-read _regular_price
+					// AFTER the save, so the prices always matched and the wipe almost
+					// never ran — in practice a WooCommerce-side sale on a variation
+					// survived imports, exactly as it does for simple products. Keeping
+					// that behaviour; an import updates the regular price only.
 					$this->logger->debug(
 						sprintf( 
 							'Called set_regular_price(%.2f) on variation object for variation %d (Odoo ID: %d, SKU: %s)',
@@ -2512,48 +2696,26 @@ class ERP7Sync_Product_Sync {
 					}
 				}
 
-				// Always verify and set price directly via post meta to ensure it's saved correctly
+				// Post-save price check, at EVERY log level. Third-party save hooks
+				// (multi-currency, B2B pricing) can rewrite variation price meta
+				// behind the object layer; the old code detected that on every
+				// import and force-repaired it, and dropping detection to
+				// debug-only would have silenced it on production configs. Kept:
+				// one meta read per variation. Dropped: the object reload and the
+				// second save the old repair paid — the repair is two meta writes,
+				// only on mismatch, and it respects a live sale price instead of
+				// flattening _price to the regular price as the old block did.
 				if ( $variant_price > 0 && $should_set_price ) {
 					$saved_price = get_post_meta( $variation_id, '_regular_price', true );
-					$price_needs_update = empty( $saved_price ) || abs( floatval( $saved_price ) - $variant_price ) > 0.01;
-					
-					if ( $price_needs_update ) {
-						// Force update price via post meta to ensure it's saved
-						update_post_meta( $variation_id, '_regular_price', $variant_price );
-						update_post_meta( $variation_id, '_price', $variant_price );
-						// Clear any sale price if regular price is set
-						delete_post_meta( $variation_id, '_sale_price' );
-						
-						// Also update via WooCommerce product object to ensure consistency
-						$wc_variation = wc_get_product( $variation_id );
-						if ( $wc_variation ) {
-							$wc_variation->set_regular_price( $variant_price );
-							$wc_variation->set_price( $variant_price );
-							$wc_variation->set_sale_price( '' );
-							$wc_variation->save();
-						}
-						
-						$this->logger->info(
-							sprintf( 
-								'Price UPDATE: Set price %.2f (from %s) for variation %d (Odoo ID: %d, SKU: %s) - previous price was: %s',
-								$variant_price,
-								$price_source,
-								$variation_id,
-								$variation_odoo_id,
-								$variation_sku,
-								$saved_price ? $saved_price : 'empty'
-							),
-							'product-import'
-						);
-					} else {
-						$this->logger->debug(
-							sprintf( 
-								'Price verification: Price %.2f already correct for variation %d (Odoo ID: %d, SKU: %s)',
-								$variant_price,
-								$variation_id,
-								$variation_odoo_id,
-								$variation_sku
-							),
+					if ( empty( $saved_price ) || abs( floatval( $saved_price ) - $variant_price ) > 0.01 ) {
+						update_post_meta( $variation_id, '_regular_price', (string) $variant_price );
+						$erp7sync_live_sale = get_post_meta( $variation_id, '_sale_price', true );
+						$erp7sync_effective = ( '' !== (string) $erp7sync_live_sale && floatval( $erp7sync_live_sale ) < $variant_price )
+							? (string) $erp7sync_live_sale
+							: (string) $variant_price;
+						update_post_meta( $variation_id, '_price', $erp7sync_effective );
+						$this->logger->warning(
+							sprintf( 'Price repair: variation %d had _regular_price "%s", expected %.2f — re-asserted', $variation_id, (string) $saved_price, $variant_price ),
 							'product-import'
 						);
 					}
@@ -2579,13 +2741,13 @@ class ERP7Sync_Product_Sync {
 					update_post_meta( $variation_id, '_odoo_variation_id', $variation_odoo_id );
 				}
 
-				// Clear stale attribute meta before writing the new attributes.
-				if ( ! empty( $variation_attribute_meta_keys_to_clear ) && is_array( $variation_attribute_meta_keys_to_clear ) ) {
-					$variation_attribute_meta_keys_to_clear = array_values( array_unique( array_filter( $variation_attribute_meta_keys_to_clear ) ) );
-					foreach ( $variation_attribute_meta_keys_to_clear as $meta_key ) {
-						delete_post_meta( $variation_id, (string) $meta_key );
-					}
-				}
+				// Stale attribute meta is WooCommerce's job now: set_attributes()
+				// before the save marks the attributes prop dirty, and the variation
+				// data store both writes the new attribute_* meta and deletes keys no
+				// longer in the set. The manual delete loop that lived here ran AFTER
+				// the save and wiped the freshly written meta — it only appeared to
+				// work because a second manual rewrite (since removed) repaired the
+				// damage on every import.
 				
 				// Fixed: Clean up any incorrect _odoo_product_id from variations
 				// Variations should ONLY have _odoo_variation_id, NOT _odoo_product_id
@@ -2603,37 +2765,12 @@ class ERP7Sync_Product_Sync {
 					);
 				}
 
-					// Ensure attributes are properly saved as post meta (WooCommerce requirement).
-					// For global product attributes, WooCommerce stores variation attributes as
-					// `attribute_pa_color` meta keys (i.e. keys beginning with `pa_`).
-					if ( ! empty( $variation_attributes ) ) {
-						foreach ( $variation_attributes as $taxonomy => $term_slug ) {
-							$taxonomy = (string) $taxonomy;
-							update_post_meta( $variation_id, 'attribute_' . $taxonomy, $term_slug );
-						}
-					
-						// Reload and verify attributes are set correctly.
-						$variation_reload = wc_get_product( $variation_id );
-						if ( $variation_reload ) {
-							$reload_attrs = $variation_reload->get_attributes();
-							if ( empty( $reload_attrs ) ) {
-								// Attributes not set, try setting again.
-								$variation_reload->set_attributes( $variation_attributes );
-								$variation_reload->save();
-								// Only log warning if we had to retry.
-								$this->logger->warning(
-									sprintf( 'Had to retry setting attributes on variation %d (Odoo ID: %d)', $variation_id, $variation_odoo_id ),
-									'product-import'
-								);
-							}
-						}
-						// Only log at debug level to reduce log noise.
-						$this->logger->debug(
-							sprintf( 'Set %d attributes on variation %d (Odoo ID: %d)', count( $variation_attributes ), $variation_id, $variation_odoo_id ),
-							'product-import'
-						);
-					} else {
-					}
+					// Attribute persistence is WooCommerce's job (set_attributes()
+					// before the save; the data store writes and prunes attribute_*
+					// meta). The failure class worth watching lives on the PARENT —
+					// attributes missing from _product_attributes or not flagged for
+					// variations, which makes every variation unselectable — and that
+					// is checked once per product after this loop, at every log level.
 			}
 
 			if ( $variation_id && $is_new_variation ) {
@@ -2642,6 +2779,25 @@ class ERP7Sync_Product_Sync {
 				}
 				if ( $variation_odoo_id ) {
 					$existing_variations_by_odoo_id[ $variation_odoo_id ] = $variation_id;
+				}
+			}
+		}
+
+		// One cheap check per product: every taxonomy the variations use must be
+		// registered on the parent and flagged for variations, or the storefront
+		// renders every variation as unselectable ("Any ..."). The old code paid a
+		// full wc_get_product() reload per variation to detect this; one parent
+		// meta read catches the same class of failure, at every log level.
+		if ( ! empty( $erp7sync_variation_taxonomies ) ) {
+			$erp7sync_parent_attrs = get_post_meta( $product_id, '_product_attributes', true );
+			$erp7sync_parent_attrs = is_array( $erp7sync_parent_attrs ) ? $erp7sync_parent_attrs : array();
+			foreach ( array_keys( $erp7sync_variation_taxonomies ) as $erp7sync_vt ) {
+				$erp7sync_vt_key = sanitize_title( $erp7sync_vt );
+				if ( empty( $erp7sync_parent_attrs[ $erp7sync_vt_key ]['is_variation'] ) ) {
+					$this->logger->warning(
+						sprintf( 'Parent %d attribute "%s" is missing or not flagged for variations — its variations will be unselectable on the storefront', $product_id, $erp7sync_vt ),
+						'product-import'
+					);
 				}
 			}
 		}
@@ -2729,5 +2885,149 @@ class ERP7Sync_Product_Sync {
 
 		// Return total variants created/updated.
 		return $variants_created_count + $variants_updated_count;
+	}
+
+	/**
+	 * Persist the WooCommerce -> Odoo template link on a matched product.
+	 *
+	 * Cheap and idempotent: writes only when the stored value differs, so the
+	 * early-return paths can call it without turning a skipped import into a
+	 * database write on every run.
+	 *
+	 * @param int $product_id WooCommerce product id.
+	 * @param int $odoo_id    Odoo product.template id.
+	 * @return void
+	 */
+	private function remember_odoo_link( $product_id, $odoo_id ) {
+		$product_id = absint( $product_id );
+		$odoo_id    = absint( $odoo_id );
+		if ( ! $product_id || ! $odoo_id ) {
+			return;
+		}
+
+		$current = absint( get_post_meta( $product_id, '_odoo_product_id', true ) );
+		if ( $current === $odoo_id ) {
+			return;
+		}
+
+		// A product already linked to a DIFFERENT template is not ours to claim.
+		// This runs after a match, and a match can come from the SKU — so two
+		// Odoo templates sharing one SKU would otherwise hand the product back
+		// and forth between them on every run, each import silently re-pointing
+		// the link the last one wrote. That is a data conflict to report, not to
+		// resolve. Matches made on the id itself never reach here: they compare
+		// equal above.
+		if ( $current ) {
+			$this->logger->warning(
+				sprintf(
+					'Product import: WooCommerce #%d is already linked to Odoo template %d; leaving it alone rather than re-pointing it at %d. Two Odoo products may share one SKU.',
+					$product_id,
+					$current,
+					$odoo_id
+				),
+				'product-import'
+			);
+			return;
+		}
+
+		update_post_meta( $product_id, '_odoo_product_id', $odoo_id );
+		$this->logger->debug(
+			sprintf( 'Product import: linked WooCommerce #%d to Odoo template %d', $product_id, $odoo_id ),
+			'product-import'
+		);
+	}
+
+	/**
+	 * Add an "Odoo" column to the products list.
+	 *
+	 * Placed immediately after SKU: both answer "which record is this?", and a
+	 * product with no SKU is exactly the case where the Odoo id is the only
+	 * identifier the row has.
+	 *
+	 * @param array $columns Existing columns.
+	 * @return array
+	 */
+	public function add_odoo_id_column( $columns ) {
+		if ( ! is_array( $columns ) || isset( $columns['erp7sync_odoo_id'] ) ) {
+			return $columns;
+		}
+
+		$new = array();
+		foreach ( $columns as $key => $label ) {
+			$new[ $key ] = $label;
+			if ( 'sku' === $key ) {
+				$new['erp7sync_odoo_id'] = __( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			}
+		}
+
+		// No SKU column on this screen — fall back to appending.
+		if ( ! isset( $new['erp7sync_odoo_id'] ) ) {
+			$new['erp7sync_odoo_id'] = __( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		}
+
+		return $new;
+	}
+
+	/**
+	 * Render the Odoo template id for one product row.
+	 *
+	 * @param string $column  Column key.
+	 * @param int    $post_id Product post id.
+	 * @return void
+	 */
+	public function render_odoo_id_column( $column, $post_id = 0 ) {
+		if ( 'erp7sync_odoo_id' !== $column ) {
+			return;
+		}
+
+		$odoo_id = absint( get_post_meta( absint( $post_id ), '_odoo_product_id', true ) );
+
+		if ( ! $odoo_id ) {
+			echo '<span class="erp7sync-odoo-col erp7sync-odoo-col--none" aria-label="' . esc_attr__( 'Not linked to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '">&mdash;</span>';
+			return;
+		}
+
+		$url = function_exists( 'erp7sync_get_odoo_record_url' )
+			? erp7sync_get_odoo_record_url( $odoo_id, 'product.template' )
+			: '';
+
+		/* translators: %d: Odoo product template id */
+		$title = sprintf( __( 'Odoo product template #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_id );
+		$label = '#' . $odoo_id;
+
+		if ( $url ) {
+			printf(
+				'<a class="erp7sync-odoo-col" href="%s" target="_blank" rel="noopener noreferrer" title="%s">%s</a>',
+				esc_url( $url ),
+				esc_attr( $title ),
+				esc_html( $label )
+			);
+			return;
+		}
+
+		// Odoo URL not configured: still show the id, just not as a link.
+		printf( '<span class="erp7sync-odoo-col" title="%s">%s</span>', esc_attr( $title ), esc_html( $label ) );
+	}
+
+	/**
+	 * Give the Odoo column a width on the products list.
+	 *
+	 * WooCommerce assigns fixed widths to its own product columns (name 22%,
+	 * sku 10%, price 10ch and so on), which leaves nothing for a column added
+	 * afterwards: it collapsed to about one character wide, wrapping the header
+	 * to "O d o o" down the page and spilling the id over the Stock column.
+	 *
+	 * Printed inline on this screen only rather than added to the plugin's
+	 * stylesheet, which is enqueued on the settings pages and not here.
+	 *
+	 * @return void
+	 */
+	public function print_odoo_id_column_style() {
+		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+		if ( ! $screen || 'product' !== $screen->post_type ) {
+			return;
+		}
+
+		echo '<style>.post-type-product .wp-list-table .column-erp7sync_odoo_id{width:9ch;white-space:nowrap}</style>';
 	}
 }

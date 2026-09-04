@@ -92,9 +92,10 @@ class ERP7Sync_Logger {
 			return;
 		}
 
-		// Rate limit: do not insert the same message more than once per 60 seconds to avoid flood.
-		$dedupe_key = 'erp7sync_log_' . md5( $type . '|' . $context . '|' . $message );
-		if ( get_transient( $dedupe_key ) ) {
+		// Rate limit: do not insert the same message more than once per 60 seconds
+		// to avoid flood.
+		$dedupe_key = md5( $type . '|' . $context . '|' . $message );
+		if ( $this->recently_logged( $dedupe_key ) ) {
 			return;
 		}
 
@@ -118,7 +119,7 @@ class ERP7Sync_Logger {
 		);
 
 		if ( false !== $result ) {
-			set_transient( $dedupe_key, 1, 60 );
+			$this->remember_logged( $dedupe_key );
 			if ( function_exists( 'erp7sync_touch_last_sync' ) ) {
 				erp7sync_touch_last_sync( $context, $type );
 			}
@@ -601,5 +602,77 @@ class ERP7Sync_Logger {
 		$wpdb->delete( $this->table_name, array( 'id' => $insert_id ), array( '%d' ) );
 
 		return $result;
+	}
+
+	/**
+	 * Seconds a message is suppressed for after being written.
+	 */
+	const DEDUPE_TTL = 60;
+
+	/**
+	 * Cache group / option name for the flood-control marks.
+	 */
+	const DEDUPE_GROUP  = 'erp7sync_log_dedupe';
+	const DEDUPE_OPTION = 'erp7sync_log_dedupe';
+
+	/**
+	 * Has this exact message been written in the last minute?
+	 *
+	 * Uses the object cache when one is persistent, so flood control costs no
+	 * database work at all. Otherwise it falls back to ONE row holding every
+	 * mark, rather than a transient per message: a message is unique per
+	 * type+context+text, so a large import minted thousands of two-row
+	 * transients that nothing ever read again and only WordPress's daily sweep
+	 * removed — 13,700 of them on this store.
+	 *
+	 * @param string $key Message hash.
+	 * @return bool
+	 */
+	private function recently_logged( $key ) {
+		if ( wp_using_ext_object_cache() ) {
+			return (bool) wp_cache_get( $key, self::DEDUPE_GROUP );
+		}
+
+		$marks = get_option( self::DEDUPE_OPTION, array() );
+		if ( ! is_array( $marks ) || ! isset( $marks[ $key ] ) ) {
+			return false;
+		}
+
+		return (int) $marks[ $key ] > time();
+	}
+
+	/**
+	 * Record that this message was just written.
+	 *
+	 * The fallback prunes expired marks on every write, so the single row stays
+	 * proportional to the messages actually in flight rather than growing with
+	 * everything the store has ever logged.
+	 *
+	 * A lost race here costs one duplicate log line, which is why this does not
+	 * lock: correctness of the log outweighs perfect flood control.
+	 *
+	 * @param string $key Message hash.
+	 * @return void
+	 */
+	private function remember_logged( $key ) {
+		if ( wp_using_ext_object_cache() ) {
+			wp_cache_set( $key, 1, self::DEDUPE_GROUP, self::DEDUPE_TTL );
+			return;
+		}
+
+		$marks = get_option( self::DEDUPE_OPTION, array() );
+		$marks = is_array( $marks ) ? $marks : array();
+		$now   = time();
+
+		foreach ( $marks as $existing => $expires ) {
+			if ( (int) $expires <= $now ) {
+				unset( $marks[ $existing ] );
+			}
+		}
+
+		$marks[ $key ] = $now + self::DEDUPE_TTL;
+
+		// autoload 'no': this is written constantly and read only when logging.
+		update_option( self::DEDUPE_OPTION, $marks, false );
 	}
 }

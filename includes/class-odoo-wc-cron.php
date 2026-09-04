@@ -126,7 +126,8 @@ class ERP7Sync_Cron {
 				// If next scheduled run is more than 30 seconds away, schedule one sooner
 				if ( $time_until_next > 30 ) {
 					// Schedule another run in 10 seconds to continue processing
-					wp_schedule_single_event( time() + 10, 'erp7sync_process_queue' );
+					// DISABLED with the queue-worker cron below.
+					// wp_schedule_single_event( time() + 10, 'erp7sync_process_queue' );
 					if ( ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
 						spawn_cron();
 					}
@@ -1184,6 +1185,32 @@ class ERP7Sync_Cron {
 	 * @return array Modified schedules.
 	 */
 	public function add_cron_intervals( $schedules ) {
+		// WP_Background_Process health-check intervals.
+		//
+		// The base class registers these from its own constructor, so the
+		// schedule only exists on requests where the process object happens to
+		// be built. On a cron request where it is not, wp_schedule_event() fails
+		// with invalid_schedule: the health check never gets a next run, WP
+		// treats it as permanently overdue, and it fires on EVERY tick instead
+		// of every five minutes — restarting the queue it is meant to be gently
+		// watching. A stale realtime-sync run from four days earlier was
+		// resurrected that way for days, hammering Odoo until it returned 502s.
+		//
+		// Registering them here, unconditionally at plugin load, makes the
+		// schedule exist whether or not the process was instantiated.
+		foreach ( array(
+			'wp_odoo_wc_realtime_sync_cron_interval',
+			'wp_odoo_wc_order_export_cron_interval',
+			'wp_odoo_wc_customer_export_cron_interval',
+		) as $erp7sync_bg_interval ) {
+			if ( ! isset( $schedules[ $erp7sync_bg_interval ] ) ) {
+				$schedules[ $erp7sync_bg_interval ] = array(
+					'interval' => 5 * MINUTE_IN_SECONDS,
+					'display'  => __( 'Every 5 Minutes (background process health check)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				);
+			}
+		}
+
 		// Add 5-second interval for fast API queue processing.
 		if ( ! isset( $schedules['every_5_seconds'] ) ) {
 			$schedules['every_5_seconds'] = array(
@@ -1244,7 +1271,7 @@ class ERP7Sync_Cron {
 		// global sync_interval. Reschedule when the frequency changed.
 		// Defaults off — see sync_orders().
 		$order_export_cron_enabled = ( $unified_settings['order_export_cron_enabled'] ?? 'no' ) === 'yes';
-		$order_wc_to_odoo_enabled  = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		$order_wc_to_odoo_enabled  = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 		if ( $order_export_cron_enabled && $order_wc_to_odoo_enabled ) {
 			$order_export_frequency = $unified_settings['order_export_frequency'] ?? $interval;
 			$export_next            = wp_next_scheduled( 'erp7sync_sync_orders' );
@@ -1273,7 +1300,7 @@ class ERP7Sync_Cron {
 		}
 
 		// Schedule order import from Odoo if master (Odoo → WC) and order import are enabled.
-		$order_odoo_to_wc_enabled = ( $unified_settings['order_odoo_to_wc_enabled'] ?? 'yes' ) === 'yes';
+		$order_odoo_to_wc_enabled = ( $unified_settings['order_odoo_to_wc_enabled'] ?? 'no' ) === 'yes';
 		$order_import_enabled = ( $unified_settings['order_import_enabled'] ?? 'no' ) === 'yes';
 		if ( $order_odoo_to_wc_enabled && $order_import_enabled ) {
 			$order_import_frequency = $unified_settings['order_import_frequency'] ?? 'hourly';
@@ -1307,11 +1334,16 @@ class ERP7Sync_Cron {
 			wp_clear_scheduled_hook( 'erp7sync_import_orders' );
 		}
 
-		// Schedule queue worker (every minute)
-		if ( ! wp_next_scheduled( 'erp7sync_process_queue' ) ) {
-			wp_schedule_event( time(), 'every_minute', 'erp7sync_process_queue' );
-			$this->logger->info( 'Queue worker cron scheduled (every minute)', 'queue' );
-		}
+		// DISABLED: the legacy job worker has no producers left — wp_odoo_wc_jobs,
+		// _batches and _failed_jobs are all empty and every flow it could run
+		// (order_import, product_import) goes through wp_odoo_api_queue now. It was
+		// waking every minute, finding nothing, and logging "Queue worker started".
+		// Handler and classes are left in place so this is a one-line revert.
+		// if ( ! wp_next_scheduled( 'erp7sync_process_queue' ) ) {
+		// 	wp_schedule_event( time(), 'every_minute', 'erp7sync_process_queue' );
+		// 	$this->logger->info( 'Queue worker cron scheduled (every minute)', 'queue' );
+		// }
+		wp_clear_scheduled_hook( 'erp7sync_process_queue' );
 
 		// Schedule unified API queue dispatcher (every 5 seconds) — Action Scheduler when WooCommerce is present.
 		$this->schedule_api_queue_dispatcher_if_missing();
@@ -1405,10 +1437,11 @@ class ERP7Sync_Cron {
 				);
 
 				// Re-schedule cron if not scheduled
-				if ( ! $cron_scheduled ) {
-					wp_schedule_event( time() + 10, 'every_minute', 'erp7sync_process_queue' );
-					$this->logger->info( 'Queue worker cron re-scheduled due to auto-recovery', 'queue' );
-				}
+				// DISABLED with the queue-worker cron.
+				// if ( ! $cron_scheduled ) {
+				// 	wp_schedule_event( time() + 10, 'every_minute', 'erp7sync_process_queue' );
+				// 	$this->logger->info( 'Queue worker cron re-scheduled due to auto-recovery', 'queue' );
+				// }
 
 				// Trigger cron immediately
 				if ( ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
@@ -1529,7 +1562,7 @@ class ERP7Sync_Cron {
 	 */
 	public function sync_orders_import() {
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
-		$order_odoo_to_wc_enabled = ( $unified_settings['order_odoo_to_wc_enabled'] ?? 'yes' ) === 'yes';
+		$order_odoo_to_wc_enabled = ( $unified_settings['order_odoo_to_wc_enabled'] ?? 'no' ) === 'yes';
 		if ( ! $order_odoo_to_wc_enabled ) {
 			$this->logger->info( 'Order import is disabled (Odoo → WooCommerce master setting is off)', 'cron' );
 			return;

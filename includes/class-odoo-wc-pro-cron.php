@@ -540,8 +540,35 @@ class ERP7Sync_Pro_Cron {
 		// queue. Rows already banked stay put; re-enabling resumes them.
 		if ( function_exists( 'erp7sync_flow_enabled' )
 			&& ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT ) ) {
+
+			// ...but say so. This returned silently, so an export blocked by the
+			// master looked identical to an export with nothing left to do: the
+			// rows just sat there and no log line ever explained why. The import
+			// drainer already announces this; the export one has to as well, or
+			// the only symptom is a queue that never moves.
+			if ( class_exists( 'ERP7Sync_Api_Queue' ) && isset( $this->logger ) ) {
+				$erp7sync_pe_blocked = 0;
+				$erp7sync_pe_queue   = new ERP7Sync_Api_Queue();
+				if ( method_exists( $erp7sync_pe_queue, 'count_pending' ) ) {
+					$erp7sync_pe_blocked = (int) $erp7sync_pe_queue->count_pending( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT );
+				}
+				// Only when there is something to block, and only once per
+				// transition, so a switched-off flow does not log on every pass.
+				if ( $erp7sync_pe_blocked > 0 && ! get_transient( 'erp7sync_product_export_blocked_notified' ) ) {
+					set_transient( 'erp7sync_product_export_blocked_notified', 1, HOUR_IN_SECONDS );
+					$this->logger->warning(
+						sprintf(
+							/* translators: %d: number of queued rows left in place */
+							__( 'Product export is switched off, so %d queued item(s) cannot run. They are kept and will resume when “Enable Product Export” is turned back on.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$erp7sync_pe_blocked
+						),
+						'product'
+					);
+				}
+			}
 			return false;
 		}
+		delete_transient( 'erp7sync_product_export_blocked_notified' );
 
 		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
 			return false;
@@ -1147,6 +1174,25 @@ class ERP7Sync_Pro_Cron {
 		// queue. Rows already banked stay put; re-enabling resumes them.
 		if ( function_exists( 'erp7sync_flow_enabled' )
 			&& ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT ) ) {
+
+			// ...but the run FLAG must not stay set, or the progress widget reports
+			// "Sync in progress — 0/100" forever for work that cannot start. The
+			// rows are deliberately kept; only the claim that something is
+			// happening is withdrawn, and once, so a disabled flow does not write
+			// an option on every dispatcher pass.
+			if ( get_option( 'erp7sync_product_import_running' ) ) {
+				update_option( 'erp7sync_product_import_running', false );
+				if ( isset( $this->logger ) ) {
+					$this->logger->warning(
+						sprintf(
+							/* translators: %d: number of queued rows left in place */
+							__( 'Product import is switched off, so %d queued item(s) cannot run. They are kept and will resume when the master switch is turned back on.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							(int) get_option( 'erp7sync_product_import_remaining', 0 )
+						),
+						'product-import'
+					);
+				}
+			}
 			return false;
 		}
 
@@ -1268,6 +1314,14 @@ class ERP7Sync_Pro_Cron {
 					delete_transient( 'erp7sync_import_in_progress' );
 					$completed_count = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_COMPLETED );
 					$failed_count    = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_FAILED );
+
+					// Record the outcome now, while the rows still exist. The
+					// widget reads these instead of recounting: the next
+					// scheduled run deletes completed/failed rows, so a later
+					// recount reported the failures as zero and shrank the total
+					// to match ("22 of 22" for a 54-item run).
+					update_option( 'erp7sync_product_import_successful', $completed_count );
+					update_option( 'erp7sync_product_import_failed', $failed_count );
 					$erp7sync_summary = function_exists( 'erp7sync_sync_summary_message' )
 						? erp7sync_sync_summary_message( __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $completed_count, $failed_count )
 						: sprintf( 'Product import completed: %d imported, %d failed.', $completed_count, $failed_count );
@@ -2023,6 +2077,10 @@ class ERP7Sync_Pro_Cron {
 			$this->logger->info( sprintf( 'Queued %d product template IDs for import into API queue', $enqueued ), 'cron' );
 
 			// Update status (keeps existing UI/progress behavior).
+			// A new run must not inherit the previous run's outcome, or the
+			// widget would announce stale numbers the moment it starts.
+			delete_option( 'erp7sync_product_import_successful' );
+			delete_option( 'erp7sync_product_import_failed' );
 			update_option( 'erp7sync_product_import_running', true );
 			set_transient( 'erp7sync_import_in_progress', true, 3600 );
 			update_option( 'erp7sync_product_import_count', $enqueued );
@@ -2211,19 +2269,29 @@ class ERP7Sync_Pro_Cron {
 		$quantity_type = $unified_settings['inventory_sync_quantity_type'] ?? 'available';
 
 		// Get all synced products.
-		$args = array(
-			'limit' => -1,
-			'status' => 'publish',
-			'meta_query' => array(
-				array(
-					'key' => '_odoo_synced',
-					'value' => 'yes',
-					'compare' => '=',
+		// get_posts(), not wc_get_products(): WC_Product_Query silently drops a
+		// raw meta_query, so this returned EVERY published product rather than
+		// only the synced ones — inventory runs then worked through products
+		// that had never been synced to Odoo at all.
+		$erp7sync_synced_ids = get_posts(
+			array(
+				'post_type'      => 'product',
+				'post_status'    => 'publish',
+				'posts_per_page' => -1,
+				'fields'         => 'ids',
+				'no_found_rows'  => true,
+				'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Selects the synced set; this is the filter.
+					array(
+						'key'     => '_odoo_synced',
+						'value'   => 'yes',
+						'compare' => '=',
+					),
 				),
-			),
+			)
 		);
 
-		$products = wc_get_products( $args );
+		// Back to product objects: everything downstream calls $product->get_id().
+		$products = array_values( array_filter( array_map( 'wc_get_product', $erp7sync_synced_ids ) ) );
 		$product_ids = array();
 		$filtered_count = 0;
 

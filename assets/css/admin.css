@@ -625,6 +625,27 @@
     border-radius: 3px;
 }
 
+/* Scoped to .wc-odoo-settings on purpose. Unscoped this is (0,1,0) and loses to
+   WordPress's own .wp-core-ui .button (0,2,0), so these rendered as ordinary blue
+   secondary buttons — never red — right beside a purple primary. */
+/* Colour only — geometry comes from the shared button rule. */
+.wc-odoo-settings .erp7sync-button-danger,
+.wc-odoo-settings .erp7sync-button-danger:hover,
+.wc-odoo-settings .erp7sync-button-danger:focus {
+    background: #b32d2e;
+    border-color: #b32d2e;
+    color: #fff;
+}
+.wc-odoo-settings .erp7sync-button-danger:hover,
+.wc-odoo-settings .erp7sync-button-danger:focus {
+    background: #8f2426;
+    border-color: #8f2426;
+}
+.wc-odoo-settings .erp7sync-button-danger:focus {
+    box-shadow: 0 0 0 1px #fff, 0 0 0 3px #b32d2e;
+    outline: 2px solid transparent;
+}
+/* Kept unscoped as well, in case the class is used outside the settings wrapper. */
 .erp7sync-button-danger,
 .erp7sync-button-danger:hover,
 .erp7sync-button-danger:focus {
@@ -999,11 +1020,43 @@
 }
 
 /* Dashicons inside action buttons — prevent clip / vertical misalignment */
+/* Toolbar rows: a flex line, not inline-blocks on a text baseline.
+   Every control here is 36px tall, but as inline-blocks they aligned on their
+   own baselines — and a <select> baselines differently from a <button>, which
+   differs again from a button containing a glyph. That put the row's controls
+   at four different vertical positions despite identical heights. The gap also
+   replaces the collapsing whitespace the markup relied on for spacing. */
+.wc-odoo-settings .alignleft.actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+.wc-odoo-settings .alignleft.actions > * {
+    margin: 0;
+}
+/* The filter selects were sized and spaced with inline styles written before
+   this row was a flex line; the padding is theirs to keep, the spacing is the
+   gap's job now. */
+.wc-odoo-settings .erp7sync-toolbar-select {
+    padding: 0 10px;
+}
+
+/* Every button carrying a glyph needs the icon centred against its content. */
 .wc-odoo-settings .button:has(.dashicons) {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
+}
+
+/* Only ICON-ONLY buttons need the loose geometry — they are a glyph plus a
+   screen-reader-only label, so they size to the glyph rather than to a text
+   line. A button with an icon AND a visible label is an ordinary button that
+   happens to have a glyph; giving it this geometry (and the brand-styling
+   exclusion below) is what left Download Logs, Clear Logs and Refresh
+   rendering as core-blue rectangles beside their brand-styled neighbours. */
+.wc-odoo-settings .button:has(.dashicons):has(.screen-reader-text) {
     line-height: 1.4;
     height: auto;
     min-height: 32px;
@@ -2186,74 +2239,11 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 .erp7sync-log-console__time { color: #6b6b6b; }
 .erp7sync-log-console__empty { color: #858585; font-style: italic; }
 
-/* Odoo -> WooCommerce order status mapping table.
-   Two columns on desktop; on narrow screens each row stacks into
-   "state label above its dropdown" rather than side-scrolling a form. */
+/* Odoo -> WooCommerce order status mapping.
+   The table these rules dressed is now a CSS grid (see .erp7sync-map-grid);
+   only the two classes still in the markup survive. */
 .wc-odoo-status-mapping-row > td { padding-left: 0; }
 .wc-odoo-status-mapping-heading { margin: 4px 0 2px; font-size: 14px; }
-.wc-odoo-status-mapping-wrap { max-width: 680px; width: 100%; margin-top: 10px; }
-.wc-odoo-status-mapping-table { width: 100%; table-layout: fixed; }
-.wc-odoo-status-mapping-col-state { width: 35%; }
-.wc-odoo-status-mapping-col-status { width: 65%; }
-.wc-odoo-status-mapping-table th {
-    white-space: normal;
-    word-break: break-word;
-    text-align: center;
-}
-.wc-odoo-status-mapping-table th { padding: 10px 12px; }
-.wc-odoo-status-mapping-table td {
-    white-space: normal;
-    word-break: break-word;
-    vertical-align: middle;
-    padding: 12px;
-}
-.wc-odoo-status-mapping-table td strong { display: block; line-height: 1.35; }
-.wc-odoo-status-mapping-table td .erp7sync-muted { display: block; margin-top: 1px; }
-/* The markup separates the two with a <br>; both are block-level here, so the
-   line break just adds an empty line. */
-.wc-odoo-status-mapping-table td br { display: none; }
-.wc-odoo-status-mapping-table select {
-    width: 100%;
-    max-width: 100%;
-    box-sizing: border-box;
-    min-height: 34px;
-    padding: 4px 24px 4px 8px;
-}
-
-@media (max-width: 782px) {
-    .wc-odoo-status-mapping-table,
-    .wc-odoo-status-mapping-table tbody,
-    .wc-odoo-status-mapping-table tr,
-    .wc-odoo-status-mapping-table td {
-        display: block;
-        width: auto;
-    }
-    /* Column headers make no sense once the rows stack; each cell carries
-       its own label instead (see data-label below). */
-    .wc-odoo-status-mapping-table thead,
-    .wc-odoo-status-mapping-table colgroup { display: none; }
-    .wc-odoo-status-mapping-table tr {
-        padding: 14px 12px;
-        border-bottom: 1px solid #e4e4e7;
-    }
-    .wc-odoo-status-mapping-table tr:last-child { border-bottom: 0; }
-    /* Padding lives on the row once cells are blocks, so the state label and
-       its dropdown share one consistent inset instead of each cell adding its
-       own and the text sitting flush against the card edge. */
-    .wc-odoo-status-mapping-table td { padding: 0 !important; border: 0 !important; }
-    .wc-odoo-status-mapping-table td[data-label]::before {
-        content: attr(data-label);
-        display: block;
-        margin: 12px 0 5px;
-        font-size: 12px;
-        font-weight: 600;
-        color: #50575e;
-    }
-    .wc-odoo-status-mapping-table select {
-        min-height: 40px;
-        padding: 6px 28px 6px 10px;
-    }
-}
 
 @media (max-width: 782px) {
     /* min-width:400px plus 25px padding either side = 450px, wider than a
@@ -2359,4 +2349,1520 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
     height: 14px;
     font-size: 14px;
     line-height: 1;
+}
+
+/* Sub-tab bar inside a merged tab (Health, Settings).
+   Deliberately quieter than the primary nav — without this it reads as a
+   second, equally important tab row. */
+.wc-odoo-settings .erp7sync-subhead {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 12px;
+	margin: 0 0 18px;
+}
+.wc-odoo-settings .erp7sync-subhead__title {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+.wc-odoo-settings .erp7sync-subhead__title h2 {
+	margin: 0;
+	font-size: 20px;
+	line-height: 1.3;
+}
+.wc-odoo-settings .erp7sync-subhead__meta {
+	color: #646970;
+	font-size: 12px;
+}
+.wc-odoo-settings .erp7sync-health-badge {
+	display: inline-block;
+	padding: 2px 10px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.8;
+}
+.wc-odoo-settings .erp7sync-health-badge.is-ok {
+	background: #edfaef;
+	color: #1e7b34;
+}
+.wc-odoo-settings .erp7sync-health-badge.is-warn {
+	background: #fcf3e3;
+	color: #8a6116;
+}
+.wc-odoo-settings nav.erp7sync-subnav {
+	display: inline-flex;
+	gap: 2px;
+	background: #fff;
+	border: 1px solid #e2e4e7;
+	border-radius: 10px;
+	box-shadow: none;
+	padding: 4px;
+	margin: 0;
+}
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab {
+	margin: 0;
+	border: 0;
+	border-radius: 7px;
+	background: transparent;
+	color: #50575e;
+	font-size: 13px;
+	font-weight: 500;
+	line-height: 1.6;
+	padding: 6px 16px;
+	transition: background-color .15s ease, color .15s ease;
+}
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab:focus {
+	box-shadow: none;
+	outline: 2px solid #714B67;
+	outline-offset: -2px;
+}
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab:hover {
+	background: #f6f7f7;
+	color: #1d2327;
+}
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab-active,
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab-active:hover,
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab-active:focus {
+	background: #f5eef3;
+	color: #714B67;
+	font-weight: 700;
+}
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab-disabled,
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab-disabled:hover {
+	background: transparent;
+	color: #a7aaad;
+	cursor: default;
+}
+.wc-odoo-settings .erp7sync-card__action {
+	margin-left: auto;
+	font-size: 13px;
+	text-decoration: none;
+}
+.wc-odoo-settings .erp7sync-stat-link {
+	margin: 4px 0 0;
+	font-size: 12px;
+}
+
+/* Plan status pill — sits apart from the working tabs, on the right of the bar.
+   Doubles as the answer to "what plan am I on?", which a tab label never gave. */
+.wc-odoo-settings .nav-tab-wrapper .erp7sync-plan-pill {
+	margin-left: auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 7px 16px;
+	border-radius: 999px;
+	border: 1px solid #dcdcde;
+	background: #fff;
+	color: #1d2327;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.5;
+	text-decoration: none;
+	transition: border-color .15s ease, background-color .15s ease;
+}
+.wc-odoo-settings .nav-tab-wrapper .erp7sync-plan-pill:hover {
+	border-color: #714B67;
+	background: #faf7f9;
+}
+.wc-odoo-settings .nav-tab-wrapper .erp7sync-plan-pill:focus {
+	outline: 2px solid #714B67;
+	outline-offset: 1px;
+	box-shadow: none;
+}
+.wc-odoo-settings .nav-tab-wrapper .erp7sync-plan-pill__star {
+	color: #714B67;
+	font-size: 13px;
+	line-height: 1;
+}
+/* Free plan: the pill is a call to action, so it carries the accent. */
+.wc-odoo-settings .nav-tab-wrapper .erp7sync-plan-pill.is-upgrade {
+	background: #714B67;
+	border-color: #714B67;
+	color: #fff;
+}
+.wc-odoo-settings .nav-tab-wrapper .erp7sync-plan-pill.is-upgrade:hover {
+	background: #5d3d55;
+	border-color: #5d3d55;
+}
+.wc-odoo-settings .nav-tab-wrapper .erp7sync-plan-pill.is-upgrade .erp7sync-plan-pill__star {
+	color: #fff;
+}
+.wc-odoo-settings .nav-tab-wrapper .erp7sync-plan-pill.is-current {
+	border-color: #714B67;
+}
+
+/* Two-column credentials grid. Replaces the WordPress form-table, whose
+   label-left/field-right rows cannot produce the paired layout. */
+.wc-odoo-settings .erp7sync-field-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 18px 24px;
+	margin: 4px 0 0;
+}
+.wc-odoo-settings .erp7sync-field--wide {
+	grid-column: 1 / -1;
+}
+.wc-odoo-settings .erp7sync-field label {
+	display: block;
+	margin: 0 0 6px;
+	font-weight: 600;
+	font-size: 13px;
+	color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-field__hint {
+	font-weight: 400;
+	color: #787c82;
+}
+.wc-odoo-settings .erp7sync-field input[type="url"],
+.wc-odoo-settings .erp7sync-field input[type="text"],
+.wc-odoo-settings .erp7sync-field input[type="password"] {
+	width: 100%;
+	max-width: none;
+	padding: 7px 12px;
+	border-radius: 6px;
+}
+.wc-odoo-settings .erp7sync-field input.is-muted {
+	background: #f6f7f7;
+	color: #646970;
+}
+.wc-odoo-settings .erp7sync-field .description {
+	margin: 6px 0 0;
+	font-size: 12px;
+}
+.wc-odoo-settings .erp7sync-field--links {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	flex-wrap: wrap;
+	font-size: 13px;
+}
+.wc-odoo-settings .erp7sync-field--links .description {
+	margin: 0;
+}
+
+/* Debug logging row: a setting with its own controls, separated from the
+   credentials above it. */
+.wc-odoo-settings .erp7sync-toggle-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 20px;
+	flex-wrap: wrap;
+	margin-top: 22px;
+	padding-top: 20px;
+	border-top: 1px solid #f0f0f1;
+}
+.wc-odoo-settings .erp7sync-toggle-row__text strong {
+	display: block;
+	font-size: 13px;
+	color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-toggle-row__text span {
+	display: block;
+	margin-top: 2px;
+	font-size: 12px;
+	color: #646970;
+}
+.wc-odoo-settings .erp7sync-toggle-row__controls {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+}
+
+/* Switch. A checkbox underneath, so it posts and validates like one. */
+.wc-odoo-settings .erp7sync-switch {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	cursor: pointer;
+}
+.wc-odoo-settings .erp7sync-switch input {
+	position: absolute;
+	opacity: 0;
+	width: 100%;
+	height: 100%;
+	margin: 0;
+	cursor: pointer;
+}
+.wc-odoo-settings .erp7sync-switch__track {
+	display: block;
+	width: 40px;
+	height: 22px;
+	border-radius: 999px;
+	background: #dcdcde;
+	transition: background-color .15s ease;
+}
+.wc-odoo-settings .erp7sync-switch__track::after {
+	content: "";
+	display: block;
+	width: 18px;
+	height: 18px;
+	margin: 2px;
+	border-radius: 50%;
+	background: #fff;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, .2);
+	transition: transform .15s ease;
+}
+.wc-odoo-settings .erp7sync-switch input:checked + .erp7sync-switch__track {
+	background: #714B67;
+}
+.wc-odoo-settings .erp7sync-switch input:checked + .erp7sync-switch__track::after {
+	transform: translateX(18px);
+}
+.wc-odoo-settings .erp7sync-switch input:focus-visible + .erp7sync-switch__track {
+	outline: 2px solid #714B67;
+	outline-offset: 2px;
+}
+@media (max-width: 782px) {
+	.wc-odoo-settings .erp7sync-field-grid {
+		grid-template-columns: 1fr;
+	}
+}
+
+/* Sync defaults: lay the existing form-table rows out two-up. Done in CSS so
+   the selects, their refresh buttons and the fiscal-position show/hide JS keep
+   working exactly as before. */
+.wc-odoo-settings .erp7sync-config-grid,
+.wc-odoo-settings .erp7sync-config-grid tbody {
+	display: block;
+}
+.wc-odoo-settings .erp7sync-config-grid tbody {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 18px 24px;
+	align-items: start;
+}
+.wc-odoo-settings .erp7sync-config-grid tr {
+	display: block;
+}
+.wc-odoo-settings .erp7sync-config-grid th,
+.wc-odoo-settings .erp7sync-config-grid td {
+	display: block;
+	width: auto;
+	padding: 0;
+}
+.wc-odoo-settings .erp7sync-config-grid th {
+	margin: 0 0 6px;
+}
+.wc-odoo-settings .erp7sync-config-grid th label {
+	font-weight: 600;
+	font-size: 13px;
+	color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-config-grid select {
+	max-width: none;
+	height: 36px;
+	border-radius: 6px;
+}
+/* The select and its refresh button share a row. Without flexing the select
+   rather than stretching it to 100%, the button wraps onto its own line. */
+.wc-odoo-settings .erp7sync-config-grid .erp7sync-flex-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+}
+.wc-odoo-settings .erp7sync-config-grid .erp7sync-flex-row select {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+/* Icon-only, sized to the select so the pair reads as one control. */
+.wc-odoo-settings .erp7sync-config-grid .erp7sync-flex-row .button {
+	flex: 0 0 auto;
+	width: 36px;
+	height: 36px;
+	min-height: 36px;
+	padding: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: 6px;
+}
+.wc-odoo-settings .erp7sync-config-grid .erp7sync-flex-row .button .dashicons {
+	margin: 0;
+	font-size: 17px;
+	width: 17px;
+	height: 17px;
+	line-height: 1;
+}
+/* A select with no refresh button still fills the column. */
+.wc-odoo-settings .erp7sync-config-grid td > select {
+	width: 100%;
+}
+.wc-odoo-settings .erp7sync-config-grid .description {
+	margin: 6px 0 0;
+	font-size: 12px;
+}
+/* Settings, not field pairs — these run the full width. */
+.wc-odoo-settings .erp7sync-config-grid #erp7sync-fiscal-toggle-row,
+.wc-odoo-settings .erp7sync-config-grid #erp7sync-fiscal-position-row {
+	grid-column: 1 / -1;
+}
+.wc-odoo-settings .erp7sync-config-grid #erp7sync-fiscal-toggle-row th {
+	margin: 0;
+}
+.wc-odoo-settings .erp7sync-toggle-row--flush {
+	margin-top: 0;
+	padding-top: 0;
+	border-top: 0;
+}
+/* A hidden row must not leave a gap in the grid. */
+.wc-odoo-settings .erp7sync-config-grid tr[style*="display:none"],
+.wc-odoo-settings .erp7sync-config-grid tr[style*="display: none"] {
+	display: none;
+}
+@media (max-width: 782px) {
+	.wc-odoo-settings .erp7sync-config-grid tbody {
+		grid-template-columns: 1fr;
+	}
+}
+
+/* Direction cards inside the Products tab: Import from Odoo vs Export to Odoo. */
+.wc-odoo-settings .erp7sync-subcard {
+	border: 1px solid #e2e4e7;
+	border-radius: 10px;
+	padding: 18px 20px 6px;
+	margin: 0 0 18px;
+	background: #fff;
+}
+.wc-odoo-settings .erp7sync-subcard__header {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.wc-odoo-settings .erp7sync-subcard__header h3 {
+	margin: 0;
+	font-size: 14px;
+	font-weight: 700;
+	color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-subcard__header .dashicons {
+	color: #714B67;
+	font-size: 18px;
+	width: 18px;
+	height: 18px;
+}
+.wc-odoo-settings .erp7sync-subcard__intro {
+	margin: 4px 0 0;
+	font-size: 12px;
+	color: #646970;
+}
+.wc-odoo-settings .erp7sync-subcard .form-table {
+	margin-top: 4px;
+}
+
+/* Import and Export sit side by side — they are two directions of the same
+   flow, easier to compare than to scroll between. Scoped to the product
+   wrapper so the single Inventory card still spans full width.
+   The wrapper keeps an inline display:none when product sync is off, and an
+   inline style wins over this rule, so hiding still works. */
+#wc-odoo-product-import-settings {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 18px;
+	align-items: start;
+}
+@media (max-width: 1100px) {
+	#wc-odoo-product-import-settings {
+		grid-template-columns: 1fr;
+	}
+}
+
+/* Import and Export sit side by side, mirroring the Orders tab. Applied to an
+   inner wrapper because jQuery slideDown/slideUp writes an inline display on
+   the outer container, which would override a grid set here. */
+.wc-odoo-settings .erp7sync-direction-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 20px;
+	align-items: start;
+	/* #wc-odoo-product-import-settings is itself a two-column grid, so without
+	   this the pair would be squeezed into one of its cells. */
+	grid-column: 1 / -1;
+}
+.wc-odoo-settings .erp7sync-direction-grid > .erp7sync-subcard {
+	margin: 0;
+}
+@media (max-width: 1200px) {
+	.wc-odoo-settings .erp7sync-direction-grid {
+		grid-template-columns: 1fr;
+	}
+}
+
+/* The direction cards are the cards. This column is just a full-width container
+   for them, plus the shared master toggle and save button. */
+.wc-odoo-settings .erp7sync-sync-column {
+	flex: 1 1 100%;
+	min-width: 0;
+	padding: 0;
+	background: transparent;
+	border: 0;
+}
+/* Master toggle sits above the pair, since one switch governs both directions. */
+.wc-odoo-settings .erp7sync-sync-column > .form-table {
+	margin: 0 0 16px;
+}
+
+/* Advanced settings disclosure inside a direction card. */
+.wc-odoo-settings .erp7sync-advanced {
+	margin: 4px 0 8px;
+	border-top: 1px solid #f0f0f1;
+	padding-top: 10px;
+}
+.wc-odoo-settings .erp7sync-advanced > summary {
+	cursor: pointer;
+	color: #2271b1;
+	font-size: 13px;
+	list-style: none;
+	padding: 4px 0;
+}
+.wc-odoo-settings .erp7sync-advanced > summary::-webkit-details-marker {
+	display: none;
+}
+.wc-odoo-settings .erp7sync-advanced > summary::after {
+	content: " \25BE";
+}
+.wc-odoo-settings .erp7sync-advanced[open] > summary::after {
+	content: " \25B4";
+}
+.wc-odoo-settings .erp7sync-advanced > summary:hover {
+	color: #135e96;
+}
+/* The master switch reads as the card's headline setting. */
+.wc-odoo-settings .erp7sync-subcard .erp7sync-master-row th label {
+	font-weight: 700;
+}
+
+/* Checkboxes inside the direction cards render as switches. Done purely in CSS
+   on the real input, so every name, id and JS binding stays exactly as it was —
+   these are still checkboxes to the form and to admin.js. */
+.wc-odoo-settings .erp7sync-subcard input[type="checkbox"],
+.wc-odoo-settings .erp7sync-card--export input[type="checkbox"],
+.wc-odoo-settings .erp7sync-card--import input[type="checkbox"] {
+	-webkit-appearance: none;
+	appearance: none;
+	position: relative;
+	flex: 0 0 auto;
+	width: 40px;
+	height: 22px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: 999px;
+	background: #dcdcde;
+	box-shadow: none;
+	cursor: pointer;
+	transition: background-color .15s ease;
+}
+.wc-odoo-settings .erp7sync-subcard input[type="checkbox"]:disabled,
+.wc-odoo-settings .erp7sync-card--export input[type="checkbox"]:disabled,
+.wc-odoo-settings .erp7sync-card--import input[type="checkbox"]:disabled {
+	opacity: .5;
+	cursor: default;
+}
+/* WordPress paints a dashicon tick in ::before on a checked box — replace it
+   with the knob rather than letting the two overlap. */
+.wc-odoo-settings .erp7sync-subcard input[type="checkbox"]::before,
+.wc-odoo-settings .erp7sync-card--export input[type="checkbox"]::before,
+.wc-odoo-settings .erp7sync-card--import input[type="checkbox"]::before,
+.wc-odoo-settings .erp7sync-subcard input[type="checkbox"]:checked::before,
+.wc-odoo-settings .erp7sync-card--export input[type="checkbox"]:checked::before,
+.wc-odoo-settings .erp7sync-card--import input[type="checkbox"]:checked::before {
+	content: "";
+	display: block;
+	position: absolute;
+	top: 2px;
+	left: 2px;
+	width: 18px;
+	height: 18px;
+	margin: 0;
+	border-radius: 50%;
+	background: #fff;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, .2);
+	font: inherit;
+	color: transparent;
+	transition: transform .15s ease;
+}
+.wc-odoo-settings .erp7sync-subcard input[type="checkbox"]:checked,
+.wc-odoo-settings .erp7sync-card--export input[type="checkbox"]:checked,
+.wc-odoo-settings .erp7sync-card--import input[type="checkbox"]:checked {
+	background: #714B67;
+	border-color: #714B67;
+}
+.wc-odoo-settings .erp7sync-subcard input[type="checkbox"]:checked::before,
+.wc-odoo-settings .erp7sync-card--export input[type="checkbox"]:checked::before,
+.wc-odoo-settings .erp7sync-card--import input[type="checkbox"]:checked::before {
+	transform: translateX(18px);
+}
+.wc-odoo-settings .erp7sync-subcard input[type="checkbox"]:focus-visible,
+.wc-odoo-settings .erp7sync-card--export input[type="checkbox"]:focus-visible,
+.wc-odoo-settings .erp7sync-card--import input[type="checkbox"]:focus-visible {
+	outline: 2px solid #714B67;
+	outline-offset: 2px;
+	box-shadow: none;
+}
+/* Keep the switch and its explanatory text on one line, top-aligned so a long
+   description does not drag the switch down with it. */
+.wc-odoo-settings .erp7sync-subcard label:has(> input[type="checkbox"]),
+.wc-odoo-settings .erp7sync-card--export label:has(> input[type="checkbox"]),
+.wc-odoo-settings .erp7sync-card--import label:has(> input[type="checkbox"]) {
+	align-items: flex-start;
+}
+.wc-odoo-settings .erp7sync-subcard label > input[type="checkbox"],
+.wc-odoo-settings .erp7sync-card--export label > input[type="checkbox"],
+.wc-odoo-settings .erp7sync-card--import label > input[type="checkbox"] {
+	margin-top: 1px;
+}
+
+/* Multi-select rendered as pills. Real checkboxes underneath, so the value
+   posts as the same name[] array and works without JavaScript. */
+.wc-odoo-settings .erp7sync-pillset {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin: 2px 0 0;
+}
+.wc-odoo-settings .erp7sync-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 14px;
+	border: 1px solid #dcdcde;
+	border-radius: 999px;
+	background: #fff;
+	color: #50575e;
+	font-size: 13px;
+	line-height: 1.5;
+	cursor: pointer;
+	transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+}
+.wc-odoo-settings .erp7sync-pill:hover {
+	border-color: #714B67;
+}
+/* The checkbox is the control; the pill is its face. Hidden accessibly rather
+   than with display:none so it stays keyboard reachable. */
+.wc-odoo-settings .erp7sync-pill input[type="checkbox"] {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	margin: -1px;
+	padding: 0;
+	overflow: hidden;
+	clip: rect(0 0 0 0);
+	white-space: nowrap;
+	border: 0;
+	-webkit-appearance: auto;
+	appearance: auto;
+}
+.wc-odoo-settings .erp7sync-pill:has(input:checked) {
+	background: #714B67;
+	border-color: #714B67;
+	color: #fff;
+	font-weight: 600;
+}
+.wc-odoo-settings .erp7sync-pill:has(input:checked) > span::after {
+	content: " \2713";
+}
+.wc-odoo-settings .erp7sync-pill:has(input:focus-visible) {
+	outline: 2px solid #714B67;
+	outline-offset: 2px;
+}
+
+/* Order card rows: label (and its description) on the left, control on the right.
+
+   The table itself is switched to block layout first. A <tr> given display:grid
+   inside a display:table parent is not laid out by the table algorithm, so it
+   shrink-wraps and the control never reaches the right edge.
+
+   For a plain checkbox row, display:contents on the cell and its wrapping
+   <label> promotes the input and the description into the row's own grid, so
+   the description can sit under the label while the switch goes right. No
+   markup moves: every id, name and JS binding is untouched and the label still
+   wraps the input, so clicking the text still toggles it. */
+.wc-odoo-settings .erp7sync-card--export .form-table,
+.wc-odoo-settings .erp7sync-card--import .form-table,
+.wc-odoo-settings .erp7sync-card--export .form-table > tbody,
+.wc-odoo-settings .erp7sync-card--import .form-table > tbody {
+	display: block;
+	width: 100%;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table tr,
+.wc-odoo-settings .erp7sync-card--import .form-table tr {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	align-items: center;
+	column-gap: 20px;
+	row-gap: 2px;
+	padding: 14px 0;
+	border-bottom: 1px solid #f0f0f1;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table tr:last-child,
+.wc-odoo-settings .erp7sync-card--import .form-table tr:last-child {
+	border-bottom: 0;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table th,
+.wc-odoo-settings .erp7sync-card--import .form-table th {
+	grid-column: 1;
+	grid-row: 1;
+	width: auto;
+	padding: 0;
+	font-size: 13px;
+	font-weight: 600;
+	color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table td,
+.wc-odoo-settings .erp7sync-card--import .form-table td {
+	grid-column: 1;
+	grid-row: 2;
+	justify-self: stretch;
+	padding: 0;
+	margin-top: 8px;
+	max-width: 100%;
+}
+
+/* Opt-in: a cell that is one control (plus at most one description) sits to the
+   right of its label, as in the design. */
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td > label.erp7sync-check-label:only-child),
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td > label.erp7sync-check-label:only-child),
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td > select + p.description:last-child),
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td > select + p.description:last-child),
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td > input[type="number"] + p.description:last-child),
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td > input[type="number"] + p.description:last-child),
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td > select:only-child),
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td > select:only-child) {
+	grid-template-columns: minmax(0, 1fr) auto;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td > select:only-child) > td,
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td > select:only-child) > td {
+	display: contents;
+}
+/* Plain checkbox row: description moves under the label, switch to the right. */
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td > label.erp7sync-check-label:only-child) > td,
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td > label.erp7sync-check-label:only-child) > td,
+.wc-odoo-settings .erp7sync-card--export .form-table td > label.erp7sync-check-label:only-child,
+.wc-odoo-settings .erp7sync-card--import .form-table td > label.erp7sync-check-label:only-child {
+	display: contents;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table td > label.erp7sync-check-label:only-child > input[type="checkbox"],
+.wc-odoo-settings .erp7sync-card--import .form-table td > label.erp7sync-check-label:only-child > input[type="checkbox"] {
+	grid-column: 2;
+	grid-row: 1 / span 2;
+	align-self: center;
+	justify-self: end;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table td > label.erp7sync-check-label:only-child > .description,
+.wc-odoo-settings .erp7sync-card--import .form-table td > label.erp7sync-check-label:only-child > .description {
+	grid-column: 1;
+	grid-row: 2;
+	margin: 0;
+	font-size: 12px;
+	line-height: 1.5;
+	color: #646970;
+	text-align: left;
+}
+/* Controls that are not a bare switch keep a sensible width on the right. */
+.wc-odoo-settings .erp7sync-card--export .form-table td select,
+.wc-odoo-settings .erp7sync-card--import .form-table td select {
+	max-width: 220px;
+}
+
+/* Select / number rows: same treatment as the checkbox rows. Without promoting
+   the description out of the cell it claims the whole row and collapses the
+   label column to zero. Only applies where the cell is exactly one control plus
+   one description — composite cells keep the stacked layout below. */
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td > select + p.description:last-child) > td,
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td > select + p.description:last-child) > td,
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td > input[type="number"] + p.description:last-child) > td,
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td > input[type="number"] + p.description:last-child) > td {
+	display: contents;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table tr > td > select,
+.wc-odoo-settings .erp7sync-card--import .form-table tr > td > select,
+.wc-odoo-settings .erp7sync-card--export .form-table tr > td > input[type="number"],
+.wc-odoo-settings .erp7sync-card--import .form-table tr > td > input[type="number"] {
+	grid-column: 2;
+	grid-row: 1 / span 2;
+	align-self: center;
+	justify-self: end;
+}
+.wc-odoo-settings .erp7sync-card--export .form-table tr > td > p.description,
+.wc-odoo-settings .erp7sync-card--import .form-table tr > td > p.description {
+	grid-column: 1;
+	grid-row: 2;
+	margin: 0;
+	font-size: 12px;
+	line-height: 1.5;
+	color: #646970;
+	text-align: left;
+}
+/* Composite cells (a control plus a fieldset of statuses, prefix/suffix inputs
+   and so on) need the full row width — label above, controls beneath. */
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td fieldset),
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td fieldset),
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td .erp7sync-status-checkbox-box),
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td .erp7sync-status-checkbox-box) {
+	grid-template-columns: minmax(0, 1fr);
+}
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td fieldset) > td,
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td fieldset) > td,
+.wc-odoo-settings .erp7sync-card--export .form-table tr:has(> td .erp7sync-status-checkbox-box) > td,
+.wc-odoo-settings .erp7sync-card--import .form-table tr:has(> td .erp7sync-status-checkbox-box) > td {
+	grid-column: 1;
+	grid-row: 2;
+	justify-self: stretch;
+	display: block;
+	margin-top: 8px;
+}
+
+/* An "informational" direction card: it holds no settings, because that
+   direction genuinely does not exist. Inventory only flows Odoo → WooCommerce,
+   and an empty Export card with no explanation reads as a bug or a missing
+   feature. Muted so it never competes with the card that does have controls,
+   but present so the pair still reads as a direction pair. */
+.wc-odoo-settings .erp7sync-subcard--informational {
+	/* Same chrome as every other direction card — solid border, white ground —
+	   so the pair reads as one row of cards. Only the contents differ, because
+	   this direction has no settings to offer. */
+	background: #fff;
+}
+.wc-odoo-settings .erp7sync-subcard__empty {
+	padding: 4px 2px 2px;
+}
+.wc-odoo-settings .erp7sync-subcard__empty p {
+	margin: 0 0 12px;
+	color: #50575e;
+	font-size: 13px;
+	line-height: 1.6;
+}
+.wc-odoo-settings .erp7sync-subcard__empty p.description {
+	margin-bottom: 0;
+	padding-top: 10px;
+	border-top: 1px solid #e2e4e7;
+	color: #787c82;
+}
+
+/* "113 imported · 2,121 exported" under the Products Synced ratio. Same weight
+   as the failure line beside it — a breakdown of the headline number, never
+   competing with it. The arrows carry the direction, so the two items stay
+   readable side by side without repeating "from Odoo" / "to Odoo" in full. */
+.wc-odoo-stat-split {
+    margin: 4px 0 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: #646970;
+}
+.wc-odoo-stat-split__item {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    white-space: nowrap;
+}
+.wc-odoo-stat-split__item .dashicons {
+    font-size: 14px;
+    width: 14px;
+    height: 14px;
+    line-height: 14px;
+    opacity: .75;
+}
+
+/* "Product import" under the Last Sync figure. Same quiet weight as the other
+   stat sub-lines: it qualifies the timestamp above it, since "58 minutes ago"
+   alone cannot tell a full catalogue import from one order going up. */
+.wc-odoo-stat-event {
+    margin: 2px 0 0;
+    font-size: 12px;
+    line-height: 1.4;
+    color: #646970;
+}
+
+/* Manual run footer inside a direction card: a quiet note on the left, the
+   action on the right, separated from the settings above by a rule. The run is
+   one action, so it reads as the card's footer rather than as another section
+   with its own heading competing with the settings it belongs to. */
+.wc-odoo-settings .erp7sync-manual-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    /* margin-top: 4px;
+    padding-top: 14px;
+    border-top: 1px solid #e2e4e7; */
+}
+.wc-odoo-settings .erp7sync-manual-row__note {
+    color: #646970;
+    font-size: 13px;
+    line-height: 1.5;
+    flex: 1 1 220px;
+    min-width: 0;
+}
+.wc-odoo-settings .erp7sync-manual-row__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+}
+@media (max-width: 782px) {
+    /* Stacked: the button goes full width rather than squeezing beside the note. */
+    .wc-odoo-settings .erp7sync-manual-row { align-items: stretch; }
+    .wc-odoo-settings .erp7sync-manual-row__actions { justify-content: flex-start; }
+}
+
+/* ---- Orders tab: direction cards -------------------------------------- *
+ * A card is a job ("Export orders") with its direction as a subtitle, and
+ * its master switch on the title line rather than as the first of several
+ * identical-looking rows. Settings below are label+description on the left,
+ * control right-aligned, one per row, separated by hairlines. */
+.wc-odoo-settings .erp7sync-card__header--direction {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #e2e4e7;
+}
+.wc-odoo-settings .erp7sync-card__heading { min-width: 0; }
+.wc-odoo-settings .erp7sync-card__header--direction h2 {
+    margin: 0;
+    font-size: 15px;
+    line-height: 1.3;
+}
+.wc-odoo-settings .erp7sync-card__direction {
+    display: block;
+    margin-top: 2px;
+    color: #787c82;
+    font-size: 12.5px;
+}
+
+.wc-odoo-settings .erp7sync-setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 0;
+    border-bottom: 1px solid #f0f0f1;
+}
+.wc-odoo-settings .erp7sync-setting-row__text { min-width: 0; }
+.wc-odoo-settings .erp7sync-setting-row__label {
+    display: block;
+    font-weight: 600;
+    font-size: 13.5px;
+    color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-setting-row__desc {
+    display: block;
+    margin-top: 1px;
+    color: #787c82;
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+.wc-odoo-settings .erp7sync-setting-row__control {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+}
+.wc-odoo-settings .erp7sync-row-select { max-width: 150px; }
+
+/* Sub-settings belonging to the row above: indented, and quieter, so they
+   read as detail of that row rather than as rows in their own right. */
+.wc-odoo-settings .erp7sync-setting-row__nested {
+    padding: 4px 0 12px 16px;
+    border-bottom: 1px solid #f0f0f1;
+    border-left: 2px solid #f0f0f1;
+    margin-left: 2px;
+}
+.wc-odoo-settings .erp7sync-setting-row__nested .form-table th {
+    width: 170px;
+    padding: 8px 10px 8px 0;
+    font-size: 12.5px;
+}
+.wc-odoo-settings .erp7sync-setting-row__nested .form-table td { padding: 8px 0; }
+
+/* The row switch: same control as elsewhere, sized for a settings row. */
+.wc-odoo-settings .erp7sync-row-switch {
+    position: relative;
+    display: inline-block;
+    width: 40px;
+    height: 22px;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+.wc-odoo-settings .erp7sync-row-switch input[type="checkbox"] {
+    position: absolute;
+    opacity: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    cursor: pointer;
+    z-index: 1;
+}
+.wc-odoo-settings .erp7sync-row-switch::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: #c3c4c7;
+    border-radius: 999px;
+    transition: background-color .15s ease;
+}
+.wc-odoo-settings .erp7sync-row-switch::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 16px;
+    height: 16px;
+    background: #fff;
+    border-radius: 50%;
+    transition: transform .15s ease;
+}
+.wc-odoo-settings .erp7sync-row-switch:has(input:checked)::before { background: #714B67; }
+.wc-odoo-settings .erp7sync-row-switch:has(input:checked)::after { transform: translateX(18px); }
+.wc-odoo-settings .erp7sync-row-switch:has(input:focus-visible)::before {
+    box-shadow: 0 0 0 2px #fff, 0 0 0 4px #714B67;
+}
+
+@media (max-width: 782px) {
+    .wc-odoo-settings .erp7sync-setting-row { align-items: flex-start; }
+    .wc-odoo-settings .erp7sync-setting-row__control { flex-wrap: wrap; justify-content: flex-end; }
+}
+
+/* A disclosure whose summary IS a settings row: same label/description layout,
+   with the trigger word standing in for the control. Used by "Status sync &
+   mapping → Configure" so it sits flush with the rows above it. */
+.wc-odoo-settings .erp7sync-setting-row--summary {
+    cursor: pointer;
+    list-style: none;
+    /* .erp7sync-setting-row is written for rows INSIDE a padded card, so its
+       `padding: 14px 0` zeroed the horizontal padding this summary inherits
+       from .erp7sync-details, leaving the title and Configure sitting 1px off
+       the border. 16px matches the details body's own inset so the summary and
+       the content below it share one left edge. */
+    padding-left: 16px;
+    padding-right: 16px;
+}
+.wc-odoo-settings .erp7sync-setting-row--summary::-webkit-details-marker { display: none; }
+.wc-odoo-settings .erp7sync-configure-link {
+    color: #2271b1;
+    font-size: 13px;
+    font-weight: 500;
+}
+.wc-odoo-settings .erp7sync-configure-link::after {
+    content: ' \25B8';
+    display: inline-block;
+    transition: transform .15s ease;
+}
+.wc-odoo-settings details[open] > .erp7sync-setting-row--summary .erp7sync-configure-link::after {
+    content: ' \25BE';
+}
+.wc-odoo-settings .erp7sync-setting-row--summary:hover .erp7sync-configure-link { color: #135e96; }
+
+/* The manual run belongs at the foot of its card, but in the markup the
+   subpanel precedes the settings (and moving it would mean re-cutting a block
+   that carries the progress bar and its JS hooks). Ordering the content
+   container puts it last without touching the DOM the scripts bind to. */
+.wc-odoo-settings .wc-odoo-wc-to-odoo-content,
+.wc-odoo-settings .wc-odoo-odoo-to-wc-content {
+    display: flex;
+    flex-direction: column;
+}
+.wc-odoo-settings .wc-odoo-wc-to-odoo-content > .erp7sync-subpanel--export,
+.wc-odoo-settings .wc-odoo-odoo-to-wc-content > .erp7sync-subpanel--import {
+    order: 99;
+    margin-top: 4px;
+}
+/* Disclosures sit above the manual footer but below the plain rows.
+   Both classes: the order-card disclosures use the lightweight .erp7sync-advanced
+   link style, the status-mapping one is still an .erp7sync-details box. */
+.wc-odoo-settings .wc-odoo-wc-to-odoo-content > .erp7sync-details,
+.wc-odoo-settings .wc-odoo-odoo-to-wc-content > .erp7sync-details,
+.wc-odoo-settings .wc-odoo-wc-to-odoo-content > .erp7sync-advanced,
+.wc-odoo-settings .wc-odoo-odoo-to-wc-content > .erp7sync-advanced {
+    order: 50;
+}
+
+/* Status mapping (Orders -> Import -> Status sync & mapping).
+ *
+ * A CSS grid, not a table. The card's own .form-table rules restyle every
+ * descendant tr/td, so a nested data table needed !important overrides just to
+ * render; a grid is never matched by them, which removes the conflict instead
+ * of fighting it.
+ *
+ * Two columns: the state name takes the free space, the select column is fixed
+ * at the control's own width so the heading, every select, and the column edge
+ * all line up. */
+.wc-odoo-settings .erp7sync-map-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 232px;
+    gap: 0 16px;
+    align-items: center;
+    margin-top: 12px;
+}
+/* Small caps, left-aligned over their own column — centring a heading over a
+   wide column is what left the labels and the selects looking unrelated. */
+.wc-odoo-settings .erp7sync-map-grid__head {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    color: #787c82;
+    padding-bottom: 6px;
+}
+.wc-odoo-settings .erp7sync-map-grid__state {
+    min-width: 0;
+    padding: 9px 0;
+    border-top: 1px solid #f0f0f1;
+    font-size: 13.5px;
+    color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-map-grid__code {
+    background: none;
+    padding: 0 0 0 2px;
+    font-size: 12px;
+    color: #787c82;
+}
+.wc-odoo-settings .erp7sync-map-grid__code::before { content: "("; }
+.wc-odoo-settings .erp7sync-map-grid__code::after { content: ")"; }
+.wc-odoo-settings .erp7sync-map-grid__control {
+    padding: 9px 0;
+    border-top: 1px solid #f0f0f1;
+}
+.wc-odoo-settings .erp7sync-map-grid__control select {
+    width: 100%;
+    max-width: 100%;
+    margin: 0;
+}
+@media (max-width: 782px) {
+    /* Stacked: the heading row would label nothing once the columns collapse. */
+    .wc-odoo-settings .erp7sync-map-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .wc-odoo-settings .erp7sync-map-grid__head { display: none; }
+    .wc-odoo-settings .erp7sync-map-grid__state { padding-bottom: 2px; }
+    .wc-odoo-settings .erp7sync-map-grid__control { padding-top: 0; border-top: 0; }
+}
+
+/* The mapping block below the status-sync row. Was a full-width table cell;
+   now a plain section, so it needs the spacing the cell used to provide. */
+.wc-odoo-settings .erp7sync-map-section { padding-top: 16px; }
+.wc-odoo-settings .erp7sync-map-section > .description { margin: 4px 0 0; }
+.wc-odoo-settings .erp7sync-map-section .erp7sync-map-grid + .description { margin-top: 10px; }
+
+/* Primary buttons on the plugin's own screens.
+ *
+ * WordPress paints these #3858E9 with a 2px radius — a bright blue that clashes
+ * with the plugin's purple tabs, pills and card headers, and a hard corner
+ * against 10-12px rounded cards. The brand treatment already existed for the
+ * upgrade CTAs (#714B67, 6px); this just applies it to the buttons people
+ * actually press. Scoped to .wc-odoo-settings so nothing outside changes. */
+/* ONE geometry for every button in the plugin admin — primary, secondary and
+   danger alike — so they cannot drift apart. Only colour differs below.
+   Previously each variant declared its own height, padding, radius and border,
+   which is how Apply Filter ended up with a 2px border and its own corner
+   against 1px, 6px-rounded neighbours; box-sizing was left to core, which gives
+   it to <button> but not to <a class="button">. */
+.wc-odoo-settings .button:not(.button-small):not(.button-link):not(:has(.dashicons):has(.screen-reader-text)) {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 36px;
+    min-height: 36px;
+    padding: 0 16px;
+    border-width: 1px;
+    border-style: solid;
+    border-radius: 6px;
+    line-height: 1;
+    font-weight: 500;
+    text-decoration: none;
+    text-shadow: none;
+    box-shadow: none;
+}
+
+/* Colour only — geometry comes from the shared rule above. Core sets
+   min-height:40px on .wp-core-ui .button-primary and min-height always beats
+   height, so the shared rule states both. */
+.wc-odoo-settings .button-primary {
+    background: #714B67;
+    border-color: #714B67;
+    color: #fff;
+}
+.wc-odoo-settings .button-primary:hover,
+.wc-odoo-settings .button-primary:focus {
+    background: #5d3d55;
+    border-color: #5d3d55;
+    color: #fff;
+}
+.wc-odoo-settings .button-primary:focus {
+    /* Two-tone ring so it reads on both the white cards and the grey page. */
+    box-shadow: 0 0 0 1px #fff, 0 0 0 3px #714B67;
+    outline: 2px solid transparent;
+}
+.wc-odoo-settings .button-primary:active {
+    background: #4c3245;
+    border-color: #4c3245;
+}
+/* Disabled must not look pressable — WP's default keeps the brand colour. */
+.wc-odoo-settings .button-primary:disabled,
+.wc-odoo-settings .button-primary[disabled],
+.wc-odoo-settings .button-primary.disabled {
+    background: #dcdcde !important;
+    border-color: #dcdcde !important;
+    color: #8c8f94 !important;
+    text-shadow: none !important;
+}
+/* Secondary buttons stand directly beside the primary ones — Import Products
+ * next to Export Products — so they have to read as the same family. WordPress
+ * paints them with a #3858E9 label and border at a 2px radius, which put a blue
+ * outline and a square corner against the purple, 6px-rounded fill. Same
+ * geometry as the primary, brand ink, neutral border.
+ *
+ * The exclusions are load-bearing: the dashicon action buttons are deliberately
+ * 32px (line 1002), .button-small has its own size, and the danger buttons carry
+ * their own colours. */
+/* The dashicon exclusion is narrowed to ICON-ONLY buttons — a glyph plus a
+   screen-reader-only label — because those need height:auto to fit the glyph.
+   A button with an icon AND a visible label is an ordinary button that happens
+   to have a glyph, and gets the brand treatment like any other. Excluding all
+   dashicon buttons is what left 19 of them (Download Logs, Clear Logs, Refresh
+   and the rest) rendering as core-blue rectangles beside their siblings. */
+.wc-odoo-settings .button:not(.button-primary):not(.button-small):not(.button-link):not(.erp7sync-button-danger):not(:has(.dashicons):has(.screen-reader-text)) {
+    background: #fff;
+    border-color: #d8cad3;
+    color: #714B67;
+}
+.wc-odoo-settings .button:not(.button-primary):not(.button-small):not(.button-link):not(.erp7sync-button-danger):not(:has(.dashicons):has(.screen-reader-text)):hover {
+    background: #faf6f9;
+    border-color: #714B67;
+    color: #5d3d55;
+    text-decoration: none;
+}
+.wc-odoo-settings .button:not(.button-primary):not(.button-small):not(.button-link):not(.erp7sync-button-danger):not(:has(.dashicons):has(.screen-reader-text)):focus {
+    border-color: #714B67;
+    color: #5d3d55;
+    box-shadow: 0 0 0 1px #fff, 0 0 0 3px #714B67;
+    outline: 2px solid transparent;
+}
+/* Disabled must not look pressable — brand ink on white still reads as a link. */
+.wc-odoo-settings .button:not(.button-primary):not(.button-small):not(.button-link):not(.erp7sync-button-danger):disabled,
+.wc-odoo-settings .button:not(.button-primary):not(.button-small):not(.button-link):not(.erp7sync-button-danger)[disabled] {
+    background: #f6f7f7 !important;
+    border-color: #dcdcde !important;
+    color: #a7aaad !important;
+}
+
+/* Core bumps buttons to 40px below 782px for touch. Our override sits outside a
+   media query and would otherwise shrink them there too; hand that back. */
+@media screen and (max-width: 782px) {
+    .wc-odoo-settings .button-primary,
+    .wc-odoo-settings .button:not(.button-primary):not(.button-small):not(.button-link):not(.erp7sync-button-danger):not(:has(.dashicons):has(.screen-reader-text)) {
+        min-height: 40px;
+        height: auto;
+        line-height: 2.71429;
+    }
+}
+
+/* The save button ends a form; give it room rather than letting it crowd the
+   last field. */
+.wc-odoo-settings p.submit { margin-top: 18px; padding-top: 0; }
+/* Products and Inventory print their save button with submit_button( ..., false ),
+   so there is no <p class="submit"> for the rule above to land on and the button
+   ends up flush against the card it saves. Give the bare input the same spacing. */
+.wc-odoo-settings .erp7sync-sync-column > .button-primary {
+	margin: 18px 0 4px;
+}
+
+/* One accent for every checked control on the plugin's screens.
+ *
+ * Three colours were in play: cards and sub-cards already used the brand
+ * #714B67, the settings-row switches used #2271b1, and plain WordPress
+ * checkboxes (inside the disclosures, the status-mapping grid, the checkout
+ * status list) kept WP's own blue. On one page that read as three different
+ * kinds of control rather than one product.
+ *
+ * The box is filled and the tick turned white, matching the switches, so a
+ * checkbox and a toggle agree about what "on" looks like. */
+.wc-odoo-settings input[type="checkbox"]:checked,
+.wc-odoo-settings input[type="radio"]:checked {
+    background-color: #714B67;
+    border-color: #714B67;
+}
+.wc-odoo-settings input[type="checkbox"]:checked::before {
+    color: #fff;
+}
+/* WP draws the radio dot with a box-shadow, so the fill above is not enough. */
+.wc-odoo-settings input[type="radio"]:checked::before {
+    background-color: #fff;
+}
+.wc-odoo-settings input[type="checkbox"]:focus,
+.wc-odoo-settings input[type="radio"]:focus {
+    border-color: #714B67;
+    box-shadow: 0 0 0 1px #714B67;
+    outline: 2px solid transparent;
+}
+/* The switch-styled boxes draw their own knob in ::before — the white tick
+   colour above must not leak in and repaint it. */
+.wc-odoo-settings .erp7sync-subcard input[type="checkbox"]:checked::before,
+.wc-odoo-settings .erp7sync-card--export input[type="checkbox"]:checked::before,
+.wc-odoo-settings .erp7sync-card--import input[type="checkbox"]:checked::before {
+    color: transparent;
+}
+
+/* The order cards reuse .erp7sync-details__body inside the lightweight
+   .erp7sync-advanced disclosure. That padding was sized for the bordered box;
+   here it just indents the fields away from the link that revealed them. */
+.wc-odoo-settings .erp7sync-advanced > .erp7sync-details__body {
+    padding: 0;
+}
+.wc-odoo-settings .erp7sync-advanced > .erp7sync-details__body > .form-table {
+    margin-top: 4px;
+}
+
+/* Custom field mapping table (Products → Product Sync).
+ *
+ * WordPress's .regular-text is 25em, so four of those in one row made the
+ * table wider than its card: it spilled out of the panel and pushed the
+ * remove button outside the visible area. Fixed layout plus percentage
+ * columns keeps the table inside the card whatever the field names are. */
+/* One grid owns the whole row: five real columns and a single gap, instead of a
+   fixed-layout table whose column padding doubled at every boundary and whose
+   source/value pair was a nested flex with its own spacing. Every gutter in
+   here is the same 12px, at every viewport width.
+
+   The value column is the one that should absorb slack, so only it gets a
+   greedy fr; the rest are minmax() so they stop shrinking before their content
+   becomes unreadable. max-width keeps the row a legible measure on a wide
+   screen rather than stretching the value box across 2000px. */
+.wc-odoo-settings .erp7sync-field-map {
+	display: grid;
+	grid-template-columns:
+		minmax(11rem, 1.4fr)   /* Odoo field   */
+		minmax(9.5rem, 0.9fr)  /* Direction    */
+		minmax(8rem, 0.6fr)    /* Source       */
+		minmax(10rem, 1.5fr)   /* Value        */
+		auto;                  /* Remove       */
+	/* No column-gap: the gutter is padding *inside* each cell instead, so the
+	   row rules meet across it and read as continuous lines the way the table's
+	   borders did. A grid gap would break every rule into four segments. */
+	gap: 0;
+	align-items: center;
+	max-width: 62rem;
+	margin-top: 4px;
+	border: 1px solid #c3c4c7;
+	border-radius: 4px;
+	background: #fff;
+	padding: 0 12px;
+}
+
+/* The boxed header row the table had: same weight and case, not small caps. */
+.wc-odoo-settings .erp7sync-field-map__head {
+	font-size: 13px;
+	font-weight: 600;
+	color: #2c3338;
+	padding: 12px 12px 12px 0;
+}
+.wc-odoo-settings .erp7sync-field-map__head:last-child {
+	padding-right: 0;
+}
+/* "WooCommerce field" labels the source and value pair, not one of them. */
+.wc-odoo-settings .erp7sync-field-map__head--wc {
+	grid-column: span 2;
+}
+
+/* The row is a wrapper for cloning and removal only — display:contents lets its
+   cells sit directly in the parent grid, so every row shares one set of column
+   tracks and nothing can drift out of alignment. */
+.wc-odoo-settings .erp7sync-field-map__row {
+	display: contents;
+}
+
+.wc-odoo-settings .erp7sync-field-map__cell {
+	min-width: 0;
+	/* Right padding is the gutter; the last cell in a row drops it so the
+	   controls sit flush with the card's inner edge. */
+	padding: 10px 12px 10px 0;
+	border-top: 1px solid #dcdcde;
+}
+.wc-odoo-settings .erp7sync-field-map__cell:last-child {
+	padding-right: 0;
+}
+
+.wc-odoo-settings .erp7sync-field-map__cell > select,
+.wc-odoo-settings .erp7sync-field-map__cell > input[type="text"] {
+	width: 100%;
+	max-width: 100%;
+	/* height AND line-height, not just min-height: core gives <select> a
+	   line-height of 2.71429, which at 13px is a 35.3px line box — taller than
+	   a 32px minimum, so the select grew past the input beside it. min-height
+	   alone cannot hold a control whose own line box is bigger. */
+	height: 32px;
+	min-height: 32px;
+	line-height: normal;
+	padding: 0 24px 0 12px;
+	margin: 0;
+	font-size: 13px;
+	color: #1e1e1e;
+}
+.wc-odoo-settings .erp7sync-field-map__cell > input[type="text"] {
+	padding: 0 12px;
+}
+
+.wc-odoo-settings .erp7sync-field-map__cell--action {
+	display: flex;
+	justify-content: flex-end;
+}
+
+.wc-odoo-settings .erp7sync-map-remove {
+	color: #b32d2e;
+	text-decoration: none;
+	cursor: pointer;
+	display: inline-flex;
+	padding: 4px;
+}
+.wc-odoo-settings .erp7sync-map-remove:hover { color: #8f2426; }
+
+/* selectWoo renders its own box; every value below is the measured computed
+   style of the plain <select> beside it, so the two read as one control set. */
+.wc-odoo-settings .erp7sync-field-map .select2-container {
+	width: 100% !important;
+	height: 32px;
+	vertical-align: middle;
+}
+.wc-odoo-settings .erp7sync-field-map .select2-container--default .select2-selection--single {
+	height: 32px;
+	margin-bottom: 0;
+	border: 1px solid #949494;
+	border-radius: 2px;
+	background-color: #fff;
+}
+.wc-odoo-settings .erp7sync-field-map .select2-container--default .select2-selection--single .select2-selection__rendered {
+	line-height: 30px;
+	padding-left: 12px;
+	padding-right: 26px;
+	font-size: 13px;
+	color: #1e1e1e;
+}
+.wc-odoo-settings .erp7sync-field-map .select2-container--default .select2-selection--single .select2-selection__placeholder {
+	color: #646970;
+}
+.wc-odoo-settings .erp7sync-field-map .select2-container--default .select2-selection--single .select2-selection__arrow {
+	height: 30px;
+	right: 4px;
+}
+.wc-odoo-settings .erp7sync-field-map .select2-container--default.select2-container--focus .select2-selection--single,
+.wc-odoo-settings .erp7sync-field-map .select2-container--default.select2-container--open .select2-selection--single {
+	border-color: #2271b1;
+	box-shadow: 0 0 0 1px #2271b1;
+	outline: 2px solid transparent;
+}
+/* Group headings must read as headings, not as pickable rows. */
+.wc-odoo-settings .erp7sync-field-map .select2-results__group,
+.select2-container--default .select2-results__group {
+	font-weight: 600;
+	color: #714B67;
+}
+
+/* Below 782px the columns cannot hold their content, so each row becomes a
+   stack. The heading row would then label nothing, so it goes. */
+@media (max-width: 782px) {
+	.wc-odoo-settings .erp7sync-field-map {
+		grid-template-columns: minmax(0, 1fr) auto;
+		gap: 0 8px;
+		padding: 0 12px;
+	}
+	.wc-odoo-settings .erp7sync-field-map__head { display: none; }
+	.wc-odoo-settings .erp7sync-field-map__row {
+		display: grid;
+		grid-column: 1 / -1;
+		grid-template-columns: minmax(0, 1fr) auto;
+		gap: 6px 8px;
+		padding: 10px 0;
+		border-top: 1px solid #f0f0f1;
+	}
+	/* Every control takes the full width on its own line; without pinning them
+	   they flow two-up into the action column and pair off arbitrarily. */
+	.wc-odoo-settings .erp7sync-field-map__cell {
+		grid-column: 1;
+		padding: 0;
+		padding-right: 0;
+		border-top: 0;
+	}
+	/* The remove button sits beside the first control rather than below four. */
+	.wc-odoo-settings .erp7sync-field-map__cell--action {
+		grid-row: 1;
+		grid-column: 2;
+		align-items: center;
+	}
+}
+
+/* The switch that decides whether this card's mapping is applied at all. */
+.wc-odoo-settings .erp7sync-field-map__switch {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	font-weight: 600;
+	cursor: pointer;
+}
+.wc-odoo-settings .erp7sync-field-map__switch input[type="checkbox"] {
+	margin: 0;
+}
+.wc-odoo-settings .erp7sync-field-map__switch-hint {
+	margin: 4px 0 0;
+}
+/* [hidden] loses to the display rules above without this. */
+.wc-odoo-settings .erp7sync-field-map__body[hidden] {
+	display: none;
+}
+.wc-odoo-settings .erp7sync-field-map__body {
+	margin-top: 16px;
+}
+
+/* Action row under the table. One flex gap owns every space here — the buttons
+   previously relied on the whitespace between inline elements plus a per-item
+   margin-left, so the two gaps never matched and the status text sat hard
+   against the button. */
+.wc-odoo-settings .erp7sync-field-map__actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 12px;
+	margin: 14px 0 0;
+}
+
+/* Geometry comes from the shared button rules; this only kills the stray
+   margin core puts on adjacent buttons and stops the glyph reserving more room
+   than it draws. */
+.wc-odoo-settings .erp7sync-field-map__actions .button {
+	margin: 0;
+}
+.wc-odoo-settings .erp7sync-field-map__actions .button .dashicons {
+	width: 16px;
+	height: 16px;
+	font-size: 16px;
+	line-height: 1;
+}
+
+/* .description carries a bottom margin from core that would push the text off
+   the buttons' centre line. */
+.wc-odoo-settings .erp7sync-field-map__actions .description {
+	margin: 0;
+}
+
+.wc-odoo-settings .erp7sync-field-map__hint {
+	margin: 10px 0 0;
+	max-width: 78ch;
+}
+
+/* The grid handles its own stacking above; this is just the action row. */
+@media (max-width: 782px) {
+	.wc-odoo-settings .erp7sync-field-map__actions .button { flex: 1 1 auto; justify-content: center; }
+	.wc-odoo-settings .erp7sync-field-map__actions .description { flex: 1 1 100%; }
 }

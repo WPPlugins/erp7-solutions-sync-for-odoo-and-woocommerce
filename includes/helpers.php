@@ -285,9 +285,90 @@ function erp7sync_sync_flow_running( $flow ) {
 		return false;
 	}
 	$config = $flows[ $flow ];
-	return 'transient' === $config['flag_type']
+	$flagged = 'transient' === $config['flag_type']
 		? (bool) get_transient( $config['flag'] )
 		: (bool) get_option( $config['flag'], false );
+
+	// The flag alone is not evidence. WP_Background_Process calls complete()
+	// whenever the queue looks empty at that instant, and with a worker holding
+	// the last batch in memory that can happen mid-run — clearing the flag while
+	// the sync carries on. Observed live: running='1' with 809 items left, then
+	// running='' seven minutes later with 604 still to go.
+	//
+	// Undetected, that let a second run start on top of a live one: a 2,234
+	// product catalogue once had 12,386 items queued against it.
+	//
+	// So a pending batch counts as running whatever the flag says.
+	if ( ! $flagged && 'realtime_sync' === $flow ) {
+		return erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0;
+	}
+
+	return $flagged;
+}
+
+/**
+ * Count queued ITEMS (not batches) for a WP_Background_Process action.
+ *
+ * A batch is an array of items, so batch count says "is anything left" but not
+ * "how much". Progress needs the item count — and it is the only honest source:
+ * the erp7sync_realtime_sync_processed option accumulates across runs, so it
+ * cannot be compared against a per-run total without reporting nonsense.
+ *
+ * @param string $action Background process action id.
+ * @return int Items still queued across all batches.
+ */
+function erp7sync_background_items_pending( $action ) {
+	global $wpdb;
+
+	$action = preg_replace( '/[^a-z0-9_]/i', '', (string) $action );
+	if ( '' === $action ) {
+		return 0;
+	}
+
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Live state.
+	$rows = $wpdb->get_col(
+		$wpdb->prepare(
+			"SELECT option_value FROM {$wpdb->options} WHERE option_name LIKE %s",
+			$wpdb->esc_like( 'wp_' . $action . '_batch_' ) . '%'
+		)
+	);
+
+	$items = 0;
+	foreach ( (array) $rows as $row ) {
+		$data = maybe_unserialize( $row );
+		if ( is_array( $data ) ) {
+			$items += count( $data );
+		}
+	}
+
+	return $items;
+}
+
+/**
+ * Count queued batches for a WP_Background_Process action.
+ *
+ * The batches are the work itself, stored as `wp_{action}_batch_*` options, so
+ * they are the honest answer to "is this still going?" — unlike a status flag,
+ * which is a single option several call sites write to.
+ *
+ * @param string $action Background process action id, e.g. 'odoo_wc_realtime_sync'.
+ * @return int Number of pending batch rows.
+ */
+function erp7sync_background_batches_pending( $action ) {
+	global $wpdb;
+
+	$action = preg_replace( '/[^a-z0-9_]/i', '', (string) $action );
+	if ( '' === $action ) {
+		return 0;
+	}
+
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Live state; caching would defeat the point.
+	return (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s",
+			$wpdb->esc_like( 'wp_' . $action . '_batch_' ) . '%'
+		)
+	);
 }
 
 /**
@@ -884,12 +965,12 @@ function erp7sync_flow_enabled( $type ) {
 	switch ( (string) $type ) {
 		case 'order_export':
 			// Master direction switch, then the order-sync feature itself.
-			$enabled = $on( 'order_wc_to_odoo_enabled', 'yes' )
+			$enabled = $on( 'order_wc_to_odoo_enabled', 'no' )
 				&& ( $on( 'order_sync_enabled', 'no' ) || $on( 'order_export_enabled', 'no' ) );
 			break;
 
 		case 'order_import':
-			$enabled = $on( 'order_odoo_to_wc_enabled', 'yes' );
+			$enabled = $on( 'order_odoo_to_wc_enabled', 'no' );
 			break;
 
 		case 'customer_export':
@@ -899,12 +980,28 @@ function erp7sync_flow_enabled( $type ) {
 		case 'customer_import':
 			// Its own switch, and a legacy standalone option rather than a key in
 			// the unified settings — that is where the Import tab writes it.
-			$enabled = 'yes' === get_option( 'erp7sync_import_customers', 'no' )
-				|| (bool) get_option( 'erp7sync_import_customers', false );
+			//
+			// Compared against a list rather than cast: (bool) 'no' is TRUE in
+			// PHP, so the previous `|| (bool) get_option(...)` fallback reported
+			// this flow as enabled whenever the option held the string "no" —
+			// i.e. whenever a merchant had explicitly turned it off. The list
+			// still accepts the legacy boolean/1 the fallback was there for.
+			$erp7sync_customer_import_raw = get_option( 'erp7sync_import_customers', 'no' );
+			$enabled = in_array( $erp7sync_customer_import_raw, array( 'yes', '1', 1, true ), true );
 			break;
 
 		case 'product_export':
 		case 'product_export_extras':
+			// The export direction has its own master. This used to read
+			// product_sync_enabled — which the UI now labels "Enable Product
+			// Import" — so an export-only store could queue an export that the
+			// dispatcher then refused to drain, for ever, because a switch about
+			// imports was off. The only producer of these rows is the manual
+			// Export Products button, so this gate is a kill-switch for work a
+			// human started, not a policy about automatic syncing.
+			$enabled = $on( 'auto_sync_products', 'no' );
+			break;
+
 		case 'product_import':
 		case 'product_import_extras':
 			$enabled = $on( 'product_sync_enabled', 'yes' );
@@ -1188,6 +1285,14 @@ function erp7sync_transient_retry_delay( $message ) {
 function erp7sync_finalize_completed_syncs() {
 	$just_done = array();
 
+	// Two flows can drive the same queue — product_import alongside
+	// realtime_sync in "products" mode. erp7sync_get_active_syncs() already
+	// folds those into one row while the run is live; without the same folding
+	// here, finishing announced the run twice: once from the counters the run
+	// recorded ("24 of 54 synced · 30 failed") and once from a recount of the
+	// same queue ("24 of 24 synced"). Keep one completion per queue.
+	$erp7sync_seen_queues = array();
+
 	foreach ( erp7sync_sync_flows() as $key => $config ) {
 		if ( ! erp7sync_sync_flow_running( $key ) ) {
 			continue;
@@ -1209,6 +1314,28 @@ function erp7sync_finalize_completed_syncs() {
 
 		$done   = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_COMPLETED );
 		$failed = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_FAILED );
+
+		// The counters the run itself recorded win over a recount of the queue.
+		//
+		// Failed rows are deleted when the next scheduled run starts, and the
+		// widget reads the queue later than the run that finished. Recounting
+		// then returned failed=0, so a 54-item run that synced 22 and failed 32
+		// was announced as "22 of 22 synced" — the failures vanished and the
+		// total shrank to match. The log line was right because it counted at
+		// the moment of finalisation; this makes the widget use those same
+		// numbers instead of re-deriving them from a queue that gets cleaned.
+		$erp7sync_run_done   = get_option( $config['prefix'] . '_successful', null );
+		$erp7sync_run_failed = get_option( $config['prefix'] . '_failed', null );
+		$erp7sync_has_record = false;
+		if ( null !== $erp7sync_run_done && '' !== $erp7sync_run_done ) {
+			$done                = (int) $erp7sync_run_done;
+			$erp7sync_has_record = true;
+		}
+		if ( null !== $erp7sync_run_failed && '' !== $erp7sync_run_failed ) {
+			$failed              = (int) $erp7sync_run_failed;
+			$erp7sync_has_record = true;
+		}
+
 		if ( 0 === $done + $failed ) {
 			// Nothing queued at all: this flag never had a run behind it, so
 			// there is no outcome worth announcing. Just clear it.
@@ -1228,13 +1355,31 @@ function erp7sync_finalize_completed_syncs() {
 		update_option( $config['prefix'] . '_remaining', 0 );
 		update_option( $config['prefix'] . '_completed_at', current_time( 'mysql' ) );
 
-		$just_done[] = array(
+		$erp7sync_entry = array(
 			'key'    => $key,
 			'label'  => erp7sync_flow_label( $key, $config ),
 			'total'  => $done + $failed,
 			'synced' => $done,
 			'failed' => $failed,
 		);
+
+		// Same queue as a flow already finalized on this pass. Keep whichever
+		// entry the run itself recorded — a recount of a queue whose failed
+		// rows have been cleaned reports fewer items and no failures, so
+		// letting it win would lose exactly the numbers worth reporting.
+		if ( $queue_type && isset( $erp7sync_seen_queues[ $queue_type ] ) ) {
+			$erp7sync_at = $erp7sync_seen_queues[ $queue_type ];
+			if ( $erp7sync_has_record && $erp7sync_entry['total'] >= $just_done[ $erp7sync_at ]['total'] ) {
+				$erp7sync_entry['label']    = $just_done[ $erp7sync_at ]['label'];
+				$just_done[ $erp7sync_at ] = $erp7sync_entry;
+			}
+			continue;
+		}
+
+		if ( $queue_type ) {
+			$erp7sync_seen_queues[ $queue_type ] = count( $just_done );
+		}
+		$just_done[] = $erp7sync_entry;
 	}
 
 	if ( ! empty( $just_done ) ) {
@@ -1695,6 +1840,36 @@ function erp7sync_is_pro_active() {
  *
  * @return string
  */
+/**
+ * URL for one of the plugin's admin tabs, and optionally a sub-tab.
+ *
+ * Central so that a tab being merged or renamed is a one-line change here
+ * rather than a hunt through every caller. Built as a plain function, not a
+ * method, because the dashboards and the root plugin file link to tabs without
+ * loading the settings class.
+ *
+ * @param string $tab    Top-level tab slug.
+ * @param string $subtab Optional sub-tab slug.
+ * @param array  $args   Extra query args (filters, flags).
+ * @return string
+ */
+function erp7sync_admin_tab_url( $tab, $subtab = '', $args = array() ) {
+	$query = array(
+		'page' => 'wc-odoo-settings',
+		'tab'  => sanitize_key( $tab ),
+	);
+
+	if ( '' !== $subtab ) {
+		$query['subtab'] = sanitize_key( $subtab );
+	}
+
+	if ( ! empty( $args ) && is_array( $args ) ) {
+		$query = array_merge( $query, $args );
+	}
+
+	return add_query_arg( $query, admin_url( 'admin.php' ) );
+}
+
 function erp7sync_get_pro_admin_url() {
 	if ( erp7sync_is_pro_active() ) {
 		return admin_url( 'admin.php?page=wc-odoo-settings&tab=products' );
@@ -2977,14 +3152,14 @@ function erp7sync_render_help_menu() {
 					</span>
 				</a>
 			<?php endif; ?>
-			<a class="erp7sync-help__item" href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=issues' ) ); ?>">
+			<a class="erp7sync-help__item" href="<?php echo esc_url( erp7sync_admin_tab_url( 'health', 'overview' ) ); ?>">
 				<span class="dashicons dashicons-sos" aria-hidden="true"></span>
 				<span>
 					<strong><?php esc_html_e( 'Run diagnostics', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
 					<small><?php esc_html_e( 'Check the connection and common issues', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></small>
 				</span>
 			</a>
-			<a class="erp7sync-help__item" href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=logs' ) ); ?>">
+			<a class="erp7sync-help__item" href="<?php echo esc_url( erp7sync_admin_tab_url( 'health', 'logs' ) ); ?>">
 				<span class="dashicons dashicons-list-view" aria-hidden="true"></span>
 				<span>
 					<strong><?php esc_html_e( 'View sync logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
@@ -3081,7 +3256,7 @@ function erp7sync_admin_footer_support( $text ) {
 	$parts = array(
 		'<a href="' . esc_url( erp7sync_support_email_url() ) . '">' . esc_html( ERP7SYNC_SUPPORT_EMAIL ) . '</a>',
 		'<a href="' . esc_url( ERP7SYNC_SUPPORT_CALL_URL ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Schedule a call', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>',
-		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=issues' ) ) . '">' . esc_html__( 'Troubleshooting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>',
+		'<a href="' . esc_url( erp7sync_admin_tab_url( 'health', 'overview' ) ) . '">' . esc_html__( 'Troubleshooting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>',
 	);
 	return '<span class="erp7sync-footer-support">' . esc_html__( 'Need help?', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . ' ' . implode( ' <span class="erp7sync-footer-support__sep">·</span> ', $parts ) . '</span>';
 }
@@ -3574,7 +3749,7 @@ function erp7sync_render_sync_widget() {
 				if ( d.failed > 0 ) { detail += ' · ' + i18n.failed.replace( '%d', d.failed ); }
 				return '<div class="erp7sync-sw__row">' +
 					'<div class="erp7sync-sw__label"><span>' + esc( d.label ) + '</span>' +
-					'<span class="erp7sync-sw__count">' + d.total + '/' + d.total + '</span></div>' +
+					'<span class="erp7sync-sw__count">' + d.synced + '/' + d.total + '</span></div>' +
 					'<div class="erp7sync-sw__track"><div class="erp7sync-sw__fill is-done" style="width:100%"></div></div>' +
 					'<div class="erp7sync-sw__meta"><span>' + esc( detail ) + '</span></div>' +
 					'</div>';
@@ -4301,4 +4476,1129 @@ function erp7sync_sideload_base64_image( $image_b64, $filename, $parent_post_id,
 	wp_update_attachment_metadata( $attach_id, $attach_data );
 
 	return (int) $attach_id;
+}
+
+/**
+ * Count the WooCommerce records that carry an Odoo id.
+ *
+ * Reported to the connector so its admin can show per-store totals. The
+ * connector cannot work these out for itself: its sync_logs table counts API
+ * calls, not records, and one product read a hundred times is still one
+ * product. Only WordPress knows how many of its own rows are actually mapped.
+ *
+ * Both the current `_erp7sync_*` keys and their legacy `_odoo_*` aliases are
+ * matched, because a store upgraded from an older version carries a mix.
+ *
+ * Cached, since this runs on every token refresh and the totals move slowly.
+ *
+ * @param bool $force Recount instead of using the cached value.
+ * @return array{products:int,orders:int,customers:int}
+ */
+function erp7sync_get_synced_record_counts( $force = false ) {
+	$cache_key = 'erp7sync_synced_record_counts';
+
+	if ( ! $force ) {
+		$cached = get_transient( $cache_key );
+		if ( is_array( $cached ) ) {
+			return $cached;
+		}
+	}
+
+	global $wpdb;
+
+	// Products: linked under either key the plugin has used — order import
+	// writes _erp7sync_product_id, product import _odoo_product_id.
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$products = (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT COUNT(DISTINCT pm.post_id)
+			FROM {$wpdb->postmeta} pm
+			INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
+			WHERE pm.meta_key IN ( %s, %s )
+			AND pm.meta_value <> '' AND pm.meta_value <> '0'
+			AND p.post_type IN ( %s, %s )
+			AND p.post_status <> %s",
+			'_erp7sync_product_id',
+			'_odoo_product_id',
+			'product',
+			'product_variation',
+			'trash'
+		)
+	);
+
+	// Orders: HPOS moves order meta to its own table, so the join differs.
+	if ( erp7sync_is_hpos_enabled() ) {
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$orders = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT m.order_id)
+				FROM {$wpdb->prefix}wc_orders_meta m
+				INNER JOIN {$wpdb->prefix}wc_orders o ON o.id = m.order_id
+				WHERE m.meta_key IN ( %s, %s )
+				AND m.meta_value <> '' AND m.meta_value <> '0'
+				AND o.status <> %s",
+				'_erp7sync_order_id',
+				'_odoo_order_id',
+				'trash'
+			)
+		);
+	} else {
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$orders = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT pm.post_id)
+				FROM {$wpdb->postmeta} pm
+				INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
+				WHERE pm.meta_key IN ( %s, %s )
+				AND pm.meta_value <> '' AND pm.meta_value <> '0'
+				AND p.post_type = %s
+				AND p.post_status <> %s",
+				'_erp7sync_order_id',
+				'_odoo_order_id',
+				'shop_order',
+				'trash'
+			)
+		);
+	}
+
+	// Customers: WordPress users carrying an Odoo partner id. Guests who
+	// ordered without an account are counted by their order, not here.
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$customers = (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT COUNT(DISTINCT um.user_id)
+			FROM {$wpdb->usermeta} um
+			WHERE um.meta_key IN ( %s, %s )
+			AND um.meta_value <> '' AND um.meta_value <> '0'",
+			'_erp7sync_customer_id',
+			'_odoo_customer_id'
+		)
+	);
+
+	$counts = array(
+		'products'  => $products,
+		'orders'    => $orders,
+		'customers' => $customers,
+	);
+
+	set_transient( $cache_key, $counts, HOUR_IN_SECONDS );
+
+	return $counts;
+}
+
+/**
+ * Product meta-field mapping.
+ *
+ * Maps an Odoo product.template field to a WooCommerce meta key in either
+ * direction, so stores can carry their own data across without a code change.
+ * The WooCommerce side may be a plain post meta key or an ACF field; ACF is
+ * detected at runtime and simply absent when the plugin is not installed.
+ */
+
+/** Whether ACF (or ACF Pro) is active in a usable state. */
+function erp7sync_acf_active() {
+	return function_exists( 'acf_get_field_groups' ) && function_exists( 'get_field_object' );
+}
+
+/**
+ * ACF field types this feature supports.
+ *
+ * Deliberately limited to types that map onto a single Odoo scalar. Repeaters,
+ * flexible content and relationship fields have no clean equivalent, so they
+ * are hidden from the picker rather than offered and silently mis-saved.
+ *
+ * @return string[]
+ */
+function erp7sync_acf_supported_types() {
+	return apply_filters(
+		'erp7sync_acf_supported_types',
+		array( 'text', 'textarea', 'number', 'range', 'select', 'radio', 'button_group', 'true_false', 'date_picker', 'date_time_picker', 'time_picker', 'url', 'email', 'password', 'color_picker' )
+	);
+}
+
+/**
+ * ACF fields attached to products, as key => label.
+ *
+ * Only field groups whose location rules mention products are considered, so
+ * the picker does not list every field on the site.
+ *
+ * @return array<string,string>
+ */
+function erp7sync_get_acf_product_fields() {
+	if ( ! erp7sync_acf_active() ) {
+		return array();
+	}
+	$cached = get_transient( 'erp7sync_acf_product_fields' );
+	if ( is_array( $cached ) ) {
+		return $cached;
+	}
+
+	$supported = erp7sync_acf_supported_types();
+	$fields    = array();
+
+	foreach ( (array) acf_get_field_groups() as $group ) {
+		// Location rules are an OR of ANDs; any rule naming a product counts.
+		$relevant = false;
+		foreach ( (array) ( $group['location'] ?? array() ) as $or_group ) {
+			foreach ( (array) $or_group as $rule ) {
+				$param = $rule['param'] ?? '';
+				$value = (string) ( $rule['value'] ?? '' );
+				if ( in_array( $param, array( 'post_type', 'post_taxonomy' ), true )
+					&& in_array( $value, array( 'product', 'product_variation' ), true ) ) {
+					$relevant = true;
+					break 2;
+				}
+			}
+		}
+		if ( ! $relevant || ! function_exists( 'acf_get_fields' ) ) {
+			continue;
+		}
+		foreach ( (array) acf_get_fields( $group ) as $field ) {
+			$type = $field['type'] ?? '';
+			$name = $field['name'] ?? '';
+			if ( '' === $name || ! in_array( $type, $supported, true ) ) {
+				continue;
+			}
+			$fields[ $name ] = sprintf(
+				/* translators: 1: ACF field label, 2: field type */
+				__( '%1$s (%2$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$field['label'] ?? $name,
+				$type
+			);
+		}
+	}
+
+	set_transient( 'erp7sync_acf_product_fields', $fields, 10 * MINUTE_IN_SECONDS );
+	return $fields;
+}
+
+/**
+ * Whether the custom field mapping feature is available at all.
+ *
+ * Off by default: the feature is complete and tested on the plugin side, but its
+ * export half needs a matching connector release — without that, mapped fields
+ * are dropped on bulk export and the UI would promise something the sync does
+ * not do. Shipping it dark keeps the rest of this release mergeable.
+ *
+ * Turn it on with either:
+ *   define( 'ERP7SYNC_FIELD_MAPPING', true );          // wp-config.php
+ *   add_filter( 'erp7sync_field_mapping_enabled', '__return_true' );
+ *
+ * When this returns false the cards do not render and no mapping is applied to
+ * any sync, whatever is stored in the settings.
+ *
+ * @return bool
+ */
+function erp7sync_field_mapping_available() {
+	$enabled = defined( 'ERP7SYNC_FIELD_MAPPING' ) && ERP7SYNC_FIELD_MAPPING;
+
+	/**
+	 * Filters whether custom field mapping is available.
+	 *
+	 * @param bool $enabled Whether the feature is switched on.
+	 */
+	return (bool) apply_filters( 'erp7sync_field_mapping_enabled', $enabled );
+}
+
+/**
+ * The record types that can carry a custom field mapping.
+ *
+ * Each entry names the Odoo model the picker reads its fields from and the
+ * WordPress store the WooCommerce side writes to. Everything else about the
+ * feature — the card, the picker, the cache, the save handler — is driven from
+ * this one table, so adding a fourth type is a matter of adding a row.
+ *
+ * @return array<string,array<string,string>>
+ */
+function erp7sync_field_map_types() {
+	return array(
+		'product'  => array(
+			'model' => 'product.template',
+			'store' => 'post',
+			'label' => __( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		),
+		'order'    => array(
+			'model' => 'sale.order',
+			'store' => 'order',
+			'label' => __( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		),
+		'customer' => array(
+			'model' => 'res.partner',
+			'store' => 'user',
+			'label' => __( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		),
+	);
+}
+
+/**
+ * Normalises a record type, falling back to products.
+ *
+ * @param string $type Candidate type.
+ * @return string
+ */
+function erp7sync_field_map_type( $type ) {
+	$types = erp7sync_field_map_types();
+	return isset( $types[ $type ] ) ? $type : 'product';
+}
+
+/**
+ * Whether the mapping card has any sync to attach itself to.
+ *
+ * Mapping only does something when records of this type actually move. With
+ * both directions off there is nothing for a mapping to apply to, so the card
+ * would be configuring a sync that cannot run — hidden rather than shown as an
+ * option that silently does nothing.
+ *
+ * Saved rows are untouched by this: turn a direction back on and the mapping
+ * reappears exactly as it was.
+ *
+ * @param string $type Record type.
+ * @return bool
+ */
+function erp7sync_field_map_available( $type ) {
+	$type = erp7sync_field_map_type( $type );
+
+	if ( ! function_exists( 'erp7sync_flow_enabled' ) ) {
+		return true;
+	}
+
+	return erp7sync_flow_enabled( $type . '_import' ) || erp7sync_flow_enabled( $type . '_export' );
+}
+
+/**
+ * Whether custom mapping is switched on for a record type.
+ *
+ * Off is the default and the safe state: a store that has never opened the card
+ * gets exactly the sync behaviour it had before the feature existed. Rows stay
+ * saved while the switch is off, so turning it back on restores the mapping
+ * rather than asking the merchant to rebuild it.
+ *
+ * @param string $type Record type.
+ * @return bool
+ */
+function erp7sync_field_map_enabled( $type ) {
+	$type     = erp7sync_field_map_type( $type );
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	$flags    = ( is_array( $settings ) && isset( $settings['field_map_enabled'] ) && is_array( $settings['field_map_enabled'] ) )
+		? $settings['field_map_enabled']
+		: array();
+
+	return isset( $flags[ $type ] ) && 'yes' === $flags[ $type ];
+}
+
+/**
+ * Saved field mappings for one record type, whether or not they are in use.
+ *
+ * Shape: list of array{ odoo: string, wc: string, source: 'meta'|'acf', direction: 'import'|'export'|'both' }
+ *
+ * @param string $type Record type.
+ * @return array<int,array<string,string>>
+ */
+function erp7sync_get_field_map( $type = 'product' ) {
+	$type     = erp7sync_field_map_type( $type );
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	$maps     = ( is_array( $settings ) && isset( $settings['field_map'] ) && is_array( $settings['field_map'] ) )
+		? $settings['field_map']
+		: array();
+
+	$map = isset( $maps[ $type ] ) && is_array( $maps[ $type ] ) ? $maps[ $type ] : array();
+
+	// Rows saved before mapping was split per record type lived under their own
+	// key and were products by definition. Read them so an existing mapping
+	// keeps working without the merchant re-entering it.
+	if ( empty( $map ) && 'product' === $type && is_array( $settings ) && ! empty( $settings['product_field_map'] ) && is_array( $settings['product_field_map'] ) ) {
+		$map = $settings['product_field_map'];
+	}
+
+	return array_values( array_filter( $map, 'erp7sync_is_valid_field_map_row' ) );
+}
+
+/**
+ * Saved product field mappings.
+ *
+ * @deprecated Use erp7sync_get_field_map( 'product' ).
+ * @return array<int,array<string,string>>
+ */
+function erp7sync_get_product_field_map() {
+	return erp7sync_get_field_map( 'product' );
+}
+
+/**
+ * Whether one mapping row is complete enough to act on.
+ *
+ * @param mixed $row Candidate row.
+ * @return bool
+ */
+function erp7sync_is_valid_field_map_row( $row ) {
+	return is_array( $row )
+		&& '' !== trim( (string) ( $row['odoo'] ?? '' ) )
+		&& '' !== trim( (string) ( $row['wc'] ?? '' ) );
+}
+
+/**
+ * Mappings actually in force for one record type and direction.
+ *
+ * The enable switch is honoured here rather than at each call site, so every
+ * sync path goes dark together when a merchant turns mapping off. A call site
+ * that filtered rows itself would keep applying them.
+ *
+ * @param string $type      Record type.
+ * @param string $direction 'import' or 'export'.
+ * @return array<int,array<string,string>>
+ */
+function erp7sync_get_field_map_for( $type, $direction ) {
+	// Feature gate first: with mapping shipped dark, no sync path may apply a
+	// stored mapping, even one saved while it was switched on.
+	if ( ! erp7sync_field_mapping_available() ) {
+		return array();
+	}
+
+	$type = erp7sync_field_map_type( $type );
+	if ( ! erp7sync_field_map_enabled( $type ) ) {
+		return array();
+	}
+
+	$direction = ( 'import' === $direction ) ? 'import' : 'export';
+	$types     = erp7sync_field_map_types();
+	$model     = $types[ $type ]['model'];
+
+	return array_values( array_filter(
+		erp7sync_get_field_map( $type ),
+		static function ( $row ) use ( $direction, $model ) {
+			// A fixed value is a constant this store sends to Odoo. There is
+			// nothing to import into, so it never applies inbound however the
+			// row was saved.
+			if ( 'fixed' === ( $row['source'] ?? '' ) && 'import' === $direction ) {
+				return false;
+			}
+			// Odoo discards a write to a non-stored field and reports success, so
+			// exporting to one is a silent no-op. Refused here as well as in the
+			// picker, so a row saved before this rule existed stops wasting a
+			// field slot on every sync.
+			if ( 'export' === $direction && ! empty( $row['odoo'] ) && ! erp7sync_odoo_field_writable( $model, (string) $row['odoo'] ) ) {
+				return false;
+			}
+			$dir = $row['direction'] ?? 'both';
+			return 'both' === $dir || $dir === $direction;
+		}
+	) );
+}
+
+/**
+ * Product mappings in force for one direction.
+ *
+ * @deprecated Use erp7sync_get_field_map_for( 'product', $direction ).
+ * @param string $direction 'import' or 'export'.
+ * @return array<int,array<string,string>>
+ */
+function erp7sync_get_product_field_map_for( $direction ) {
+	return erp7sync_get_field_map_for( 'product', $direction );
+}
+
+/**
+ * Read a mapped value off a WooCommerce product, for export.
+ *
+ * @param int    $product_id Product or variation id.
+ * @param string $key        Meta key or ACF field name.
+ * @param string $source     'meta' or 'acf'.
+ * @return mixed Scalar value, or null when there is nothing to send.
+ */
+function erp7sync_read_mapped_product_value( $product_id, $key, $source = 'meta' ) {
+	return erp7sync_read_mapped_value( 'product', $product_id, $key, $source );
+}
+
+/**
+ * Read a mapped value off a WooCommerce record, for export.
+ *
+ * @param string $type      Record type.
+ * @param int    $object_id Product, order or user id.
+ * @param string $key       Meta key or ACF field name.
+ * @param string $source    'meta' or 'acf'.
+ * @return mixed Scalar value, or null when there is nothing to send.
+ */
+function erp7sync_read_mapped_value( $type, $object_id, $key, $source = 'meta' ) {
+	$type      = erp7sync_field_map_type( $type );
+	$types     = erp7sync_field_map_types();
+	$store     = $types[ $type ]['store'];
+	$object_id = (int) $object_id;
+	$value     = null;
+
+	// A fixed mapping carries its value in the key column: there is no lookup
+	// to do, and the same literal goes to Odoo for every record.
+	if ( 'fixed' === $source ) {
+		return erp7sync_normalise_mapped_value( $key );
+	}
+
+	if ( 'acf' === $source && erp7sync_acf_active() ) {
+		// ACF addresses users and terms with a prefixed id rather than a bare
+		// integer; a bare one would silently read the post with that id.
+		$value = get_field( $key, 'user' === $store ? 'user_' . $object_id : $object_id );
+	} elseif ( 'order' === $store ) {
+		// HPOS keeps order meta out of wp_postmeta, so the CRUD object is the
+		// only correct reader — get_post_meta() returns nothing on an HPOS store.
+		$order = function_exists( 'wc_get_order' ) ? wc_get_order( $object_id ) : null;
+		$value = ( $order instanceof WC_Order || $order instanceof WC_Abstract_Order ) ? $order->get_meta( $key, true ) : null;
+	} elseif ( 'user' === $store ) {
+		$value = get_user_meta( $object_id, $key, true );
+	} else {
+		$value = get_post_meta( $object_id, $key, true );
+	}
+
+	return erp7sync_normalise_mapped_value( $value );
+}
+
+/**
+ * Coerces a value into something Odoo will accept on a scalar field.
+ *
+ * Shared by every source so a fixed "2" and a meta "2" arrive identically —
+ * a numeric string becomes a number, an array is joined rather than dropped,
+ * and nothing at all becomes null so the caller can skip the field instead of
+ * blanking what Odoo already holds.
+ *
+ * @param mixed $value Raw value.
+ * @return mixed|null
+ */
+function erp7sync_normalise_mapped_value( $value ) {
+	if ( is_array( $value ) ) {
+		$value = implode( ', ', array_filter( array_map( 'strval', $value ) ) );
+	}
+	if ( is_bool( $value ) ) {
+		return $value;
+	}
+	if ( null === $value || '' === $value ) {
+		return null;
+	}
+	return is_numeric( $value ) ? $value + 0 : (string) $value;
+}
+
+/**
+ * Write a mapped value onto a WooCommerce product, for import.
+ *
+ * @param int    $product_id Product or variation id.
+ * @param string $key        Meta key or ACF field name.
+ * @param mixed  $value      Value from Odoo.
+ * @param string $source     'meta' or 'acf'.
+ * @return void
+ */
+function erp7sync_write_mapped_product_value( $product_id, $key, $value, $source = 'meta' ) {
+	erp7sync_write_mapped_value( 'product', $product_id, $key, $value, $source );
+}
+
+/**
+ * Write a mapped value onto a WooCommerce record, for import.
+ *
+ * @param string $type      Record type.
+ * @param int    $object_id Product, order or user id.
+ * @param string $key       Meta key or ACF field name.
+ * @param mixed  $value     Value from Odoo.
+ * @param string $source    'meta' or 'acf'.
+ * @return void
+ */
+function erp7sync_write_mapped_value( $type, $object_id, $key, $value, $source = 'meta' ) {
+	$type      = erp7sync_field_map_type( $type );
+	$types     = erp7sync_field_map_types();
+	$store     = $types[ $type ]['store'];
+	$object_id = (int) $object_id;
+
+	// A fixed value is a constant sent to Odoo; there is no WooCommerce field
+	// behind it to write into. Guarded here as well as in the import filter so
+	// a hand-edited setting cannot create meta named after a literal.
+	if ( 'fixed' === $source ) {
+		return;
+	}
+
+	// Odoo sends false for an empty field of any type; storing that literal
+	// would put "0" in a text field on the storefront.
+	if ( false === $value || null === $value ) {
+		$value = '';
+	}
+	if ( is_array( $value ) ) {
+		// many2one arrives as [id, "Display name"]; the name is what a store wants.
+		$value = isset( $value[1] ) ? (string) $value[1] : implode( ', ', array_map( 'strval', $value ) );
+	}
+
+	if ( 'acf' === $source && erp7sync_acf_active() ) {
+		update_field( $key, $value, 'user' === $store ? 'user_' . $object_id : $object_id );
+		return;
+	}
+
+	if ( 'order' === $store ) {
+		$order = function_exists( 'wc_get_order' ) ? wc_get_order( $object_id ) : null;
+		if ( $order instanceof WC_Order || $order instanceof WC_Abstract_Order ) {
+			$order->update_meta_data( $key, $value );
+			$order->save_meta_data();
+		}
+		return;
+	}
+
+	if ( 'user' === $store ) {
+		update_user_meta( $object_id, $key, $value );
+		return;
+	}
+
+	update_post_meta( $object_id, $key, $value );
+}
+
+/**
+ * Odoo product.template fields available for mapping, as name => label.
+ *
+ * Read from Odoo with fields_get and cached, so the picker shows real fields
+ * rather than a hardcoded list. fields_get reports the model as the installed
+ * modules have actually built it, so whatever Sales, Inventory, eCommerce,
+ * Studio or a third-party module contributed to product.template on that
+ * database is in the answer — including a store's own x_studio_* fields — and
+ * fields belonging to uninstalled modules are absent rather than offered and
+ * then rejected at sync time.
+ *
+ * Cached for 24 hours — the same lifetime as every other Odoo dataset — and
+ * against the connection it was read from. Installing a module in Odoo is the
+ * case where the cache is wrong before it expires, so the mapping card carries
+ * a refresh button that passes $force.
+ *
+ * @param bool $force Bypass the cache.
+ * @return array<string,string> Empty when Odoo cannot be reached; the UI then
+ *                              falls back to typing the field name.
+ */
+function erp7sync_get_odoo_product_fields( $force = false ) {
+	return erp7sync_get_odoo_fields( 'product.template', $force );
+}
+
+/**
+ * Odoo fields on one model, available for mapping, as name => label.
+ *
+ * @param string $model Odoo model, e.g. product.template or sale.order.
+ * @param bool   $force Bypass the cache.
+ * @return array<string,string>
+ */
+function erp7sync_get_odoo_fields( $model = 'product.template', $force = false ) {
+	$model       = (string) $model;
+	$cache_key   = erp7sync_odoo_fields_cache_key( $model );
+	$fingerprint = erp7sync_odoo_connection_fingerprint();
+
+	if ( ! $force ) {
+		$cached = get_transient( $cache_key );
+		// Tied to the connection it was read from. A field list belonging to a
+		// different Odoo instance is worse than no list at all: it offers fields
+		// that do not exist on the store now connected, and a mapping saved
+		// against one of them fails silently at sync time.
+		if ( is_array( $cached ) && isset( $cached['fingerprint'], $cached['fields'] )
+			&& $cached['fingerprint'] === $fingerprint
+			&& is_array( $cached['fields'] ) ) {
+			return $cached['fields'];
+		}
+	}
+	if ( ! function_exists( 'erp7sync_make_api_json2' ) ) {
+		return array();
+	}
+
+	$api = erp7sync_make_api_json2();
+	if ( ! is_object( $api ) || ! method_exists( $api, 'call_method' ) ) {
+		return array();
+	}
+
+	$result = $api->call_method(
+		$model,
+		'fields_get',
+		array( array(), array( 'attributes' => array( 'string', 'type', 'readonly', 'store' ) ) )
+	);
+	if ( is_wp_error( $result ) || ! is_array( $result ) ) {
+		return array();
+	}
+
+	// Scalar types only. relation/binary fields need their own handling and are
+	// left out rather than offered and mis-written.
+	$allowed  = array( 'char', 'text', 'html', 'integer', 'float', 'monetary', 'boolean', 'date', 'datetime', 'selection', 'many2one' );
+	$fields   = array();
+	$writable = array();
+	foreach ( $result as $name => $meta ) {
+		$type = is_array( $meta ) ? ( $meta['type'] ?? '' ) : '';
+		if ( ! in_array( $type, $allowed, true ) ) {
+			continue;
+		}
+		// Just the human label. The type still decides what is offered at all
+		// (see $allowed above), but neither it nor the read-only flag is shown:
+		// the option already carries the technical name, and the annotations
+		// were noise next to 90 entries.
+		$fields[ (string) $name ] = is_array( $meta ) ? ( $meta['string'] ?? $name ) : $name;
+
+		// Not writable means computed with no way back: NOT stored, AND readonly.
+		// Odoo accepts a write to such a field, returns true and discards it, so
+		// an export mapped to one fails silently and looks like a sync bug.
+		//
+		// Both flags are needed. store=false alone is wrong: `barcode` is a
+		// related field on product.template — unstored, but writable, because
+		// the write passes through to the variant (verified against live Odoo).
+		// readonly=true alone is also wrong: it is a UI attribute, and the ORM
+		// happily writes stored readonly fields.
+		$erp7sync_unstored = is_array( $meta ) && array_key_exists( 'store', $meta ) && false === $meta['store'];
+		$erp7sync_readonly = is_array( $meta ) && ! empty( $meta['readonly'] );
+		$writable[ (string) $name ] = ! ( $erp7sync_unstored && $erp7sync_readonly );
+	}
+	ksort( $fields );
+
+	$areas = erp7sync_read_odoo_field_areas( $api, $fields, $model );
+
+	// Drop everything outside the mappable areas. Only when Odoo actually told
+	// us who declares what — with no attribution the safe move is to offer the
+	// full list rather than guess and hide fields the store needs.
+	if ( ! empty( $areas ) ) {
+		$allowed = erp7sync_odoo_allowed_field_areas();
+		foreach ( $fields as $erp7sync_fname => $erp7sync_unused ) {
+			$area = isset( $areas[ $erp7sync_fname ] ) ? $areas[ $erp7sync_fname ] : '';
+			if ( '' === $area || ! in_array( $area, $allowed, true ) ) {
+				unset( $fields[ $erp7sync_fname ], $areas[ $erp7sync_fname ] );
+			}
+		}
+	}
+
+	if ( ! empty( $fields ) ) {
+		// Same 24 hours as every other Odoo dataset, read from the cache manager
+		// so the two cannot drift apart. A product model's fields change when
+		// someone installs a module, not on a schedule, so a short TTL bought
+		// nothing: the refresh button and the connection fingerprint are what
+		// actually keep this honest.
+		$lifetime = class_exists( 'ERP7Sync_Cache_Manager' ) ? ERP7Sync_Cache_Manager::CACHE_EXPIRATION : DAY_IN_SECONDS;
+
+		set_transient(
+			$cache_key,
+			array(
+				'fingerprint' => $fingerprint,
+				'fields'      => $fields,
+				'areas'       => $areas,
+				'writable'    => array_intersect_key( $writable, $fields ),
+			),
+			$lifetime
+		);
+	}
+	return $fields;
+}
+
+/**
+ * Asks Odoo which module declares each product field, as name => group label.
+ *
+ * ir.model.fields carries the module attribution that fields_get does not, so
+ * this is one extra read on a cache miss to turn a flat 117-entry dropdown into
+ * grouped one. Failure is not fatal: an empty result means the picker renders
+ * ungrouped, which is exactly how it behaved before.
+ *
+ * @param object               $api    Live JSON-2 client.
+ * @param array<string,string> $fields Fields already accepted for mapping.
+ * @return array<string,string>
+ */
+function erp7sync_read_odoo_field_areas( $api, $fields, $model = 'product.template' ) {
+	if ( ! is_object( $api ) || ! method_exists( $api, 'call_method' ) || empty( $fields ) ) {
+		return array();
+	}
+
+	$rows = $api->call_method(
+		'ir.model.fields',
+		'search_read',
+		array(
+			array( array( 'model', '=', (string) $model ) ),
+			array( 'name', 'modules' ),
+		)
+	);
+
+	if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
+		return array();
+	}
+
+	$areas = array();
+	foreach ( $rows as $row ) {
+		if ( ! is_array( $row ) || empty( $row['name'] ) ) {
+			continue;
+		}
+		$name = (string) $row['name'];
+		if ( ! isset( $fields[ $name ] ) ) {
+			continue;
+		}
+		$modules = isset( $row['modules'] ) && is_string( $row['modules'] ) ? $row['modules'] : '';
+		$areas[ $name ] = erp7sync_odoo_field_area( $name, $modules, $model );
+	}
+
+	return $areas;
+}
+
+/**
+ * Odoo product fields arranged into groups, ready for <optgroup> rendering.
+ *
+ * Returns group label => ( field name => field label ). Groups run in the order
+ * a merchant is likeliest to want them, with System last. When Odoo could not
+ * supply module attribution every field lands in one unnamed group, so a caller
+ * can render the same markup either way.
+ *
+ * @param bool $force Bypass the cache.
+ * @return array<string,array<string,string>>
+ */
+function erp7sync_get_odoo_product_field_groups( $force = false ) {
+	return erp7sync_get_odoo_field_groups( 'product.template', $force );
+}
+
+/**
+ * Odoo fields on one model, arranged into groups for <optgroup> rendering.
+ *
+ * @param string $model Odoo model.
+ * @param bool   $force Bypass the cache.
+ * @return array<string,array<string,string>>
+ */
+function erp7sync_get_odoo_field_groups( $model = 'product.template', $force = false ) {
+	$fields = erp7sync_get_odoo_fields( $model, $force );
+	if ( empty( $fields ) ) {
+		return array();
+	}
+
+	$cached = get_transient( erp7sync_odoo_fields_cache_key( $model ) );
+	$areas  = ( is_array( $cached ) && isset( $cached['areas'] ) && is_array( $cached['areas'] ) ) ? $cached['areas'] : array();
+
+	if ( empty( $areas ) ) {
+		return array( '' => $fields );
+	}
+
+	$grouped = array();
+	foreach ( $fields as $name => $label ) {
+		// A field Odoo did not attribute still has to appear somewhere.
+		$group = isset( $areas[ $name ] ) ? $areas[ $name ] : __( 'Other', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		$grouped[ $group ][ $name ] = $label;
+	}
+
+	$home      = erp7sync_odoo_model_home( $model );
+	$preferred = array(
+		__( 'Custom fields', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		$home['label'],
+		__( 'Product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Sales', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Inventory', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'eCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Purchase', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Accounting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Manufacturing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Point of Sale', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	$last = array(
+		__( 'Other', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+
+	$ordered = array();
+	foreach ( $preferred as $group ) {
+		if ( isset( $grouped[ $group ] ) ) {
+			$ordered[ $group ] = $grouped[ $group ];
+			unset( $grouped[ $group ] );
+		}
+	}
+
+	// Whatever is left is a module this build does not know by name — alphabetical
+	// keeps it findable, and it sits above the two catch-alls.
+	$tail = array();
+	foreach ( $last as $group ) {
+		if ( isset( $grouped[ $group ] ) ) {
+			$tail[ $group ] = $grouped[ $group ];
+			unset( $grouped[ $group ] );
+		}
+	}
+	ksort( $grouped );
+
+	return $ordered + $grouped + $tail;
+}
+
+/**
+ * The modules that define a model itself, and what to call their fields.
+ *
+ * Every model has a handful of modules that simply *are* that model — product
+ * for product.template, sale for sale.order, base and contacts for res.partner.
+ * Without this, one shared module map labels a customer's own fields "Product"
+ * because res.partner is declared in base, which is nonsense on the screen.
+ *
+ * @param string $model Odoo model.
+ * @return array{label:string,modules:string[]}
+ */
+function erp7sync_odoo_model_home( $model ) {
+	$homes = array(
+		'product.template' => array(
+			'label'   => __( 'Product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'modules' => array( 'product', 'uom', 'base' ),
+		),
+		'sale.order'       => array(
+			'label'   => __( 'Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'modules' => array( 'sale', 'sale_stock', 'sale_project', 'sale_planning', 'base' ),
+		),
+		'res.partner'      => array(
+			'label'   => __( 'Customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'modules' => array( 'base', 'contacts', 'crm' ),
+		),
+	);
+
+	return isset( $homes[ $model ] )
+		? $homes[ $model ]
+		: array(
+			'label'   => __( 'Fields', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'modules' => array( 'base' ),
+		);
+}
+
+/**
+ * The only field areas offered for mapping.
+ *
+ * product.template carries a lot that has no business in a WooCommerce field
+ * map — accounting properties, localisation fields, and the mail/activity
+ * mixin every Odoo model inherits. Restricting the picker to what a store
+ * actually syncs keeps it short enough to read.
+ *
+ * "Custom fields" is on the list because a store's own Studio fields are the
+ * main reason this feature exists. Filterable so an integrator can re-admit an
+ * area (or a third-party module's own group) without patching the plugin.
+ *
+ * @return string[]
+ */
+function erp7sync_odoo_allowed_field_areas() {
+	$allowed = array(
+		__( 'Custom fields', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Sales', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Inventory', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		// Website Sale describes the storefront side of a product — exactly the
+		// data a WooCommerce store syncs — so it belongs here whenever the store
+		// has the module. Absent that module Odoo declares none of these fields
+		// and the group simply never appears.
+		__( 'eCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+
+	/**
+	 * Filters which Odoo field areas may be mapped.
+	 *
+	 * @param string[] $allowed Group labels offered in the field picker.
+	 */
+	return (array) apply_filters( 'erp7sync_odoo_allowed_field_areas', $allowed );
+}
+
+/**
+ * Which functional area an Odoo product field belongs to.
+ *
+ * Odoo attributes every field to the module(s) that declare it, which is the
+ * honest grouping — but raw technical module names ("sale_project",
+ * "stock_account") are not what a merchant is looking for. Known modules are
+ * folded into the area a merchant would look under; anything unrecognised keeps
+ * its module name, so a third-party or industry module gets its own group
+ * rather than being dumped into a catch-all.
+ *
+ * A field declared by several modules is filed under the most specific one:
+ * nearly everything on product.template also lists "product", so preferring it
+ * would collapse most of the list into one group.
+ *
+ * @param string $field_name Technical field name.
+ * @param string $modules    Comma-separated module list from ir.model.fields.
+ * @param string $model      Odoo model the field belongs to.
+ * @return string Group label.
+ */
+function erp7sync_odoo_field_area( $field_name, $modules, $model = 'product.template' ) {
+	// The mail/activity mixin is inherited by almost every Odoo model, so these
+	// land under "product" despite having nothing to do with products. Caught by
+	// name first, and sorted last, so they stop crowding the top of the picker.
+	$system_prefixes = array( 'activity_', 'message_', 'my_activity_', 'website_message_', 'rating_', 'access_' );
+	foreach ( $system_prefixes as $prefix ) {
+		if ( 0 === strpos( $field_name, $prefix ) ) {
+			return __( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		}
+	}
+
+	// ORM plumbing every Odoo model carries. Odoo attributes these to whichever
+	// modules touch the model, so they read as ordinary product fields, but the
+	// record id and audit stamps are not data a store maps.
+	$system_fields = array( 'id', 'display_name', 'create_uid', 'create_date', 'write_uid', 'write_date', '__last_update', 'has_message' );
+	if ( in_array( $field_name, $system_fields, true ) ) {
+		return __( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+
+	// Studio and hand-added fields are the ones a merchant most often came here
+	// for, so they get their own group regardless of declaring module.
+	if ( 0 === strpos( $field_name, 'x_' ) ) {
+		return __( 'Custom fields', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+
+	$areas = array(
+		'website_sale'    => __( 'eCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'website'         => __( 'eCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'stock'           => __( 'Inventory', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'stock_account'   => __( 'Inventory', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'purchase'        => __( 'Purchase', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'sale'            => __( 'Sales', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'sale_stock'      => __( 'Sales', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'sale_project'    => __( 'Sales', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'sale_planning'   => __( 'Sales', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'account'         => __( 'Accounting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'contacts'        => __( 'Customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'crm'             => __( 'Customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'mrp'             => __( 'Manufacturing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'point_of_sale'   => __( 'Point of Sale', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'uom'             => __( 'Product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'product'         => __( 'Product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'base'            => __( 'Product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'mail'            => __( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'calendar'        => __( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'sms'             => __( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'rating'          => __( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'documents'       => __( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+
+	$home = erp7sync_odoo_model_home( $model );
+
+	// Most specific wins. "product" sits near the bottom because it declares the
+	// model itself and would otherwise absorb almost everything.
+	$rank = array(
+		__( 'eCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Manufacturing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Point of Sale', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Inventory', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Purchase', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Sales', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'Accounting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		$home['label'],
+		__( 'Product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		__( 'System', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+
+	$modules = is_string( $modules ) ? $modules : '';
+	$found   = array();
+	$unknown = '';
+
+	foreach ( array_filter( array_map( 'trim', explode( ',', $modules ) ) ) as $module ) {
+		if ( in_array( $module, $home['modules'], true ) ) {
+			$found[] = $home['label'];
+			continue;
+		}
+		if ( isset( $areas[ $module ] ) ) {
+			$found[] = $areas[ $module ];
+			continue;
+		}
+		// An unrecognised module keeps its own name, prettified. First one wins.
+		if ( '' === $unknown ) {
+			$unknown = ucwords( str_replace( '_', ' ', $module ) );
+		}
+	}
+
+	$ranked = array();
+	foreach ( $rank as $area ) {
+		if ( in_array( $area, $found, true ) ) {
+			$ranked[] = $area;
+		}
+	}
+
+	// Prefer an area that can actually be mapped, ahead of both "most specific"
+	// and any third-party name. Odoo's own `description` and `description_sale`
+	// are declared by product AND website_sale, so ranking eCommerce higher
+	// silently deleted two ordinary product fields from the picker the moment
+	// the eCommerce module was installed — an unrelated install must not shrink
+	// what a store can map.
+	$allowed = erp7sync_odoo_allowed_field_areas();
+	foreach ( $ranked as $area ) {
+		if ( in_array( $area, $allowed, true ) ) {
+			return $area;
+		}
+	}
+
+	// Nothing mappable claims it. A named third-party module is still more
+	// informative than "Product" for a field only that module declares.
+	if ( '' !== $unknown ) {
+		return $unknown;
+	}
+
+	if ( ! empty( $ranked ) ) {
+		return $ranked[0];
+	}
+
+	return __( 'Other', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+}
+
+/**
+ * Which of a model's offered fields can actually receive a write.
+ *
+ * Returns field name => bool. An unknown field is treated as writable: the map
+ * is a refinement, and a missing entry must not silently disable a mapping that
+ * was working.
+ *
+ * @param string $model Odoo model.
+ * @return array<string,bool>
+ */
+function erp7sync_get_odoo_field_writability( $model = 'product.template' ) {
+	erp7sync_get_odoo_fields( $model );
+	$cached = get_transient( erp7sync_odoo_fields_cache_key( $model ) );
+
+	return ( is_array( $cached ) && isset( $cached['writable'] ) && is_array( $cached['writable'] ) )
+		? $cached['writable']
+		: array();
+}
+
+/**
+ * Whether one Odoo field can be exported to.
+ *
+ * @param string $model Odoo model.
+ * @param string $field Technical field name.
+ * @return bool
+ */
+function erp7sync_odoo_field_writable( $model, $field ) {
+	$map = erp7sync_get_odoo_field_writability( $model );
+	return ! array_key_exists( $field, $map ) || (bool) $map[ $field ];
+}
+
+/**
+ * Identifies the Odoo instance the cached field list was read from.
+ *
+ * Everything that decides which Odoo answers a call: the server URL and the
+ * database on it, plus the connector endpoint and the domain it authenticates
+ * this store as. Change any of them and the cached list is stale by definition,
+ * whatever its age says — two databases on one Odoo server routinely differ in
+ * which modules are installed.
+ *
+ * @return string
+ */
+function erp7sync_odoo_connection_fingerprint() {
+	if ( ! function_exists( 'erp7sync_get_setting' ) ) {
+		return 'unknown';
+	}
+
+	$parts = array(
+		untrailingslashit( trim( (string) erp7sync_get_setting( 'odoo_url', '' ) ) ),
+		trim( (string) erp7sync_get_setting( 'odoo_database', '' ) ),
+		untrailingslashit( trim( (string) erp7sync_get_setting( 'api_url', '' ) ) ),
+		trim( (string) erp7sync_get_setting( 'domain', '' ) ),
+	);
+
+	return md5( implode( '|', $parts ) );
+}
+
+/**
+ * Drops the cached Odoo and ACF product field lists.
+ *
+ * Called when the field list can no longer be trusted: an explicit refresh, a
+ * cache clear, or a connection change. Cheap to call — the next read re-fetches.
+ *
+ * @return void
+ */
+function erp7sync_flush_product_field_caches() {
+	foreach ( erp7sync_field_map_types() as $erp7sync_type ) {
+		delete_transient( erp7sync_odoo_fields_cache_key( $erp7sync_type['model'] ) );
+	}
+	// The pre-split key, so an upgrade does not strand the old entry.
+	delete_transient( 'erp7sync_odoo_product_fields' );
+	delete_transient( 'erp7sync_acf_product_fields' );
+}
+
+/**
+ * Transient key holding one Odoo model's field list.
+ *
+ * product.template keeps its original key so an existing cache survives the
+ * upgrade; anything else is hashed, because a model name contains a dot and is
+ * not bounded the way a hand-written key is.
+ *
+ * @param string $model Odoo model.
+ * @return string
+ */
+function erp7sync_odoo_fields_cache_key( $model ) {
+	$model = (string) $model;
+	if ( 'product.template' === $model || '' === $model ) {
+		return 'erp7sync_odoo_product_fields';
+	}
+	return 'erp7sync_odoo_fields_' . md5( $model );
 }

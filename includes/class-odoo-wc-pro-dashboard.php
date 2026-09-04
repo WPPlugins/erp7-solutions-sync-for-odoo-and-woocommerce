@@ -61,6 +61,65 @@ class ERP7Sync_Pro_Dashboard {
 		$products_synced = min( $products_synced, $products_total );
 		$products_linked = $products_synced;
 
+		// Split the linked products by which way they travelled, so the card
+		// answers "where did my catalogue come from?" and not just "how much of
+		// it is linked?".
+		//
+		// Split by ORIGIN, not by activity, so the two halves add up to the
+		// total. A product imported from Odoo and later re-exported carries both
+		// markers; counting it in both columns would make the parts exceed the
+		// whole, so the import marker wins — that is where the product came from.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$products_imported = (int) $wpdb->get_var(
+			"SELECT COUNT(DISTINCT pm.post_id)
+			FROM {$wpdb->postmeta} pm
+			INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
+			INNER JOIN {$wpdb->postmeta} link ON link.post_id = p.ID
+				AND link.meta_key IN ( '_odoo_product_id', '_erp7sync_product_id' )
+				AND link.meta_value <> '' AND link.meta_value <> '0'
+			WHERE pm.meta_key IN ( '_erp7sync_imported', '_odoo_imported' )
+			AND pm.meta_value = 'yes'
+			AND p.post_type = 'product' AND p.post_status = 'publish'
+			AND p.ID NOT IN ( {$excluded_sql} )"
+		);
+		$products_imported = min( $products_imported, $products_linked );
+
+		// Count exports as WORK DONE, not as leftover origin.
+		//
+		// Two earlier versions of this were wrong in opposite ways. Subtracting
+		// imports from linked turned every half-finished import into an "export"
+		// on stores that had never exported. Requiring "no import marker" then
+		// made the figure permanently 0 for the common case: a catalogue pulled
+		// from Odoo and pushed back keeps its import origin for ever, so running
+		// a full export moved nothing and the card looked broken.
+		//
+		// _erp7sync_export_hash is only written once Odoo has confirmed the push
+		// (see erp7sync product export webhook handling), so it means exactly
+		// "this product was successfully sent up" — regardless of where it began.
+		//
+		// The two halves therefore describe activity, not slices of one pie, and
+		// may legitimately overlap on a store that imports and re-exports. The
+		// tooltips say so; making them sum was what produced both earlier bugs.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$products_exported = (int) $wpdb->get_var(
+			"SELECT COUNT(DISTINCT p.ID)
+			FROM {$wpdb->posts} p
+			INNER JOIN {$wpdb->postmeta} ex ON ex.post_id = p.ID
+				AND ex.meta_key = '_erp7sync_export_hash'
+				AND ex.meta_value <> ''
+			WHERE p.post_type = 'product' AND p.post_status = 'publish'
+			AND p.ID NOT IN ( {$excluded_sql} )"
+		);
+
+		// A direction the store does not use should not occupy space with a zero.
+		// Showing "0 exported" on an import-only store reads as a broken export,
+		// not as an unused feature. Real figures are never hidden: a count above
+		// zero always renders, even if that direction has since been switched off.
+		$erp7sync_import_on = ! function_exists( 'erp7sync_flow_enabled' ) || erp7sync_flow_enabled( 'product_import' );
+		$erp7sync_export_on = ! function_exists( 'erp7sync_flow_enabled' ) || erp7sync_flow_enabled( 'product_export' );
+		$erp7sync_show_imported = ( $products_imported > 0 ) || $erp7sync_import_on;
+		$erp7sync_show_exported = ( $products_exported > 0 ) || $erp7sync_export_on;
+
 		// Products the queue could not sync. Without this the card reads as
 		// "everything is fine, just not finished yet" while rows sit failed —
 		// the ratio alone cannot distinguish work still to do from work that
@@ -126,9 +185,37 @@ class ERP7Sync_Pro_Dashboard {
 				<div>
 					<h3 id="total-products-synced"><?php echo esc_html( (string) (int) $products_synced . ' / ' . (int) $products_total ); ?></h3>
 					<p><?php esc_html_e( 'Products Synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					<?php if ( $products_linked > 0 && ( $erp7sync_show_imported || $erp7sync_show_exported ) ) : ?>
+						<p class="wc-odoo-stat-split">
+							<?php if ( $erp7sync_show_imported ) : ?>
+							<span class="wc-odoo-stat-split__item" title="<?php esc_attr_e( 'Products created in WooCommerce by importing them from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+								<span class="dashicons dashicons-arrow-down-alt" aria-hidden="true"></span>
+								<?php
+								printf(
+									/* translators: %s: number of products imported from Odoo */
+									esc_html__( '%s imported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+									esc_html( number_format_i18n( $products_imported ) )
+								);
+								?>
+							</span>
+							<?php endif; ?>
+							<?php if ( $erp7sync_show_exported ) : ?>
+							<span class="wc-odoo-stat-split__item" title="<?php esc_attr_e( 'Products successfully sent up to Odoo. A product imported from Odoo and later exported is counted in both figures, so these do not add up to the total.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+								<span class="dashicons dashicons-arrow-up-alt" aria-hidden="true"></span>
+								<?php
+								printf(
+									/* translators: %s: number of products exported to Odoo */
+									esc_html__( '%s exported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+									esc_html( number_format_i18n( $products_exported ) )
+								);
+								?>
+							</span>
+							<?php endif; ?>
+						</p>
+					<?php endif; ?>
 					<?php if ( $products_failed > 0 ) : ?>
 						<p class="wc-odoo-stat-failed">
-							<a href="<?php echo esc_url( add_query_arg( array( 'page' => 'wc-odoo-settings', 'tab' => 'logs', 'log_type' => 'failed' ), admin_url( 'admin.php' ) ) ); ?>">
+							<a href="<?php echo esc_url( erp7sync_admin_tab_url( 'health', 'logs', array( 'log_type' => 'failed' ) ) ); ?>">
 								<?php
 								printf(
 									/* translators: %s: number of products that failed to sync */

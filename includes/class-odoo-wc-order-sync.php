@@ -57,6 +57,19 @@ class ERP7Sync_Order_Sync {
 	 * Constructor.
 	 */
 	public function __construct() {
+		// Odoo id column on the orders list. Deliberately before — and outside —
+		// every sync-enabled branch below: an order that synced while the flow
+		// was on still has an Odoo record worth linking to after it is switched
+		// off, and the column is read-only either way.
+		if ( is_admin() ) {
+			// HPOS list table.
+			add_filter( 'manage_woocommerce_page_wc-orders_columns', array( $this, 'add_odoo_id_column' ) );
+			add_action( 'manage_woocommerce_page_wc-orders_custom_column', array( $this, 'render_odoo_id_column' ), 10, 2 );
+			// Legacy post-based list table.
+			add_filter( 'manage_edit-shop_order_columns', array( $this, 'add_odoo_id_column' ) );
+			add_action( 'manage_shop_order_posts_custom_column', array( $this, 'render_odoo_id_column' ), 10, 2 );
+		}
+
 		$this->api = new ERP7Sync_API();
 		$this->logger = new ERP7Sync_Logger();
 
@@ -68,7 +81,7 @@ class ERP7Sync_Order_Sync {
 		// Check if order sync is enabled (support both new and old setting keys).
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
-		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 		$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
 		// Backward compatibility: also check old auto_sync_orders setting.
 		$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
@@ -92,6 +105,7 @@ class ERP7Sync_Order_Sync {
 		if ( $order_sync_enabled && $order_wc_to_odoo_enabled && $order_auto_sync && $auto_sync_orders ) {
 			// Also hook into order status changes for completed orders.
 			add_action( 'woocommerce_order_status_changed', array( $this, 'sync_order_status_change' ), 10, 3 );
+
 
 			// Fallback hook for admin status changes (WooCommerce 4.7.0+ bug workaround)
 			// This hook fires when status is changed via admin edit page
@@ -208,7 +222,7 @@ class ERP7Sync_Order_Sync {
 			// Check if order sync is enabled (support both new and old setting keys).
 			$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 			$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
-			$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+			$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 			$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
 			$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
 
@@ -423,7 +437,7 @@ class ERP7Sync_Order_Sync {
 
 		// Master switch: WC → Odoo must be enabled.
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
-		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 		if ( ! $order_wc_to_odoo_enabled ) {
 			return;
 		}
@@ -462,7 +476,7 @@ class ERP7Sync_Order_Sync {
 
 		// Master switch: do not export when WooCommerce → Odoo is disabled.
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
-		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 		if ( ! $order_wc_to_odoo_enabled ) {
 			$this->logger->debug( "WooCommerce → Odoo is disabled in Orders settings, skipping sync for order {$order_id}", 'order' );
 			delete_transient( $sync_lock_key );
@@ -728,7 +742,7 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] Unified settings keys: %s', implode( ', ', array_keys( $unified_settings ) ) ) );
 		
 		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? $unified_settings['order_export_enabled'] ?? 'no' ) === 'yes';
-		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'yes' ) === 'yes';
+		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 		$order_auto_sync = ( $unified_settings['order_auto_sync'] ?? ( $order_sync_enabled ? 'yes' : 'no' ) ) === 'yes';
 		$auto_sync_orders = 'yes' === erp7sync_get_setting( 'auto_sync_orders', 'yes' );
 		
@@ -1799,5 +1813,98 @@ class ERP7Sync_Order_Sync {
 				'errors' => array( array( 'error' => $e->getMessage() ) ),
 			);
 		}
+	}
+
+	/**
+	 * Add an "Odoo" column to the orders list.
+	 *
+	 * Inserted before the order total so it reads with the order's own data
+	 * rather than trailing after the actions column.
+	 *
+	 * @param array $columns Existing columns.
+	 * @return array
+	 */
+	public function add_odoo_id_column( $columns ) {
+		if ( ! is_array( $columns ) || isset( $columns['erp7sync_odoo_id'] ) ) {
+			return $columns;
+		}
+
+		$new = array();
+		foreach ( $columns as $key => $label ) {
+			if ( 'order_total' === $key ) {
+				$new['erp7sync_odoo_id'] = __( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			}
+			$new[ $key ] = $label;
+		}
+
+		// No order_total column on this screen — fall back to appending.
+		if ( ! isset( $new['erp7sync_odoo_id'] ) ) {
+			$new['erp7sync_odoo_id'] = __( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		}
+
+		return $new;
+	}
+
+	/**
+	 * Render the Odoo id for one row.
+	 *
+	 * HPOS passes the order object as the second argument; the legacy list table
+	 * passes a post id. Both are handled so the column works either way.
+	 *
+	 * @param string     $column Column key.
+	 * @param mixed      $order  WC_Order (HPOS) or post id (legacy).
+	 * @return void
+	 */
+	public function render_odoo_id_column( $column, $order = null ) {
+		if ( 'erp7sync_odoo_id' !== $column ) {
+			return;
+		}
+
+		if ( ! $order instanceof WC_Abstract_Order ) {
+			$order = wc_get_order( $order );
+		}
+		if ( ! $order ) {
+			return;
+		}
+
+		$odoo_id = function_exists( 'erp7sync_get_order_meta' )
+			? erp7sync_get_order_meta( $order, '_erp7sync_order_id', true )
+			: $order->get_meta( '_erp7sync_order_id', true );
+		$odoo_id = absint( $odoo_id );
+
+		if ( ! $odoo_id ) {
+			echo '<span class="erp7sync-odoo-col erp7sync-odoo-col--none" aria-label="' . esc_attr__( 'Not synced to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '">&mdash;</span>';
+			return;
+		}
+
+		$url      = function_exists( 'erp7sync_get_odoo_record_url' ) ? erp7sync_get_odoo_record_url( $odoo_id, 'sale.order' ) : '';
+		$imported = 'yes' === ( function_exists( 'erp7sync_get_order_meta' )
+			? erp7sync_get_order_meta( $order, '_erp7sync_imported', true )
+			: $order->get_meta( '_erp7sync_imported', true ) );
+
+		/* translators: %d: Odoo sale order id */
+		$title = sprintf(
+			$imported
+				/* translators: %d: Odoo sale order id */
+				? __( 'Imported from Odoo sale order #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+				/* translators: %d: Odoo sale order id */
+				: __( 'Exported to Odoo sale order #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			$odoo_id
+		);
+
+		$label = '#' . $odoo_id;
+
+		if ( $url ) {
+			printf(
+				'<a class="erp7sync-odoo-col" href="%s" target="_blank" rel="noopener noreferrer" title="%s">%s</a>',
+				esc_url( $url ),
+				esc_attr( $title ),
+				esc_html( $label )
+			);
+			return;
+		}
+
+		// Odoo URL not configured: still show the id, just not as a link.
+		printf( '<span class="erp7sync-odoo-col" title="%s">%s</span>', esc_attr( $title ), esc_html( $label ) );
 	}
 }

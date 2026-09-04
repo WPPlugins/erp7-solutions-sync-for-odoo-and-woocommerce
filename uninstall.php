@@ -17,6 +17,13 @@ if ( ! function_exists( 'erp7sync_delete_plugin_data' ) ) {
 	require_once __DIR__ . '/includes/functions.php';
 }
 
+// Goodbye ping BEFORE the purge below deletes the token and settings it needs.
+// Blocking on purpose: this process is about to die, and a non-blocking
+// request would be torn down before it is sent. Worst case is a 5s wait.
+if ( function_exists( 'erp7sync_send_goodbye_ping' ) ) {
+	erp7sync_send_goodbye_ping( 'uninstalled', true );
+}
+
 if ( function_exists( 'erp7sync_delete_plugin_data' ) ) {
 	erp7sync_delete_plugin_data(
 		array(

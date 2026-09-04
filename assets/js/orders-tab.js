@@ -59,11 +59,48 @@
 				}
 			}
 
-			function toggleOdooToWcContent() {
-				$('#wc-odoo-odoo-to-wc-content').toggleClass('erp7sync-disabled', !$('#erp7sync_order_odoo_to_wc_enabled').is(':checked'));
+			// Master switches COLLAPSE their card body rather than just dimming it:
+			// a greyed-out wall of settings still occupies the page and still reads
+			// as something you ought to be able to reach.
+			//
+			// jQuery restores a slid-up element to display:block, but these
+			// containers are display:flex — that is what orders the manual-run
+			// footer last (see .wc-odoo-wc-to-odoo-content in admin.css). Clearing
+			// the inline display once the animation finishes hands layout back to
+			// the stylesheet; without it the footer jumps above the settings the
+			// first time a master is switched on.
+			function erp7syncToggleCardBody($body, on, immediate) {
+				$body.stop(true, true);
+				if (on) {
+					if (immediate) {
+						$body.css('display', '');
+					} else {
+						$body.slideDown(200, function () { $(this).css('display', ''); });
+					}
+				} else {
+					if (immediate) {
+						$body.hide();
+					} else {
+						$body.slideUp(200);
+					}
+				}
+				// Dimming is no longer needed, and would fight the collapse.
+				$body.removeClass('erp7sync-disabled');
 			}
-			function toggleWcToOdooContent() {
-				$('#wc-odoo-wc-to-odoo-content').toggleClass('erp7sync-disabled', !$('#erp7sync_order_wc_to_odoo_enabled').is(':checked'));
+
+			function toggleOdooToWcContent(immediate) {
+				erp7syncToggleCardBody(
+					$('#wc-odoo-odoo-to-wc-content'),
+					$('#erp7sync_order_odoo_to_wc_enabled').is(':checked'),
+					immediate === true
+				);
+			}
+			function toggleWcToOdooContent(immediate) {
+				erp7syncToggleCardBody(
+					$('#wc-odoo-wc-to-odoo-content'),
+					$('#erp7sync_order_wc_to_odoo_enabled').is(':checked'),
+					immediate === true
+				);
 			}
 			$('#erp7sync_order_odoo_to_wc_enabled').on('change', toggleOdooToWcContent);
 			$('#erp7sync_order_wc_to_odoo_enabled').on('change', toggleWcToOdooContent);
@@ -88,8 +125,8 @@
 			toggleStatusSyncFields();
 			toggleOrderImportFields();
 			toggleOrderExportCronFields();
-			toggleOdooToWcContent();
-			toggleWcToOdooContent();
+			toggleOdooToWcContent( true );
+			toggleWcToOdooContent( true );
 
 			// Bind change events
 			$('#erp7sync_order_use_wc_order_number').on('change', toggleOrderNumberFields);

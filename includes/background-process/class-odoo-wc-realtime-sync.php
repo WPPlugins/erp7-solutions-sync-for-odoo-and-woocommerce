@@ -588,9 +588,39 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 		$success = $products_created;
 		$failed = $products_failed;
 
+		// Only declare the run finished when the work is actually gone.
+		//
+		// The parent calls complete() whenever the queue looks empty at that
+		// instant. With overlapping workers — easy here, since one variable
+		// product can take ~5s and the process lock expires under a long batch —
+		// a worker that has just emptied its own batch fires complete() while
+		// another is still grinding through one. The flag then reads "idle" for
+		// the rest of a live run, the admin UI shows nothing, and guards
+		// elsewhere let a SECOND sync start on top of the first. That is how a
+		// 2,234 product catalogue ended up with 12,386 items queued, and how a
+		// run stamped completed_at on 21 Aug kept going for four days.
+		$erp7sync_batches_left = function_exists( 'erp7sync_background_batches_pending' )
+			? erp7sync_background_batches_pending( $this->action )
+			: 0;
+
+		if ( $erp7sync_batches_left > 0 ) {
+			$this->add_log(
+				$logs,
+				sprintf(
+					/* translators: %d: number of batches still queued */
+					__( 'Queue reported empty but %d batch(es) remain — another worker is still running; leaving the sync marked active.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$erp7sync_batches_left
+				),
+				'warning'
+			);
+			update_option( 'erp7sync_realtime_sync_logs', $logs );
+			return;
+		}
+
 		update_option( 'erp7sync_realtime_sync_running', false );
+		update_option( 'erp7sync_realtime_sync_remaining', 0 );
 		update_option( 'erp7sync_realtime_sync_completed_at', current_time( 'mysql' ) );
-		
+
 		$this->add_log( $logs, '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━', 'info' );
 		$this->add_log( $logs, '✓ Queue processing completed!', 'info' );
 		$this->add_log( $logs, sprintf( '  Total products from Odoo: %d', $total ), 'info' );

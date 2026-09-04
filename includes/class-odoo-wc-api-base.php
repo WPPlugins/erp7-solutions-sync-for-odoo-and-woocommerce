@@ -216,6 +216,13 @@ abstract class ERP7Sync_API_Base {
 				$login_payload['plan_type'] = $plan_type;
 			}
 		}
+		// Reported here as well as on register: register only runs when the
+		// credentials are saved, so the version the connector shows would
+		// otherwise stay at whatever was installed the last time that happened.
+		if ( defined( 'ERP7SYNC_VERSION' ) ) {
+			$login_payload['odoo_plugin_version'] = ERP7SYNC_VERSION;
+		}
+		$login_payload = array_merge( $login_payload, $this->get_synced_count_payload() );
 
 		$this->logger->info( 'Attempting middleware login', 'api' );
 		$response = $this->post_auth_request( '/auth/login', $login_payload );
@@ -311,6 +318,7 @@ abstract class ERP7Sync_API_Base {
 			'odoo_server_version'   => $odoo_server_version,
 			'webhook_secret'       => function_exists( 'erp7sync_ensure_order_sync_webhook_secret' ) ? erp7sync_ensure_order_sync_webhook_secret() : '',
 		);
+		$data = array_merge( $data, $this->get_synced_count_payload() );
 
 		// Free tier: product sync without paid subscription (middleware may provision a free plan).
 		$plan_type = is_string( $forced_plan_type ) ? $forced_plan_type : '';
@@ -724,14 +732,29 @@ abstract class ERP7Sync_API_Base {
 			'woo_id' => $product_id,
 			'name' => sanitize_text_field( $name ),
 			'sku' => sanitize_text_field( $sku ),
-			'price' => erp7sync_format_price( $product->get_regular_price() ),
-			'sale_price' => erp7sync_format_price( $product->get_sale_price() ),
 			'description' => wp_kses_post( $product->get_description() ),
 			'short_description' => wp_kses_post( $product->get_short_description() ),
-			'stock_quantity' => absint( $stock_quantity ),
-			'manage_stock' => $product->get_manage_stock() ? true : false,
 			'type' => sanitize_text_field( $product->get_type() ),
 		);
+
+		// Price and stock are opt-out, defaulting to 'yes': every store that
+		// predates these controls keeps exporting both exactly as before.
+		//
+		// Turned off, the keys are OMITTED rather than sent empty. Sending 0 would
+		// overwrite the Odoo value with zero, which is the opposite of "leave this
+		// field to Odoo" — and for stock that would zero real on-hand quantities.
+		if ( 'yes' === erp7sync_get_setting( 'product_export_price', 'yes' ) ) {
+			$product_data['price']      = erp7sync_format_price( $product->get_regular_price() );
+			$product_data['sale_price'] = erp7sync_format_price( $product->get_sale_price() );
+		}
+
+		// manage_stock travels with the quantity: announcing "Woo manages stock"
+		// while never sending a quantity would leave Odoo expecting updates that
+		// never arrive.
+		if ( 'yes' === erp7sync_get_setting( 'product_export_stock', 'yes' ) ) {
+			$product_data['stock_quantity'] = absint( $stock_quantity );
+			$product_data['manage_stock']   = $product->get_manage_stock() ? true : false;
+		}
 
 		// Tell the connector which Odoo records this product already is, so it can
 		// update them directly instead of rediscovering identity by SKU on every
@@ -755,6 +778,35 @@ abstract class ERP7Sync_API_Base {
 			$product_data['is_variable'] = true;
 			$product_data['variations'] = $this->prepare_variations_data( $product );
 			$product_data['attributes'] = $this->prepare_attributes_data( $product );
+		}
+
+		// Store-defined field mappings, sent under their Odoo field names so the
+		// connector writes them straight onto product.template. Added last and
+		// only for keys the core payload does not already own, so a mapping
+		// cannot silently overwrite name, sku, price or stock.
+		if ( function_exists( 'erp7sync_get_field_map_for' ) ) {
+			$erp7sync_reserved = array_keys( $product_data );
+			$erp7sync_custom   = array();
+			foreach ( erp7sync_get_field_map_for( 'product', 'export' ) as $erp7sync_row ) {
+				$erp7sync_odoo_key = $erp7sync_row['odoo'];
+				if ( in_array( $erp7sync_odoo_key, $erp7sync_reserved, true ) ) {
+					continue;
+				}
+				$erp7sync_value = erp7sync_read_mapped_value(
+					'product',
+					$product_id,
+					$erp7sync_row['wc'],
+					$erp7sync_row['source']
+				);
+				// null means the product simply has no value for that field —
+				// sending it would blank whatever Odoo already holds.
+				if ( null !== $erp7sync_value ) {
+					$erp7sync_custom[ $erp7sync_odoo_key ] = $erp7sync_value;
+				}
+			}
+			if ( ! empty( $erp7sync_custom ) ) {
+				$product_data['custom_fields'] = $erp7sync_custom;
+			}
 		}
 
 		return $product_data;
@@ -1079,7 +1131,7 @@ abstract class ERP7Sync_API_Base {
 			throw new Exception( esc_html( sprintf( __( 'Customer %d has invalid or missing email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $customer_id ) ) ); // phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
 		}
 
-		return array(
+		$customer_data = array(
 			'woo_id' => $customer_id,
 			'email' => sanitize_email( $email ),
 			'first_name' => sanitize_text_field( $customer->get_first_name() ),
@@ -1103,6 +1155,41 @@ abstract class ERP7Sync_API_Base {
 				'country' => sanitize_text_field( $customer->get_shipping_country() ),
 			),
 		);
+
+		// Custom customer field mapping, carried in its own key so the transport
+		// can hand it to res.partner without it colliding with the structured
+		// address blocks above.
+		if ( function_exists( 'erp7sync_get_field_map_for' ) ) {
+			$erp7sync_reserved = array_keys( $customer_data );
+			$erp7sync_custom   = array();
+
+			foreach ( erp7sync_get_field_map_for( 'customer', 'export' ) as $erp7sync_row ) {
+				$erp7sync_odoo_field = (string) ( $erp7sync_row['odoo'] ?? '' );
+				if ( '' === $erp7sync_odoo_field || in_array( $erp7sync_odoo_field, $erp7sync_reserved, true ) ) {
+					continue;
+				}
+
+				$erp7sync_value = erp7sync_read_mapped_value(
+					'customer',
+					$customer_id,
+					(string) ( $erp7sync_row['wc'] ?? '' ),
+					(string) ( $erp7sync_row['source'] ?? 'meta' )
+				);
+
+				// null means the store has nothing for this field; sending it
+				// would blank whatever Odoo already holds.
+				if ( null === $erp7sync_value ) {
+					continue;
+				}
+				$erp7sync_custom[ $erp7sync_odoo_field ] = $erp7sync_value;
+			}
+
+			if ( ! empty( $erp7sync_custom ) ) {
+				$customer_data['custom_fields'] = $erp7sync_custom;
+			}
+		}
+
+		return $customer_data;
 	}
 
 	/**
@@ -2251,5 +2338,37 @@ abstract class ERP7Sync_API_Base {
 	 * @return array|WP_Error Array of payment terms or WP_Error on failure.
 	 */
 	abstract public function get_payment_terms();
+
+	/**
+	 * Synced-record totals for the connector's admin.
+	 *
+	 * Sent alongside the existing plugin/Odoo version fields on login and
+	 * register. Presentation only for the connector — nothing depends on it, so
+	 * a counting failure returns an empty array and the call proceeds unchanged
+	 * rather than blocking authentication.
+	 *
+	 * @return array<string,int>
+	 */
+	protected function get_synced_count_payload() {
+		if ( ! function_exists( 'erp7sync_get_synced_record_counts' ) ) {
+			return array();
+		}
+
+		try {
+			$counts = erp7sync_get_synced_record_counts();
+		} catch ( \Exception $e ) {
+			return array();
+		}
+
+		if ( ! is_array( $counts ) ) {
+			return array();
+		}
+
+		return array(
+			'wc_products_synced'  => isset( $counts['products'] ) ? (int) $counts['products'] : 0,
+			'wc_orders_synced'    => isset( $counts['orders'] ) ? (int) $counts['orders'] : 0,
+			'wc_customers_synced' => isset( $counts['customers'] ) ? (int) $counts['customers'] : 0,
+		);
+	}
 }
 

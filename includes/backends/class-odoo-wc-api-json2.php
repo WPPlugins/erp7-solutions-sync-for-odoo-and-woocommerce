@@ -1330,6 +1330,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 
+		// Mapped custom fields, applied last and never over a key this method
+		// computed — name, address and country/state are resolved above and a
+		// mapped field replacing one of them would corrupt the contact.
+		if ( ! empty( $customer_data['custom_fields'] ) && is_array( $customer_data['custom_fields'] ) ) {
+			$erp7sync_applied = 0;
+			foreach ( $customer_data['custom_fields'] as $erp7sync_field => $erp7sync_value ) {
+				if ( array_key_exists( $erp7sync_field, $vals ) ) {
+					continue;
+				}
+				$vals[ $erp7sync_field ] = $erp7sync_value;
+				$erp7sync_applied++;
+			}
+			if ( $erp7sync_applied ) {
+				$this->logger->info(
+					sprintf( 'Customer %s: applying %d custom mapped field(s) to res.partner', $email, $erp7sync_applied ),
+					'customer'
+				);
+			}
+		}
+
 		if ( ! empty( $existing_ids ) ) {
 			$partner_id = absint( $existing_ids[0] );
 			
@@ -1785,6 +1805,44 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( ! empty( $company_id ) ) {
 					$order_vals['company_id'] = (int) $company_id;
 				}
+			}
+		}
+
+		// Custom order field mapping. Applied last so it cannot overwrite a key
+		// this method computed — partner, dates, state and totals are derived
+		// from the order and a mapped field silently replacing one of them would
+		// corrupt the sale rather than annotate it.
+		if ( function_exists( 'erp7sync_get_field_map_for' ) ) {
+			$erp7sync_reserved = array_keys( $order_vals );
+			$erp7sync_custom   = array();
+
+			foreach ( erp7sync_get_field_map_for( 'order', 'export' ) as $erp7sync_row ) {
+				$erp7sync_odoo_field = (string) ( $erp7sync_row['odoo'] ?? '' );
+				if ( '' === $erp7sync_odoo_field || in_array( $erp7sync_odoo_field, $erp7sync_reserved, true ) ) {
+					continue;
+				}
+
+				$erp7sync_value = erp7sync_read_mapped_value(
+					'order',
+					$order->get_id(),
+					(string) ( $erp7sync_row['wc'] ?? '' ),
+					(string) ( $erp7sync_row['source'] ?? 'meta' )
+				);
+
+				// null means the store has nothing for this field. Sending it
+				// would blank whatever Odoo already holds.
+				if ( null === $erp7sync_value ) {
+					continue;
+				}
+				$erp7sync_custom[ $erp7sync_odoo_field ] = $erp7sync_value;
+			}
+
+			if ( ! empty( $erp7sync_custom ) ) {
+				$order_vals = array_merge( $order_vals, $erp7sync_custom );
+				$this->logger->info(
+					sprintf( 'Order %d: applying %d custom mapped field(s)', $order->get_id(), count( $erp7sync_custom ) ),
+					'api'
+				);
 			}
 		}
 
@@ -2446,11 +2504,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// The most reliable way is to update order lines with price_unit, which triggers tax recalculation
 		$this->logger->info( sprintf( 'Order %d: Triggering tax recalculation for Odoo order %d', $order_id, $created_order_id ), 'api' );
 		
-		// Read all order lines to get their IDs and values
-		$order_lines_read = $this->call_method( 'sale.order.line', 'search_read', array( 
+		// Read all order lines to get their IDs and values.
+		$order_lines_read = $this->search_then_read(
+			'sale.order.line',
 			array( array( 'order_id', '=', $created_order_id ) ),
 			array( 'id', 'product_id', 'product_uom_qty', 'price_unit', 'tax_id', 'tax_ids' )
-		) );
+		);
 		
 		if ( ! is_wp_error( $order_lines_read ) && ! empty( $order_lines_read ) ) {
 			// Log what tax_ids are currently on each line
@@ -4400,10 +4459,54 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param array  $options Additional options.
 	 * @return array
 	 */
+	/**
+	 * Re-index arrays that are lists with gaps, recursively.
+	 *
+	 * An array whose keys are all integers is a list as far as Odoo is
+	 * concerned. If those keys are not sequential from zero, JSON encoding
+	 * turns it into an object and the call fails. Arrays with any string key
+	 * are left exactly as they are — those are argument maps such as
+	 * array( 'fields' => ... ), and re-indexing one would destroy it.
+	 *
+	 * @param mixed $value Value to normalize.
+	 * @return mixed
+	 */
+	private static function reindex_lists( $value ) {
+		if ( ! is_array( $value ) ) {
+			return $value;
+		}
+
+		foreach ( $value as $key => $item ) {
+			$value[ $key ] = self::reindex_lists( $item );
+		}
+
+		if ( array() === $value ) {
+			return $value;
+		}
+
+		foreach ( array_keys( $value ) as $key ) {
+			if ( ! is_int( $key ) ) {
+				return $value;
+			}
+		}
+
+		return array_values( $value );
+	}
+
 	private function prepare_json2_payload( $method, $params, $options = array() ) {
 		$method = sanitize_text_field( $method );
 		$payload = array();
 		$options = is_array( $options ) ? $options : array();
+
+		// Re-index every list before it can be encoded.
+		//
+		// array_unique() and array_filter() preserve keys, so a caller that
+		// filtered an id list hands over an array with holes; wp_json_encode()
+		// writes that as a JSON object, and Odoo answers "Invalid falsy real
+		// id" because the gaps read as false. Fixing it per call site is
+		// whack-a-mole — every future filter is the same bug — so normalize
+		// here, where every JSON-2 request passes.
+		$params = self::reindex_lists( $params );
 
 		switch ( $method ) {
 			case 'search':
@@ -6134,7 +6237,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return array|WP_Error Array of companies or WP_Error on failure.
 	 */
 	private function get_location_ids_for_warehouses( $warehouses, $call_options = array() ) {
-		$warehouse_ids = array_filter( array_unique( array_map( 'absint', (array) $warehouses ) ) );
+		// array_values(): a gapped array JSON-encodes as an object, which Odoo rejects.
+		$warehouse_ids = array_values( array_filter( array_unique( array_map( 'absint', (array) $warehouses ) ) ) );
 		if ( empty( $warehouse_ids ) ) {
 			return array();
 		}
@@ -6200,8 +6304,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return array|WP_Error Map of variant_id => quantities or WP_Error.
 	 */
 	private function get_variant_quantities_from_quants( $variant_ids, $location_ids, $call_options = array() ) {
-		$variant_ids = array_filter( array_unique( array_map( 'absint', (array) $variant_ids ) ) );
-		$location_ids = array_filter( array_unique( array_map( 'absint', (array) $location_ids ) ) );
+		// array_values(): a gapped array JSON-encodes as an object, which Odoo rejects.
+		$variant_ids = array_values( array_filter( array_unique( array_map( 'absint', (array) $variant_ids ) ) ) );
+		// array_values(): a gapped array JSON-encodes as an object, which Odoo rejects.
+		$location_ids = array_values( array_filter( array_unique( array_map( 'absint', (array) $location_ids ) ) ) );
 
 		if ( empty( $variant_ids ) || empty( $location_ids ) ) {
 			return array();
@@ -6364,7 +6470,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return array Map of variant_id => price.
 	 */
 	private function get_variants_pricelist_prices( $variant_ids, $call_options = array() ) {
-		$variant_ids = array_filter( array_unique( array_map( 'absint', (array) $variant_ids ) ) );
+		// array_values(): a gapped array JSON-encodes as an object, which Odoo rejects.
+		$variant_ids = array_values( array_filter( array_unique( array_map( 'absint', (array) $variant_ids ) ) ) );
 		if ( empty( $variant_ids ) ) {
 			return array();
 		}
@@ -6628,7 +6735,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						'name',
 						'email',
 						'phone',
-						'mobile',
+						// 'mobile' is deliberately absent: Odoo 19 removed it from
+						// res.partner, so asking for it makes the whole read fail
+						// with "Invalid field 'mobile'" — and the partner block came
+						// back empty while the import still reported success. Nothing
+						// in the plugin ever read the value, so dropping it costs
+						// nothing on older Odoo and fixes the read on 19+.
 						'street',
 						'street2',
 						'city',
@@ -6695,6 +6807,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				'id',
 				'name',
 				'partner_id',
+				// Billing and shipping partners must ride on this FIRST read. The
+				// connector's worker checks for them and re-reads the whole order
+				// when they are absent (ensureOrderPartnerIds) — and since this
+				// list never included them, that "only if needed" fallback fired
+				// on every single order: a measured, structural 2.0 sale.order.read
+				// per import instead of 1.
+				'partner_invoice_id',
+				'partner_shipping_id',
 				'date_order',
 				'state',
 				'amount_total',
@@ -7285,7 +7405,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				: array();
 			$all_template_value_ids = array_merge( $all_template_value_ids, $variant_value_ids );
 		}
-		$all_template_value_ids = array_unique( $all_template_value_ids );
+		// array_values(): a gapped array JSON-encodes as an object, which Odoo rejects.
+		$all_template_value_ids = array_values( array_unique( $all_template_value_ids ) );
 		
 		$this->logger->info( sprintf( '[Variant] Collected %d unique product.template.attribute.value IDs: %s', count( $all_template_value_ids ), implode( ', ', $all_template_value_ids ) ), 'api' );
 
@@ -7832,6 +7953,27 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			} else {
 				$vals['list_price'] = 1.0;
 				$this->logger->info( sprintf( '[Template] Variable product %d: template list_price set to 1.0; variant prices will be set on product.product', $product->get_id() ), 'api' );
+			}
+		}
+
+		// Mapped custom fields, applied last and never over a key this method
+		// computed. prepare_product_data() collects them; this is the only place
+		// they can reach Odoo, because $vals — not the prepared array — is what
+		// gets written.
+		if ( ! empty( $product_data['custom_fields'] ) && is_array( $product_data['custom_fields'] ) ) {
+			$erp7sync_applied = 0;
+			foreach ( $product_data['custom_fields'] as $erp7sync_field => $erp7sync_value ) {
+				if ( array_key_exists( $erp7sync_field, $vals ) ) {
+					continue;
+				}
+				$vals[ $erp7sync_field ] = $erp7sync_value;
+				$erp7sync_applied++;
+			}
+			if ( $erp7sync_applied ) {
+				$this->logger->info(
+					sprintf( 'Product %d: applying %d custom mapped field(s) to product.template', $product->get_id(), $erp7sync_applied ),
+					'api'
+				);
 			}
 		}
 
@@ -8406,6 +8548,45 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		return true;
+	}
+
+	/**
+	 * search_read in two calls, for models whose search_read is broken server-side.
+	 *
+	 * Some Odoo databases fail search_read on line models — sale.order.line and
+	 * account.move.line both return a bare "date_to" error here, while search,
+	 * read and search_count on the same model and domain all succeed. The field
+	 * is not on either model: it belongs to account_reports, so this is Odoo's
+	 * own search_read path failing, not a malformed request.
+	 *
+	 * search + read returns identical data for two round trips instead of one.
+	 * search_read is still tried first, so a healthy database pays nothing.
+	 *
+	 * @param string $model  Odoo model.
+	 * @param array  $domain Search domain.
+	 * @param array  $fields Fields to read.
+	 * @return array|WP_Error
+	 */
+	protected function search_then_read( $model, array $domain, array $fields ) {
+		$rows = $this->call_method( $model, 'search_read', array( $domain, $fields ) );
+		if ( ! is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		$this->logger->info(
+			sprintf( 'search_read failed on %s (%s); falling back to search + read', $model, $rows->get_error_message() ),
+			'api'
+		);
+
+		$ids = $this->call_method( $model, 'search', array( $domain ) );
+		if ( is_wp_error( $ids ) ) {
+			return $ids;
+		}
+		if ( empty( $ids ) || ! is_array( $ids ) ) {
+			return array();
+		}
+
+		return $this->call_method( $model, 'read', array( $ids, $fields ) );
 	}
 
 	/**

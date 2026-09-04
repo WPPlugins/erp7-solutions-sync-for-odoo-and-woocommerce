@@ -41,19 +41,33 @@ class ERP7Sync_Import_Single_Product_Job extends ERP7Sync_Job {
 
 		$logger->info( sprintf( 'Queue: Importing product template %d from Odoo', $this->product_template_id ), 'queue' );
 
-		// Check if product already exists
-		$args = array(
-			'limit' => 1,
-			'meta_query' => array(
-				array(
-					'key' => '_odoo_product_id',
-					'value' => $this->product_template_id,
-					'compare' => '=',
+		// Check if product already exists.
+		//
+		// get_posts(), not wc_get_products(): WC_Product_Query only understands
+		// the keys it maps itself and silently DROPS a raw meta_query, so this
+		// check returned the newest products in the store for every template id.
+		// The first product in the catalogue therefore matched every queued
+		// import, and each one was skipped as "already exists" against a product
+		// it had nothing to do with — after the first, queued imports did nothing.
+		//
+		// post_status 'any' because get_posts() defaults to 'publish' and a
+		// draft or private product still owns its Odoo link.
+		$existing_products = get_posts(
+			array(
+				'post_type'      => 'product',
+				'post_status'    => 'any',
+				'posts_per_page' => 1,
+				'fields'         => 'ids',
+				'no_found_rows'  => true,
+				'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Indexed lookup by Odoo id; this is the link.
+					array(
+						'key'     => '_odoo_product_id',
+						'value'   => $this->product_template_id,
+						'compare' => '=',
+					),
 				),
-			),
-			'return' => 'ids',
+			)
 		);
-		$existing_products = wc_get_products( $args );
 
 		if ( ! empty( $existing_products ) ) {
 			$logger->info( sprintf( 'Queue: Product template %d already exists, skipping', $this->product_template_id ), 'queue' );
@@ -88,10 +102,32 @@ class ERP7Sync_Import_Single_Product_Job extends ERP7Sync_Job {
 		$variants_count = 0;
 		$variants_count = (int) get_post_meta( $wc_product_id, '_odoo_variants_created', true );
 
+		// Logged as activity, not info: info rows are dropped unless the store
+		// turns on debug logging, so an import that worked left no trace on the
+		// Sync Logs screen. Only the failures persisted, which made a healthy
+		// run read as a wall of problems and gave the store owner no record of
+		// what actually synced — the case the 'activity' level exists for.
 		if ( $variants_count > 0 ) {
-			$logger->info( sprintf( 'Queue: Successfully imported product template %d -> WC Product %d with %d variant(s)', $this->product_template_id, $wc_product_id, $variants_count ), 'queue' );
+			$logger->activity(
+				sprintf(
+					/* translators: 1: product name, 2: WooCommerce product id, 3: number of variations */
+					__( 'Product imported from Odoo: %1$s → WooCommerce #%2$d, with %3$d variation(s).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					get_the_title( $wc_product_id ),
+					$wc_product_id,
+					$variants_count
+				),
+				'product-import'
+			);
 		} else {
-			$logger->info( sprintf( 'Queue: Successfully imported product template %d -> WC Product %d', $this->product_template_id, $wc_product_id ), 'queue' );
+			$logger->activity(
+				sprintf(
+					/* translators: 1: product name, 2: WooCommerce product id */
+					__( 'Product imported from Odoo: %1$s → WooCommerce #%2$d.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					get_the_title( $wc_product_id ),
+					$wc_product_id
+				),
+				'product-import'
+			);
 		}
 
 		return array(

@@ -212,6 +212,12 @@ class ERP7Sync_Cache_Manager {
 				erp7sync_flush_announcement_cache();
 			}
 			delete_transient( 'erp7sync_connector_pricing_plans' );
+			// The product field lists are cached outside $cache_types, but a
+			// merchant clearing every cache means them too — this is the lever
+			// they reach for after changing something in Odoo.
+			if ( function_exists( 'erp7sync_flush_product_field_caches' ) ) {
+				erp7sync_flush_product_field_caches();
+			}
 			return true;
 		}
 

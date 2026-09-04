@@ -25,7 +25,7 @@ class ERP7Sync_Dashboard {
 		
 		// Redirect to connection tab if not connected (safeguard)
 		if ( ! $is_connected ) {
-			wp_safe_redirect( admin_url( 'admin.php?page=wc-odoo-settings&tab=connection' ) );
+			wp_safe_redirect( erp7sync_admin_tab_url( 'settings', 'connection' ) );
 			exit;
 		}
 		
@@ -85,30 +85,43 @@ class ERP7Sync_Dashboard {
 						</span>
 						<span class="erp7sync-setup__chevron dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
 					</summary>
-					<ol class="erp7sync-setup__steps">
+					<?php
+					// One pill per area rather than a row each. The descriptions and
+					// the Set up / Review buttons collapse into the pill itself: the
+					// whole chip is the link, and its state carries the action, so
+					// three configured areas take one line instead of a stacked list.
+					// The description survives as the accessible name, which is where
+					// it belongs once the visible text is just the label.
+					?>
+					<ul class="erp7sync-setup__pills">
 						<?php foreach ( $erp7sync_steps as $erp7sync_i => $erp7sync_step ) : ?>
-							<li class="erp7sync-setup__step <?php echo ! empty( $erp7sync_step['done'] ) ? 'is-done' : ''; ?> <?php echo ( $erp7sync_next && $erp7sync_next['key'] === $erp7sync_step['key'] ) ? 'is-next' : ''; ?>">
-								<span class="erp7sync-setup__marker" aria-hidden="true">
-									<?php if ( ! empty( $erp7sync_step['done'] ) ) : ?>
-										<span class="dashicons dashicons-yes"></span>
-									<?php else : ?>
-										<?php echo (int) ( $erp7sync_i + 1 ); ?>
+							<?php
+							$erp7sync_is_done = ! empty( $erp7sync_step['done'] );
+							$erp7sync_is_next = $erp7sync_next && $erp7sync_next['key'] === $erp7sync_step['key'];
+							$erp7sync_action  = $erp7sync_is_done
+								? __( 'Review', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+								: __( 'Set up', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+							?>
+							<li class="erp7sync-setup__pill-item">
+								<a href="<?php echo esc_url( $erp7sync_step['url'] ); ?>"
+								   class="erp7sync-setup__pill <?php echo $erp7sync_is_done ? 'is-done' : ''; ?> <?php echo $erp7sync_is_next ? 'is-next' : ''; ?>"
+								   title="<?php echo esc_attr( $erp7sync_step['desc'] ); ?>"
+								   aria-label="<?php echo esc_attr( sprintf( '%1$s — %2$s. %3$s', $erp7sync_step['label'], $erp7sync_action, $erp7sync_step['desc'] ) ); ?>">
+									<span class="erp7sync-setup__marker" aria-hidden="true">
+										<?php if ( $erp7sync_is_done ) : ?>
+											<span class="dashicons dashicons-yes"></span>
+										<?php else : ?>
+											<?php echo (int) ( $erp7sync_i + 1 ); ?>
+										<?php endif; ?>
+									</span>
+									<span class="erp7sync-setup__pill-label"><?php echo esc_html( $erp7sync_step['label'] ); ?></span>
+									<?php if ( ! $erp7sync_is_done ) : ?>
+										<span class="erp7sync-setup__pill-cta"><?php echo esc_html( $erp7sync_action ); ?></span>
 									<?php endif; ?>
-								</span>
-								<span class="erp7sync-setup__body">
-									<a href="<?php echo esc_url( $erp7sync_step['url'] ); ?>" class="erp7sync-setup__link"><?php echo esc_html( $erp7sync_step['label'] ); ?></a>
-									<span class="erp7sync-setup__desc"><?php echo esc_html( $erp7sync_step['desc'] ); ?></span>
-								</span>
-								<span class="erp7sync-setup__action">
-									<?php if ( ! empty( $erp7sync_step['done'] ) ) : ?>
-										<a href="<?php echo esc_url( $erp7sync_step['url'] ); ?>" class="button button-small"><?php esc_html_e( 'Review', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
-									<?php else : ?>
-										<a href="<?php echo esc_url( $erp7sync_step['url'] ); ?>" class="button button-primary button-small"><?php esc_html_e( 'Set up', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
-									<?php endif; ?>
-								</span>
+								</a>
 							</li>
 						<?php endforeach; ?>
-					</ol>
+					</ul>
 				</details>
 			<?php endif; ?>
 			<!-- Statistics Cards -->
@@ -132,6 +145,9 @@ class ERP7Sync_Dashboard {
 						<div>
 							<h3 id="last-sync-time"><?php echo esc_html( $stats['last_sync'] ); ?></h3>
 							<p><?php esc_html_e( 'Last Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php if ( ! empty( $stats['last_sync_event'] ) ) : ?>
+								<p class="wc-odoo-stat-event" id="last-sync-event"><?php echo esc_html( $stats['last_sync_event'] ); ?></p>
+							<?php endif; ?>
 						</div>
 						<div class="wc-odoo-stat-icon" style="background: #ff6b35;">
 							<span class="dashicons dashicons-clock" style="font-size: 24px;"></span>
@@ -249,7 +265,7 @@ class ERP7Sync_Dashboard {
 
 				<?php if ( ! empty( $recent_syncs ) ) : ?>
 					<div style="margin-top: 15px; text-align: right;">
-						<a href="<?php echo esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=logs' ) ); ?>" class="button">
+						<a href="<?php echo esc_url( erp7sync_admin_tab_url( 'health', 'logs' ) ); ?>" class="button">
 							<?php esc_html_e( 'View All Logs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 						</a>
 					</div>
@@ -491,11 +507,18 @@ class ERP7Sync_Dashboard {
 			? erp7sync_get_last_sync_label()
 			: __( 'Never', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 
+		// Which sync produced that timestamp. "58 minutes ago" alone cannot
+		// distinguish a full product import from a single order going up.
+		$last_sync_event = function_exists( 'erp7sync_get_last_sync_context_label' )
+			? erp7sync_get_last_sync_context_label()
+			: '';
+
 		return array(
 			'orders' => array(
 				'synced' => (int) $orders_synced,
 			),
 			'last_sync' => $last_sync,
+			'last_sync_event' => $last_sync_event,
 		);
 	}
 

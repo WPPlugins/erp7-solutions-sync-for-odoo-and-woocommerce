@@ -67,14 +67,23 @@ class ERP7Sync_Order_Import {
 			$shipping = isset( $order['shipping'] ) && is_array( $order['shipping'] ) ? $order['shipping'] : array();
 			$customer_data = isset( $order['customer'] ) && is_array( $order['customer'] ) ? $order['customer'] : array();
 
-			// Customer: attach existing WP user by email only; otherwise keep as guest (customer_id = 0).
+			// Customer: always attach to an existing WP user with this email. When
+			// there is none, the "Customer accounts" setting on the Orders tab
+			// decides between creating one and leaving the order as a guest
+			// (customer_id = 0). Guest is the default, because creating
+			// storefront accounts from imported records is a visible change to a
+			// live store — Odoo contacts include suppliers and internal people,
+			// not only buyers.
 			if ( ! empty( $billing['email'] ) && is_email( $billing['email'] ) ) {
 				$user = get_user_by( 'email', $billing['email'] );
 				if ( $user ) {
 					$wc_order->set_customer_id( $user->ID );
 				} else {
-					$wc_order->set_customer_id( 0 );
-					$logger->info( sprintf( 'Order import: no WP user for %s; creating guest order', sanitize_email( $billing['email'] ) ), 'order-import' );
+					$erp7sync_new_id = self::maybe_create_customer( $billing, $logger );
+					$wc_order->set_customer_id( $erp7sync_new_id );
+					if ( ! $erp7sync_new_id ) {
+						$logger->info( sprintf( 'Order import: no WP user for %s; creating guest order', sanitize_email( $billing['email'] ) ), 'order-import' );
+					}
 				}
 			} else {
 				$wc_order->set_customer_id( 0 );
@@ -218,6 +227,27 @@ class ERP7Sync_Order_Import {
 				$wc_order->save();
 			}
 
+			// Store-defined field mappings, Odoo -> WooCommerce. Written before
+			// the status change below so a mapping failure cannot leave an order
+			// transitioned with its custom fields missing.
+			if ( function_exists( 'erp7sync_get_field_map_for' ) ) {
+				foreach ( erp7sync_get_field_map_for( 'order', 'import' ) as $erp7sync_row ) {
+					$erp7sync_odoo_key = $erp7sync_row['odoo'];
+					// Odoo omits fields it was not asked for; absent is not empty,
+					// so skip rather than blanking what WooCommerce already holds.
+					if ( ! is_array( $order ) || ! array_key_exists( $erp7sync_odoo_key, $order ) ) {
+						continue;
+					}
+					erp7sync_write_mapped_value(
+						'order',
+						$wc_order->get_id(),
+						$erp7sync_row['wc'],
+						$order[ $erp7sync_odoo_key ],
+						$erp7sync_row['source']
+					);
+				}
+			}
+
 			$status = isset( $order['status'] ) ? sanitize_text_field( $order['status'] ) : '';
 			if ( $status ) {
 				$status = str_replace( 'wc-', '', $status );
@@ -328,8 +358,9 @@ class ERP7Sync_Order_Import {
 	 * @param WC_Product      $product       Product.
 	 * @param array           $line          Line item from order_for_wc.
 	 * @param int             $odoo_order_id Parent Odoo sale.order id.
+	 * @param ERP7Sync_Logger|null $logger   Logger, when the caller has one.
 	 */
-	private function apply_odoo_meta_to_imported_product( $product, $line, $odoo_order_id = 0 ) {
+	private function apply_odoo_meta_to_imported_product( $product, $line, $odoo_order_id = 0, $logger = null ) {
 		if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
 			return;
 		}
@@ -353,6 +384,37 @@ class ERP7Sync_Order_Import {
 				erp7sync_update_product_meta( $product, '_erp7sync_product_id', $odoo_tpl );
 			} else {
 				$product->update_meta_data( '_erp7sync_product_id', $odoo_tpl );
+			}
+
+			// The product importer matches on _odoo_product_id, and the variable
+			// parent built by this same import already writes it. A simple
+			// product created here did not, so it stayed invisible to the
+			// importer: the next product run found nothing to match and created
+			// a second copy of a product this store already had.
+			//
+			// Not on a variation — there the template id belongs to the parent,
+			// and the variant id is kept in _erp7sync_variation_id above.
+			// Never re-point an existing link. This method also runs on the
+			// SKU-collision branch, where the product it lands on may already
+			// belong to a different Odoo template — overwriting there would
+			// hand one product's identity to another, and the product importer
+			// trusts this key. An empty link is safe to fill; a conflicting one
+			// is a data problem to report, not to silently resolve.
+			if ( ! $product->is_type( 'variation' ) ) {
+				$erp7sync_existing_link = absint( $product->get_meta( '_odoo_product_id' ) );
+				if ( ! $erp7sync_existing_link ) {
+					$product->update_meta_data( '_odoo_product_id', (string) $odoo_tpl );
+				} elseif ( $erp7sync_existing_link !== $odoo_tpl && $logger ) {
+					$logger->warning(
+						sprintf(
+							'Order import: product %d is already linked to Odoo template %d; leaving it alone rather than re-pointing it at %d.',
+							$product->get_id(),
+							$erp7sync_existing_link,
+							$odoo_tpl
+						),
+						'order-import'
+					);
+				}
 			}
 		} elseif ( $odoo_id > 0 && ! $product->get_meta( '_erp7sync_product_id' ) ) {
 			// No template id available (older service build). Better to leave the
@@ -673,7 +735,7 @@ class ERP7Sync_Order_Import {
 			$existing_id = wc_get_product_id_by_sku( $sku );
 			$product     = wc_get_product( $existing_id );
 			if ( $product && ( $product->is_type( 'simple' ) || $product->is_type( 'variable' ) || $product->is_type( 'variation' ) ) ) {
-				$this->apply_odoo_meta_to_imported_product( $product, $line, $odoo_order_id );
+				$this->apply_odoo_meta_to_imported_product( $product, $line, $odoo_order_id, $logger );
 				return $product;
 			}
 			return false;
@@ -764,7 +826,7 @@ class ERP7Sync_Order_Import {
 			}
 		}
 
-		$this->apply_odoo_meta_to_imported_product( $product, $line, $odoo_order_id );
+		$this->apply_odoo_meta_to_imported_product( $product, $line, $odoo_order_id, $logger );
 
 		$logger->info( sprintf( 'Order import: created WC product %d from line (SKU: %s, Odoo ID: %d)', $product->get_id(), $sku, $odoo_id ), 'order-import' );
 		return $product;
@@ -842,5 +904,95 @@ class ERP7Sync_Order_Import {
 			}
 		}
 		return sanitize_text_field( $label );
+	}
+
+	/**
+	 * Create a customer account for an imported order, when the store asks for it.
+	 *
+	 * Returns the new user id, or 0 to leave the order as a guest — so a caller
+	 * can pass the result straight to set_customer_id() either way.
+	 *
+	 * Deliberately uses wp_insert_user() rather than wc_create_new_customer():
+	 * the latter can send WooCommerce's "your account has been created" email,
+	 * and a bulk import would mail every historical customer at once. The
+	 * account gets a random password nobody holds; the customer sets one through
+	 * "lost password" if they ever sign in.
+	 *
+	 * @param array  $billing Billing block from the Odoo payload.
+	 * @param object $logger  Plugin logger.
+	 * @return int User id, or 0 for a guest order.
+	 */
+	private static function maybe_create_customer( $billing, $logger ) {
+		if ( function_exists( 'erp7sync_get_setting' ) ) {
+			$enabled = 'yes' === erp7sync_get_setting( 'order_import_create_customer', 'no' );
+		} else {
+			$settings = get_option( 'erp7sync_integration_settings', array() );
+			$enabled  = is_array( $settings ) && 'yes' === ( $settings['order_import_create_customer'] ?? 'no' );
+		}
+		if ( ! $enabled ) {
+			return 0;
+		}
+
+		$email = sanitize_email( $billing['email'] ?? '' );
+		if ( ! $email || ! is_email( $email ) ) {
+			return 0;
+		}
+		// Re-check under the setting: another import in the same run may have
+		// created this account a moment ago.
+		$existing = get_user_by( 'email', $email );
+		if ( $existing ) {
+			return (int) $existing->ID;
+		}
+
+		$base  = sanitize_user( current( explode( '@', $email ) ), true );
+		$login = $base !== '' ? $base : 'customer';
+		$i     = 1;
+		while ( username_exists( $login ) ) {
+			$login = $base . '-' . ++$i;
+		}
+
+		$user_id = wp_insert_user(
+			array(
+				'user_login'   => $login,
+				'user_email'   => $email,
+				'user_pass'    => wp_generate_password( 24, true ),
+				'first_name'   => sanitize_text_field( $billing['first_name'] ?? '' ),
+				'last_name'    => sanitize_text_field( $billing['last_name'] ?? '' ),
+				'display_name' => trim( sanitize_text_field( ( $billing['first_name'] ?? '' ) . ' ' . ( $billing['last_name'] ?? '' ) ) ),
+				'role'         => 'customer',
+			)
+		);
+
+		if ( is_wp_error( $user_id ) ) {
+			$logger->warning(
+				sprintf( 'Order import: could not create a customer for %s (%s); importing as a guest order', $email, $user_id->get_error_message() ),
+				'order-import'
+			);
+			return 0;
+		}
+
+		// Billing details on the account, so the customer sees them prefilled.
+		foreach ( array(
+			'billing_first_name' => $billing['first_name'] ?? '',
+			'billing_last_name'  => $billing['last_name'] ?? '',
+			'billing_company'    => $billing['company'] ?? '',
+			'billing_email'      => $email,
+			'billing_phone'      => $billing['phone'] ?? '',
+			'billing_address_1'  => $billing['address_1'] ?? '',
+			'billing_address_2'  => $billing['address_2'] ?? '',
+			'billing_city'       => $billing['city'] ?? '',
+			'billing_state'      => $billing['state'] ?? '',
+			'billing_postcode'   => $billing['postcode'] ?? '',
+			'billing_country'    => $billing['country'] ?? '',
+		) as $meta_key => $meta_value ) {
+			if ( '' !== $meta_value ) {
+				update_user_meta( $user_id, $meta_key, sanitize_text_field( $meta_value ) );
+			}
+		}
+		update_user_meta( $user_id, '_erp7sync_created_by_import', 'yes' );
+
+		$logger->info( sprintf( 'Order import: created customer #%d for %s', $user_id, $email ), 'order-import' );
+
+		return (int) $user_id;
 	}
 }
