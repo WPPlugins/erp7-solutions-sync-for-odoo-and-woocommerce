@@ -161,7 +161,9 @@
 .erp7sync-status-checkbox-box {
     display: flex;
     flex-wrap: wrap;
-    gap: 12px 20px;
+    /* Wide enough for a switch's focus ring (2px outline at 2px offset) to sit
+       in the gap rather than over the label beside it. */
+    gap: 12px 24px;
     max-width: 640px;
     padding: 14px 16px;
     border: 1px solid #dcdcde;
@@ -172,9 +174,15 @@
 .erp7sync-status-checkbox-box .erp7sync-check-label {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     margin: 0;
     white-space: nowrap;
+    /* The label must not shrink. Its text is nowrap, so a shrunk box does not
+       wrap the words — it overflows them into the next item, and the status
+       after it ends up printed across a neighbouring switch. Holding natural
+       width makes the row wrap to a second line instead, which is what
+       flex-wrap on the container was for. */
+    flex-shrink: 0;
 }
 
 .erp7sync-status-checkbox-box input[type="checkbox"] {
@@ -774,7 +782,17 @@
     color: #721c24;
 }
 
-/* Progress Bars and Loading States */
+/* Progress bars and loading states.
+ *
+ * One component for every sync: Products, Inventory, Orders (both directions)
+ * and Customers. Markup is always
+ *   <div class="wc-odoo-progress-bar erp7sync-progress-fluid">
+ *     <div class="wc-odoo-progress-fill" style="width:N%"></div>
+ *   </div>
+ *   <p class="wc-odoo-progress-text">…</p>
+ * with the id on the fill, so the pollers only set its width. The tabs used to
+ * each roll their own: a blue inline-styled 24px bar on Products, this one on
+ * Orders, and the purple widget bar in the corner — three bars for one idea. */
 .wc-odoo-progress-bar {
     /* width: 300px; */
     height: 20px;
@@ -787,7 +805,8 @@
 
 .wc-odoo-progress-fill {
     height: 100%;
-    background: linear-gradient(90deg, #007cba 0%, #006ba1 100%);
+    /* The plugin's own colour, the same one the floating sync widget uses. */
+    background: linear-gradient(90deg, #714B67 0%, #5d3d55 100%);
     border-radius: 10px;
     transition: width 0.3s ease;
     position: relative;
@@ -802,6 +821,51 @@
     bottom: 0;
     background: linear-gradient(90deg, transparent, rgba(255,255,255,0.3), transparent);
     animation: progress-shine 2s infinite;
+}
+
+/* Icon and label in every sync button, Start or Stop.
+ *
+ * The button is the flex row, so the two are centred against each other
+ * whatever the theme's line-height is. vertical-align on the dashicon — the
+ * usual trick — left the upload icon sitting a pixel or two below its label. */
+.erp7sync-sync-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+}
+.erp7sync-sync-btn .dashicons {
+    font-size: 16px;
+    width: 16px;
+    height: 16px;
+    line-height: 1;
+    margin: 0;
+    vertical-align: middle;
+}
+/* The panel a sync's progress lives in — same frame on every tab. */
+.wc-odoo-settings .erp7sync-progress-panel {
+    margin-top: 16px;
+    padding: 14px 16px;
+    background: #fff;
+    border: 1px solid #e2e4e7;
+    border-radius: 6px;
+}
+.wc-odoo-settings .erp7sync-progress-panel > h3 {
+    margin: 0 0 8px;
+    font-size: 14px;
+}
+.wc-odoo-settings .erp7sync-progress-panel p {
+    margin: 6px 0;
+    font-size: 13px;
+}
+
+/* The row of Start/Stop buttons above a sync's progress. */
+.wc-odoo-settings .erp7sync-sync-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
 }
 
 .wc-odoo-progress-text {
@@ -3272,6 +3336,22 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
     flex-shrink: 0;
 }
 .wc-odoo-settings .erp7sync-row-select { max-width: 150px; }
+
+/* A settings row whose control is too wide to sit beside its label.
+   erp7sync-setting-row__control is flex-shrink: 0, so a 640px control squeezes
+   the label column to nothing — one word per line. A status grid belongs under
+   its description, full width, not beside it. */
+.wc-odoo-settings .erp7sync-setting-row--stacked {
+    display: block;
+}
+.wc-odoo-settings .erp7sync-setting-row--stacked .erp7sync-setting-row__text {
+    display: block;
+    max-width: 70ch;
+}
+.wc-odoo-settings .erp7sync-setting-row--stacked .erp7sync-setting-row__control {
+    display: block;
+    margin-top: 12px;
+}
 
 /* Sub-settings belonging to the row above: indented, and quieter, so they
    read as detail of that row rather than as rows in their own right. */

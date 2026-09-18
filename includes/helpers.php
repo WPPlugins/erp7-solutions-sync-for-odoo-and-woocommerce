@@ -202,6 +202,24 @@ function erp7sync_order_export_running() {
  *
  * @param bool $running Whether an export is in progress.
  */
+/**
+ * Keep a working export's flag alive.
+ *
+ * The flag is a transient with a 30-minute life, which is shorter than a real
+ * export: a 3,800-order run passed the half hour and the flag simply expired.
+ * The widget stopped showing the run, the Orders tab read "not running", and
+ * the five-minute idle rule then cleared the run's counters — all while orders
+ * were still going out.
+ *
+ * Deliberately not erp7sync_set_order_export_running( true ): that treats a
+ * missing flag as the start of a new run and resets the run's console log.
+ *
+ * @return void
+ */
+function erp7sync_touch_order_export_running() {
+	set_transient( 'erp7sync_order_export_running', 1, 30 * MINUTE_IN_SECONDS );
+}
+
 function erp7sync_set_order_export_running( $running ) {
 	if ( $running ) {
 		// Only a not-running -> running transition starts a new run. This is
@@ -274,6 +292,34 @@ function erp7sync_sync_flows() {
 }
 
 /**
+ * Whether a product import is still being started.
+ *
+ * Starting a run reads every product ID from Odoo and queues them, and only
+ * then marks the run as running — on a large catalogue that is a long wait in
+ * which no other admin page knew anything had started. The request that starts
+ * the run sets this marker first and removes it when it returns.
+ *
+ * @return bool
+ */
+function erp7sync_product_import_preparing() {
+	return (bool) get_transient( 'erp7sync_product_import_preparing' );
+}
+
+/**
+ * Which realtime sync is still being started, if any.
+ *
+ * The Product sync and Import Inventories/Prices buttons collect their products
+ * and queue a row for each before they set the realtime flag. The request that
+ * starts the run sets this marker first and removes it when it ends.
+ *
+ * @return string 'products', 'inventory', 'media', or '' when none is starting.
+ */
+function erp7sync_realtime_sync_preparing() {
+	$type = get_transient( 'erp7sync_realtime_sync_preparing' );
+	return in_array( $type, array( 'products', 'inventory', 'media' ), true ) ? $type : '';
+}
+
+/**
  * Whether a given flow is currently running.
  *
  * @param string $flow Flow key from erp7sync_sync_flows().
@@ -299,8 +345,25 @@ function erp7sync_sync_flow_running( $flow ) {
 	// product catalogue once had 12,386 items queued against it.
 	//
 	// So a pending batch counts as running whatever the flag says.
+	if ( ! $flagged && 'realtime_sync' !== $flow && ! empty( $config['queue_type'] ) && class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		// A flag is a single option or a transient with a lifetime; the rows are
+		// the work itself. An order export outlived its 30-minute flag and
+		// vanished from the widget while it was still sending orders.
+		$erp7sync_queue = new ERP7Sync_Api_Queue();
+		if ( method_exists( $erp7sync_queue, 'count_live_work' ) && (int) $erp7sync_queue->count_live_work( $config['queue_type'] ) > 0 ) {
+			return true;
+		}
+	}
+
 	if ( ! $flagged && 'realtime_sync' === $flow ) {
-		return erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0;
+		if ( erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0 ) {
+			return true;
+		}
+		// Rows still in flight on the run's API queue are running too. The start
+		// buttons already refuse on them, so reading the flag alone left the widget
+		// showing nothing while the buttons said a sync was running.
+		$erp7sync_rt_queue = function_exists( 'erp7sync_realtime_queue_type' ) ? erp7sync_realtime_queue_type() : '';
+		return '' !== $erp7sync_rt_queue && erp7sync_queue_outstanding( $erp7sync_rt_queue ) > 0;
 	}
 
 	return $flagged;
@@ -342,6 +405,37 @@ function erp7sync_background_items_pending( $action ) {
 	}
 
 	return $items;
+}
+
+/**
+ * Delete every queued batch of a WP_Background_Process action.
+ *
+ * WP_Background_Process::cancel_process() deletes one batch. A run that was
+ * queued several times over — the scheduled stock run once stacked eight full
+ * catalogues — kept working through the rest after Stop.
+ *
+ * @param string $action Background process action id, e.g. 'odoo_wc_realtime_sync'.
+ * @return int Batches deleted.
+ */
+function erp7sync_delete_background_batches( $action ) {
+	global $wpdb;
+
+	$action = preg_replace( '/[^a-z0-9_]/i', '', (string) $action );
+	if ( '' === $action ) {
+		return 0;
+	}
+
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Live state.
+	$names = $wpdb->get_col(
+		$wpdb->prepare(
+			"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s",
+			$wpdb->esc_like( 'wp_' . $action . '_batch_' ) . '%'
+		)
+	);
+	foreach ( (array) $names as $name ) {
+		delete_option( $name );
+	}
+	return count( (array) $names );
 }
 
 /**
@@ -831,6 +925,8 @@ function erp7sync_realtime_queue_type() {
 			return 'inventory_sync';
 		case 'products':
 			return 'product_import';
+		case 'media':
+			return 'product_import_extras';
 		default:
 			return '';
 	}
@@ -867,6 +963,8 @@ function erp7sync_realtime_flow_label() {
 			return __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 		case 'products':
 			return __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		case 'media':
+			return __( 'Importing media', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 		default:
 			return __( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 	}
@@ -954,6 +1052,30 @@ function erp7sync_suggest_database_from_url( $url ) {
  * @param string $type Queue type constant, e.g. ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT.
  * @return bool True when work of this type may be queued and processed.
  */
+/**
+ * WooCommerce order statuses the store exports to Odoo.
+ *
+ * The Orders tab calls this "Export order statuses", and says it covers every
+ * route after checkout. The Export Orders button did not read it: it queued
+ * every unsynced order, cancelled and failed ones included.
+ *
+ * @return string[] Status slugs without the wc- prefix.
+ */
+function erp7sync_export_order_statuses() {
+	$statuses = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
+	if ( ! is_array( $statuses ) || empty( $statuses ) ) {
+		$statuses = array( 'processing', 'completed' );
+	}
+	$clean = array();
+	foreach ( $statuses as $status ) {
+		$status = sanitize_key( (string) $status );
+		if ( '' !== $status ) {
+			$clean[] = 'wc-' === substr( $status, 0, 3 ) ? substr( $status, 3 ) : $status;
+		}
+	}
+	return array_values( array_unique( $clean ) );
+}
+
 function erp7sync_flow_enabled( $type ) {
 	$settings = get_option( 'erp7sync_integration_settings', array() );
 	$settings = is_array( $settings ) ? $settings : array();
@@ -1003,8 +1125,13 @@ function erp7sync_flow_enabled( $type ) {
 			break;
 
 		case 'product_import':
-		case 'product_import_extras':
 			$enabled = $on( 'product_sync_enabled', 'yes' );
+			break;
+
+		case 'product_import_extras':
+			// Images-only on Media queues extras without the product-import master.
+			$enabled = $on( 'product_sync_enabled', 'yes' )
+				|| ( function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run() );
 			break;
 
 		case 'inventory_sync':
@@ -1187,6 +1314,72 @@ function erp7sync_is_orphan_sku_lookup_error( $message ) {
 	return '' !== (string) $message && false !== stripos( (string) $message, 'already present in the lookup table' );
 }
 
+/**
+ * Run an order import without WooCommerce's order side effects.
+ *
+ * Creating an imported order and setting its status (Processing, Completed…)
+ * fires what WooCommerce does for a sale made in the shop: the new-order and
+ * customer order emails go out, and the ordered quantities come off stock. For
+ * an order that already happened in Odoo neither is wanted — customers were
+ * emailed about old orders, and stock Odoo had already deducted (and the
+ * inventory sync owns) was deducted again — and every email is a mail send
+ * inside the import, often the slowest thing it does.
+ *
+ * Both are off for the duration of the callback and restored after, including
+ * when it throws. Nested calls keep them off until the outermost one ends.
+ *
+ * @param callable $callback Work that creates or updates imported orders.
+ * @return mixed What the callback returns.
+ */
+function erp7sync_without_order_side_effects( callable $callback ) {
+	static $depth     = 0;
+	static $email_ids = array();
+
+	$switches = array(
+		'woocommerce_can_reduce_order_stock'                 => '__return_false',
+		'woocommerce_payment_complete_reduce_order_stock'    => '__return_false',
+		'woocommerce_can_restore_order_stock'                => '__return_false',
+		'woocommerce_prevent_adjust_line_item_product_stock' => '__return_true',
+		// Deferred emails are sent at shutdown, after the switch is off again.
+		'woocommerce_defer_transactional_emails'             => '__return_false',
+	);
+
+	if ( 0 === $depth ) {
+		$email_ids = array();
+		if ( function_exists( 'WC' ) && WC() && is_callable( array( WC(), 'mailer' ) ) ) {
+			$erp7sync_mailer = WC()->mailer();
+			if ( $erp7sync_mailer && is_callable( array( $erp7sync_mailer, 'get_emails' ) ) ) {
+				foreach ( (array) $erp7sync_mailer->get_emails() as $erp7sync_email ) {
+					if ( is_object( $erp7sync_email ) && ! empty( $erp7sync_email->id ) ) {
+						$email_ids[] = (string) $erp7sync_email->id;
+					}
+				}
+			}
+		}
+		foreach ( $switches as $erp7sync_hook => $erp7sync_fn ) {
+			add_filter( $erp7sync_hook, $erp7sync_fn, 999 );
+		}
+		foreach ( $email_ids as $erp7sync_id ) {
+			add_filter( 'woocommerce_email_enabled_' . $erp7sync_id, '__return_false', 999 );
+		}
+	}
+
+	++$depth;
+	try {
+		return $callback();
+	} finally {
+		--$depth;
+		if ( 0 === $depth ) {
+			foreach ( $switches as $erp7sync_hook => $erp7sync_fn ) {
+				remove_filter( $erp7sync_hook, $erp7sync_fn, 999 );
+			}
+			foreach ( $email_ids as $erp7sync_id ) {
+				remove_filter( 'woocommerce_email_enabled_' . $erp7sync_id, '__return_false', 999 );
+			}
+		}
+	}
+}
+
 function erp7sync_is_transient_sync_failure( $message ) {
 	$message = strtolower( trim( (string) $message ) );
 	if ( '' === $message ) {
@@ -1311,6 +1504,13 @@ function erp7sync_finalize_completed_syncs() {
 		if ( $outstanding > 0 ) {
 			continue;
 		}
+		// The scheduled stock run works on the background processor, not the queue:
+		// an empty queue says nothing about it while its batches remain. Clearing the
+		// flag then did nothing — the batches keep the flow running — except announce
+		// a completion that had not happened.
+		if ( 'realtime_sync' === $key && erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0 ) {
+			continue;
+		}
 
 		$done   = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_COMPLETED );
 		$failed = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_FAILED );
@@ -1413,9 +1613,14 @@ function erp7sync_get_active_syncs() {
 
 	// Quota-skip counters are written by capped free-plan runs and then linger in
 	// the options table. On an unlimited plan they are stale by definition, so
-	// never surface a "free plan limit" note to a paying store. Reads the cached
-	// usage summary only — no remote call on this polled path.
-	$usage     = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	// never surface a "free plan limit" note to a paying store.
+	//
+	// Cached read only. This function runs on admin_footer of every admin screen
+	// (via the sync widget) and on every progress poll; erp7sync_get_usage()
+	// blocks on a 10s HTTP call once its cache expires, which made an ordinary
+	// page load wait on the connector. The comment here used to claim this was
+	// already a cached read. It was not.
+	$usage     = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
 	$unlimited = is_array( $usage ) && ! empty( $usage['unlimited'] );
 
 	// Two flows can drive the SAME queue — most often product_import together
@@ -1434,9 +1639,10 @@ function erp7sync_get_active_syncs() {
 		if ( 'realtime_sync' === $key ) {
 			$queue_type   = erp7sync_realtime_queue_type();
 			$realtime_map = array(
-				'product_export'  => __( 'Product export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-				'inventory_sync'  => __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-				'product_import'  => __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'product_export'         => __( 'Product export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'inventory_sync'         => __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'product_import'         => __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'product_import_extras'  => __( 'Importing media', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			);
 			if ( isset( $realtime_map[ $queue_type ] ) ) {
 				$label = $realtime_map[ $queue_type ];
@@ -1454,19 +1660,39 @@ function erp7sync_get_active_syncs() {
 		$remaining = (int) get_option( $config['prefix'] . '_remaining', 0 );
 		$failed    = (int) get_option( $config['prefix'] . '_failed', 0 );
 
-		// Queue counts are the source of truth when rows exist — the options
-		// drift when a run is interrupted.
-		if ( $queue_type && class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		// A realtime run on the background processor — the scheduled stock run — is
+		// measured by the items still in its batches. It has no queue rows, so the
+		// queue counts below were an earlier, finished Import Inventories run: every
+		// row done, none remaining, and the widget showed "19999/19999" with a Stop
+		// button for a run that was still working, or had stalled.
+		$erp7sync_batches = ( 'realtime_sync' === $key ) ? erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) : 0;
+		if ( $erp7sync_batches > 0 ) {
+			$remaining = max( $erp7sync_batches, erp7sync_background_items_pending( 'odoo_wc_realtime_sync' ) );
+			if ( $total < $remaining ) {
+				$total = $remaining + max( 0, (int) get_option( $config['prefix'] . '_processed', 0 ) );
+			}
+		} elseif ( $queue_type && class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			// Queue counts are the source of truth when rows exist — the options
+			// drift when a run is interrupted.
 			$queue = new ERP7Sync_Api_Queue();
 			// count_pending() ignores rows in retry backoff (available_at in the
 			// future); count them by status instead so a backing-off run doesn't
 			// read as finished.
-			$pending    = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_PENDING );
-			$processing = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_PROCESSING );
-			$awaiting   = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
-			$deferred   = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
-			$done       = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_COMPLETED );
-			$queue_fail = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_FAILED );
+			// Rows of THIS run when the flow stamped its start. Without it, an
+			// earlier run's completed and failed rows joined the totals: a 3,942
+			// order export opened as "3,996", with 16 failures from an hour before.
+			$erp7sync_since = (string) get_option( $config['prefix'] . '_started_at', '' );
+			$erp7sync_count = function ( $status ) use ( $queue, $queue_type, $erp7sync_since ) {
+				return '' !== $erp7sync_since && method_exists( $queue, 'count_by_status_since' )
+					? (int) $queue->count_by_status_since( $queue_type, $status, $erp7sync_since )
+					: (int) $queue->count_by_status( $queue_type, $status );
+			};
+			$pending    = $erp7sync_count( ERP7Sync_Api_Queue::STATUS_PENDING );
+			$processing = $erp7sync_count( ERP7Sync_Api_Queue::STATUS_PROCESSING );
+			$awaiting   = $erp7sync_count( ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
+			$deferred   = $erp7sync_count( ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
+			$done       = $erp7sync_count( ERP7Sync_Api_Queue::STATUS_COMPLETED );
+			$queue_fail = $erp7sync_count( ERP7Sync_Api_Queue::STATUS_FAILED );
 			$queue_all  = $pending + $processing + $awaiting + $deferred + $done + $queue_fail;
 			if ( $queue_all > 0 ) {
 				$total     = $queue_all;
@@ -1510,6 +1736,61 @@ function erp7sync_get_active_syncs() {
 			'batch_total'   => (int) get_option( $config['prefix'] . '_batch_total', 0 ),
 			'quota_skipped' => $unlimited ? 0 : (int) get_option( $config['prefix'] . '_quota_skipped', 0 ),
 		);
+	}
+
+	// A product import still being started is listed too, so a page loaded while
+	// the IDs are read and queued shows the run instead of nothing.
+	if ( ! isset( $seen_queue_types['product_import'] ) && erp7sync_product_import_preparing() ) {
+		$active[] = array(
+			'key'           => 'product_import',
+			'keys'          => array( 'product_import' ),
+			'label'         => __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'note'          => __( 'Preparing — reading products from Odoo…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'preparing'     => true,
+			'total'         => 0,
+			'completed'     => 0,
+			'remaining'     => 0,
+			'failed'        => 0,
+			'percent'       => 0,
+			'batch_total'   => 0,
+			'quota_skipped' => 0,
+		);
+	}
+
+	// The same for the Product sync and Import Inventories/Prices buttons.
+	$erp7sync_rt_preparing = erp7sync_realtime_sync_preparing();
+	if ( '' !== $erp7sync_rt_preparing ) {
+		$erp7sync_rt_listed = false;
+		foreach ( $active as $erp7sync_row ) {
+			$erp7sync_row_keys = isset( $erp7sync_row['keys'] ) ? (array) $erp7sync_row['keys'] : array();
+			if ( in_array( 'realtime_sync', $erp7sync_row_keys, true )
+				|| ( 'products' === $erp7sync_rt_preparing && in_array( 'product_import', $erp7sync_row_keys, true ) ) ) {
+				$erp7sync_rt_listed = true;
+				break;
+			}
+		}
+		if ( ! $erp7sync_rt_listed ) {
+			$active[] = array(
+				'key'           => 'realtime_sync',
+				'keys'          => array( 'realtime_sync' ),
+				'label'         => 'inventory' === $erp7sync_rt_preparing
+					? __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					: ( 'media' === $erp7sync_rt_preparing
+						? __( 'Importing media', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						: __( 'Product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+				'note'          => 'media' === $erp7sync_rt_preparing
+					? __( 'Preparing — finding products to import images for…', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					: __( 'Preparing — collecting products…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'preparing'     => true,
+				'total'         => 0,
+				'completed'     => 0,
+				'remaining'     => 0,
+				'failed'        => 0,
+				'percent'       => 0,
+				'batch_total'   => 0,
+				'quota_skipped' => 0,
+			);
+		}
 	}
 
 	return $active;
@@ -1557,11 +1838,22 @@ function erp7sync_stop_sync_flow( $flow ) {
 		'customer_export' => 'ERP7Sync_Customer_Export',
 		'realtime_sync'   => 'ERP7Sync_Realtime_Sync',
 	);
-	if ( ! empty( $processors[ $flow ] ) && class_exists( $processors[ $flow ] ) ) {
+	// erp7sync_ensure_class(), not class_exists(): the realtime and product import
+	// processors load lazily and are not loaded on the Stop request, so a bare
+	// class_exists() was false, cancel_process() never ran, and Stop left every
+	// background batch working — then refused the next run as "already running".
+	if ( ! empty( $processors[ $flow ] )
+		&& ( class_exists( $processors[ $flow ] ) || ( function_exists( 'erp7sync_ensure_class' ) && erp7sync_ensure_class( $processors[ $flow ] ) ) ) ) {
 		$processor = new $processors[ $flow ]();
 		if ( method_exists( $processor, 'cancel_process' ) ) {
 			$processor->cancel_process();
 		}
+	}
+	if ( 'realtime_sync' === $flow ) {
+		// Whether or not the processor could be loaded: no batch may survive Stop,
+		// and a worker holding one must not save it back.
+		set_transient( 'erp7sync_realtime_sync_cancelled', 1, 10 * MINUTE_IN_SECONDS );
+		$deleted += erp7sync_delete_background_batches( 'odoo_wc_realtime_sync' );
 	}
 
 	// Mark the store as just-stopped. Work already handed to the connector keeps
@@ -1597,6 +1889,10 @@ function erp7sync_stop_sync_flow( $flow ) {
 	update_option( $config['prefix'] . '_remaining', 0 );
 	update_option( $config['prefix'] . '_count', 0 );
 	update_option( $config['prefix'] . '_completed_at', current_time( 'mysql' ) );
+
+	if ( 'product_import_extras' === $queue_type || 'media' === (string) get_option( 'erp7sync_realtime_sync_type', '' ) ) {
+		delete_option( 'erp7sync_image_import_run' );
+	}
 
 	// Batch-cap bookkeeping is keyed by queue type for the realtime variants and
 	// by flow prefix elsewhere; clear both so the next run doesn't inherit a
@@ -2335,7 +2631,7 @@ add_action( 'admin_enqueue_scripts', 'erp7sync_enqueue_zoho_salesiq_admin', 20 )
 function erp7sync_free_tier_info_message() {
 	// Server-reported per-bucket usage is authoritative; check it FIRST (the
 	// local order counter goes null whenever catalog features are active).
-	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
 	if ( is_array( $usage ) && ! empty( $usage['unlimited'] ) ) {
 		return sprintf(
 			/* translators: %s: Features tab link */
@@ -2750,8 +3046,73 @@ function erp7sync_get_usage( $force_refresh = false ) {
 	}
 
 	set_transient( 'erp7sync_usage_summary', $data, 5 * MINUTE_IN_SECONDS );
+	// Keep the last good answer past the cache window so the polled paths have
+	// something to show without going to the network. Not autoloaded: it is
+	// read on admin screens only.
+	update_option( 'erp7sync_usage_summary_last', $data, false );
 	return $data;
 }
+
+/**
+ * The usage summary, without ever going to the network.
+ *
+ * erp7sync_get_usage() blocks on a 10s HTTP call whenever its 5-minute cache
+ * has expired — twice that if the token needs refreshing first. That is fine
+ * on a page the admin opened to see billing state, and wrong everywhere else:
+ * it was being called from admin_footer on EVERY admin screen (via the sync
+ * widget) and from the progress poller, so an ordinary page load could stall
+ * for ten seconds on a connector that was busy serving that store's own sync.
+ *
+ * This returns the cached value, falling back to the last good answer, and
+ * asks for a refresh in the background when both are stale. Callers that
+ * genuinely need current data still call erp7sync_get_usage() directly.
+ *
+ * @return array|null Summary array, or null when nothing has ever been fetched.
+ */
+function erp7sync_get_usage_cached() {
+	$cached = get_transient( 'erp7sync_usage_summary' );
+	if ( is_array( $cached ) ) {
+		return $cached;
+	}
+
+	// 'unavailable' is the negative cache: the service was asked recently and
+	// could not answer. Do not ask again here, and do not schedule a refresh.
+	if ( false !== $cached ) {
+		$last = get_option( 'erp7sync_usage_summary_last', null );
+		return is_array( $last ) ? $last : null;
+	}
+
+	erp7sync_schedule_usage_refresh();
+
+	$last = get_option( 'erp7sync_usage_summary_last', null );
+	return is_array( $last ) ? $last : null;
+}
+
+/**
+ * Ask for the usage summary to be refreshed out of band.
+ *
+ * Throttled, because every admin page load and every progress poll reaches
+ * this once the cache expires and one refresh serves all of them.
+ *
+ * @return void
+ */
+function erp7sync_schedule_usage_refresh() {
+	if ( get_transient( 'erp7sync_usage_refresh_pending' ) ) {
+		return;
+	}
+	set_transient( 'erp7sync_usage_refresh_pending', 1, MINUTE_IN_SECONDS );
+
+	if ( function_exists( 'as_schedule_single_action' ) && function_exists( 'as_next_scheduled_action' ) ) {
+		if ( ! as_next_scheduled_action( 'erp7sync_refresh_usage', array(), 'odoo-connector' ) ) {
+			as_schedule_single_action( time() + 5, 'erp7sync_refresh_usage', array(), 'odoo-connector' );
+		}
+		return;
+	}
+	if ( ! wp_next_scheduled( 'erp7sync_refresh_usage' ) ) {
+		wp_schedule_single_event( time() + 5, 'erp7sync_refresh_usage' );
+	}
+}
+add_action( 'erp7sync_refresh_usage', 'erp7sync_get_usage' );
 
 /**
  * Open a short window in which a cached "free plan" verdict is never trusted.
@@ -2792,7 +3153,7 @@ function erp7sync_render_usage_banner() {
 	}
 	// The service's own verdict wins (it knows the real plan); local
 	// subscription state is only the fallback when the service is unreachable.
-	$usage = erp7sync_get_usage();
+	$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
 	if ( is_array( $usage ) ) {
 		if ( ! empty( $usage['unlimited'] ) ) {
 			return;
@@ -2925,7 +3286,7 @@ function erp7sync_render_wp_dashboard_banner() {
 	}
 
 	// Server usage verdict wins; local subscription flag only as fallback.
-	$usage = erp7sync_get_usage();
+	$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
 	if ( is_array( $usage ) ) {
 		if ( ! empty( $usage['unlimited'] ) ) {
 			return;
@@ -3326,7 +3687,7 @@ function erp7sync_upgrade_cta_label( $fallback ) {
  */
 function erp7sync_render_upgrade_sidebar() {
 	// Server usage verdict wins; local subscription flag only as fallback.
-	$usage = erp7sync_get_usage();
+	$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
 	if ( is_array( $usage ) ) {
 		if ( ! empty( $usage['unlimited'] ) ) {
 			return;
@@ -3563,9 +3924,11 @@ add_action( 'admin_footer', 'erp7sync_render_checkout_outcome_modal' );
 /**
  * Floating progress widget for running imports/exports, on every admin screen.
  *
- * Renders nothing at all unless a sync is running — the only cost on a normal
- * page load is a handful of autoloaded option reads. Styles and JS are inline
- * because the plugin's admin assets are not enqueued outside its own pages.
+ * Renders nothing at all unless a sync is running. Deciding that costs a few
+ * option reads and, on a free plan, a cached usage lookup — never a remote
+ * call, which is the whole reason erp7sync_get_active_syncs() uses
+ * erp7sync_get_usage_cached(). Styles and JS are inline because the plugin's
+ * admin assets are not enqueued outside its own pages.
  */
 function erp7sync_render_sync_widget() {
 	if ( ! current_user_can( 'manage_options' ) || ! function_exists( 'erp7sync_get_active_syncs' ) ) {
@@ -3586,6 +3949,9 @@ function erp7sync_render_sync_widget() {
 		/* The support chat launcher sits bottom-right on the plugin's own pages. */
 		#erp7sync-sync-widget.has-chat-launcher { bottom: 110px; }
 		#erp7sync-sync-widget[hidden] { display: none; }
+		.erp7sync-sw__track.is-preparing { overflow: hidden; }
+		.erp7sync-sw__track.is-preparing .erp7sync-sw__fill { width: 30% !important; animation: erp7sync-sw-slide 1.2s ease-in-out infinite; }
+		@keyframes erp7sync-sw-slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
 		.erp7sync-sw__head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #f0f0f1; }
 		.erp7sync-sw__title { font-weight: 600; flex: 1; display: inline-flex; align-items: center; gap: 6px; }
 		.erp7sync-sw__spin { width: 12px; height: 12px; border: 2px solid #dcc9d7; border-top-color: #714B67; border-radius: 50%; animation: erp7sync-sw-spin .9s linear infinite; }
@@ -3656,7 +4022,18 @@ function erp7sync_render_sync_widget() {
 		var body = document.getElementById( 'erp7sync-sw-body' );
 		var heading = document.getElementById( 'erp7sync-sw-heading' );
 		var stopAll = document.getElementById( 'erp7sync-sw-stop-all' );
-		var timer = null;
+		// Reschedule after each response rather than on a fixed interval. This
+		// widget renders on every admin screen, and during a sync it polls while
+		// the page is already competing for PHP workers: with setInterval a poll
+		// that outlasts the gap does not delay the next one, so on a slow host
+		// requests stack and each holds a worker — the site gets slower the
+		// slower it already is. 'polling' tracks the loop, 'timer' only the
+		// pending tick, so a request in flight is never mistaken for an idle loop.
+		var POLL_MS = 10000;
+		var timer = null, polling = false, inFlight = false;
+		// A run still being started turns into a real one within seconds; look
+		// again sooner so the counts replace "Preparing" promptly.
+		var PREPARING_MS = 3000, preparing = false;
 
 		function esc( s ) {
 			var d = document.createElement( 'div' );
@@ -3682,6 +4059,7 @@ function erp7sync_render_sync_widget() {
 		var TRIGGERS = {
 			'manual-import-products':              'products',
 			'wc-odoo-realtime-sync-products-btn':  'products',
+			'wc-odoo-import-images-btn':           'products',
 			'wc-odoo-export-products-btn':         'products',
 			'wc-odoo-realtime-sync-inventory-btn': 'products',
 			'wc-odoo-import-all-orders-btn':       'orders',
@@ -3693,8 +4071,9 @@ function erp7sync_render_sync_widget() {
 		// Sync flow key -> area. Mirrors erp7sync_sync_flows(); an unrecognised
 		// key locks nothing but still counts as "something is running" for '*'.
 		var FLOW_AREA = {
-			product_import:  'products',
-			realtime_sync:   'products',
+			product_import:         'products',
+			product_import_extras:  'products',
+			realtime_sync:          'products',
 			order_import:    'orders',
 			order_export:    'orders',
 			customer_export: 'customers'
@@ -3764,6 +4143,7 @@ function erp7sync_render_sync_widget() {
 			// Server truth drives the lock on every poll, so a sync that ends,
 			// is stopped, or dies unlocks its area without a page reload.
 			setTriggersLocked( syncs );
+			preparing = syncs.some( function( s ) { return !! s.preparing; } );
 			if ( ! syncs.length ) {
 				if ( completed && completed.length ) { renderDone( completed ); return; }
 				el.hidden = true;
@@ -3781,11 +4161,11 @@ function erp7sync_render_sync_widget() {
 				if ( s.quota_skipped > 0 ) { notes.push( i18n.skipped.replace( '%d', s.quota_skipped ) ); }
 				return '<div class="erp7sync-sw__row">' +
 					'<div class="erp7sync-sw__label"><span>' + esc( s.label ) + '</span>' +
-					'<span class="erp7sync-sw__count">' + s.completed + '/' + s.total + '</span></div>' +
-					'<div class="erp7sync-sw__track" role="progressbar" aria-valuenow="' + s.completed + '" aria-valuemin="0" aria-valuemax="' + s.total + '">' +
+					'<span class="erp7sync-sw__count">' + ( s.preparing ? '' : s.completed + '/' + s.total ) + '</span></div>' +
+					'<div class="erp7sync-sw__track' + ( s.preparing ? ' is-preparing' : '' ) + '" role="progressbar" aria-valuenow="' + s.completed + '" aria-valuemin="0" aria-valuemax="' + s.total + '">' +
 					'<div class="erp7sync-sw__fill" style="width:' + s.percent + '%"></div></div>' +
 					'<div class="erp7sync-sw__meta"><span>' + esc( notes.join( ' · ' ) ) + '</span>' +
-					'<button type="button" class="erp7sync-sw__stop" data-flow="' + esc( s.key ) + '" data-label="' + esc( s.label ) + '">' + esc( i18n.stop ) + '</button></div>' +
+					( s.preparing ? '' : '<button type="button" class="erp7sync-sw__stop" data-flow="' + esc( s.key ) + '" data-label="' + esc( s.label ) + '">' + esc( i18n.stop ) + '</button>' ) + '</div>' +
 					'</div>';
 			} ).join( '' );
 		}
@@ -3797,19 +4177,43 @@ function erp7sync_render_sync_widget() {
 			el.classList.toggle( 'has-chat-launcher', !! chat );
 		}
 
+		function schedule( ms ) {
+			if ( ! polling ) { return; }
+			if ( timer ) { clearTimeout( timer ); }
+			timer = setTimeout( tick, ms );
+		}
+
+		function tick() {
+			timer = null;
+			if ( ! polling ) { return; }
+			// A background tab still costs a worker per poll and nobody is
+			// looking at the result. Keep the loop alive, skip the request.
+			if ( document.hidden ) { schedule( POLL_MS ); return; }
+			poll();
+		}
+
 		function poll() {
+			if ( inFlight ) { schedule( POLL_MS ); return; }
+			inFlight = true;
 			avoidChatLauncher();
 			post( 'erp7sync_get_active_syncs' ).then( function( res ) {
 				if ( res && res.success && res.data ) { render( res.data.syncs || [], res.data.completed || [] ); }
-			} ).catch( function() { /* transient failure: try again next tick */ } );
+			} ).catch( function() { /* transient failure: try again next tick */ } ).then( function() {
+				// render() may have called stop(); schedule() honours that.
+				inFlight = false;
+				schedule( preparing ? PREPARING_MS : POLL_MS );
+			} );
 		}
 
 		function stop() {
-			if ( timer ) { clearInterval( timer ); timer = null; }
+			polling = false;
+			if ( timer ) { clearTimeout( timer ); timer = null; }
 		}
 
 		function start() {
-			if ( ! timer ) { timer = setInterval( poll, 3000 ); }
+			if ( polling ) { return; }
+			polling = true;
+			schedule( 0 );
 		}
 
 		// Polling stops once nothing is running, so a sync started afterwards on
@@ -3822,7 +4226,9 @@ function erp7sync_render_sync_widget() {
 			var t = e.target && e.target.closest ? e.target.closest( 'button, a.button' ) : null;
 			if ( ! t || ! t.id || ! TRIGGERS.hasOwnProperty( t.id ) ) { return; }
 			start();
-			setTimeout( poll, 800 );
+			// The request that starts the run may not have registered it when
+			// start()'s first poll goes out, so take a second look just after.
+			setTimeout( function() { schedule( 0 ); }, 800 );
 		} );
 
 		body.addEventListener( 'click', function( e ) {
@@ -3851,8 +4257,7 @@ function erp7sync_render_sync_widget() {
 		} );
 
 		window.addEventListener( 'beforeunload', stop );
-		poll();
-		timer = setInterval( poll, 3000 );
+		start();
 	} )();
 	</script>
 	<?php
@@ -3878,6 +4283,110 @@ add_action( 'wp_ajax_erp7sync_dismiss_wp_dash_banner', 'erp7sync_ajax_dismiss_wp
  * snoozes it for 7 days (user meta) so it never becomes a nag. The headline
  * turns usage-aware once any free bucket is ≥70% consumed.
  */
+/**
+ * The update WordPress has already found for this plugin, if any.
+ *
+ * Read from the transient WordPress fills twice a day — the same data behind
+ * the "update available" line on the Plugins screen — so this can never claim
+ * a version WordPress does not offer. A site running a hand-built zip has no
+ * update source, and gets nothing.
+ *
+ * @return array{version:string,basename:string,details_url:string}|null
+ */
+function erp7sync_available_plugin_update() {
+	$basename = plugin_basename( ERP7SYNC_PLUGIN_FILE );
+	$updates  = get_site_transient( 'update_plugins' );
+	if ( ! is_object( $updates ) || empty( $updates->response[ $basename ] ) ) {
+		return null;
+	}
+
+	$offer   = $updates->response[ $basename ];
+	$version = isset( $offer->new_version ) ? (string) $offer->new_version : '';
+	if ( '' === $version || ! version_compare( $version, ERP7SYNC_VERSION, '>' ) ) {
+		return null;
+	}
+
+	return array(
+		'version'  => $version,
+		'basename' => $basename,
+	);
+}
+
+/**
+ * Tell an admin that an update is waiting.
+ *
+ * The Plugins screen says so too, but a shop owner living on the sync tabs can
+ * go weeks without opening it. Closing it clears it for the page; starting the
+ * update settles that version for good, so a failed or abandoned update run
+ * does not bring the same modal straight back.
+ *
+ * @return void
+ */
+function erp7sync_render_update_modal() {
+	// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only page check.
+	$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+	// phpcs:enable
+	if ( 'wc-odoo-settings' !== $page ) {
+		return;
+	}
+
+	// Only someone who can actually do the update should be asked to.
+	if ( ! current_user_can( 'update_plugins' ) ) {
+		return;
+	}
+
+	$update = erp7sync_available_plugin_update();
+	if ( ! $update ) {
+		return;
+	}
+
+	// One modal at a time: the upgrade offer and a checkout outcome both live
+	// in the footer, and two dialogs at once is nobody's idea of an upgrade.
+	if ( function_exists( 'erp7sync_get_pending_checkout_url' ) && '' !== erp7sync_get_pending_checkout_url() ) {
+		return;
+	}
+
+	$dismissed = (string) get_user_meta( get_current_user_id(), 'erp7sync_update_modal_dismissed', true );
+	if ( '' !== $dismissed && version_compare( $dismissed, $update['version'], '>=' ) ) {
+		return;
+	}
+
+	$update_url = wp_nonce_url(
+		self_admin_url( 'update.php?action=upgrade-plugin&plugin=' . rawurlencode( $update['basename'] ) ),
+		'upgrade-plugin_' . $update['basename']
+	);
+	?>
+	<div id="erp7sync-update-modal-overlay" class="erp7sync-upgrade-modal-overlay" aria-hidden="true" data-erp7sync-update-version="<?php echo esc_attr( $update['version'] ); ?>">
+		<div class="erp7sync-upgrade-modal" role="dialog" aria-modal="true" aria-labelledby="erp7sync-update-modal-title" tabindex="-1">
+			<button type="button" class="erp7sync-upgrade-modal__close" aria-label="<?php esc_attr_e( 'Close', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">&times;</button>
+			<h2 id="erp7sync-update-modal-title" class="erp7sync-upgrade-modal__headline">
+				<?php
+				printf(
+					/* translators: %s: the new plugin version, e.g. 2.2.8 */
+					esc_html__( 'Version %s is available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					esc_html( $update['version'] )
+				);
+				?>
+			</h2>
+			<p class="erp7sync-upgrade-modal__sub">
+				<?php
+				printf(
+					/* translators: 1: installed version, 2: new version */
+					esc_html__( 'This store runs %1$s. Updating to %2$s takes a moment and keeps your syncs on the fixes released since.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					esc_html( ERP7SYNC_VERSION ),
+					esc_html( $update['version'] )
+				);
+				?>
+			</p>
+			<a href="<?php echo esc_url( $update_url ); ?>" class="button button-primary erp7sync-upgrade-modal__cta erp7sync-update-modal__cta">
+				<?php esc_html_e( 'Update now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</a>
+		</div>
+	</div>
+	<?php
+}
+add_action( 'admin_footer', 'erp7sync_render_update_modal' );
+
 function erp7sync_render_upgrade_modal() {
 	// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only page/tab check.
 	$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
@@ -3900,7 +4409,7 @@ function erp7sync_render_upgrade_modal() {
 
 	// The service's own verdict wins (same rule as the usage banner); local
 	// subscription state is only the fallback when the service is unreachable.
-	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
 	if ( is_array( $usage ) ) {
 		if ( ! empty( $usage['unlimited'] ) ) {
 			return;
@@ -3999,7 +4508,7 @@ function erp7sync_render_limit_modal() {
 	if ( 'wc-odoo-settings' !== $page ) {
 		return;
 	}
-	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
 	if ( ! is_array( $usage ) || ! empty( $usage['unlimited'] ) ) {
 		return; // Unlimited or unknown: JS fails open, no modal needed.
 	}
@@ -4054,7 +4563,7 @@ add_action( 'admin_footer', 'erp7sync_render_limit_modal' );
  * @param string $bucket orders|products|customers.
  */
 function erp7sync_render_quota_progress_note( $bucket ) {
-	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
+	$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
 	if ( ! is_array( $usage ) || ! empty( $usage['unlimited'] ) ) {
 		return;
 	}
@@ -4106,6 +4615,10 @@ function erp7sync_render_quota_progress_note( $bucket ) {
  * @return int|null
  */
 function erp7sync_get_quota_remaining( $bucket ) {
+	// The one usage read here that is NOT cached. Every other caller in this
+	// file is decoration; this one decides how many records a run may touch,
+	// and it is reached from cron and from the plugin's own settings screens,
+	// where a blocking call is affordable and a stale cap is not.
 	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
 	if ( ! is_array( $usage ) || ! empty( $usage['unlimited'] ) ) {
 		return null;
@@ -4125,7 +4638,7 @@ function erp7sync_get_quota_remaining( $bucket ) {
  * the instant it starts. The visible symptom was a full progress bar and the
  * previous run's log lines on a run that had not sent anything yet.
  *
- * @param string $type       Realtime run type: export | products | inventory | customers.
+ * @param string $type       Realtime run type: export | products | inventory | media | customers.
  * @param string $started_at Optional run start, 'Y-m-d H:i:s' in site time. Pass the
  *                           moment BEFORE the first row was queued when the caller
  *                           enqueues first and resets afterwards. Progress is scoped
@@ -4171,6 +4684,58 @@ function erp7sync_reset_realtime_run( $type = '', $started_at = '' ) {
  *
  * @param string $except Queue type to ignore, so a flow never blocks itself.
  * @return string Queue type that is busy, or '' when the coast is clear.
+ */
+/**
+ * Whether the other order flow is mid-run, so this one should wait.
+ *
+ * Export and import move the same orders through the same connector and the
+ * same Odoo request budget. Running both at once does not halve the time: each
+ * one's calls make the other's wait, and Odoo starts answering "Too Many
+ * Requests" to both. Worse, they can work against each other — an import
+ * creating an order the export is mid-way through sending.
+ *
+ * Seen live: an export with 275 orders left was joined by a scheduled import of
+ * 8,730, and the widget showed "2 syncs in progress" with neither moving.
+ *
+ * @param string $except Queue type to ignore, so a flow never blocks itself.
+ * @return string Queue type that is busy, or '' when the way is clear.
+ */
+function erp7sync_order_flow_busy( $except = '' ) {
+	if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		return '';
+	}
+	$types = array(
+		ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT,
+		ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT,
+	);
+	$queue = new ERP7Sync_Api_Queue();
+	foreach ( $types as $type ) {
+		if ( $type === $except ) {
+			continue;
+		}
+		// Work that is moving, not rows a stopped run abandoned mid-pass: three
+		// of those had each side telling the shop owner the other was running.
+		$busy = method_exists( $queue, 'count_live_work' )
+			? (int) $queue->count_live_work( $type )
+			: erp7sync_queue_outstanding( $type );
+		if ( $busy > 0 ) {
+			return $type;
+		}
+	}
+
+	// A run that has queued nothing yet still counts as in progress.
+	if ( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT !== $except && erp7sync_order_export_running() ) {
+		return ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT;
+	}
+	if ( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT !== $except && get_option( 'erp7sync_order_import_running', false ) ) {
+		return ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT;
+	}
+
+	return '';
+}
+
+/**
+ * Whether another product-side flow is mid-run, so a scheduled one should wait.
  */
 function erp7sync_product_flow_busy( $except = '' ) {
 	if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
@@ -4289,6 +4854,188 @@ function erp7sync_ecommerce_import_enabled() {
 }
 
 /**
+ * Whether product images travel inside the bulk import callback.
+ *
+ * Off by default: an image-laden callback is several megabytes and is turned
+ * away by nginx's default client_max_body_size or a low post_max_size before
+ * WordPress sees it. The import extras step fetches the image instead.
+ *
+ * @return bool
+ */
+function erp7sync_import_images_inline() {
+	/**
+	 * Filters whether images ride inside the bulk import callback.
+	 *
+	 * @param bool $inline Default false.
+	 */
+	return (bool) apply_filters( 'erp7sync_import_images_inline', false );
+}
+
+/**
+ * Whether the main product image is imported by the import extras step.
+ *
+ * @return bool
+ */
+function erp7sync_deferred_image_import_enabled() {
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	$settings = is_array( $settings ) ? $settings : array();
+	$images   = ( isset( $settings['product_import_include_images'] ) ? $settings['product_import_include_images'] : 'yes' ) === 'yes';
+	return $images && ! erp7sync_import_images_inline();
+}
+
+/**
+ * Whether a Media-tab "Import Images" run is in flight.
+ *
+ * Featured-image extras normally skip an existing thumbnail when "Update
+ * existing products" is off. This run is images on purpose, so that skip
+ * (and the extras flow-enabled gate) must not apply.
+ *
+ * @return bool
+ */
+function erp7sync_image_import_run() {
+	return (bool) get_option( 'erp7sync_image_import_run', false );
+}
+
+/**
+ * WooCommerce products already linked to an Odoo template, for images-only import.
+ *
+ * @return array<int, array{product_id:int, template_id:int}>
+ */
+function erp7sync_linked_products_for_image_import() {
+	$ids = get_posts(
+		array(
+			'post_type'      => 'product',
+			'post_status'    => array( 'publish', 'draft', 'pending', 'private' ),
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'no_found_rows'  => true,
+			'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Selects the Odoo-linked set for an admin-started run.
+				array(
+					'key'     => '_odoo_product_id',
+					'compare' => 'EXISTS',
+				),
+			),
+		)
+	);
+
+	$payloads = array();
+	foreach ( (array) $ids as $product_id ) {
+		$product_id  = absint( $product_id );
+		$template_id = $product_id ? absint( get_post_meta( $product_id, '_odoo_product_id', true ) ) : 0;
+		if ( $product_id && $template_id > 0 ) {
+			$payloads[] = array(
+				'product_id'  => $product_id,
+				'template_id' => $template_id,
+			);
+		}
+	}
+
+	return $payloads;
+}
+
+/**
+ * Odoo product.template image fields the import can fetch.
+ *
+ * Odoo keeps the original as image_1920 and computes the smaller copies from it.
+ *
+ * @return array<string,string> Field name => label.
+ */
+function erp7sync_product_import_image_sizes() {
+	return array(
+		'image_128'  => __( '128 px', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'image_256'  => __( '256 px', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'image_512'  => __( '512 px', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'image_1024' => __( '1024 px', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'image_1920' => __( '1920 px (original)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+}
+
+/**
+ * Which Odoo image field the product import should read.
+ *
+ * @return string One of the keys from erp7sync_product_import_image_sizes().
+ */
+function erp7sync_product_import_image_field() {
+	$field   = (string) erp7sync_get_setting( 'product_import_image_size', 'image_1920' );
+	$allowed = array_keys( erp7sync_product_import_image_sizes() );
+	return in_array( $field, $allowed, true ) ? $field : 'image_1920';
+}
+
+/**
+ * Base64 of a template's main image from an Odoo read row.
+ *
+ * Reads the size the Media tab selected, and falls back to image_1920 when a
+ * connector or Odoo reply only sent the original.
+ *
+ * @param array $row product.template read row.
+ * @return string Empty when the row has no image.
+ */
+function erp7sync_odoo_row_image_base64( $row ) {
+	if ( ! is_array( $row ) ) {
+		return '';
+	}
+	$field = erp7sync_product_import_image_field();
+	if ( isset( $row[ $field ] ) ) {
+		$b64 = erp7sync_odoo_binary_base64( $row[ $field ] );
+		if ( '' !== $b64 ) {
+			return $b64;
+		}
+	}
+	if ( 'image_1920' !== $field && isset( $row['image_1920'] ) ) {
+		return erp7sync_odoo_binary_base64( $row['image_1920'] );
+	}
+	return '';
+}
+
+/**
+ * Whether any enabled field mapping rule imports product media.
+ *
+ * @return bool
+ */
+function erp7sync_fm_media_import_enabled() {
+	return function_exists( 'erp7sync_fm_active_rules' ) && ! empty( erp7sync_fm_active_rules( 'import', null, null, true ) );
+}
+
+/**
+ * Whether the import says a product's main image has to be downloaded.
+ *
+ * A connector that supports it gives each imported product image_checksum: the
+ * checksum Odoo keeps for its main image, or false when it has none. With that a
+ * product whose image is missing, kept, or already imported needs no extras row.
+ *
+ * @param int        $product_id WooCommerce product ID.
+ * @param array|null $odoo_data  The product's data from the import.
+ * @return bool|null null when the import carried no checksum (an older connector).
+ */
+function erp7sync_import_image_fetch_needed( $product_id, $odoo_data ) {
+	if ( ! is_array( $odoo_data ) || ! array_key_exists( 'image_checksum', $odoo_data ) ) {
+		return null;
+	}
+	$checksum = is_string( $odoo_data['image_checksum'] ) ? strtolower( trim( $odoo_data['image_checksum'] ) ) : '';
+	if ( '' === $checksum ) {
+		// Odoo has no image: nothing to fetch, and a WooCommerce image stays.
+		return false;
+	}
+	$product_id = absint( $product_id );
+	if ( ! $product_id || ! has_post_thumbnail( $product_id ) ) {
+		return true;
+	}
+	if ( 'yes' !== erp7sync_get_setting( 'product_import_update', 'no' )
+		&& ! ( function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run() ) ) {
+		return false;
+	}
+	$wanted_size = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
+	$stored_size = (string) get_post_meta( $product_id, '_erp7sync_image_size', true );
+	if ( '' === $stored_size ) {
+		$stored_size = 'image_1920';
+	}
+	if ( $stored_size !== $wanted_size ) {
+		return true;
+	}
+	return ! hash_equals( (string) get_post_meta( $product_id, '_erp7sync_image_checksum', true ), $checksum );
+}
+
+/**
  * Queue the Odoo eCommerce description + gallery import for a product.
  *
  * The eCommerce gallery is base64 and can run to several megabytes per product,
@@ -4301,16 +5048,25 @@ function erp7sync_ecommerce_import_enabled() {
  *
  * @param int $product_id  WooCommerce product ID.
  * @param int $template_id Odoo product.template ID.
+ * @param array|null $odoo_data Optional. The product's import data; its image_checksum can make the row unnecessary.
  * @return int|false Queue row ID, or false when nothing was queued.
  */
-function erp7sync_queue_product_import_extras( $product_id, $template_id ) {
+function erp7sync_queue_product_import_extras( $product_id, $template_id, $odoo_data = null ) {
 	$product_id  = absint( $product_id );
 	$template_id = absint( $template_id );
 	if ( ! $product_id || ! $template_id || ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
 		return false;
 	}
 
-	if ( ! erp7sync_ecommerce_import_enabled() ) {
+	if ( ! erp7sync_ecommerce_import_enabled() && ! erp7sync_deferred_image_import_enabled() && ! erp7sync_fm_media_import_enabled() ) {
+		return false;
+	}
+
+	// Only the main image is left to fetch, and the import already said whether
+	// Odoo has one and which: a missing, kept or already imported image needs no
+	// row. Without that information the row is queued as before.
+	if ( ! erp7sync_ecommerce_import_enabled() && ! erp7sync_fm_media_import_enabled()
+		&& false === erp7sync_import_image_fetch_needed( $product_id, $odoo_data ) ) {
 		return false;
 	}
 
@@ -4410,6 +5166,26 @@ function erp7sync_retype_image_filename( $binary, $filename ) {
 }
 
 /**
+ * Base64 of an Odoo binary field, whatever shape it arrived in.
+ *
+ * Odoo 19 and earlier read a binary field as a base64 string. Odoo 20 reads it
+ * as an object — { content, size, filename } — and still sends false when the
+ * field is empty. Image reads go through here so both work.
+ *
+ * @param mixed $value Binary field value as read from Odoo.
+ * @return string Base64, or '' when there is no data.
+ */
+function erp7sync_odoo_binary_base64( $value ) {
+	if ( is_string( $value ) ) {
+		return $value;
+	}
+	if ( is_array( $value ) && isset( $value['content'] ) && is_string( $value['content'] ) ) {
+		return $value['content'];
+	}
+	return '';
+}
+
+/**
  * Turn an Odoo base64 image into a WordPress attachment.
  *
  * Extracted from the featured-image import so the eCommerce gallery can reuse
@@ -4422,7 +5198,7 @@ function erp7sync_retype_image_filename( $binary, $filename ) {
  * @return int|WP_Error Attachment ID, or WP_Error on failure.
  */
 function erp7sync_sideload_base64_image( $image_b64, $filename, $parent_post_id, $title = '' ) {
-	$image_b64 = is_string( $image_b64 ) ? $image_b64 : '';
+	$image_b64 = erp7sync_odoo_binary_base64( $image_b64 );
 	if ( '' === $image_b64 ) {
 		return new WP_Error( 'empty_image', __( 'No image data supplied.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 	}
@@ -4472,10 +5248,299 @@ function erp7sync_sideload_base64_image( $image_b64, $filename, $parent_post_id,
 			: new WP_Error( 'attachment_failed', __( 'Could not create the WordPress attachment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 	}
 
-	$attach_data = wp_generate_attachment_metadata( $attach_id, $file_path );
-	wp_update_attachment_metadata( $attach_id, $attach_data );
+	// Thumbnail generation is the single most expensive part of importing a
+	// product, and it is pure CPU on the store's own server: every registered
+	// size is a separate decode-resize-encode. A default WooCommerce install
+	// registers nine, and the largest of them (2048x2048, 1536x1536, large)
+	// cost far more than the ones a shop actually displays. On a thousand-product
+	// import that is the difference between minutes and tens of minutes.
+	//
+	// So during import we generate the sizes the storefront and admin really
+	// use and skip the oversized extras. Nothing is lost permanently: the
+	// skipped sizes can be produced later by any regenerate-thumbnails tool,
+	// and a site that wants them all can return an empty array from the filter.
+	$erp7sync_skip_sizes = apply_filters(
+		'erp7sync_import_skip_image_sizes',
+		array( '1536x1536', '2048x2048', 'large', 'medium_large' )
+	);
+	$erp7sync_size_filter = null;
+	if ( ! empty( $erp7sync_skip_sizes ) && is_array( $erp7sync_skip_sizes ) ) {
+		$erp7sync_size_filter = static function ( $sizes ) use ( $erp7sync_skip_sizes ) {
+			if ( ! is_array( $sizes ) ) {
+				return $sizes;
+			}
+			foreach ( $erp7sync_skip_sizes as $erp7sync_size_name ) {
+				unset( $sizes[ $erp7sync_size_name ] );
+			}
+			return $sizes;
+		};
+		add_filter( 'intermediate_image_sizes_advanced', $erp7sync_size_filter, 999 );
+	}
+
+	try {
+		$attach_data = wp_generate_attachment_metadata( $attach_id, $file_path );
+		wp_update_attachment_metadata( $attach_id, $attach_data );
+	} finally {
+		if ( null !== $erp7sync_size_filter ) {
+			// Removed straight away: this must never leak into media uploads the
+			// site makes for its own reasons.
+			remove_filter( 'intermediate_image_sizes_advanced', $erp7sync_size_filter, 999 );
+		}
+	}
 
 	return (int) $attach_id;
+}
+
+/**
+ * Normalize a stored order-export frequency to one still offered.
+ *
+ * "Every 5 minutes" and "Every 15 minutes" were removed as choices: a
+ * scheduled export that often gives WP-Cron almost no gap between runs, and on
+ * a store with any real order volume the previous run is frequently still
+ * draining when the next fires. Hourly is the shortest interval that behaves.
+ *
+ * Removing them from the dropdown does not change what a store already saved,
+ * and that value is what the cron actually schedules from — so a store that
+ * picked five minutes would have gone on running every five minutes for ever,
+ * with no way to see why. Anything no longer offered therefore reads as hourly.
+ *
+ * @param string $frequency Stored frequency.
+ * @return string A frequency the plugin still offers.
+ */
+function erp7sync_normalize_order_export_frequency( $frequency ) {
+	$frequency = sanitize_key( (string) $frequency );
+	$offered   = array( 'hourly', 'twicedaily', 'daily', 'weekly' );
+	if ( in_array( $frequency, $offered, true ) ) {
+		return $frequency;
+	}
+	return 'hourly';
+}
+
+/**
+ * The date window orders must fall inside to be synced, in either direction.
+ *
+ * Two optional settings, both plain Y-m-d as the admin typed them:
+ *
+ *   order_sync_start_date  only orders on or after this date are synced
+ *   order_sync_end_date    only orders on or before this date are synced
+ *
+ * Either may be empty, which means "no limit at that end", so a start date
+ * alone is the common case: a store going live says "1 September 2026" and
+ * years of history stays where it is. Both together give a range, which is
+ * what a merchant wants when back-filling one month they know went wrong.
+ *
+ * The end date is inclusive of the whole day — an admin who types 30 September
+ * means the 30th, not midnight at its start.
+ *
+ * Returned as a single source of truth so the export filter, the import domain
+ * and the real-time gate cannot drift apart; each of them applying its own
+ * interpretation is exactly how "why did THAT order sync?" tickets happen.
+ *
+ * @param bool $refresh Re-read the settings instead of the memoized value.
+ * @return array{from: ?string, to: ?string, from_ts: ?int, to_ts: ?int}
+ *         MySQL-format datetimes and their timestamps, or null where unset.
+ */
+function erp7sync_order_sync_date_window( $direction = 'export', $refresh = false ) {
+	static $erp7sync_windows = array();
+
+	$direction = ( 'import' === $direction ) ? 'import' : 'export';
+	if ( ! $refresh && isset( $erp7sync_windows[ $direction ] ) ) {
+		return $erp7sync_windows[ $direction ];
+	}
+
+	// $refresh re-reads everything, the migration included — otherwise a caller
+	// asking for fresh values could still be answered from a stale one.
+	erp7sync_migrate_order_date_window( $refresh );
+
+	$normalize = static function ( $value, $end_of_day ) {
+		$value = trim( (string) $value );
+		if ( '' === $value ) {
+			return null;
+		}
+		// Accept what a date input gives (Y-m-d); tolerate a full datetime.
+		$ts = strtotime( $value );
+		if ( false === $ts ) {
+			return null;
+		}
+		return $end_of_day
+			? gmdate( 'Y-m-d 23:59:59', $ts )
+			: gmdate( 'Y-m-d 00:00:00', $ts );
+	};
+
+	$from = $normalize( erp7sync_get_setting( 'order_' . $direction . '_start_date', '' ), false );
+	$to   = $normalize( erp7sync_get_setting( 'order_' . $direction . '_end_date', '' ), true );
+
+	// A range the wrong way round would silently match nothing, which looks
+	// exactly like a broken sync. Treat it as unset and say so.
+	if ( null !== $from && null !== $to && strtotime( $to ) < strtotime( $from ) ) {
+		if ( function_exists( 'erp7sync_get_logger' ) ) {
+			$logger = erp7sync_get_logger();
+			if ( is_object( $logger ) && method_exists( $logger, 'warning' ) ) {
+				$logger->warning( sprintf( 'Order %s date range ends (%s) before it starts (%s); ignoring both.', $direction, $to, $from ), 'order' );
+			}
+		}
+		$from = null;
+		$to   = null;
+	}
+
+	$erp7sync_windows[ $direction ] = array(
+		'from'    => $from,
+		'to'      => $to,
+		'from_ts' => null !== $from ? strtotime( $from ) : null,
+		'to_ts'   => null !== $to ? strtotime( $to ) : null,
+	);
+	return $erp7sync_windows[ $direction ];
+}
+
+/**
+ * Carry a store's single date window onto the per-direction pair.
+ *
+ * The window used to be one setting governing both directions. Splitting it
+ * without this would silently switch that store's window off — the new keys
+ * would be empty, every gate would read "no window", and orders the admin had
+ * deliberately excluded would start syncing again. Copying the old value to
+ * both sides preserves exactly the behaviour they configured; they can then
+ * narrow either side.
+ *
+ * Runs once per store and leaves the legacy keys in place, so rolling the
+ * plugin back does not lose the setting either.
+ *
+ * @return void
+ */
+function erp7sync_migrate_order_date_window( $force = false ) {
+	// Once per request in normal use: this is reached from every gate, and the
+	// answer cannot change mid-request unless someone saves the settings.
+	static $done = false;
+	if ( $done && ! $force ) {
+		return;
+	}
+	$done = true;
+
+	if ( get_option( 'erp7sync_order_date_window_split_v1' ) ) {
+		return;
+	}
+
+	$legacy_from = (string) erp7sync_get_setting( 'order_sync_start_date', '' );
+	$legacy_to   = (string) erp7sync_get_setting( 'order_sync_end_date', '' );
+
+	if ( '' !== $legacy_from || '' !== $legacy_to ) {
+		$settings = get_option( 'erp7sync_integration_settings', array() );
+		if ( ! is_array( $settings ) ) {
+			$settings = array();
+		}
+		foreach ( array( 'export', 'import' ) as $erp7sync_dir ) {
+			// Never overwrite a value already set for a direction: a store that
+			// has been on the split build could otherwise have its narrower
+			// window replaced by the older shared one.
+			if ( '' === (string) ( $settings[ 'order_' . $erp7sync_dir . '_start_date' ] ?? '' ) ) {
+				$settings[ 'order_' . $erp7sync_dir . '_start_date' ] = $legacy_from;
+			}
+			if ( '' === (string) ( $settings[ 'order_' . $erp7sync_dir . '_end_date' ] ?? '' ) ) {
+				$settings[ 'order_' . $erp7sync_dir . '_end_date' ] = $legacy_to;
+			}
+		}
+		update_option( 'erp7sync_integration_settings', $settings );
+	}
+
+	update_option( 'erp7sync_order_date_window_split_v1', 1, false );
+}
+
+/**
+ * Record when an inventory run — and only an inventory run — finished.
+ *
+ * erp7sync_realtime_sync_completed_at is shared by product imports, inventory
+ * syncs and product exports, so a dashboard "Inventory last synced" built on it
+ * would show whichever of those happened to run last. Stamping a dedicated
+ * option at the moment the shared one is written, while the run type still says
+ * which flow it was, keeps the dashboard honest without touching the six places
+ * that finish a run.
+ *
+ * @return void
+ */
+function erp7sync_stamp_inventory_completion() {
+	if ( 'inventory' === (string) get_option( 'erp7sync_realtime_sync_type', '' ) ) {
+		update_option( 'erp7sync_inventory_last_synced_at', current_time( 'mysql' ), false );
+	}
+}
+add_action( 'add_option_erp7sync_realtime_sync_completed_at', 'erp7sync_stamp_inventory_completion' );
+add_action( 'update_option_erp7sync_realtime_sync_completed_at', 'erp7sync_stamp_inventory_completion' );
+
+/**
+ * Give a WooCommerce tax rate row the keys the export code reads.
+ *
+ * WC_Tax::_get_tax_rate() returns tax_rate / tax_rate_name; the export read
+ * rate / name. Adds the short keys without discarding the originals.
+ *
+ * @param mixed $row Result of WC_Tax::_get_tax_rate().
+ * @return array|null
+ */
+function erp7sync_normalize_wc_tax_rate( $row ) {
+	if ( ! is_array( $row ) || empty( $row ) ) {
+		return null;
+	}
+	if ( ! isset( $row['rate'] ) && isset( $row['tax_rate'] ) ) {
+		$row['rate'] = $row['tax_rate'];
+	}
+	if ( ! isset( $row['name'] ) && isset( $row['tax_rate_name'] ) ) {
+		$row['name'] = $row['tax_rate_name'];
+	}
+	return isset( $row['rate'] ) ? $row : null;
+}
+
+/**
+ * Whether the sync may set a product in or out of stock.
+ *
+ * The "Update Stock Status" switch saved and was read by nothing: stock status
+ * was set unconditionally in four places. So a stored 'no' cannot be an
+ * informed choice — nobody ever saw it take effect — and honouring it on
+ * upgrade would quietly stop products going out of stock when Odoo says zero,
+ * which is an overselling risk rather than a setting change.
+ *
+ * Any stored 'no' is therefore lifted once, so the control starts working from
+ * the behaviour the store already had. Turning it off after that is a decision
+ * somebody made with the switch actually connected.
+ *
+ * @return bool
+ */
+function erp7sync_may_update_stock_status() {
+	if ( ! get_option( 'erp7sync_stock_status_switch_wired_v1' ) ) {
+		$erp7sync_settings = get_option( 'erp7sync_integration_settings', array() );
+		if ( is_array( $erp7sync_settings )
+			&& 'yes' !== ( $erp7sync_settings['inventory_update_stock_status'] ?? '' ) ) {
+			$erp7sync_settings['inventory_update_stock_status'] = 'yes';
+			update_option( 'erp7sync_integration_settings', $erp7sync_settings );
+		}
+		update_option( 'erp7sync_stock_status_switch_wired_v1', 1, false );
+	}
+
+	return 'yes' === ( erp7sync_get_setting( 'inventory_update_stock_status', 'yes' ) );
+}
+
+/**
+ * Whether an order's date falls inside the configured sync window.
+ *
+ * @param string|int $order_date Order date (any strtotime-able form).
+ * @param string     $direction  export (WooCommerce to Odoo) or import.
+ * @param bool       $refresh    Re-read the setting.
+ * @return bool True when it may sync, or when no window is configured.
+ */
+function erp7sync_order_within_sync_window( $order_date, $direction = 'export', $refresh = false ) {
+	$window = erp7sync_order_sync_date_window( $direction, $refresh );
+	if ( null === $window['from_ts'] && null === $window['to_ts'] ) {
+		return true;
+	}
+	$ts = is_numeric( $order_date ) ? (int) $order_date : strtotime( (string) $order_date );
+	if ( ! $ts ) {
+		// An order with no readable date is not the place to enforce a window.
+		return true;
+	}
+	if ( null !== $window['from_ts'] && $ts < $window['from_ts'] ) {
+		return false;
+	}
+	if ( null !== $window['to_ts'] && $ts > $window['to_ts'] ) {
+		return false;
+	}
+	return true;
 }
 
 /**
@@ -4673,31 +5738,44 @@ function erp7sync_get_acf_product_fields() {
 }
 
 /**
- * Whether the custom field mapping feature is available at all.
+ * Whether product field mapping is available.
  *
- * Off by default: the feature is complete and tested on the plugin side, but its
- * export half needs a matching connector release — without that, mapped fields
- * are dropped on bulk export and the UI would promise something the sync does
- * not do. Shipping it dark keeps the rest of this release mergeable.
+ * On for every store: the Field mapping tab shows, and enabled rules apply to
+ * product import and export. A site that needs it gone can still switch it off:
+ *   add_filter( 'erp7sync_field_mapping_enabled', '__return_false' );
  *
- * Turn it on with either:
- *   define( 'ERP7SYNC_FIELD_MAPPING', true );          // wp-config.php
- *   add_filter( 'erp7sync_field_mapping_enabled', '__return_true' );
- *
- * When this returns false the cards do not render and no mapping is applied to
- * any sync, whatever is stored in the settings.
+ * When this returns false the tab does not render and no rule is applied to any
+ * sync, whatever is stored in the settings.
  *
  * @return bool
  */
 function erp7sync_field_mapping_available() {
-	$enabled = defined( 'ERP7SYNC_FIELD_MAPPING' ) && ERP7SYNC_FIELD_MAPPING;
-
 	/**
-	 * Filters whether custom field mapping is available.
+	 * Filters whether product field mapping is available.
 	 *
-	 * @param bool $enabled Whether the feature is switched on.
+	 * @param bool $enabled Whether the feature is switched on. Default true.
 	 */
-	return (bool) apply_filters( 'erp7sync_field_mapping_enabled', $enabled );
+	return (bool) apply_filters( 'erp7sync_field_mapping_enabled', true );
+}
+
+/**
+ * Whether the older order and customer mapping cards are available.
+ *
+ * Off: those cards are a separate table-style editor that orders and customers
+ * will move off, onto the Field mapping tab, the way products already have. The
+ * tab tells users that is coming, so showing the old cards meanwhile would give
+ * the same job two different screens. Until then no stored order or customer
+ * mapping is applied to any sync.
+ *
+ * @return bool
+ */
+function erp7sync_legacy_field_map_available() {
+	/**
+	 * Filters whether the order and customer mapping cards are available.
+	 *
+	 * @param bool $enabled Default false.
+	 */
+	return (bool) apply_filters( 'erp7sync_legacy_field_map_enabled', false );
 }
 
 /**
@@ -4847,9 +5925,9 @@ function erp7sync_is_valid_field_map_row( $row ) {
  * @return array<int,array<string,string>>
  */
 function erp7sync_get_field_map_for( $type, $direction ) {
-	// Feature gate first: with mapping shipped dark, no sync path may apply a
-	// stored mapping, even one saved while it was switched on.
-	if ( ! erp7sync_field_mapping_available() ) {
+	// Feature gate first: while the order and customer cards are off, no sync
+	// path may apply a mapping stored through them.
+	if ( ! erp7sync_legacy_field_map_available() ) {
 		return array();
 	}
 
@@ -5110,11 +6188,20 @@ function erp7sync_get_odoo_fields( $model = 'product.template', $force = false )
 	$allowed  = array( 'char', 'text', 'html', 'integer', 'float', 'monetary', 'boolean', 'date', 'datetime', 'selection', 'many2one' );
 	$fields   = array();
 	$writable = array();
+	$types    = array();
+	$binary   = array();
 	foreach ( $result as $name => $meta ) {
 		$type = is_array( $meta ) ? ( $meta['type'] ?? '' ) : '';
 		if ( ! in_array( $type, $allowed, true ) ) {
+			// Binary fields are kept apart for product media mapping rules. The
+			// resized copies Odoo computes from image_1920 are left out: nobody
+			// uploads those, and writing one is discarded.
+			if ( 'binary' === $type && ! preg_match( '/^image_(1024|512|256|128)$/', (string) $name ) ) {
+				$binary[ (string) $name ] = is_array( $meta ) ? ( $meta['string'] ?? $name ) : $name;
+			}
 			continue;
 		}
+		$types[ (string) $name ] = $type;
 		// Just the human label. The type still decides what is offered at all
 		// (see $allowed above), but neither it nor the read-only flag is shown:
 		// the option already carries the technical name, and the annotations
@@ -5166,6 +6253,8 @@ function erp7sync_get_odoo_fields( $model = 'product.template', $force = false )
 				'fields'      => $fields,
 				'areas'       => $areas,
 				'writable'    => array_intersect_key( $writable, $fields ),
+				'types'       => array_intersect_key( $types, $fields ),
+				'binary'      => $binary,
 			),
 			$lifetime
 		);
@@ -5601,4 +6690,49 @@ function erp7sync_odoo_fields_cache_key( $model ) {
 		return 'erp7sync_odoo_product_fields';
 	}
 	return 'erp7sync_odoo_fields_' . md5( $model );
+}
+
+/**
+ * How deep we are inside an inbound write from Odoo that saves products.
+ *
+ * Saving a product fires woocommerce_update_product, and the product export
+ * listens there. During an inventory or price sync that sends the figures just
+ * read from Odoo straight back to it: the sync writes the available quantity
+ * (on hand minus reserved) into WooCommerce, the export writes that into Odoo
+ * as on hand, and every run takes the reserved quantity off again. One test
+ * run rewrote 118 Odoo stock records this way.
+ *
+ * A depth counter rather than a flag, so nested applies unwind correctly.
+ *
+ * @param int $delta 1 to enter, -1 to leave, 0 to read.
+ * @return int Current depth.
+ */
+function erp7sync_inbound_product_write_depth( $delta = 0 ) {
+	static $depth = 0;
+	$depth = max( 0, $depth + (int) $delta );
+	return $depth;
+}
+
+/**
+ * Run a callback with the product export switched off for its saves.
+ *
+ * @param callable $callback Work that saves products with data from Odoo.
+ * @return mixed The callback's return value.
+ */
+function erp7sync_without_product_export( callable $callback ) {
+	erp7sync_inbound_product_write_depth( 1 );
+	try {
+		return $callback();
+	} finally {
+		erp7sync_inbound_product_write_depth( -1 );
+	}
+}
+
+/**
+ * Whether product saves right now carry data that came from Odoo.
+ *
+ * @return bool
+ */
+function erp7sync_product_export_suppressed() {
+	return erp7sync_inbound_product_write_depth() > 0;
 }

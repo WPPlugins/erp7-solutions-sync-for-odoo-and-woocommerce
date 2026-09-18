@@ -176,6 +176,9 @@ class ERP7Sync_Cron {
 	 */
 	public function schedule_api_queue_dispatcher_if_missing() {
 		$this->maybe_cleanup_legacy_api_queue_scheduler();
+		// Before the early return below, or a store that already has a
+		// dispatcher would never pick up a changed interval.
+		$this->maybe_reschedule_api_queue_dispatcher();
 
 		if ( $this->is_api_queue_dispatcher_scheduled() ) {
 			return;
@@ -183,10 +186,7 @@ class ERP7Sync_Cron {
 
 		$group   = $this->get_api_queue_dispatcher_as_group();
 		$used_as = false;
-		$interval = (int) apply_filters( 'erp7sync_api_queue_dispatcher_interval', MINUTE_IN_SECONDS );
-		if ( $interval < 30 ) {
-			$interval = 30;
-		}
+		$interval = $this->get_api_queue_dispatcher_interval();
 
 		if ( function_exists( 'as_schedule_recurring_action' ) ) {
 			$action_id = (int) as_schedule_recurring_action(
@@ -208,8 +208,11 @@ class ERP7Sync_Cron {
 		}
 
 		if ( ! $used_as ) {
-			wp_schedule_event( time() + $interval, 'every_minute', 'erp7sync_process_api_queue_all' );
-			$this->logger->info( 'API queue dispatcher: recurring via WP-Cron (every_minute)', 'queue' );
+			wp_schedule_event( time() + $interval, 'erp7sync_api_queue_dispatcher', 'erp7sync_process_api_queue_all' );
+			$this->logger->info(
+				sprintf( 'API queue dispatcher: recurring via WP-Cron (every %ds)', $interval ),
+				'queue'
+			);
 		}
 		// Do not spawn_cron() here — Local loopback / admin UI stalls when AS/cron is kicked mid-request.
 	}
@@ -234,6 +237,56 @@ class ERP7Sync_Cron {
 		wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
 
 		update_option( 'erp7sync_cleaned_legacy_as_queue_v3', 1, false );
+	}
+
+	/**
+	 * How often the recurring dispatcher wakes.
+	 *
+	 * This is the floor on how long the queue can sit idle, not the rate work
+	 * moves at: a callback re-arms the dispatcher as soon as it frees in-flight
+	 * slots, so on a healthy run this timer rarely fires at all. It matters when
+	 * a callback is lost, when a run is skipped, and for the first tick after
+	 * rows are queued.
+	 *
+	 * @return int Seconds, never below 30.
+	 */
+	private function get_api_queue_dispatcher_interval() {
+		$interval = (int) apply_filters( 'erp7sync_api_queue_dispatcher_interval', 45 );
+		return $interval < 30 ? 30 : $interval;
+	}
+
+	/**
+	 * Move an existing dispatcher onto the current interval.
+	 *
+	 * Action Scheduler stores the interval with the recurring action, and
+	 * schedule_api_queue_dispatcher_if_missing() returns early when one is
+	 * already scheduled — so changing the default alone would leave every store
+	 * that has run this plugin before on whatever interval it first registered,
+	 * forever. Compare against what was actually scheduled and re-register when
+	 * they differ.
+	 *
+	 * @return void
+	 */
+	private function maybe_reschedule_api_queue_dispatcher() {
+		$wanted    = $this->get_api_queue_dispatcher_interval();
+		$scheduled = (int) get_option( 'erp7sync_api_queue_dispatcher_interval_scheduled', 0 );
+
+		if ( $scheduled === $wanted ) {
+			return;
+		}
+		// Nothing scheduled yet: let the normal path register it and record the
+		// interval, rather than unscheduling something that does not exist.
+		if ( $scheduled > 0 ) {
+			if ( function_exists( 'as_unschedule_all_actions' ) ) {
+				as_unschedule_all_actions( 'erp7sync_process_api_queue_all', array(), $this->get_api_queue_dispatcher_as_group() );
+			}
+			wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
+			$this->logger->info(
+				sprintf( 'API queue dispatcher: interval %ds -> %ds, re-registering', $scheduled, $wanted ),
+				'queue'
+			);
+		}
+		update_option( 'erp7sync_api_queue_dispatcher_interval_scheduled', $wanted, false );
 	}
 
 	/**
@@ -301,7 +354,11 @@ class ERP7Sync_Cron {
 		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
 			return;
 		}
-		$throttle = max( 5, (int) apply_filters( 'erp7sync_api_queue_shutdown_runner_throttle_seconds', 12 ) );
+		// How long before another front-end request may spend time on the queue.
+		// Raised from 12s: with a large backlog the old value meant a busy site
+		// ran a foreground drain roughly every twelfth request, which is a lot of
+		// borrowed workers for a job cron is already doing.
+		$throttle = max( 5, (int) apply_filters( 'erp7sync_api_queue_shutdown_runner_throttle_seconds', 30 ) );
 		if ( get_transient( 'erp7sync_api_queue_shutdown_throttle' ) ) {
 			return;
 		}
@@ -311,14 +368,32 @@ class ERP7Sync_Cron {
 			set_transient( 'erp7sync_api_queue_shutdown_throttle', 1, $throttle );
 			return;
 		}
-		// Hand the response back to the visitor BEFORE draining. Without this the
-		// browser's connection stays open for however long the drain takes — up
-		// to the 8s foreground budget — on an ordinary front-end page view.
-		// The PHP worker is still busy, but nobody is waiting on it.
-		$this->close_request_before_background_work();
-
-		$this->logger->debug( sprintf( 'API queue: running dispatcher on shutdown (%d pending, no-cron fallback)', $pending ), 'queue' );
-		$this->process_api_queue_all();
+		// Ask cron to drain; do NOT drain here.
+		//
+		// Flushing the response first meant the visitor was not kept waiting, but
+		// the PHP worker still was — and a single connector call has a 60 second
+		// timeout, far beyond the foreground budget, which is only checked
+		// between operations. During a bulk sync every worker in the pool ended
+		// up parked in network I/O, nginx queued the rest, and the site stopped
+		// answering: 30 second timeouts on a page that does no sync work at all.
+		//
+		// A front-end request now only schedules the drain. The work happens in
+		// the cron request WordPress spawns anyway, in its own process, where a
+		// slow connector delays sync work instead of the storefront. Throughput
+		// is unchanged — the same dispatcher, the same budget, a different
+		// process — and the queue still moves on a low-traffic site, which is the
+		// only reason this runner exists.
+		//
+		// Set erp7sync_api_queue_shutdown_runner_inline to true to restore the
+		// old behaviour on a site where cron genuinely never fires.
+		if ( apply_filters( 'erp7sync_api_queue_shutdown_runner_inline', false ) ) {
+			$this->close_request_before_background_work();
+			$this->logger->debug( sprintf( 'API queue: draining inline on shutdown (%d pending)', $pending ), 'queue' );
+			$this->process_api_queue_all();
+		} else {
+			$this->schedule_api_queue_all( 1 );
+			$this->logger->debug( sprintf( 'API queue: %d pending, asked cron to drain (front-end request not used)', $pending ), 'queue' );
+		}
 		// Set the throttle AFTER the run, not before: a run can now last longer
 		// than the throttle window, and starting the clock up front meant the
 		// window had already expired by the time the run finished — so the next
@@ -355,8 +430,11 @@ class ERP7Sync_Cron {
 	 * discarded, which is why this only runs when there is queue work to do.
 	 *
 	 * @return void
+	 * Public because the webhook callback drains from outside this class: see
+	 * erp7sync_boost_queue_if_work_remains(), which sends the next batch from
+	 * the callback request itself.
 	 */
-	private function close_request_before_background_work() {
+	public function close_request_before_background_work() {
 		if ( 'cli' === PHP_SAPI ) {
 			return;
 		}
@@ -409,7 +487,19 @@ class ERP7Sync_Cron {
 			}
 		}
 
-		set_transient( 'erp7sync_api_queue_boost_pending', 1, $delay_seconds + 30 );
+		// Short on purpose. Two other layers already prevent a pile-up:
+		// as_next_scheduled_action() refuses a duplicate while one is pending,
+		// and try_lock_api_queue() refuses a second concurrent drain. All this
+		// transient has to do is collapse a burst of schedule() calls arriving
+		// in the same moment — a batch of callbacks landing together.
+		//
+		// It used to hold for delay + 30 seconds, which meant a callback that
+		// freed every in-flight slot could not ask for the next batch for half a
+		// minute. The queue then waited for the recurring sixty-second
+		// dispatcher, so throughput was capped by a timer rather than by how
+		// fast the service could answer.
+		$erp7sync_boost_window = (int) apply_filters( 'erp7sync_api_queue_boost_window_seconds', $delay_seconds + 5 );
+		set_transient( 'erp7sync_api_queue_boost_pending', 1, max( 2, $erp7sync_boost_window ) );
 	}
 
 	/**
@@ -547,6 +637,10 @@ class ERP7Sync_Cron {
 					break;
 				}
 			} while ( true );
+			// Rows whose callback never arrived. Inside the lock on purpose: the
+			// sweep releases rows back to pending, and doing that while another
+			// drainer runs would hand it rows mid-flight.
+			$this->sweep_stale_awaiting_webhook();
 		} finally {
 			self::$run_deadline = 0.0;
 			$this->release_api_queue_lock();
@@ -652,7 +746,18 @@ class ERP7Sync_Cron {
 		} elseif ( $is_cron ) {
 			$default = 15.0;
 		} else {
-			$default = 8.0;
+			// Foreground: this runs on shutdown of an ordinary front-end request,
+			// holding that PHP worker after the page has been sent. Eight seconds
+			// was too generous — during a bulk sync a handful of visitors was
+			// enough to occupy every worker in a small pool, and the site stopped
+			// answering while the queue drained.
+			//
+			// Two seconds still moves the queue along on a low-traffic site, which
+			// is the only reason this runner exists, and the dispatcher chains
+			// into a fresh request when work remains, so throughput is unchanged —
+			// it is spread over more, shorter requests instead of monopolising a
+			// worker.
+			$default = 2.0;
 		}
 
 		$budget = (float) apply_filters(
@@ -737,6 +842,10 @@ class ERP7Sync_Cron {
 		// now comes from the dispatcher running many passes per run rather than
 		// from a fatter batch. Filterable for stores that want to push harder.
 		$batch_size = max( 1, min( 50, (int) apply_filters( 'erp7sync_order_export_per_tick', 10 ) ) );
+		// A batch request carries up to 25 orders, so reserve at least that many:
+		// reserving ten meant every "batch" was ten orders at most, and the pass
+		// paid a full round trip for it.
+		$batch_size = max( $batch_size, $this->order_export_bulk_size() );
 		$stop = (bool) get_option( 'erp7sync_order_export_stop', false );
 		if ( $stop ) {
 			$api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
@@ -766,7 +875,18 @@ class ERP7Sync_Cron {
 			$this->logger->error( 'Order export API queue: ERP7Sync_API_JSON2 not loaded', 'order-export' );
 			return false;
 		}
+		// The run is working: keep its flag alive, or a run longer than the flag's
+		// thirty minutes disappears from the widget mid-flight.
+		if ( function_exists( 'erp7sync_touch_order_export_running' ) ) {
+			erp7sync_touch_order_export_running();
+		}
+
 		$middleware_api = erp7sync_make_api_json2();
+
+		// A batch of orders per connector request. What it could not send that
+		// way — a connector without the batch route, or an answer without a job
+		// id — goes through the one-order path below.
+		$rows = $this->dispatch_order_export_bulk( $rows, $middleware_api, $api_queue );
 
 		foreach ( $rows as $row ) {
 			if ( get_option( 'erp7sync_order_export_stop', false ) ) {
@@ -788,8 +908,31 @@ class ERP7Sync_Cron {
 				continue;
 			}
 
+			// The status can change between queueing and sending — an order
+			// cancelled in the meantime must not reach Odoo. Not a failure: there
+			// is nothing wrong with the order, it simply is not for export.
+			$erp7sync_statuses = function_exists( 'erp7sync_export_order_statuses' ) ? erp7sync_export_order_statuses() : array();
+			if ( ! empty( $erp7sync_statuses ) && ! in_array( $order->get_status(), $erp7sync_statuses, true ) ) {
+				$api_queue->mark_completed( $row['id'] );
+				$this->decrement_order_export_remaining();
+				$this->logger->info( sprintf( 'Order export queue: order %1$d skipped — status "%2$s" is not in Export order statuses', $order_id, $order->get_status() ), 'order-export' );
+				continue;
+			}
+
+			// The direct export (sync_order(), started by checkout or a status change)
+			// holds this lock while it creates the order through the plugin. Sending
+			// the same first export to the connector now would race it into a second
+			// Odoo order, so wait for it. Once the order has an Odoo id there is
+			// nothing to race, and the connector adopts the existing order.
+			if ( get_transient( 'erp7sync_order_sync_' . $order_id )
+				&& ! erp7sync_get_order_meta( $order, '_erp7sync_order_id', true )
+				&& $api_queue->release_for_retry( $row['id'], 45, __( 'Waiting for a direct export of this order to finish', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), false ) ) {
+				$this->logger->info( sprintf( 'Order export queue: order %d is being exported directly; trying again in 45s', $order_id ), 'order-export' );
+				continue;
+			}
+
 			// Send order to middleware: POST /orders/sync with X-Queue: 1 (job_id + webhook), not JSON-RPC sync_order_json2.
-			$this->logger->info( sprintf( 'Order export queue: sending order %d to middleware (connector, queued)', $order_id ), 'order-export' );
+			$this->logger->info( sprintf( 'Sending order #%d to Odoo…', $order_id ), 'order-export' );
 			erp7sync_log_item(
 				'order-export',
 				/* translators: %d: WooCommerce order number */
@@ -830,7 +973,8 @@ class ERP7Sync_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Order export queue: order %d queued on middleware (job_id: %s). waiting for response.', $order_id, $job_id ), 'order-export' );
+					$this->logger->info( sprintf( 'Order #%d sent to Odoo — waiting for Odoo to answer.', $order_id ), 'order-export' );
+					$this->logger->debug( sprintf( 'Order #%1$d: connector job %2$s', $order_id, $job_id ), 'order-export' );
 				} else {
 					$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
@@ -996,7 +1140,9 @@ class ERP7Sync_Cron {
 			// Work remains, but it is the service's turn — come back next pass.
 			return true;
 		}
-		$batch_size = min( $batch_size, $max_in_flight - $in_flight );
+		// Several orders per connector request when the connector supports it: reserve
+		// at least a full group per pass.
+		$batch_size = min( max( $batch_size, $this->order_import_bulk_size() ), $max_in_flight - $in_flight );
 
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT, $batch_size );
 		if ( empty( $rows ) && empty( $deferred_rows ) ) {
@@ -1044,6 +1190,11 @@ class ERP7Sync_Cron {
 		}
 		$middleware_api = erp7sync_make_api_json2();
 
+		// A group of orders per connector request. What it could not send that way — a
+		// connector without the bulk read, or an answer without a job id — goes through
+		// the one-order path below.
+		$rows = $this->dispatch_order_import_bulk( $rows, $middleware_api, $api_queue );
+
 		foreach ( $rows as $row ) {
 			$odoo_order_id = isset( $row['payload']['odoo_order_id'] ) ? absint( $row['payload']['odoo_order_id'] ) : 0;
 			if ( ! $odoo_order_id ) {
@@ -1074,7 +1225,8 @@ class ERP7Sync_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Order import queue: order %d queued on middleware (job_id: %s). waiting for response.', $odoo_order_id, $job_id ), 'order-import' );
+					$this->logger->info( sprintf( 'Asked Odoo for sale order %d — waiting for its answer.', $odoo_order_id ), 'order-import' );
+					$this->logger->debug( sprintf( 'Odoo sale order %1$d: connector job %2$s', $odoo_order_id, $job_id ), 'order-import' );
 				} else {
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
 				}
@@ -1161,6 +1313,113 @@ class ERP7Sync_Cron {
 		return null;
 	}
 
+	/**
+	 * Orders per connector request for the order import.
+	 *
+	 * @return int 1 while the connector has shown it has no bulk order read.
+	 */
+	private function order_import_bulk_size() {
+		if ( get_transient( 'erp7sync_order_import_bulk_unsupported' ) ) {
+			return 1;
+		}
+		return max( 1, min( 50, (int) apply_filters( 'erp7sync_order_import_bulk_size', 25 ) ) );
+	}
+
+	/**
+	 * Send order import rows to the connector a group at a time.
+	 *
+	 * Each order used to be its own connector job, reading the order, its lines,
+	 * customer, countries, products, attributes and templates separately — about
+	 * eight Odoo calls per order, all waiting on the connector's per-Odoo request
+	 * rate. One request per group reads each of those once for the whole group,
+	 * and the callback hands every row its own order. Rows keep their own status,
+	 * retries and log lines.
+	 *
+	 * @param array              $rows      Reserved order_import rows.
+	 * @param object             $api       Backend with import_orders_bulk().
+	 * @param ERP7Sync_Api_Queue $api_queue Queue.
+	 * @return array Rows still to send one at a time.
+	 */
+	private function dispatch_order_import_bulk( array $rows, $api, $api_queue ) {
+		$size = $this->order_import_bulk_size();
+		if ( $size < 2 || ! is_object( $api ) || ! is_callable( array( $api, 'import_orders_bulk' ) ) ) {
+			return $rows;
+		}
+
+		$valid = array();
+		foreach ( $rows as $row ) {
+			$odoo_order_id = isset( $row['payload']['odoo_order_id'] ) ? absint( $row['payload']['odoo_order_id'] ) : 0;
+			if ( ! $odoo_order_id ) {
+				$api_queue->mark_failed( $row['id'], __( 'Invalid odoo_order_id in payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$this->decrement_order_import_remaining();
+				continue;
+			}
+			$valid[] = array(
+				'row'           => $row,
+				'odoo_order_id' => $odoo_order_id,
+			);
+		}
+
+		$left_over = array();
+		$chunks    = array_chunk( $valid, $size );
+		foreach ( $chunks as $index => $chunk ) {
+			$ids     = wp_list_pluck( $chunk, 'odoo_order_id' );
+			$row_ids = array();
+			foreach ( $chunk as $entry ) {
+				$row_ids[] = (int) $entry['row']['id'];
+			}
+
+			$result = $api->import_orders_bulk( $ids );
+			if ( is_wp_error( $result ) ) {
+				$error_data = $result->get_error_data();
+				if ( is_array( $error_data ) && isset( $error_data['status'] ) && 404 === (int) $error_data['status'] ) {
+					// A connector from before the bulk read: one order per request, and
+					// do not ask again for a while.
+					set_transient( 'erp7sync_order_import_bulk_unsupported', 1, HOUR_IN_SECONDS );
+					$this->logger->info( 'Order import: the connector has no bulk order read; sending one order per request.', 'order-import' );
+					foreach ( array_slice( $chunks, $index ) as $rest ) {
+						foreach ( $rest as $entry ) {
+							$left_over[] = $entry['row'];
+						}
+					}
+					return $left_over;
+				}
+				foreach ( $chunk as $entry ) {
+					$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ), $result->get_error_message() );
+				}
+				$this->logger->error( sprintf( 'Order import: request for %1$d order(s) failed - %2$s', count( $ids ), $result->get_error_message() ), 'order-import' );
+				continue;
+			}
+
+			$job_id = $this->get_queued_job_id( $result );
+			if ( ! $job_id ) {
+				foreach ( $chunk as $entry ) {
+					$left_over[] = $entry['row'];
+				}
+				continue;
+			}
+			if ( (int) $api_queue->mark_awaiting_webhook_bulk( $row_ids, $job_id ) !== count( $row_ids ) ) {
+				// A partial transition would strand the rest in processing.
+				foreach ( $chunk as $entry ) {
+					$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ) );
+				}
+				continue;
+			}
+			foreach ( $ids as $odoo_order_id ) {
+				erp7sync_log_item(
+					'order-import',
+					/* translators: %d: Odoo sale order id */
+					sprintf( __( 'Order import STARTED: Odoo sale order %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_order_id ),
+					'started'
+				);
+			}
+			$this->logger->info( sprintf( 'Asked Odoo for %d orders — waiting for their details.', count( $ids ) ), 'order-import' );
+			$this->logger->debug( sprintf( 'Order import batch of %1$d: connector job %2$s', count( $ids ), $job_id ), 'order-import' );
+		}
+
+		return $left_over;
+	}
+
 	private function decrement_order_import_remaining() {
 		$remaining = (int) get_option( 'erp7sync_order_import_remaining', 0 );
 		if ( $remaining > 0 ) {
@@ -1171,6 +1430,149 @@ class ERP7Sync_Cron {
 	/**
 	 * Decrement order export remaining count.
 	 */
+	/**
+	 * Orders per connector request for the export.
+	 *
+	 * @return int 1 while the connector has shown it has no batch route.
+	 */
+	private function order_export_bulk_size() {
+		if ( get_transient( 'erp7sync_order_export_bulk_unsupported' ) ) {
+			return 1;
+		}
+		return max( 1, min( 50, (int) apply_filters( 'erp7sync_order_export_bulk_size', 25 ) ) );
+	}
+
+	/**
+	 * Send order export rows to the connector a batch at a time.
+	 *
+	 * @param array              $rows      Reserved order_export rows.
+	 * @param object             $api       Backend with sync_orders_middleware_queued_bulk().
+	 * @param ERP7Sync_Api_Queue $api_queue Queue.
+	 * @return array Rows still to send one at a time.
+	 */
+	private function dispatch_order_export_bulk( array $rows, $api, $api_queue ) {
+		$size = $this->order_export_bulk_size();
+		if ( $size < 2 || ! is_object( $api ) || ! is_callable( array( $api, 'sync_orders_middleware_queued_bulk' ) ) ) {
+			return $rows;
+		}
+		if ( get_option( 'erp7sync_order_export_stop', false ) ) {
+			return $rows;
+		}
+
+		$erp7sync_statuses = function_exists( 'erp7sync_export_order_statuses' ) ? erp7sync_export_order_statuses() : array();
+		$valid             = array();
+		foreach ( $rows as $row ) {
+			$order_id = isset( $row['payload']['order_id'] ) ? absint( $row['payload']['order_id'] ) : 0;
+			$order    = $order_id ? wc_get_order( $order_id ) : null;
+			if ( ! $order_id || ! $order || ! is_a( $order, 'WC_Order' ) ) {
+				// Left to the one-order path, which reports precisely what is wrong.
+				return $rows;
+			}
+			// The status may have changed since queueing; it is checked there too.
+			if ( ! empty( $erp7sync_statuses ) && ! in_array( $order->get_status(), $erp7sync_statuses, true ) ) {
+				return $rows;
+			}
+			// A direct export holding this order's lock must not be raced.
+			if ( get_transient( 'erp7sync_order_sync_' . $order_id ) && ! erp7sync_get_order_meta( $order, '_erp7sync_order_id', true ) ) {
+				return $rows;
+			}
+			$valid[] = array(
+				'row'      => $row,
+				'order'    => $order,
+				'order_id' => $order_id,
+			);
+		}
+
+		$left_over = array();
+		$chunks    = array_chunk( $valid, $size );
+		foreach ( $chunks as $index => $chunk ) {
+			$orders  = wp_list_pluck( $chunk, 'order' );
+			$ids     = wp_list_pluck( $chunk, 'order_id' );
+			$row_ids = array();
+			foreach ( $chunk as $entry ) {
+				$row_ids[] = (int) $entry['row']['id'];
+			}
+
+			$erp7sync_sent     = array();
+			$erp7sync_rejected = array();
+			$result            = $api->sync_orders_middleware_queued_bulk( $orders, $erp7sync_sent, $erp7sync_rejected );
+			if ( is_wp_error( $result ) ) {
+				$error_data = $result->get_error_data();
+				if ( is_array( $error_data ) && isset( $error_data['status'] ) && 404 === (int) $error_data['status'] ) {
+					set_transient( 'erp7sync_order_export_bulk_unsupported', 1, HOUR_IN_SECONDS );
+					$this->logger->info( 'Order export: the connector has no batch route; sending one order per request.', 'order-export' );
+					foreach ( array_slice( $chunks, $index ) as $rest ) {
+						foreach ( $rest as $entry ) {
+							$left_over[] = $entry['row'];
+						}
+					}
+					return $left_over;
+				}
+				foreach ( $chunk as $entry ) {
+					$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ), $result->get_error_message() );
+				}
+				$this->logger->error( sprintf( 'Order export: batch of %1$d failed - %2$s', count( $ids ), $result->get_error_message() ), 'order-export' );
+				continue;
+			}
+
+			$job_id = $this->get_queued_job_id( $result );
+			if ( ! $job_id ) {
+				foreach ( $chunk as $entry ) {
+					$left_over[] = $entry['row'];
+				}
+				continue;
+			}
+			// An order whose payload could not be built never left this site, so it
+			// must not wait for a reply that cannot come: it fails here with its
+			// reason, exactly as the one-order path reports it. A batch of five
+			// once marked all five as sent when only one had been.
+			$erp7sync_sent_ids = array_map( 'absint', is_array( $erp7sync_sent ) ? $erp7sync_sent : array() );
+			$row_ids           = array();
+			$ids               = array();
+			foreach ( $chunk as $entry ) {
+				$erp7sync_order_id = (int) $entry['order_id'];
+				if ( in_array( $erp7sync_order_id, $erp7sync_sent_ids, true ) ) {
+					$row_ids[] = (int) $entry['row']['id'];
+					$ids[]     = $erp7sync_order_id;
+					continue;
+				}
+				$erp7sync_reason = ( isset( $erp7sync_rejected[ $erp7sync_order_id ] ) && '' !== $erp7sync_rejected[ $erp7sync_order_id ] )
+					? (string) $erp7sync_rejected[ $erp7sync_order_id ]
+					: __( 'The order could not be prepared for export', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				$api_queue->mark_failed( (int) $entry['row']['id'], $erp7sync_reason );
+				$this->decrement_order_export_remaining();
+				erp7sync_log_item(
+					'order-export',
+					/* translators: 1: WooCommerce order number, 2: failure reason */
+					sprintf( __( 'Order export FAILED: #%1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_order_id, $erp7sync_reason ),
+					'failed'
+				);
+			}
+			if ( empty( $row_ids ) ) {
+				continue;
+			}
+
+			if ( (int) $api_queue->mark_awaiting_webhook_bulk( $row_ids, $job_id ) !== count( $row_ids ) ) {
+				foreach ( $row_ids as $erp7sync_row_id ) {
+					$api_queue->release_for_retry( (int) $erp7sync_row_id, 60 );
+				}
+				continue;
+			}
+			foreach ( $ids as $order_id ) {
+				erp7sync_log_item(
+					'order-export',
+					/* translators: %d: WooCommerce order number */
+					sprintf( __( 'Order export STARTED: #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ),
+					'started'
+				);
+			}
+			$this->logger->info( sprintf( 'Sent %d orders to Odoo — waiting for Odoo to answer.', count( $ids ) ), 'order-export' );
+			$this->logger->debug( sprintf( 'Order export batch of %1$d: connector job %2$s', count( $ids ), $job_id ), 'order-export' );
+		}
+
+		return $left_over;
+	}
+
 	private function decrement_order_export_remaining() {
 		$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
 		if ( $remaining > 0 ) {
@@ -1198,6 +1600,20 @@ class ERP7Sync_Cron {
 		//
 		// Registering them here, unconditionally at plugin load, makes the
 		// schedule exist whether or not the process was instantiated.
+		// The dispatcher's own schedule, so the WP-Cron fallback runs at the same
+		// interval Action Scheduler uses. It was pinned to every_minute, which
+		// meant the filter and the default only ever affected half the stores —
+		// whichever half had Action Scheduler available.
+		$erp7sync_dispatcher_interval = $this->get_api_queue_dispatcher_interval();
+		$schedules['erp7sync_api_queue_dispatcher'] = array(
+			'interval' => $erp7sync_dispatcher_interval,
+			'display'  => sprintf(
+				/* translators: %d: seconds between runs */
+				__( 'Every %d seconds (Odoo sync queue dispatcher)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$erp7sync_dispatcher_interval
+			),
+		);
+
 		foreach ( array(
 			'wp_odoo_wc_realtime_sync_cron_interval',
 			'wp_odoo_wc_order_export_cron_interval',
@@ -1274,6 +1690,10 @@ class ERP7Sync_Cron {
 		$order_wc_to_odoo_enabled  = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 		if ( $order_export_cron_enabled && $order_wc_to_odoo_enabled ) {
 			$order_export_frequency = $unified_settings['order_export_frequency'] ?? $interval;
+			// A store that saved a now-removed interval must not keep running it.
+			if ( function_exists( 'erp7sync_normalize_order_export_frequency' ) ) {
+				$order_export_frequency = erp7sync_normalize_order_export_frequency( $order_export_frequency );
+			}
 			$export_next            = wp_next_scheduled( 'erp7sync_sync_orders' );
 			$export_schedule        = false;
 			if ( $export_next ) {
@@ -1475,6 +1895,13 @@ class ERP7Sync_Cron {
 			return;
 		}
 
+		// And wait for the other direction: both use the same Odoo request budget,
+		// and an order import mid-flight can create the very orders this is sending.
+		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT ) ) {
+			$this->logger->info( 'Order export postponed: an order import is still running; it will start when that finishes.', 'cron' );
+			return;
+		}
+
 		$this->logger->info( 'Starting scheduled order export to Odoo', 'cron' );
 
 		// Get orders to export (not yet synced under either marker family —
@@ -1487,6 +1914,7 @@ class ERP7Sync_Cron {
 			// marker either, so every refund in the store came back on every
 			// sweep, erroring forever.
 			'type'  => 'shop_order',
+			// Default look-back, replaced below when the admin has set a window.
 			'date_created' => '>' . strtotime( '-30 days' ),
 			'meta_query' => array(
 				'relation' => 'AND',
@@ -1504,6 +1932,25 @@ class ERP7Sync_Cron {
 				),
 			),
 		);
+
+		// Honour the configured sync window. wc_get_orders takes a date_created
+		// string: '>=X' for an open start, '>=X...<=Y' for a range. Set, it
+		// REPLACES the 30-day look-back rather than narrowing it — an admin who
+		// asks for orders since 1 September means since then, not "since then,
+		// but only if also within the last month".
+		$erp7sync_window = function_exists( 'erp7sync_order_sync_date_window' )
+			? erp7sync_order_sync_date_window( 'export' )
+			: array( 'from_ts' => null, 'to_ts' => null );
+		if ( null !== $erp7sync_window['from_ts'] || null !== $erp7sync_window['to_ts'] ) {
+			if ( null !== $erp7sync_window['from_ts'] && null !== $erp7sync_window['to_ts'] ) {
+				$args['date_created'] = $erp7sync_window['from_ts'] . '...' . $erp7sync_window['to_ts'];
+			} elseif ( null !== $erp7sync_window['from_ts'] ) {
+				$args['date_created'] = '>=' . $erp7sync_window['from_ts'];
+			} else {
+				$args['date_created'] = '<=' . $erp7sync_window['to_ts'];
+			}
+			$this->logger->debug( sprintf( 'Order export: date window applied (%s)', $args['date_created'] ), 'order' );
+		}
 
 		$orders = wc_get_orders( $args );
 		$order_ids = array_map(
@@ -1581,6 +2028,13 @@ class ERP7Sync_Cron {
 			return;
 		}
 
+		// And wait for the other direction. Switching the import on while an
+		// export was running started 8,730 imports beside it, and both crawled.
+		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT ) ) {
+			$this->logger->info( 'Order import postponed: an order export is still running; it will start when that finishes.', 'cron' );
+			return;
+		}
+
 		// Set lock (expires in 30 minutes to prevent stuck locks)
 		set_transient( $lock_key, true, 30 * MINUTE_IN_SECONDS );
 
@@ -1633,6 +2087,34 @@ class ERP7Sync_Cron {
 				$conditions[] = array( 'write_date', '>=', $seven_days_ago );
 				
 				$this->logger->info( sprintf( 'Order import cron: First run - fetching orders from last 7 days (after %s)', $seven_days_ago ), 'cron' );
+			}
+
+			// Constrain to the configured sync window.
+			//
+			// Added as plain AND conditions on date_order, alongside whatever
+			// incremental filter was chosen above: the incremental one answers
+			// "what changed since we last looked", this one answers "what is the
+			// admin willing to import at all". A store going live on 1 September
+			// does not want three years of history the first time the cron runs.
+			//
+			// Only date_order is bounded, not write_date: an old order edited
+			// yesterday is still an old order, and importing it because someone
+			// touched it in Odoo is exactly what the setting exists to prevent.
+			$erp7sync_window = function_exists( 'erp7sync_order_sync_date_window' )
+				? erp7sync_order_sync_date_window( 'import' )
+				: array( 'from' => null, 'to' => null );
+			if ( ! empty( $erp7sync_window['from'] ) ) {
+				$conditions[] = array( 'date_order', '>=', $erp7sync_window['from'] );
+			}
+			if ( ! empty( $erp7sync_window['to'] ) ) {
+				$conditions[] = array( 'date_order', '<=', $erp7sync_window['to'] );
+			}
+			if ( ! empty( $erp7sync_window['from'] ) || ! empty( $erp7sync_window['to'] ) ) {
+				$this->logger->info( sprintf(
+					'Order import: restricted to the configured window (%s .. %s)',
+					$erp7sync_window['from'] ? $erp7sync_window['from'] : 'any',
+					$erp7sync_window['to'] ? $erp7sync_window['to'] : 'any'
+				), 'cron' );
 			}
 
 			// Get batch size from settings
@@ -1955,4 +2437,144 @@ class ERP7Sync_Cron {
 			self::unschedule_events();
 		}
 	}
+
+	/**
+	 * Resolve queue rows whose callback never arrived.
+	 *
+	 * A row parks in awaiting_webhook when the middleware accepts its job, and
+	 * the callback normally moves it on within seconds. When that callback dies
+	 * — a fatal on the store during delivery, a WAF, a connector restart — the
+	 * row used to wait forever, and the store owner saw a sync that simply never
+	 * finished. Every delivery bug found so far (the plain-permalink 404s, the
+	 * nonce mismatch, the fatal-erroring store) was a different way for that to
+	 * happen; this catches the class rather than the instances.
+	 *
+	 * For each stale row the connector is asked what became of the job:
+	 *
+	 *  - still running        -> leave the row alone
+	 *  - failed               -> mark the row failed with the connector's reason
+	 *  - finished or vanished -> release the row for retry; the request is
+	 *    re-sent, which is safe because every import and export path matches
+	 *    before it creates. release_for_retry() counts the attempt, so a row
+	 *    that keeps losing its callback becomes a visible failure at
+	 *    max_attempts instead of retrying forever.
+	 *
+	 * Throttled to one pass per five minutes, and each pass touches at most ten
+	 * rows more than five minutes old — on a healthy store this is one indexed
+	 * query that returns nothing.
+	 *
+	 * @return void
+	 */
+	private function sweep_stale_awaiting_webhook() {
+		if ( get_transient( 'erp7sync_awaiting_sweep_ran' ) ) {
+			return;
+		}
+
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return;
+		}
+		$api_queue = new ERP7Sync_Api_Queue();
+		if ( ! method_exists( $api_queue, 'stale_awaiting_webhook' ) ) {
+			return;
+		}
+
+		// Recover in proportion to the damage.
+		//
+		// A trickle of ten rows every five minutes is right for the occasional
+		// lost callback, and far too slow for the case that actually matters: a
+		// store that was unreachable for a while and now has a hundred rows
+		// stranded. Those rows also hold the dispatcher's in-flight budget, so
+		// until they clear NOTHING new is sent — the sync stops dead, and at ten
+		// per five minutes a hundred stuck rows means the best part of an hour
+		// of doing nothing.
+		//
+		// So: size the sweep to the backlog, and come back sooner while it is
+		// large. Each row still costs one cheap job-status GET.
+		$erp7sync_stuck = method_exists( $api_queue, 'count_all_by_status' )
+			? (int) $api_queue->count_all_by_status( ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK )
+			: 0;
+		$erp7sync_big   = $erp7sync_stuck > 25;
+		$erp7sync_limit = (int) apply_filters(
+			'erp7sync_awaiting_sweep_limit',
+			$erp7sync_big ? 50 : 10,
+			$erp7sync_stuck
+		);
+		$erp7sync_wait  = (int) apply_filters(
+			'erp7sync_awaiting_sweep_interval',
+			$erp7sync_big ? MINUTE_IN_SECONDS : 5 * MINUTE_IN_SECONDS,
+			$erp7sync_stuck
+		);
+		set_transient( 'erp7sync_awaiting_sweep_ran', 1, max( 30, $erp7sync_wait ) );
+
+		$rows = $api_queue->stale_awaiting_webhook( 5 * MINUTE_IN_SECONDS, max( 1, $erp7sync_limit ) );
+		if ( empty( $rows ) ) {
+			return;
+		}
+
+		$backend = null;
+		if ( class_exists( 'ERP7Sync_API' ) ) {
+			$api     = new ERP7Sync_API();
+			$backend = method_exists( $api, 'get_backend' ) ? $api->get_backend() : null;
+		}
+		if ( ! $backend || ! method_exists( $backend, 'get_middleware_job' ) ) {
+			return;
+		}
+
+		foreach ( $rows as $row ) {
+			$row_id = (int) $row['id'];
+			$job_id = isset( $row['middleware_job_id'] ) ? trim( (string) $row['middleware_job_id'] ) : '';
+
+			// No job id means the send itself never completed; re-sending is the
+			// only way forward.
+			if ( '' === $job_id ) {
+				$api_queue->release_for_retry( $row_id, 60, 'awaiting_webhook with no job id' );
+				continue;
+			}
+
+			$status = $backend->get_middleware_job( $job_id );
+
+			// Could not reach the connector: leave the row exactly as it is and
+			// let a later sweep ask again. Guessing here would turn an outage
+			// into data decisions.
+			if ( is_wp_error( $status ) ) {
+				$this->logger->debug(
+					sprintf( 'Awaiting sweep: could not check job %s (%s); leaving row %d for the next pass', $job_id, $status->get_error_message(), $row_id ),
+					'queue'
+				);
+				continue;
+			}
+
+			$state = isset( $status['state'] ) ? $status['state'] : '';
+
+			if ( in_array( $state, array( 'active', 'waiting', 'delayed', 'paused', 'prioritized', 'waiting-children' ), true ) ) {
+				continue; // Genuinely still running; not stale after all.
+			}
+
+			if ( 'failed' === $state ) {
+				$reason = '' !== $status['failed_reason']
+					? $status['failed_reason']
+					: __( 'The connector reported this job as failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				$api_queue->mark_failed( $row_id, sanitize_text_field( $reason ) );
+				$this->logger->warning(
+					sprintf( 'Awaiting sweep: job %s failed on the connector — %s (row %d)', $job_id, $reason, $row_id ),
+					'queue'
+				);
+				continue;
+			}
+
+			// completed (callback produced but lost) or not_found (job expired
+			// before anyone asked). Either way the result is not coming;
+			// re-sending is idempotent and bounded by max_attempts.
+			$api_queue->release_for_retry(
+				$row_id,
+				60,
+				sprintf( 'callback never arrived (connector state: %s)', '' !== $state ? $state : 'unknown' )
+			);
+			$this->logger->info(
+				sprintf( 'Awaiting sweep: job %s ended as "%s" but its callback never arrived; row %d re-queued', $job_id, $state, $row_id ),
+				'queue'
+			);
+		}
+	}
+
 }

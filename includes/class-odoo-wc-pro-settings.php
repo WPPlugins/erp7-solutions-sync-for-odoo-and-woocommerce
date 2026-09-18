@@ -30,6 +30,7 @@ class ERP7Sync_Pro_Settings {
 		add_action( 'wp_ajax_erp7sync_realtime_sync_products', array( $this, 'ajax_realtime_sync_products' ) );
 		add_action( 'wp_ajax_erp7sync_realtime_sync_inventory', array( $this, 'ajax_realtime_sync_inventory' ) );
 		add_action( 'wp_ajax_erp7sync_realtime_sync_products_inventory', array( $this, 'ajax_realtime_sync_products_inventory' ) );
+		add_action( 'wp_ajax_erp7sync_import_images', array( $this, 'ajax_import_images' ) );
 		add_action( 'wp_ajax_erp7sync_get_realtime_sync_progress', array( $this, 'ajax_get_realtime_sync_progress' ) );
 		add_action( 'wp_ajax_erp7sync_stop_realtime_sync', array( $this, 'ajax_stop_realtime_sync' ) );
 		add_action( 'wp_ajax_erp7sync_clear_realtime_logs', array( $this, 'ajax_clear_realtime_logs' ) );
@@ -300,7 +301,7 @@ class ERP7Sync_Pro_Settings {
 		}
 		// Handle form submission - check for either submit button
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified below
-		if ( ( isset( $_POST['submit_product_sync'] ) || isset( $_POST['submit_inventory_sync'] ) ) && isset( $_POST['erp7sync_product_settings_nonce'] ) ) {
+		if ( ( isset( $_POST['submit_product_sync'] ) || isset( $_POST['submit_inventory_sync'] ) || isset( $_POST['submit_product_media'] ) ) && isset( $_POST['erp7sync_product_settings_nonce'] ) ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified below
 			$nonce = isset( $_POST['erp7sync_product_settings_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['erp7sync_product_settings_nonce'] ) ) : '';
 			if ( wp_verify_nonce( $nonce, 'erp7sync_product_settings' ) ) {
@@ -308,6 +309,7 @@ class ERP7Sync_Pro_Settings {
 				$unified_settings = $this->get_unified_settings();
 				$is_product_sync_submit = isset( $_POST['submit_product_sync'] );
 				$is_inventory_sync_submit = isset( $_POST['submit_inventory_sync'] );
+				$is_media_submit = isset( $_POST['submit_product_media'] );
 
 				// Master toggles, each written only by the form that renders it.
 				//
@@ -354,15 +356,11 @@ class ERP7Sync_Pro_Settings {
 					$attributes_as = isset( $_POST['erp7sync_product_import_attributes_as'] ) ? sanitize_text_field( wp_unslash( $_POST['erp7sync_product_import_attributes_as'] ) ) : 'local';
 					$unified_settings['product_import_attributes_as'] = in_array( $attributes_as, array( 'local', 'global' ), true ) ? $attributes_as : 'local';
 					$unified_settings['product_import_include_description'] = isset( $_POST['erp7sync_product_import_include_description'] ) ? 'yes' : 'no';
-					$unified_settings['product_import_include_images'] = isset( $_POST['erp7sync_product_import_include_images'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_include_other_data'] = isset( $_POST['erp7sync_product_import_include_other_data'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_ecommerce_description'] = isset( $_POST['erp7sync_product_import_ecommerce_description'] ) ? 'yes' : 'no';
-					$unified_settings['product_import_ecommerce_gallery'] = isset( $_POST['erp7sync_product_import_ecommerce_gallery'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_exclude_categories'] = $exclude_categories;
 					$unified_settings['auto_sync_products'] = isset( $_POST['erp7sync_auto_sync_products'] ) ? 'yes' : 'no';
 					update_option( 'erp7sync_auto_sync_products', $unified_settings['auto_sync_products'] );
-					$unified_settings['product_export_images'] = isset( $_POST['erp7sync_product_export_images'] ) ? 'yes' : 'no';
-					$unified_settings['product_export_images_update'] = isset( $_POST['erp7sync_product_export_images_update'] ) ? 'yes' : 'no';
 					$unified_settings['product_export_categories'] = isset( $_POST['erp7sync_product_export_categories'] ) ? 'yes' : 'no';
 					// Defaults to 'yes' on read, so an existing store that has never seen
 					// this control keeps sending price exactly as before.
@@ -417,9 +415,28 @@ class ERP7Sync_Pro_Settings {
 					}
 				}
 
+				// Image import/export lives on Products → Media. Saving Product
+				// Sync without those checkboxes would otherwise store them as
+				// off, the same way Inventory used to switch product import off.
+				if ( $is_media_submit ) {
+					$unified_settings['product_import_include_images'] = isset( $_POST['erp7sync_product_import_include_images'] ) ? 'yes' : 'no';
+					$image_sizes = function_exists( 'erp7sync_product_import_image_sizes' ) ? array_keys( erp7sync_product_import_image_sizes() ) : array( 'image_1920' );
+					$image_size  = isset( $_POST['erp7sync_product_import_image_size'] ) ? sanitize_key( wp_unslash( $_POST['erp7sync_product_import_image_size'] ) ) : 'image_1920';
+					$unified_settings['product_import_image_size'] = in_array( $image_size, $image_sizes, true ) ? $image_size : 'image_1920';
+					$unified_settings['product_import_ecommerce_gallery'] = isset( $_POST['erp7sync_product_import_ecommerce_gallery'] ) ? 'yes' : 'no';
+					$unified_settings['product_export_images'] = isset( $_POST['erp7sync_product_export_images'] ) ? 'yes' : 'no';
+					$unified_settings['product_export_images_update'] = isset( $_POST['erp7sync_product_export_images_update'] ) ? 'yes' : 'no';
+				}
+
 				$this->save_unified_settings( $unified_settings );
 
-				$message = $is_product_sync_submit ? esc_html__( 'Product sync settings saved successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : esc_html__( 'Inventory sync settings saved successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				if ( $is_product_sync_submit ) {
+					$message = esc_html__( 'Product sync settings saved successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				} elseif ( $is_inventory_sync_submit ) {
+					$message = esc_html__( 'Inventory sync settings saved successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				} else {
+					$message = esc_html__( 'Media settings saved successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
 				echo '<div class="notice notice-success is-dismissible"><p>' . esc_html( $message ) . '</p></div>';
 			}
 		}
@@ -448,6 +465,7 @@ class ERP7Sync_Pro_Settings {
 		// It used to show both sets of buttons on both sub-tabs, so a page about
 		// inventory offered "Import Products" and streamed whichever sync happened
 		// to be running — which made it impossible to tell what you were watching.
+		// Media has no run buttons of its own.
 		//
 		// $erp7sync_show_inventory is resolved further down, so the sub-tab is read
 		// directly here.
@@ -455,6 +473,8 @@ class ERP7Sync_Pro_Settings {
 			? ERP7Sync_Settings::resolve_subtab( 'products', true )
 			: 'sync';
 		$erp7sync_on_inventory_subtab = ( 'inventory' === $erp7sync_subtab_now );
+		$erp7sync_on_media_subtab     = ( 'media' === $erp7sync_subtab_now );
+		$erp7sync_on_product_sync_subtab = ( 'sync' === $erp7sync_subtab_now );
 
 		// The export master. Gates the woocommerce_update_product hook that
 		// pushes a saved product to Odoo; defaults off, as it always has.
@@ -465,26 +485,30 @@ class ERP7Sync_Pro_Settings {
 		// buttons used to hang off the import master, which meant a store running
 		// export only saw the "enable a master" notice and no way to run an export
 		// — even though its master was on.
-		$show_product_import_manual = $product_sync_enabled && ! $erp7sync_on_inventory_subtab;
-		$show_product_export_manual = $auto_export_products && ! $erp7sync_on_inventory_subtab;
+		$show_product_import_manual = $product_sync_enabled && $erp7sync_on_product_sync_subtab;
+		$show_product_export_manual = $auto_export_products && $erp7sync_on_product_sync_subtab;
 		$show_product_manual   = $show_product_import_manual || $show_product_export_manual;
 		$show_inventory_manual = $inventory_sync_enabled && $erp7sync_on_inventory_subtab;
-		$show_manual_operations = $show_product_manual || $show_inventory_manual;
+		$show_media_manual     = $erp7sync_on_media_subtab;
+		$show_manual_operations = $show_product_manual || $show_inventory_manual || $show_media_manual;
 
-		// Product Sync and Inventory are separate sub-tabs now. They still share
-		// one form and one Manual Operations panel, because they share the run
-		// buttons and each half has its own submit button, so only one save
-		// handler ever fires regardless of which half is on screen.
+		// Product Sync, Inventory and Media are separate sub-tabs. They still
+		// share one form, because each half has its own submit button, so only
+		// one save handler ever fires regardless of which half is on screen.
 		$erp7sync_subtab = class_exists( 'ERP7Sync_Settings' )
 			? ERP7Sync_Settings::resolve_subtab( 'products', true )
 			: 'sync';
+		$erp7sync_show_sync      = ( 'sync' === $erp7sync_subtab );
 		$erp7sync_show_inventory = ( 'inventory' === $erp7sync_subtab );
+		$erp7sync_show_media     = ( 'media' === $erp7sync_subtab );
 		$stock_override_manage_stock = ( $unified_settings['stock_override_manage_stock'] ?? 'no' ) === 'yes';
 		$import_categories = ( $unified_settings['product_import_categories'] ?? 'no' ) === 'yes';
 		// Backward compat: old product_import_attributes 'yes' = global.
 		$import_attributes_as = $unified_settings['product_import_attributes_as'] ?? ( ( $unified_settings['product_import_attributes'] ?? 'no' ) === 'yes' ? 'global' : 'local' );
 		$exclude_categories = $unified_settings['product_import_exclude_categories'] ?? array();
 		$include_description = ( $unified_settings['product_import_include_description'] ?? 'yes' ) === 'yes';
+		$include_images = ( $unified_settings['product_import_include_images'] ?? 'yes' ) === 'yes';
+		$import_image_size = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
 		$import_ecommerce_description = ( $unified_settings['product_import_ecommerce_description'] ?? 'no' ) === 'yes';
 		$import_ecommerce_gallery = ( $unified_settings['product_import_ecommerce_gallery'] ?? 'no' ) === 'yes';
 		// Written by the eCommerce import job's fields_get probe. Absent means it has
@@ -504,7 +528,7 @@ class ERP7Sync_Pro_Settings {
 		$inventory_sync_quantity_type = $unified_settings['inventory_sync_quantity_type'] ?? 'available';
 		$inventory_sync_skip_zero_qty = ( $unified_settings['inventory_sync_skip_zero_qty'] ?? 'no' ) === 'yes';
 		$inventory_sync_categories = $unified_settings['inventory_sync_categories'] ?? array();
-		$inventory_update_stock_status = ( $unified_settings['inventory_update_stock_status'] ?? 'no' ) === 'yes';
+		$inventory_update_stock_status = ( $unified_settings['inventory_update_stock_status'] ?? 'yes' ) === 'yes';
 		$inventory_backorder_status = $unified_settings['inventory_backorder_status'] ?? 'no';
 
 		// Get Odoo categories for exclude dropdown and inventory sync.
@@ -577,48 +601,70 @@ class ERP7Sync_Pro_Settings {
 				<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px;">
 					<span class="dashicons dashicons-update" style="font-size: 24px; color: #8c8f94; width: 24px; height: 24px;"></span>
 					<h2 style="margin: 0; color: #8c8f94;"><?php
-					echo esc_html( $erp7sync_on_inventory_subtab
-						? __( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
-						: __( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+					if ( $erp7sync_on_media_subtab ) {
+						esc_html_e( 'Import images', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					} elseif ( $erp7sync_on_inventory_subtab ) {
+						esc_html_e( 'Inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					} else {
+						esc_html_e( 'Product sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
 					?></h2>
 				</div>
 				<p style="color: #666; margin-bottom: 20px;"><?php
-					echo esc_html( $erp7sync_on_inventory_subtab
-						? __( 'Run an inventory sync now, and watch its progress below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
-						: __( 'Run a product sync now, and watch progress below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+					if ( $erp7sync_on_media_subtab ) {
+						esc_html_e( 'Import featured and gallery images for products already linked to Odoo. Product data is not re-imported.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					} elseif ( $erp7sync_on_inventory_subtab ) {
+						esc_html_e( 'Run an inventory sync now, and watch its progress below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					} else {
+						esc_html_e( 'Run a product sync now, and watch progress below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
 					?></p>
 				
-				<div style="display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap;">
+				<div class="erp7sync-sync-actions">
 					<?php // One wrapper per direction: each is shown by its own master, so a
 					// store running export only gets the Export button and nothing else. ?>
 					<span id="wc-odoo-product-import-btn-wrap" style="<?php echo $show_product_import_manual ? '' : 'display: none;'; ?>">
-					<button type="button" id="wc-odoo-realtime-sync-products-btn" class="button button-primary" 
+					<button type="button" id="wc-odoo-realtime-sync-products-btn" class="button erp7sync-sync-btn button-primary" 
 						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
 						<?php endif; ?>>
+						<span class="dashicons dashicons-download" aria-hidden="true"></span>
 						<?php esc_html_e( 'Import Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
 					</span>
 					<span id="wc-odoo-product-export-btn-wrap" style="<?php echo $show_product_export_manual ? '' : 'display: none;'; ?>">
-					<button type="button" id="wc-odoo-export-products-btn" class="button <?php echo $show_product_import_manual ? 'button-secondary' : 'button-primary'; ?>" 
+					<button type="button" id="wc-odoo-export-products-btn" class="button erp7sync-sync-btn button-primary" 
 						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
 						<?php endif; ?>>
+						<span class="dashicons dashicons-upload" aria-hidden="true"></span>
 						<?php esc_html_e( 'Export Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
 					</span>
 					<span id="wc-odoo-inventory-manual-btn-wrap" style="<?php echo $show_inventory_manual ? '' : 'display: none;'; ?>">
-					<button type="button" id="wc-odoo-realtime-sync-inventory-btn" class="button button-primary" 
+					<button type="button" id="wc-odoo-realtime-sync-inventory-btn" class="button erp7sync-sync-btn button-primary" 
 						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
 						<?php endif; ?>>
+						<span class="dashicons dashicons-download" aria-hidden="true"></span>
 						<?php esc_html_e( 'Import Inventories/Prices', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
 					</span>
-					<button type="button" id="wc-odoo-stop-realtime-sync-btn" class="button" style="display:none;">
+					<span id="wc-odoo-import-images-btn-wrap" style="<?php echo $show_media_manual ? '' : 'display: none;'; ?>">
+					<button type="button" id="wc-odoo-import-images-btn" class="button erp7sync-sync-btn button-primary"
+						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
+						<?php if ( $is_running ) : ?>
+							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
+						<?php endif; ?>>
+						<span class="dashicons dashicons-download" aria-hidden="true"></span>
+						<?php esc_html_e( 'Import Images', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</button>
+					</span>
+					<button type="button" id="wc-odoo-stop-realtime-sync-btn" class="button erp7sync-sync-btn erp7sync-button-danger" style="display:none;">
+						<span class="dashicons dashicons-dismiss" aria-hidden="true"></span>
 						<?php esc_html_e( 'Stop Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 					</button>
 				</div>
@@ -628,9 +674,9 @@ class ERP7Sync_Pro_Settings {
 				// variant id, so inventory sync (which matches on the template)
 				// skips them silently. Offer a one-click repair, and only when
 				// there is actually something to repair.
-				$erp7sync_unlinked = function_exists( 'erp7sync_find_products_missing_template_id' )
-					? erp7sync_find_products_missing_template_id( 0 )
-					: array( 'count' => 0 );
+				$erp7sync_unlinked = ( $erp7sync_on_media_subtab || ! function_exists( 'erp7sync_find_products_missing_template_id' ) )
+					? array( 'count' => 0 )
+					: erp7sync_find_products_missing_template_id( 0 );
 				if ( ! empty( $erp7sync_unlinked['count'] ) ) :
 					?>
 					<div class="notice notice-warning inline erp7sync-backfill-notice" style="margin: 0 0 15px;">
@@ -654,12 +700,12 @@ class ERP7Sync_Pro_Settings {
 					</div>
 				<?php endif; ?>
 
-				<div id="wc-odoo-realtime-sync-progress" style="display:none; margin-top: 20px;">
+				<div id="wc-odoo-realtime-sync-progress" class="erp7sync-progress-panel" style="display:none;">
 					<?php
 					// The panel is shared by product import and export — read the
 					// capping context of whichever flow is active.
 					$erp7sync_pi_quota_prefix  = ( 'export' === get_option( 'erp7sync_realtime_sync_type', '' ) ) ? 'erp7sync_product_export' : 'erp7sync_product_import';
-					$erp7sync_pi_quota_skipped = (int) get_option( $erp7sync_pi_quota_prefix . '_quota_skipped', 0 );
+					$erp7sync_pi_quota_skipped = ( 'media' === get_option( 'erp7sync_realtime_sync_type', '' ) ) ? 0 : (int) get_option( $erp7sync_pi_quota_prefix . '_quota_skipped', 0 );
 					$erp7sync_pi_batch_total   = (int) get_option( $erp7sync_pi_quota_prefix . '_batch_total', 0 );
 					?>
 					<div id="erp7sync-realtime-quota-note" class="erp7sync-quota-note" style="<?php echo $erp7sync_pi_quota_skipped > 0 ? '' : 'display:none;'; ?>">
@@ -678,15 +724,12 @@ class ERP7Sync_Pro_Settings {
 							?>
 						</span>
 					</div>
-					<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-						<h3 style="margin: 0;"><?php esc_html_e( 'Sync Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					<h3><?php esc_html_e( 'Sync Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					<div class="wc-odoo-progress-bar erp7sync-progress-fluid">
+						<div id="wc-odoo-realtime-progress-bar" class="wc-odoo-progress-fill" style="width: 0%;"></div>
 					</div>
-					<div style="background: #f0f0f0; border-radius: 4px; padding: 2px; margin: 10px 0; position: relative;">
-						<div id="wc-odoo-realtime-progress-bar" style="background: #2271b1; height: 24px; border-radius: 3px; width: 0%; min-width: 2%; transition: width 0.3s ease; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 12px; font-weight: bold;">
-							<span id="wc-odoo-realtime-progress-text">0%</span>
-						</div>
-					</div>
-					<div id="wc-odoo-realtime-sync-logs" style="max-height: 400px; overflow-y: auto; background: #1e1e1e; color: #d4d4d4; padding: 15px; border: 1px solid #3c3c3c; border-radius: 4px; font-family: 'Courier New', monospace; font-size: 12px; line-height: 1.6;">
+					<p class="wc-odoo-progress-text"><span id="wc-odoo-realtime-progress-text">0%</span></p>
+					<div id="wc-odoo-realtime-sync-logs" class="erp7sync-log-console">
 						<div style="color: #858585;"><?php esc_html_e( 'Waiting for sync to start...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></div>
 					</div>
 				</div>
@@ -703,15 +746,21 @@ class ERP7Sync_Pro_Settings {
 				<?php // Name only the switches that live on the sub-tab in view. Telling
 				// someone on Product Sync to enable Inventory Sync sends them to a
 				// different screen for a button that would not appear on this one. ?>
-				<p><?php echo esc_html( $erp7sync_on_inventory_subtab
-					? __( 'Turn on “Enable Inventory Sync” to get the inventory run button.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
-					: __( 'Turn on “Enable Product Import” or “Enable Product Export” to get the matching Manual Operations button.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></p>
+				<p><?php
+				if ( $erp7sync_on_inventory_subtab ) {
+					esc_html_e( 'Turn on “Enable Inventory Sync” to get the inventory run button.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				} elseif ( $erp7sync_on_media_subtab ) {
+					esc_html_e( 'Save Media settings, then use Import Images above.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				} else {
+					esc_html_e( 'Turn on “Enable Product Import” or “Enable Product Export” to get the matching Manual Operations button.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
+				?></p>
 			</div>
 			
 			<!-- Sync Settings - Two Column Layout -->
 			<div style="display: flex; gap: 20px; flex-wrap: wrap; margin: 20px 0;">
 				<!-- Product Sync Column -->
-				<?php if ( ! $erp7sync_show_inventory ) : ?>
+				<?php if ( $erp7sync_show_sync ) : ?>
 				<div class="erp7sync-sync-column">
 				<div id="wc-odoo-product-import-settings">
 				<div class="erp7sync-direction-grid">
@@ -823,15 +872,11 @@ class ERP7Sync_Pro_Settings {
 									<input type="checkbox" id="erp7sync_product_import_include_description" name="erp7sync_product_import_include_description" value="1" <?php checked( $include_description ); ?>>
 									<span><?php esc_html_e( 'Include Description', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label><br>
-								<label style="display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px;">
-									<input type="checkbox" id="erp7sync_product_import_include_images" name="erp7sync_product_import_include_images" value="1" <?php checked( ( $unified_settings['product_import_include_images'] ?? 'yes' ) === 'yes' ); ?>>
-									<span><?php esc_html_e( 'Include Images', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-								</label><br>
 								<label style="display: inline-flex; align-items: center; gap: 8px;">
 									<input type="checkbox" id="erp7sync_product_import_include_other_data" name="erp7sync_product_import_include_other_data" value="1" <?php checked( ( $unified_settings['product_import_include_other_data'] ?? 'yes' ) === 'yes' ); ?>>
 									<span><?php esc_html_e( 'Include Other Product Data', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
-								<p class="description"><?php esc_html_e( 'Select which additional product details to include during sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<p class="description"><?php esc_html_e( 'Select which additional product details to include during sync. Image import and export are on the Media tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							</fieldset>
 						</td>
 					</tr>
@@ -839,17 +884,13 @@ class ERP7Sync_Pro_Settings {
 						<th scope="row"><?php esc_html_e( 'Odoo eCommerce Data', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
 						<td>
 							<fieldset>
-								<label style="display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px;">
+								<label style="display: inline-flex; align-items: center; gap: 8px;">
 									<input type="checkbox" id="erp7sync_product_import_ecommerce_description" name="erp7sync_product_import_ecommerce_description" value="1" <?php checked( $import_ecommerce_description ); ?>>
 									<span><?php esc_html_e( 'Import eCommerce Description', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-								</label><br>
-								<label style="display: inline-flex; align-items: center; gap: 8px;">
-									<input type="checkbox" id="erp7sync_product_import_ecommerce_gallery" name="erp7sync_product_import_ecommerce_gallery" value="1" <?php checked( $import_ecommerce_gallery ); ?>>
-									<span><?php esc_html_e( 'Import eCommerce Media (product gallery)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
-								<p class="description"><?php esc_html_e( 'Requires the eCommerce (Website Sale) module in Odoo. The description replaces the WooCommerce long description; the media replaces the WooCommerce product gallery, in Odoo\'s order. The featured image still comes from the product image.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<p class="description"><?php esc_html_e( 'Requires the eCommerce (Website Sale) module in Odoo. The description replaces the WooCommerce long description. Product gallery import is on the Media tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 								<?php if ( $ecommerce_module_missing ) : ?>
-									<p class="description" style="margin-top: 4px; color: #d63638;"><?php esc_html_e( 'This Odoo database has no eCommerce description or product media fields — the eCommerce (Website Sale) module does not look installed. These two settings are skipped until it is.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+									<p class="description" style="margin-top: 4px; color: #d63638;"><?php esc_html_e( 'This Odoo database has no eCommerce description or product media fields — the eCommerce (Website Sale) module does not look installed. This setting is skipped until it is.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 								<?php endif; ?>
 							</fieldset>
 						</td>
@@ -918,6 +959,81 @@ class ERP7Sync_Pro_Settings {
 							</label>
 						</td>
 					</tr>
+				</table>
+				</div><!-- #wc-odoo-product-export-body -->
+				</div><!-- .erp7sync-subcard (export) -->
+				</div><!-- .erp7sync-direction-grid -->
+
+				</div>
+
+				<?php submit_button( __( 'Save Product Sync Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'primary', 'submit_product_sync', false ); ?>
+			</div>
+				<?php endif; ?>
+
+				<!-- Media Column -->
+				<?php if ( $erp7sync_show_media ) : ?>
+				<div id="wc-odoo-product-media-column" class="erp7sync-sync-column">
+				<div class="erp7sync-direction-grid">
+				<div class="erp7sync-subcard">
+					<div class="erp7sync-subcard__header">
+						<span class="dashicons dashicons-format-image" aria-hidden="true"></span>
+						<h3><?php esc_html_e( 'Import from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					</div>
+					<p class="erp7sync-subcard__intro"><?php esc_html_e( 'Which images the plugin pulls from Odoo into WooCommerce. Import Images above uses these settings and does not re-import product data.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<table class="form-table">
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_product_import_include_images"><?php esc_html_e( 'Include Images', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_product_import_include_images" name="erp7sync_product_import_include_images" value="1" <?php checked( $include_images ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Import the Odoo product image as the WooCommerce featured image.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description"><?php esc_html_e( 'Images are added right after the products are imported, in a separate step, so large photos can never hold up or break the import.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr id="erp7sync-import-image-size-row"<?php echo $include_images ? '' : ' style="display: none;"'; ?>>
+						<th scope="row">
+							<label for="erp7sync_product_import_image_size"><?php esc_html_e( 'Image size', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<select id="erp7sync_product_import_image_size" name="erp7sync_product_import_image_size">
+								<?php
+								$erp7sync_image_sizes = function_exists( 'erp7sync_product_import_image_sizes' ) ? erp7sync_product_import_image_sizes() : array( 'image_1920' => __( '1920 px (original)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+								foreach ( $erp7sync_image_sizes as $erp7sync_size_field => $erp7sync_size_label ) :
+									?>
+									<option value="<?php echo esc_attr( $erp7sync_size_field ); ?>" <?php selected( $import_image_size, $erp7sync_size_field ); ?>><?php echo esc_html( $erp7sync_size_label ); ?></option>
+								<?php endforeach; ?>
+							</select>
+							<p class="description"><?php esc_html_e( 'Which Odoo image to import for the featured image and the eCommerce gallery. Larger sizes slow the import because each photo is bigger to download.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_product_import_ecommerce_gallery"><?php esc_html_e( 'Import eCommerce Media (product gallery)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_product_import_ecommerce_gallery" name="erp7sync_product_import_ecommerce_gallery" value="1" <?php checked( $import_ecommerce_gallery ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Replace the WooCommerce product gallery with Odoo eCommerce media, in Odoo\'s order, using the image size above. The featured image still comes from the product image.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description"><?php esc_html_e( 'Requires the eCommerce (Website Sale) module in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php if ( $ecommerce_module_missing ) : ?>
+								<p class="description" style="margin-top: 4px; color: #d63638;"><?php esc_html_e( 'This Odoo database has no eCommerce product media fields — the eCommerce (Website Sale) module does not look installed. This setting is skipped until it is.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php endif; ?>
+						</td>
+					</tr>
+				</table>
+				</div><!-- .erp7sync-subcard (media import) -->
+
+				<div class="erp7sync-subcard">
+					<div class="erp7sync-subcard__header">
+						<span class="dashicons dashicons-upload" aria-hidden="true"></span>
+						<h3><?php esc_html_e( 'Export to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+					</div>
+					<p class="erp7sync-subcard__intro"><?php esc_html_e( 'Which images the plugin sends from WooCommerce back to Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<table class="form-table">
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_product_export_images"><?php esc_html_e( 'Export Product Images', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
@@ -941,14 +1057,11 @@ class ERP7Sync_Pro_Settings {
 						</td>
 					</tr>
 				</table>
-				</div><!-- #wc-odoo-product-export-body -->
-				</div><!-- .erp7sync-subcard (export) -->
+				</div><!-- .erp7sync-subcard (media export) -->
 				</div><!-- .erp7sync-direction-grid -->
 
+				<?php submit_button( __( 'Save Media Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'primary', 'submit_product_media', false ); ?>
 				</div>
-
-				<?php submit_button( __( 'Save Product Sync Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'primary', 'submit_product_sync', false ); ?>
-			</div>
 				<?php endif; ?>
 			
 				<!-- Inventory Sync Column -->
@@ -996,6 +1109,15 @@ class ERP7Sync_Pro_Settings {
 									<input type="checkbox" id="erp7sync_product_import_update_price" name="erp7sync_product_import_update_price" value="1" <?php checked( $import_update_price ); ?>>
 									<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Enable scheduled (cron) price sync from Odoo to WooCommerce.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								</label>
+							</td>
+						</tr>
+						<tr>
+							<th scope="row"></th>
+							<td style="padding-top: 0;">
+								<p class="description" style="margin: 0;">
+									<strong><?php esc_html_e( 'These two apply to the scheduled sync only.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+									<?php esc_html_e( 'Running an inventory sync by hand always updates both stock and price, whether or not they are switched on here. Product import never sets price or stock — the inventory sync owns them.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+								</p>
 							</td>
 						</tr>
 						<tr id="wc-odoo-inventory-frequency-row" style="<?php echo ( $import_update_stocks || $import_update_price ) ? '' : 'display: none;'; ?>">
@@ -1180,6 +1302,7 @@ class ERP7Sync_Pro_Settings {
 			// button group; without this they would re-introduce the other sub-tab's
 			// buttons that PHP deliberately left hidden.
 			var onInventorySubtab = <?php echo $erp7sync_on_inventory_subtab ? 'true' : 'false'; ?>;
+			var onMediaSubtab = <?php echo $erp7sync_on_media_subtab ? 'true' : 'false'; ?>;
 			var savedProductSyncEnabled = <?php echo $product_sync_enabled ? 'true' : 'false'; ?>;
 
 			function erp7syncEscapeHtml(str) {
@@ -1189,6 +1312,11 @@ class ERP7Sync_Pro_Settings {
 			}
 
 			function initializeManualOperations() {
+				if (onMediaSubtab) {
+					$('#wc-odoo-manual-operations-section').show();
+					$('#wc-odoo-manual-operations-notice').hide();
+					return;
+				}
 				// Section shows when product sync is on OR inventory sync (with stock/price) is on
 				if (showManualOperations) {
 					$('#wc-odoo-manual-operations-section').show();
@@ -1202,7 +1330,7 @@ class ERP7Sync_Pro_Settings {
 			// Each master shows only its own button, so export-only and import-only
 			// stores each get exactly the one run button that applies to them.
 			function erp7syncUpdateProductManualButtons() {
-				if (onInventorySubtab) { return; }
+				if (onInventorySubtab || onMediaSubtab) { return; }
 				var importOn = $('#erp7sync_product_sync_enabled').is(':checked');
 				var exportOn = $('#erp7sync_auto_sync_products').is(':checked');
 				$('#wc-odoo-product-import-btn-wrap').toggle(importOn);
@@ -1269,6 +1397,11 @@ class ERP7Sync_Pro_Settings {
 			}
 			// Show Manual Operations section when at least one master is on; hide when both are off
 			function updateManualOperationsSectionVisibility() {
+				if (onMediaSubtab) {
+					$('#wc-odoo-manual-operations-section').show();
+					$('#wc-odoo-manual-operations-notice').hide();
+					return;
+				}
 				// Export counts too — gating the panel on the import master alone is
 				// what hid the Export button from export-only stores.
 				var productOn = $('#erp7sync_product_sync_enabled').is(':checked')
@@ -1286,6 +1419,13 @@ class ERP7Sync_Pro_Settings {
 			$('#erp7sync_inventory_sync_enabled').on('change', function() {
 				toggleInventorySyncSettings();
 			});
+
+			function toggleImportImageSizeRow() {
+				var imagesOn = $('#erp7sync_product_import_include_images').is(':checked');
+				$('#erp7sync-import-image-size-row').toggle(imagesOn);
+			}
+			toggleImportImageSizeRow();
+			$('#erp7sync_product_import_include_images').on('change', toggleImportImageSizeRow);
 			
 			// Toggle Sync Frequency visibility based on "Enable Product Import Cron" checkbox
 			function toggleSyncFrequency() {
@@ -1335,7 +1475,8 @@ class ERP7Sync_Pro_Settings {
 				$.each({
 					products:  $('#wc-odoo-realtime-sync-products-btn'),
 					inventory: $('#wc-odoo-realtime-sync-inventory-btn'),
-					exportBtn: $('#wc-odoo-export-products-btn')
+					exportBtn: $('#wc-odoo-export-products-btn'),
+					images:    $('#wc-odoo-import-images-btn')
 				}, function( _key, $btn ) {
 					if ( ! $btn.length ) { return; }
 					$btn.prop('disabled', isRunning || locked($btn));
@@ -1490,7 +1631,7 @@ class ERP7Sync_Pro_Settings {
 			// the sync itself. Fast only while something is actually running,
 			// slow otherwise, and nothing at all while the tab is in the
 			// background.
-			var ERP7_POLL_ACTIVE = 3000, ERP7_POLL_IDLE = 20000;
+			var ERP7_POLL_ACTIVE = 5000, ERP7_POLL_IDLE = 20000;
 			function erp7RealtimePollDelay() {
 				return sawRealtimeRunning ? ERP7_POLL_ACTIVE : ERP7_POLL_IDLE;
 			}
@@ -1672,6 +1813,7 @@ class ERP7Sync_Pro_Settings {
 				var $btn = $(this);
 				var $inventoryBtn = $('#wc-odoo-realtime-sync-inventory-btn');
 				var $exportBtn = $('#wc-odoo-export-products-btn');
+				var $imagesBtn = $('#wc-odoo-import-images-btn');
 				var $stopBtn = $('#wc-odoo-stop-realtime-sync-btn');
 				var $progressDiv = $('#wc-odoo-realtime-sync-progress');
 				var $logsDiv = $('#wc-odoo-realtime-sync-logs');
@@ -1679,6 +1821,7 @@ class ERP7Sync_Pro_Settings {
 				$btn.prop('disabled', true);
 				$inventoryBtn.prop('disabled', true);
 				$exportBtn.prop('disabled', true);
+				$imagesBtn.prop('disabled', true);
 				$stopBtn.show();
 				$progressDiv.slideDown();
 				$('#wc-odoo-realtime-progress-bar').css('width', '0%');
@@ -1703,6 +1846,13 @@ class ERP7Sync_Pro_Settings {
 							// Start polling for progress
 							startRealtimeSyncPolling();
 						} else {
+							// Refused because a run is already under way: follow it rather than
+							// hiding the progress area beside an error.
+							if (response.data && response.data.already_running) {
+								$logsDiv.html('<div style="color: #dcdcaa;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(response.data.message || '') + '</div>');
+								startRealtimeSyncPolling();
+								return;
+							}
 							var errorMsg = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Failed to start sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
 							// Free-plan quota: the upgrade modal is the primary message.
 							if (response.data && response.data.code === 'quota_exceeded' && typeof window.erp7syncShowLimitModal === 'function') {
@@ -1758,6 +1908,7 @@ class ERP7Sync_Pro_Settings {
 				var $btn = $(this);
 				var $productsBtn = $('#wc-odoo-realtime-sync-products-btn');
 				var $exportBtn = $('#wc-odoo-export-products-btn');
+				var $imagesBtn = $('#wc-odoo-import-images-btn');
 				var $stopBtn = $('#wc-odoo-stop-realtime-sync-btn');
 				var $progressDiv = $('#wc-odoo-realtime-sync-progress');
 				var $logsDiv = $('#wc-odoo-realtime-sync-logs');
@@ -1765,6 +1916,7 @@ class ERP7Sync_Pro_Settings {
 				$btn.prop('disabled', true);
 				$productsBtn.prop('disabled', true);
 				$exportBtn.prop('disabled', true);
+				$imagesBtn.prop('disabled', true);
 				$stopBtn.show();
 				$progressDiv.slideDown();
 				$('#wc-odoo-realtime-progress-bar').css('width', '0%');
@@ -1788,6 +1940,13 @@ class ERP7Sync_Pro_Settings {
 							// Start polling for progress
 							startRealtimeSyncPolling();
 						} else {
+							// Refused because a run is already under way: follow it rather than
+							// hiding the progress area beside an error.
+							if (response.data && response.data.already_running) {
+								$logsDiv.html('<div style="color: #dcdcaa;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(response.data.message || '') + '</div>');
+								startRealtimeSyncPolling();
+								return;
+							}
 							var errorMsg = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Failed to start inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
 							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							$stopBtn.hide();
@@ -1829,6 +1988,67 @@ class ERP7Sync_Pro_Settings {
 						$stopBtn.hide();
 						// Hide sync progress section when sync fails
 						$progressDiv.slideUp();
+					}
+				});
+			});
+
+			// Import Images — extras queue only, for products already in WooCommerce.
+			$('#wc-odoo-import-images-btn').on('click', function() {
+				var $btn = $(this);
+				var $productsBtn = $('#wc-odoo-realtime-sync-products-btn');
+				var $inventoryBtn = $('#wc-odoo-realtime-sync-inventory-btn');
+				var $exportBtn = $('#wc-odoo-export-products-btn');
+				var $stopBtn = $('#wc-odoo-stop-realtime-sync-btn');
+				var $progressDiv = $('#wc-odoo-realtime-sync-progress');
+				var $logsDiv = $('#wc-odoo-realtime-sync-logs');
+
+				$btn.prop('disabled', true);
+				$productsBtn.prop('disabled', true);
+				$inventoryBtn.prop('disabled', true);
+				$exportBtn.prop('disabled', true);
+				$stopBtn.show();
+				$progressDiv.slideDown();
+				$('#wc-odoo-realtime-progress-bar').css('width', '0%');
+				$('#wc-odoo-realtime-progress-text').text('0%');
+				$logsDiv.html('<div style="color: #858585;"><?php esc_html_e( 'Starting image import...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></div>');
+
+				$.ajax({
+					url: erp7sync_ajax.ajax_url,
+					type: 'POST',
+					data: {
+						action: 'erp7sync_import_images',
+						nonce: erp7sync_ajax.nonce
+					},
+					complete: function() { erp7AwaitingRunStart = false; },
+					success: function(response) {
+						if (response.success) {
+							var message = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Image import started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+							$logsDiv.html('<div style="color: #4ec9b0;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(message) + '</div>');
+							startRealtimeSyncPolling();
+						} else {
+							if (response.data && response.data.already_running) {
+								$logsDiv.html('<div style="color: #dcdcaa;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(response.data.message || '') + '</div>');
+								startRealtimeSyncPolling();
+								return;
+							}
+							var errorMsg = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Failed to start image import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+							$stopBtn.hide();
+							$progressDiv.slideUp();
+							updateButtonStates();
+						}
+					},
+					error: function(xhr, status, error) {
+						var errorMsg = '<?php esc_html_e( 'Error starting image import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+						if (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
+							errorMsg = xhr.responseJSON.data.message;
+						} else {
+							errorMsg += ' (HTTP ' + xhr.status + ': ' + status + ')';
+						}
+						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+						$stopBtn.hide();
+						$progressDiv.slideUp();
+						updateButtonStates();
 					}
 				});
 			});
@@ -1879,6 +2099,7 @@ class ERP7Sync_Pro_Settings {
 				var $btn = $(this);
 				var $productsBtn = $('#wc-odoo-realtime-sync-products-btn');
 				var $inventoryBtn = $('#wc-odoo-realtime-sync-inventory-btn');
+				var $imagesBtn = $('#wc-odoo-import-images-btn');
 				var $progressDiv = $('#wc-odoo-realtime-sync-progress');
 				var $logsDiv = $('#wc-odoo-realtime-sync-logs');
 				
@@ -1889,6 +2110,7 @@ class ERP7Sync_Pro_Settings {
 				$btn.prop('disabled', true);
 				$productsBtn.prop('disabled', true);
 				$inventoryBtn.prop('disabled', true);
+				$imagesBtn.prop('disabled', true);
 				$progressDiv.slideDown();
 				$logsDiv.html('<div style="color: #858585;"><?php esc_html_e( 'Starting product export...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></div>');
 				
@@ -1984,7 +2206,8 @@ class ERP7Sync_Pro_Settings {
 			// disabled during a run, no explanation for why they were greyed out).
 			<?php
 			$erp7sync_products_running = erp7sync_sync_flow_running( 'realtime_sync' )
-				|| erp7sync_sync_flow_running( 'product_import' );
+				|| erp7sync_sync_flow_running( 'product_import' )
+				|| erp7sync_sync_flow_running( 'product_import_extras' );
 			if ( $erp7sync_products_running ) :
 			?>
 			$('#wc-odoo-realtime-sync-progress').show();
@@ -2284,8 +2507,8 @@ class ERP7Sync_Pro_Settings {
 					<span style="color: #666; font-weight: 600;"><?php esc_html_e( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 				</div>
 				<p style="color: #666; margin-bottom: 15px;"><?php esc_html_e( 'Start a manual customer export to Odoo. This will queue all unsynced customers for export.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-				<button type="button" id="wc-odoo-export-customers-btn" class="button button-primary" <?php echo $is_running ? 'disabled' : ''; ?>>
-					<span class="dashicons dashicons-upload" style="margin-right: 5px; vertical-align: middle;"></span>
+				<button type="button" id="wc-odoo-export-customers-btn" class="button erp7sync-sync-btn button-primary" <?php echo $is_running ? 'disabled' : ''; ?>>
+					<span class="dashicons dashicons-upload" aria-hidden="true"></span>
 					<?php echo $is_running ? esc_html__( 'Export Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : esc_html__( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 				</button>
 				<?php if ( $is_running ) : ?>
@@ -2295,10 +2518,10 @@ class ERP7Sync_Pro_Settings {
 				<?php // Always rendered, hidden when idle: a scheduled export must be able
 				// to reveal this panel without a page reload, and a conditional block
 				// that is absent from the DOM can never be shown by JS. ?>
-			<div id="wc-odoo-customer-export-progress" style="margin-top: 20px; padding: 15px; background: #f6f7f7; border-radius: 4px; border: 1px solid #dcdcde;<?php echo $is_running ? '' : ' display: none;'; ?>">
+			<div id="wc-odoo-customer-export-progress" class="erp7sync-progress-panel" style="<?php echo $is_running ? '' : 'display: none;'; ?>">
 					<h3 style="margin-top: 0;"><?php esc_html_e( 'Export Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-					<div style="background: #f0f0f0; border-radius: 4px; padding: 2px; margin: 10px 0;">
-						<div style="background: #2271b1; height: 24px; border-radius: 2px; width: <?php echo esc_attr( $progress ); ?>%; transition: width 0.3s;"></div>
+					<div class="wc-odoo-progress-bar erp7sync-progress-fluid">
+						<div id="wc-odoo-customer-export-fill" class="wc-odoo-progress-fill" style="width: <?php echo esc_attr( $progress ); ?>%;"></div>
 					</div>
 					<p>
 						<strong><?php esc_html_e( 'Status:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
@@ -2310,7 +2533,7 @@ class ERP7Sync_Pro_Settings {
 						<strong><?php esc_html_e( 'Progress:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
 						<span id="wc-odoo-customer-export-count"><?php echo esc_html( $completed ); ?></span> /
 						<span id="wc-odoo-customer-export-total"><?php echo esc_html( $total ); ?></span>
-						(<?php echo esc_html( $progress ); ?>%)
+						(<span id="wc-odoo-customer-export-percent"><?php echo esc_html( $progress ); ?></span>%)
 						| <strong><?php esc_html_e( 'Failed:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
 						<span id="wc-odoo-customer-export-failed"<?php echo $customer_export_failed > 0 ? ' style="color: #d63638;"' : ''; ?>><?php echo esc_html( $customer_export_failed ); ?></span>
 					</p>
@@ -2342,7 +2565,8 @@ class ERP7Sync_Pro_Settings {
 					<?php endif; ?>
 					<div id="wc-odoo-customer-export-log" class="erp7sync-log-console" role="log" aria-live="polite" hidden></div>
 					<p>
-						<button type="button" id="wc-odoo-stop-customer-export-btn" class="button erp7sync-button-danger"<?php echo $is_running ? '' : ' style="display:none;"'; ?>>
+						<button type="button" id="wc-odoo-stop-customer-export-btn" class="button erp7sync-sync-btn erp7sync-button-danger"<?php echo $is_running ? '' : ' style="display:none;"'; ?>>
+							<span class="dashicons dashicons-dismiss" aria-hidden="true"></span>
 							<?php esc_html_e( 'Stop Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 						</button>
 					</p>
@@ -2445,7 +2669,8 @@ class ERP7Sync_Pro_Settings {
 								$('#wc-odoo-customer-export-total').text(total);
 								$('#wc-odoo-customer-export-progress').closest('.wc-odoo-settings-section').find('#wc-odoo-customer-export-progress').show();
 								$('#wc-odoo-customer-export-status').text('<?php esc_html_e( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
-								$('#wc-odoo-customer-export-progress').find('div > div').css('width', '0%');
+								$('#wc-odoo-customer-export-fill').css('width', '0%');
+								$('#wc-odoo-customer-export-percent').text(0);
 							}
 							setTimeout(function() { location.reload(); }, 800);
 						} else {
@@ -2508,7 +2733,7 @@ class ERP7Sync_Pro_Settings {
 				// Adaptive: every poll occupies a PHP worker, and hosts commonly
 				// allow very few. Fast only while the export is live, slow
 				// otherwise, and nothing while the tab is in the background.
-				var ACTIVE_MS = 3000, IDLE_MS = 20000, ceTimer = null;
+				var ACTIVE_MS = 10000, IDLE_MS = 20000, ceTimer = null;
 				function ceDelay() { return sawRunning ? ACTIVE_MS : IDLE_MS; }
 				function cePoll() {
 					if (document.hidden) { ceTimer = setTimeout(cePoll, ceDelay()); return; }
@@ -2529,7 +2754,7 @@ class ERP7Sync_Pro_Settings {
 							});
 							if (data.logs && data.logs.customer_export) { renderLog(data.logs.customer_export); }
 
-							var $bar = $panel.find('div > div').first();
+							var $bar = $('#wc-odoo-customer-export-fill');
 							if (row) {
 								sawRunning = true;
 								$panel.show();
@@ -2542,10 +2767,12 @@ class ERP7Sync_Pro_Settings {
 									$failedEl.text(row.failed).css('color', row.failed > 0 ? '#d63638' : '');
 								}
 								$bar.css('width', Math.max(row.percent || 0, 2) + '%');
+								$('#wc-odoo-customer-export-percent').text(row.percent || 0);
 							} else if (sawRunning) {
 								sawRunning = false;
 								$('#wc-odoo-customer-export-status').text('<?php echo esc_js( __( 'Completed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 								$bar.css('width', '100%');
+								$('#wc-odoo-customer-export-percent').text(100);
 								$stop.hide();
 								// Show the completed state briefly, then hide the panel.
 								// No reload — the settings form below may have unsaved edits.
@@ -2626,7 +2853,7 @@ class ERP7Sync_Pro_Settings {
 	/**
 	 * AJAX: Import Orders (One at a time) - REMOVED
 	 * 
-	 * This function has been removed. Use "Import All Orders" instead.
+	 * This function has been removed. Use "Import Orders" instead.
 	 */
 	// Single-order ajax_import_orders removed (used wp_create_user; use bulk import instead).
 
@@ -2942,6 +3169,7 @@ class ERP7Sync_Pro_Settings {
 	 */
 	public function start_product_import_process( $nonce = '' ) {
 		$logger = new ERP7Sync_Logger();
+		$erp7sync_marked_preparing = false;
 
 		try {
 			$logger->info( 'Product import: start_product_import_process invoked', 'product-import' );
@@ -3018,6 +3246,27 @@ class ERP7Sync_Pro_Settings {
 				delete_transient( 'erp7sync_import_in_progress' );
 				delete_option( 'erp7sync_product_import_batch_ids' );
 			}
+
+			// Another click is still starting a run. Reading IDs from Odoo and
+			// queueing them takes a while on a large catalogue; answer with the run
+			// in progress rather than starting it a second time.
+			if ( erp7sync_product_import_preparing() ) {
+				return array(
+					'message'         => __( 'Import is being prepared. Progress will appear shortly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'count'           => 0,
+					'remaining'       => 0,
+					'already_running' => true,
+					'preparing'       => true,
+				);
+			}
+
+			// Mark the run as starting before the slow part. The running flag is set
+			// only once products are queued, and until then no other admin page could
+			// see the run: the progress widget renders for runs it knows about. The
+			// marker is removed however this request ends (finally, below), and
+			// expires on its own if PHP dies first.
+			set_transient( 'erp7sync_product_import_preparing', time(), 10 * MINUTE_IN_SECONDS );
+			$erp7sync_marked_preparing = true;
 
 			$logger->info( 'Product import: Starting import process', 'product-import' );
 
@@ -3144,24 +3393,21 @@ class ERP7Sync_Pro_Settings {
 					$logger->info( sprintf( 'Product import: removed %d completed/failed queue row(s) from previous run(s).', (int) $cleared ), 'product-import' );
 				}
 			}
-			$enqueued  = 0;
-			$skipped_duplicates = 0;
+			// One lookup for rows already queued and one insert per chunk, rather than
+			// a duplicate check and an insert per product: on a large catalogue the
+			// per-row version was most of the wait before the run showed progress.
+			$erp7sync_payloads = array();
 			foreach ( $product_ids as $template_id ) {
 				$template_id = absint( $template_id );
 				if ( $template_id <= 0 ) {
 					$logger->warning( 'Product import: Skipping invalid template ID', 'product-import' );
 					continue;
 				}
-
-				$payload = array( 'template_id' => $template_id );
-				if ( method_exists( $api_queue, 'find_active_duplicate' ) && $api_queue->find_active_duplicate( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, $payload ) > 0 ) {
-					$skipped_duplicates++;
-					continue;
-				}
-				if ( $api_queue->enqueue( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, $payload ) ) {
-					$enqueued++;
-				}
+				$erp7sync_payloads[] = array( 'template_id' => $template_id );
 			}
+			$erp7sync_queued    = $api_queue->enqueue_many( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, $erp7sync_payloads );
+			$enqueued           = (int) $erp7sync_queued['inserted'];
+			$skipped_duplicates = (int) $erp7sync_queued['skipped'];
 
 			if ( $enqueued <= 0 ) {
 				$active_remaining = $api_queue->count_pending( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT )
@@ -3225,6 +3471,11 @@ class ERP7Sync_Pro_Settings {
 			$logger->error( 'Product import: Exception - ' . $error_msg . ' | Trace: ' . $e->getTraceAsString(), 'product-import' );
 			/* translators: %s: Error message */
 			return new WP_Error( 'import_exception', sprintf( __( 'Import failed: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $error_msg ) );
+		} finally {
+			// Started, refused or failed: either way it is no longer being prepared.
+			if ( $erp7sync_marked_preparing ) {
+				delete_transient( 'erp7sync_product_import_preparing' );
+			}
 		}
 	}
 
@@ -3399,10 +3650,33 @@ class ERP7Sync_Pro_Settings {
 		// clear by accident — when that happened a second run started on top of a
 		// live one and every item was queued twice, doubling the Odoo calls.
 		if ( get_option( 'erp7sync_realtime_sync_running', false )
-			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT ) > 0 ) {
-			wp_send_json_error( array( 'message' => __( 'A product sync is already running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT ) > 0
+			|| erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0
+			|| '' !== erp7sync_realtime_sync_preparing() ) {
+			// already_running lets the tab follow the run under way instead of showing
+			// an error beside a progress area it then hides.
+			wp_send_json_error(
+				array(
+					'message'         => erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0
+						? __( 'The scheduled stock sync still has products queued in the background. Press Stop to clear them, then start again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						: __( 'A product sync is already running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'already_running' => true,
+					'preparing'       => '' !== erp7sync_realtime_sync_preparing(),
+				)
+			);
 			return;
 		}
+
+		// Collecting and queueing every product takes a while before the running
+		// flag is set; mark the run as starting so every admin page shows it
+		// meanwhile. Removed when this request ends however it ends — the responses
+		// below exit, so a finally block would never run.
+		set_transient( 'erp7sync_realtime_sync_preparing', 'products', 10 * MINUTE_IN_SECONDS );
+		register_shutdown_function(
+			static function () {
+				delete_transient( 'erp7sync_realtime_sync_preparing' );
+			}
+		);
 
 		$logger = new ERP7Sync_Logger();
 		$logger->info( 'Starting real-time product sync', 'product' );
@@ -3469,19 +3743,19 @@ class ERP7Sync_Pro_Settings {
 			// intervening second falls outside the run and the bar reads 0%.
 			$erp7sync_run_started_at = current_time( 'mysql' );
 
+			// One duplicate lookup and a few inserts instead of two queries per
+			// product: on a large catalogue queueing was most of the wait before the
+			// run showed any progress.
+			$erp7sync_payloads = array();
 			foreach ( $product_template_ids as $template_id ) {
 				$template_id = absint( $template_id );
-				if ( $template_id <= 0 ) {
-					continue;
-				}
-				$row_id = $queue->enqueue(
-					ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT,
-					array( 'template_id' => $template_id )
-				);
-				if ( $row_id ) {
-					++$enqueued;
+				if ( $template_id > 0 ) {
+					$erp7sync_payloads[] = array( 'template_id' => $template_id );
 				}
 			}
+			$erp7sync_queued = $queue->enqueue_many( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, $erp7sync_payloads );
+			// A payload already queued counted before too: enqueue() answered with the existing row.
+			$enqueued = (int) $erp7sync_queued['inserted'] + (int) $erp7sync_queued['skipped'];
 
 			if ( $enqueued > 0 ) {
 				// Mirror scheduled import options so progress UI works.
@@ -3537,6 +3811,124 @@ class ERP7Sync_Pro_Settings {
 
 
 	/**
+	 * AJAX: Import images only for WooCommerce products already linked to Odoo.
+	 *
+	 * Queues product_import_extras without re-importing product bodies.
+	 */
+	public function ajax_import_images() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			return;
+		}
+
+		erp7sync_ajax_deny_unless_feature( 'products' );
+
+		if ( class_exists( 'ERP7Sync_Connection_Validator' ) && ! ERP7Sync_Connection_Validator::run_connection_test_and_update_cache() ) {
+			wp_send_json_error( array( 'message' => __( 'Connection to Odoo failed. Please check settings and try Test Connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		$include_images = 'yes' === erp7sync_get_setting( 'product_import_include_images', 'yes' );
+		$include_gallery = 'yes' === erp7sync_get_setting( 'product_import_ecommerce_gallery', 'no' );
+		if ( ! $include_images && ! $include_gallery ) {
+			wp_send_json_error( array( 'message' => __( 'Turn on Include Images or eCommerce Media on the Media tab, then save, before importing images.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		if ( get_option( 'erp7sync_realtime_sync_running', false )
+			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT ) > 0
+			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS ) > 0
+			|| erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0
+			|| ( function_exists( 'erp7sync_product_flow_busy' ) && '' !== erp7sync_product_flow_busy( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS ) )
+			|| '' !== erp7sync_realtime_sync_preparing() ) {
+			wp_send_json_error(
+				array(
+					'message'         => __( 'A product sync is already running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'already_running' => true,
+					'preparing'       => '' !== erp7sync_realtime_sync_preparing(),
+				)
+			);
+			return;
+		}
+
+		set_transient( 'erp7sync_realtime_sync_preparing', 'media', 10 * MINUTE_IN_SECONDS );
+		register_shutdown_function(
+			static function () {
+				delete_transient( 'erp7sync_realtime_sync_preparing' );
+			}
+		);
+
+		$logger = new ERP7Sync_Logger();
+		$logger->info( 'Starting images-only import', 'product' );
+
+		try {
+			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+				require_once ERP7SYNC_PLUGIN_DIR . 'includes/class-odoo-wc-api-queue.php';
+			}
+			$queue = new ERP7Sync_Api_Queue();
+			if ( method_exists( $queue, 'delete_completed_and_failed_for_type' ) ) {
+				$queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS );
+			}
+
+			$payloads = function_exists( 'erp7sync_linked_products_for_image_import' )
+				? erp7sync_linked_products_for_image_import()
+				: array();
+			if ( empty( $payloads ) ) {
+				wp_send_json_error( array( 'message' => __( 'No WooCommerce products linked to Odoo were found. Import products first, then import images.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			}
+
+			update_option( 'erp7sync_image_import_run', 1, false );
+
+			$erp7sync_run_started_at = current_time( 'mysql' );
+			$queued                  = $queue->enqueue_many( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS, $payloads );
+			$enqueued                = (int) $queued['inserted'] + (int) $queued['skipped'];
+
+			if ( $enqueued < 1 ) {
+				delete_option( 'erp7sync_image_import_run' );
+				wp_send_json_error( array( 'message' => __( 'No products to import images for', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			}
+
+			$logs = array();
+			/* translators: %d: number of products */
+			$this->add_realtime_log( $logs, sprintf( __( 'Started image import for %d products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $enqueued ), 'info' );
+			if ( function_exists( 'erp7sync_reset_realtime_run' ) ) {
+				erp7sync_reset_realtime_run( 'media', $erp7sync_run_started_at );
+			} else {
+				update_option( 'erp7sync_realtime_sync_type', 'media' );
+			}
+			update_option( 'erp7sync_realtime_sync_running', true );
+			update_option( 'erp7sync_realtime_sync_count', $enqueued );
+			update_option( 'erp7sync_realtime_sync_remaining', $enqueued );
+			update_option( 'erp7sync_realtime_sync_processed', 0 );
+			update_option( 'erp7sync_realtime_sync_failed', 0 );
+			update_option( 'erp7sync_realtime_sync_summary', array() );
+			update_option( 'erp7sync_realtime_sync_logs', $logs );
+
+			if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
+				wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
+			}
+			if ( ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
+				spawn_cron();
+			}
+
+			$logger->info( sprintf( 'Queued %d products for images-only import', $enqueued ), 'product-import' );
+
+			wp_send_json_success(
+				array(
+					/* translators: %d: number of products */
+					'message' => sprintf( __( 'Started image import for %d products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $enqueued ),
+					'total'   => $enqueued,
+				)
+			);
+		} catch ( Exception $e ) {
+			delete_option( 'erp7sync_image_import_run' );
+			$logger->error( 'Exception in image import: ' . $e->getMessage(), 'product' );
+			/* translators: %s: error message */
+			wp_send_json_error( array( 'message' => sprintf( __( 'Error: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $e->getMessage() ) ) );
+		}
+	}
+
+
+	/**
 	 * AJAX: Real-Time Sync Products or Inventory (Unified Handler)
 	 */
 	public function ajax_realtime_sync_products_inventory() {
@@ -3558,6 +3950,8 @@ class ERP7Sync_Pro_Settings {
 		// Route to appropriate handler
 		if ( 'inventory' === $type ) {
 			$this->ajax_realtime_sync_inventory();
+		} elseif ( 'media' === $type ) {
+			$this->ajax_import_images();
 		} else {
 			$this->ajax_realtime_sync_products();
 		}
@@ -3583,10 +3977,33 @@ class ERP7Sync_Pro_Settings {
 		// clear by accident — when that happened a second run started on top of a
 		// live one and every item was queued twice, doubling the Odoo calls.
 		if ( get_option( 'erp7sync_realtime_sync_running', false )
-			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC ) > 0 ) {
-			wp_send_json_error( array( 'message' => __( 'An inventory sync is already running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			|| erp7sync_queue_outstanding( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC ) > 0
+			|| erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0
+			|| '' !== erp7sync_realtime_sync_preparing() ) {
+			// already_running lets the tab follow the run under way instead of showing
+			// an error beside a progress area it then hides.
+			wp_send_json_error(
+				array(
+					'message'         => erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' ) > 0
+						? __( 'The scheduled stock sync still has products queued in the background. Press Stop to clear them, then start again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						: __( 'An inventory sync is already running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'already_running' => true,
+					'preparing'       => '' !== erp7sync_realtime_sync_preparing(),
+				)
+			);
 			return;
 		}
+
+		// Collecting and queueing every product takes a while before the running
+		// flag is set; mark the run as starting so every admin page shows it
+		// meanwhile. Removed when this request ends however it ends — the responses
+		// below exit, so a finally block would never run.
+		set_transient( 'erp7sync_realtime_sync_preparing', 'inventory', 10 * MINUTE_IN_SECONDS );
+		register_shutdown_function(
+			static function () {
+				delete_transient( 'erp7sync_realtime_sync_preparing' );
+			}
+		);
 
 		$logger = new ERP7Sync_Logger();
 		$logger->info( 'Starting real-time inventory sync', 'product' );
@@ -3644,6 +4061,7 @@ class ERP7Sync_Pro_Settings {
 		// Back to product objects: everything downstream calls $product->get_id().
 		$products = array_values( array_filter( array_map( 'wc_get_product', $erp7sync_synced_ids ) ) );
 		$product_ids = array();
+		$erp7sync_inventory_payloads = array();
 		$logs = array();
 		$filtered_count = 0;
 
@@ -3696,16 +4114,20 @@ class ERP7Sync_Pro_Settings {
 			}
 
 			$product_ids[] = $odoo_id;
-			$api_queue->enqueue(
-				ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC,
-				array(
-					'template_id'    => (int) $odoo_id,
-					'update_stock'   => (bool) $update_stock,
-					'update_price'   => (bool) $update_price,
-					'warehouses'     => is_array( $warehouses ) ? array_map( 'absint', $warehouses ) : array(),
-					'quantity_type'  => sanitize_text_field( (string) $quantity_type ),
-				)
+			$erp7sync_inventory_payloads[] = array(
+				'template_id'    => (int) $odoo_id,
+				'update_stock'   => (bool) $update_stock,
+				'update_price'   => (bool) $update_price,
+				'warehouses'     => is_array( $warehouses ) ? array_map( 'absint', $warehouses ) : array(),
+				'quantity_type'  => sanitize_text_field( (string) $quantity_type ),
 			);
+		}
+
+		// One duplicate lookup and a few inserts instead of two queries per
+		// product: on a large catalogue queueing was most of the wait before the
+		// run showed any progress.
+		if ( ! empty( $erp7sync_inventory_payloads ) ) {
+			$api_queue->enqueue_many( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC, $erp7sync_inventory_payloads );
 		}
 
 		if ( ! empty( $product_ids ) ) {
@@ -3846,6 +4268,25 @@ class ERP7Sync_Pro_Settings {
 		// to finalise the run.
 		if ( function_exists( 'erp7sync_finalize_completed_syncs' ) ) {
 			erp7sync_finalize_completed_syncs();
+		}
+
+		// A run still being started has no rows yet. Report it as running, or the
+		// panel reads the empty queue as a finished run and stops polling.
+		if ( '' !== erp7sync_realtime_sync_preparing() ) {
+			wp_send_json_success(
+				array(
+					'total' => 0,
+					'completed' => 0,
+					'failed' => 0,
+					'remaining' => 0,
+					'running' => true,
+					'progress' => 0,
+					'logs' => get_option( 'erp7sync_realtime_sync_logs', array() ),
+					'type' => erp7sync_realtime_sync_preparing(),
+					'preparing' => true,
+					'summary' => array(),
+				)
+			);
 		}
 
 		// Scheduled imports never touch the erp7sync_realtime_* options — only

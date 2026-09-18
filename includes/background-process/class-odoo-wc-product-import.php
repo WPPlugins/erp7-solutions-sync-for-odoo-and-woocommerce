@@ -69,6 +69,63 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 	 * @param mixed $item Product template ID from Odoo.
 	 * @return bool|mixed False to remove from queue, or item to retry
 	 */
+	/**
+	 * Warm the API client's template cache for everything in this batch.
+	 *
+	 * Chunked so one enormous batch does not ask Odoo for a single vast
+	 * response; 50 templates per call keeps payloads sane while still turning
+	 * 2N round trips into 2 per chunk.
+	 *
+	 * @param array $items Queue items (template ids).
+	 * @return void
+	 */
+	protected function prefetch_batch( $items ) {
+		if ( ! is_array( $items ) || count( $items ) < 2 ) {
+			return; // nothing to save on a single item
+		}
+		// Resolve the backend explicitly. $this->api is the ERP7Sync_API facade,
+		// which forwards unknown calls through __call — and method_exists() does
+		// not see magic methods, so probing the facade always said "no" and this
+		// prefetch silently never ran. Ask the object that actually has it.
+		$backend = method_exists( $this->api, 'get_backend' ) ? $this->api->get_backend() : $this->api;
+		if ( ! is_object( $backend ) || ! method_exists( $backend, 'prefetch_templates' ) ) {
+			return; // older backend: per-product reads still work
+		}
+
+		$ids = array_values( array_unique( array_filter( array_map( 'absint', $items ) ) ) );
+		if ( count( $ids ) < 2 ) {
+			return;
+		}
+
+		// Read where the settings screen saves it; the old option name never has
+		// this key, so it always read as "on" and fetched images nobody used.
+		$images   = 'yes' === erp7sync_get_setting( 'product_import_include_images', 'yes' );
+		$fields   = method_exists( $backend, 'get_product_import_template_fields' )
+			? $backend->get_product_import_template_fields()
+			: array();
+		$options  = method_exists( $backend, 'get_import_call_options' )
+			? $backend->get_import_call_options()
+			: array();
+
+		foreach ( array_chunk( $ids, 50 ) as $chunk ) {
+			if ( $this->should_stop() ) {
+				return;
+			}
+			$backend->prefetch_templates( $chunk, $fields, $images, $options );
+
+			// With the templates in hand their variant ids are known, so fetch
+			// every variant for the chunk in one call too. After the template
+			// reads were batched these became the bulk of what was left: 80 of
+			// the 85 calls a 40-template import still made.
+			if ( method_exists( $backend, 'prefetch_variants_for_batch' ) ) {
+				$variant_fields = method_exists( $backend, 'get_product_import_variant_fields' )
+					? $backend->get_product_import_variant_fields()
+					: array();
+				$backend->prefetch_variants_for_batch( $variant_fields, $options );
+			}
+		}
+	}
+
 	protected function task( $item ) {
 		$template_id = absint( $item );
 
@@ -186,6 +243,13 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 	 * Complete: Called when queue is empty
 	 */
 	protected function complete() {
+		$erp7sync_backend = is_object( $this->api ) && method_exists( $this->api, 'get_backend' )
+			? $this->api->get_backend()
+			: $this->api;
+		if ( is_object( $erp7sync_backend ) && method_exists( $erp7sync_backend, 'clear_template_prefetch' ) ) {
+			$erp7sync_backend->clear_template_prefetch();
+		}
+
 		parent::complete();
 
 		$total = (int) get_option( 'erp7sync_product_import_count', 0 );
@@ -261,6 +325,13 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 			}
 
 		$this->logger->debug( sprintf( 'Processing batch with %d items', count( $batch->data ) ), 'product-import' );
+
+			// Fetch the whole batch in two calls before touching it one by one.
+			// Each per-product read used to pay its own TLS handshake to the
+			// connector — on a live store that was 36 seconds for 66 calls, of
+			// which Odoo accounted for about 12. Prefetch is best-effort: a miss
+			// falls through to the original per-product read.
+			$this->prefetch_batch( $batch->data );
 
 			foreach ( $batch->data as $key => $value ) {
 				if ( $this->should_stop() ) {

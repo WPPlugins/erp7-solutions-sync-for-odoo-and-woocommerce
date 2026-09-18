@@ -49,6 +49,8 @@ class ERP7Sync_Pro_Cron {
 	 * @return bool
 	 */
 	public function process_pro_queues_in_dispatcher( $has_more ) {
+		$this->reconcile_stalled_realtime_run();
+		$this->release_deferred_runs();
 		$has_more = $this->process_api_queue_products( false ) || $has_more;
 		$has_more = $this->process_api_queue_product_export_extras( false ) || $has_more;
 		$has_more = $this->process_api_queue_product_import( false ) || $has_more;
@@ -65,12 +67,62 @@ class ERP7Sync_Pro_Cron {
 	 * @param string $interval          Default sync interval.
 	 * @param array  $unified_settings  Unified settings array.
 	 */
+	/**
+	 * Schedule a recurring hook, moving it if its interval has changed.
+	 *
+	 * wp_schedule_event() is a no-op when the hook already has a next run, so
+	 * every schedule here was written as `if ( ! wp_next_scheduled( ... ) )` and
+	 * therefore only ever applied on a store that had none. Change the frequency
+	 * in the settings afterwards and nothing moved: the dropdown showed Daily
+	 * while the event kept running hourly, with no way to tell from the admin.
+	 *
+	 * WordPress records the schedule name against the event, so comparing it
+	 * against what the settings now say is enough to know whether to re-register.
+	 *
+	 * @param string $hook     Cron hook.
+	 * @param string $interval Schedule name, e.g. hourly, twicedaily, daily.
+	 * @return void
+	 */
+	private function schedule_or_reschedule( $hook, $interval ) {
+		$interval = (string) $interval;
+		if ( '' === $interval ) {
+			return;
+		}
+
+		$erp7sync_next = wp_next_scheduled( $hook );
+		if ( $erp7sync_next ) {
+			$erp7sync_event = wp_get_scheduled_event( $hook );
+			$erp7sync_now   = ( $erp7sync_event && isset( $erp7sync_event->schedule ) ) ? (string) $erp7sync_event->schedule : '';
+			if ( $erp7sync_now === $interval ) {
+				return;
+			}
+			wp_clear_scheduled_hook( $hook );
+			$this->logger->info(
+				sprintf( '%s: schedule %s -> %s, re-registering', $hook, $erp7sync_now ? $erp7sync_now : 'unknown', $interval ),
+				'cron'
+			);
+		}
+
+		wp_schedule_event( erp7sync_next_schedule_start( $interval ), $interval, $hook );
+	}
+
 	public function schedule_events( $interval = 'hourly', $unified_settings = array() ) {
 		if ( ! is_array( $unified_settings ) ) {
 			$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		}
 		if ( empty( $interval ) ) {
 			$interval = erp7sync_get_setting( 'sync_interval', 'hourly' );
+		}
+
+		// The Products tab has its own "Sync Frequency" dropdown, saved as
+		// product_import_frequency. Nothing read it: the product sync was
+		// scheduled from sync_interval, a different setting on a different
+		// screen. So the dropdown displayed a schedule that was not the
+		// schedule. Prefer it when set, and fall back to sync_interval for a
+		// store that has never touched it.
+		$erp7sync_product_interval = (string) ( $unified_settings['product_import_frequency'] ?? '' );
+		if ( '' === $erp7sync_product_interval ) {
+			$erp7sync_product_interval = $interval;
 		}
 
 		$product_sync_enabled = ( $unified_settings['product_sync_enabled'] ?? 'yes' ) === 'yes';
@@ -80,8 +132,8 @@ class ERP7Sync_Pro_Cron {
 
 		if ( ! $product_sync_enabled ) {
 			wp_clear_scheduled_hook( 'erp7sync_sync_products' );
-		} elseif ( ! wp_next_scheduled( 'erp7sync_sync_products' ) ) {
-			wp_schedule_event( erp7sync_next_schedule_start( $interval ), $interval, 'erp7sync_sync_products' );
+		} else {
+			$this->schedule_or_reschedule( 'erp7sync_sync_products', $erp7sync_product_interval );
 		}
 
 		if ( ! $inventory_master ) {
@@ -105,8 +157,8 @@ class ERP7Sync_Pro_Cron {
 		$customer_export_enabled = 'yes' === erp7sync_get_setting( 'customer_export_enabled', 'no' );
 		if ( ! $customer_export_enabled ) {
 			wp_clear_scheduled_hook( 'erp7sync_sync_customers' );
-		} elseif ( ! wp_next_scheduled( 'erp7sync_sync_customers' ) ) {
-			wp_schedule_event( erp7sync_next_schedule_start( $interval ), $interval, 'erp7sync_sync_customers' );
+		} else {
+			$this->schedule_or_reschedule( 'erp7sync_sync_customers', $interval );
 		}
 
 		// Customer import, Odoo -> WooCommerce. Its own switch and interval on the
@@ -119,20 +171,16 @@ class ERP7Sync_Pro_Cron {
 		}
 		if ( ! $customer_import_enabled ) {
 			wp_clear_scheduled_hook( 'erp7sync_import_customers' );
-		} elseif ( ! wp_next_scheduled( 'erp7sync_import_customers' ) ) {
-			wp_schedule_event( erp7sync_next_schedule_start( $customer_import_interval ), $customer_import_interval, 'erp7sync_import_customers' );
+		} else {
+			$this->schedule_or_reschedule( 'erp7sync_import_customers', $customer_import_interval );
 		}
 
 		if ( $inventory_master && 'yes' === erp7sync_get_setting( 'product_import_update_stocks', 'no' ) ) {
-			if ( ! wp_next_scheduled( 'erp7sync_sync_stock' ) ) {
-				wp_schedule_event( erp7sync_next_schedule_start( $stock_frequency ), $stock_frequency, 'erp7sync_sync_stock' );
-			}
+			$this->schedule_or_reschedule( 'erp7sync_sync_stock', $stock_frequency );
 		}
 
 		if ( $inventory_master && 'yes' === erp7sync_get_setting( 'product_import_update_price', 'no' ) ) {
-			if ( ! wp_next_scheduled( 'erp7sync_sync_price' ) ) {
-				wp_schedule_event( erp7sync_next_schedule_start( $price_frequency ), $price_frequency, 'erp7sync_sync_price' );
-			}
+			$this->schedule_or_reschedule( 'erp7sync_sync_price', $price_frequency );
 		}
 	}
 
@@ -157,6 +205,214 @@ class ERP7Sync_Pro_Cron {
 			return null;
 		}
 		return null;
+	}
+
+	/**
+	 * Remember that a scheduled run wanted to go, and could not.
+	 *
+	 * The alternative people reach for is making the cron WAIT — sit in a loop
+	 * until the other flow finishes. That must not happen here. A cron run is a
+	 * PHP-FPM worker, and a catalogue import can take an hour; holding a worker
+	 * for that is the exact failure this plugin spent a long time removing from
+	 * the storefront path. So the run returns immediately and is re-fired later,
+	 * from a fresh request, once the way is clear.
+	 *
+	 * @param string $hook Scheduled hook that was skipped.
+	 * @param string $busy Flow that blocked it, for the log.
+	 * @return void
+	 */
+	private function defer_run( $hook, $busy ) {
+		$erp7sync_deferred = get_option( 'erp7sync_deferred_runs', array() );
+		if ( ! is_array( $erp7sync_deferred ) ) {
+			$erp7sync_deferred = array();
+		}
+		// First skip wins the timestamp: it is how long the run has been waiting,
+		// not when it last tried, so an expiry cannot be pushed back forever by
+		// repeated attempts.
+		if ( ! isset( $erp7sync_deferred[ $hook ] ) ) {
+			$erp7sync_deferred[ $hook ] = time();
+			update_option( 'erp7sync_deferred_runs', $erp7sync_deferred, false );
+		}
+
+		$this->logger->info(
+			sprintf( '%s deferred: %s is still running; it will start when that finishes', $hook, $busy ),
+			'cron'
+		);
+	}
+
+	/**
+	 * Start a deferred run now that nothing is in its way.
+	 *
+	 * Checked on the dispatcher pass rather than hooked to the end of whichever
+	 * flow was blocking: a run can finish in a callback, in complete(), or via
+	 * the stall watchdog, and hanging this off all three would mean a flow that
+	 * ends some fourth way never releases what it was blocking.
+	 *
+	 * @return void
+	 */
+	private function release_deferred_runs() {
+		$erp7sync_deferred = get_option( 'erp7sync_deferred_runs', array() );
+		if ( ! is_array( $erp7sync_deferred ) || empty( $erp7sync_deferred ) ) {
+			return;
+		}
+		if ( ! function_exists( 'erp7sync_product_flow_busy' ) ) {
+			return;
+		}
+
+		// A deferral is a promise to run soon. Kept indefinitely it becomes a
+		// surprise: a sync firing days later because something was busy once.
+		$erp7sync_ttl     = max( HOUR_IN_SECONDS, (int) apply_filters( 'erp7sync_deferred_run_ttl', DAY_IN_SECONDS ) );
+		$erp7sync_changed = false;
+
+		foreach ( $erp7sync_deferred as $erp7sync_hook => $erp7sync_since ) {
+			if ( ( time() - (int) $erp7sync_since ) > $erp7sync_ttl ) {
+				unset( $erp7sync_deferred[ $erp7sync_hook ] );
+				$erp7sync_changed = true;
+				$this->logger->warning(
+					sprintf( '%s was deferred for over %ds and has been dropped; its next scheduled run stands.', $erp7sync_hook, $erp7sync_ttl ),
+					'cron'
+				);
+				continue;
+			}
+
+			// Ask the same question the skip asked, so a run cannot be released
+			// into the very thing it was waiting for.
+			$erp7sync_except = ( 'erp7sync_sync_stock' === $erp7sync_hook ) ? ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC : '';
+			if ( '' !== erp7sync_product_flow_busy( $erp7sync_except ) ) {
+				continue;
+			}
+
+			// Clear the marker BEFORE running. do_action() runs the handler
+			// inline, and that handler can defer again — with the marker still
+			// present it would find its own entry and never make progress.
+			unset( $erp7sync_deferred[ $erp7sync_hook ] );
+			$erp7sync_changed = true;
+			update_option( 'erp7sync_deferred_runs', $erp7sync_deferred, false );
+
+			$this->logger->info(
+				sprintf( '%s starting now: the flow it was waiting for has finished', $erp7sync_hook ),
+				'cron'
+			);
+			do_action( $erp7sync_hook );
+
+			// One per pass. Releasing both at once would start the two flows
+			// that the busy check exists to keep apart.
+			return;
+		}
+
+		if ( $erp7sync_changed ) {
+			update_option( 'erp7sync_deferred_runs', $erp7sync_deferred, false );
+		}
+	}
+
+	/**
+	 * Finish a background run whose completion handler never fired.
+	 *
+	 * ERP7Sync_Realtime_Sync::complete() clears the run flag, and for an
+	 * inventory or product sweep it is the only thing that does — the finaliser
+	 * further up is gated to 'export' on purpose, because it reads API-queue
+	 * counts and those say nothing about a background process. So when the
+	 * dispatch chain dies mid-run (a fatal, a timeout, a full worker pool when
+	 * the last batch tried to hand off), complete() never runs and the store is
+	 * left showing "Sync in progress" at 100%, with a Stop button that has
+	 * nothing to stop, until somebody clears an option by hand.
+	 *
+	 * Two things keep this from repeating the mistake it exists to fix. It asks
+	 * the processor's own state rather than counting queue rows, so a run with
+	 * work still queued is never idle. And it requires that state to hold
+	 * across two passes several minutes apart, so the moment between
+	 * push_to_queue() and save() cannot be mistaken for a finished run.
+	 *
+	 * @return void
+	 */
+	private function reconcile_stalled_realtime_run() {
+		if ( ! get_option( 'erp7sync_realtime_sync_running', false ) ) {
+			delete_option( 'erp7sync_realtime_sync_idle_since' );
+			return;
+		}
+
+		// Only the realtime flows the dispatcher does not finalise. 'export'
+		// finalises above; inventory runs on the background processor, and a
+		// product sync on the product_import queue (checked below).
+		$erp7sync_type = (string) get_option( 'erp7sync_realtime_sync_type', '' );
+		if ( ! in_array( $erp7sync_type, array( 'inventory', 'products', 'media' ), true ) ) {
+			return;
+		}
+		// Most realtime runs go through the API queue — every product sync and the
+		// Import Inventories/Prices button — and never touch the background
+		// processor, which therefore reads idle from their first second. Asking it
+		// closed live runs a few minutes in: the widget vanished while the start
+		// buttons still refused with "already running". The rows still in flight
+		// on the run's queue decide first; the processor is asked only about the
+		// runs that use it.
+		$erp7sync_queue_type = function_exists( 'erp7sync_realtime_queue_type' ) ? erp7sync_realtime_queue_type() : '';
+		if ( '' !== $erp7sync_queue_type && function_exists( 'erp7sync_queue_outstanding' ) && erp7sync_queue_outstanding( $erp7sync_queue_type ) > 0 ) {
+			// Work is still moving; forget any earlier observation.
+			delete_option( 'erp7sync_realtime_sync_idle_since' );
+			return;
+		}
+		if ( 'products' !== $erp7sync_type && 'media' !== $erp7sync_type ) {
+			// erp7sync_ensure_class(), not class_exists(): the background classes are
+			// loaded lazily, so a bare class_exists() is false on any pass that has
+			// not already pulled this one in — and the watchdog would quietly never
+			// run, which is the failure it exists to catch.
+			if ( ! function_exists( 'erp7sync_ensure_class' ) || ! erp7sync_ensure_class( 'ERP7Sync_Realtime_Sync' ) ) {
+				return;
+			}
+
+			$erp7sync_processor = new ERP7Sync_Realtime_Sync();
+			if ( ! is_callable( array( $erp7sync_processor, 'is_idle' ) ) || ! $erp7sync_processor->is_idle() ) {
+				// Work is still moving; forget any earlier observation.
+				delete_option( 'erp7sync_realtime_sync_idle_since' );
+				return;
+			}
+		}
+
+		$erp7sync_since = (int) get_option( 'erp7sync_realtime_sync_idle_since', 0 );
+		if ( ! $erp7sync_since ) {
+			update_option( 'erp7sync_realtime_sync_idle_since', time(), false );
+			return;
+		}
+
+		$erp7sync_grace = max( 60, (int) apply_filters( 'erp7sync_realtime_stall_grace_seconds', 3 * MINUTE_IN_SECONDS ) );
+		if ( ( time() - $erp7sync_since ) < $erp7sync_grace ) {
+			return;
+		}
+
+		$erp7sync_total     = (int) get_option( 'erp7sync_realtime_sync_count', 0 );
+		$erp7sync_remaining = (int) get_option( 'erp7sync_realtime_sync_remaining', 0 );
+
+		update_option( 'erp7sync_realtime_sync_running', false );
+		update_option( 'erp7sync_realtime_sync_remaining', 0 );
+		update_option( 'erp7sync_realtime_sync_completed_at', current_time( 'mysql' ) );
+		delete_option( 'erp7sync_realtime_sync_idle_since' );
+		if ( 'products' === $erp7sync_type ) {
+			// The import's own flag as well, or the widget keeps listing a run that
+			// has nothing left to do.
+			update_option( 'erp7sync_product_import_running', false );
+			update_option( 'erp7sync_product_import_remaining', 0 );
+			update_option( 'erp7sync_product_import_completed_at', current_time( 'mysql' ) );
+			delete_transient( 'erp7sync_import_in_progress' );
+		}
+
+		$this->logger->warning(
+			sprintf(
+				'%s sync finalised by the watchdog: the queue was empty and idle for %ds, but the run never reported completion (%d of %d still counted as remaining).',
+				ucfirst( $erp7sync_type ),
+				$erp7sync_grace,
+				$erp7sync_remaining,
+				$erp7sync_total
+			),
+			'queue'
+		);
+
+		if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+			erp7sync_append_realtime_sync_log(
+				__( 'Run finished, but its completion was never reported — closed by the watchdog.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'warning',
+				array( 'inventory', 'products' )
+			);
+		}
 	}
 
 	/**
@@ -238,7 +494,8 @@ class ERP7Sync_Pro_Cron {
 					}
 					continue;
 				}
-				$this->logger->info( sprintf( 'Product import: %d template(s) requested from middleware (job_id: %s)', count( $template_ids ), $job_id ), 'product-import' );
+				$this->logger->info( sprintf( 'Asked Odoo for %d products — waiting for their details.', count( $template_ids ) ), 'product-import' );
+				$this->logger->debug( sprintf( 'Product import batch of %1$d: connector job %2$s', count( $template_ids ), $job_id ), 'product-import' );
 				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 					erp7sync_append_realtime_sync_log(
 						/* translators: %d: number of product templates */
@@ -353,7 +610,8 @@ class ERP7Sync_Pro_Cron {
 						}
 						continue;
 					}
-					$this->logger->info( sprintf( 'Inventory sync: %d template(s) queued on middleware (job_id: %s)', count( $template_ids ), $job_id ), 'inventory-sync' );
+					$this->logger->info( sprintf( 'Asked Odoo for the stock and price of %d products.', count( $template_ids ) ), 'inventory-sync' );
+					$this->logger->debug( sprintf( 'Inventory batch of %1$d: connector job %2$s', count( $template_ids ), $job_id ), 'inventory-sync' );
 					if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 						erp7sync_append_realtime_sync_log(
 							/* translators: %d: number of product templates */
@@ -385,6 +643,16 @@ class ERP7Sync_Pro_Cron {
 	private function apply_inventory_bulk_result( $result, $chunk, $api_queue ) {
 		$data    = isset( $result['data'] ) && is_array( $result['data'] ) ? $result['data'] : array();
 		$index   = function_exists( 'erp7sync_index_inventory_bulk_callback' ) ? erp7sync_index_inventory_bulk_callback( $data ) : array( 'ok' => array(), 'err' => array() );
+
+		// Two queries for the whole chunk instead of eight per template; see
+		// erp7sync_prefetch_inventory_products().
+		if ( function_exists( 'erp7sync_prime_inventory_id_maps' ) ) {
+			$rows_for_prime = array();
+			foreach ( $chunk as $entry ) {
+				$rows_for_prime[] = $entry['row'];
+			}
+			erp7sync_prime_inventory_id_maps( $rows_for_prime, $index );
+		}
 
 		foreach ( $chunk as $entry ) {
 			$row     = $entry['row'];
@@ -633,7 +901,7 @@ class ERP7Sync_Pro_Cron {
 					(int) apply_filters( 'erp7sync_product_export_webhook_timeout_minutes', 15 )
 				);
 				if ( $timed_out > 0 ) {
-					$this->logger->warning( sprintf( '[Product Export] %d job(s) timed out waiting for the middleware webhook.', $timed_out ), 'product' );
+					$this->logger->warning( sprintf( 'Product export: %d products got no answer from Odoo in time.', $timed_out ), 'product' );
 				}
 			}
 			// Count pending BY STATUS, not count_pending(): the latter only sees
@@ -826,7 +1094,7 @@ class ERP7Sync_Pro_Cron {
 					continue;
 				}
 
-				$this->logger->info( sprintf( 'Product export queue: sending %d product(s) to middleware (connector)', count( $chunk_ids ) ), 'product' );
+				$this->logger->info( sprintf( 'Sending %d products to Odoo…', count( $chunk_ids ) ), 'product' );
 				$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( 'Sending %d product(s) to middleware...', count( $chunk_ids ) ), 'type' => 'info' );
 
 				$result = $middleware_api->sync_prepared_products_bulk_sync_queued( $chunk );
@@ -843,7 +1111,8 @@ class ERP7Sync_Pro_Cron {
 					$row_ids = array_map( function ( $r ) { return (int) $r['id']; }, $chunk_rows );
 					$updated = $api_queue->mark_awaiting_webhook_bulk( $row_ids, $job_id );
 					if ( $updated === count( $row_ids ) ) {
-						$this->logger->info( sprintf( 'Product export queue: %d product(s) queued on middleware (job_id: %s)', count( $chunk_ids ), $job_id ), 'product' );
+						$this->logger->info( sprintf( 'Sent %d products to Odoo — waiting for Odoo to answer.', count( $chunk_ids ) ), 'product' );
+						$this->logger->debug( sprintf( 'Product export batch of %1$d: connector job %2$s', count( $chunk_ids ), $job_id ), 'product' );
 						$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( 'Queued %d product(s) on middleware (job_id: %s). Waiting for callback...', count( $chunk_ids ), $job_id ), 'type' => 'info' );
 					} else {
 						// Partial transition would strand the rest in processing.
@@ -1094,6 +1363,27 @@ class ERP7Sync_Pro_Cron {
 			$needs_extras = array();
 		}
 
+		// Main images a few per Odoo call instead of one per product. Only for
+		// products that will actually read one: an existing image is kept while
+		// updates are off, and a template the check cleared needs nothing.
+		if ( is_callable( array( $api, 'plan_featured_image_reads' ) ) ) {
+			$erp7sync_update_images = 'yes' === erp7sync_get_setting( 'product_import_update', 'no' )
+				|| ( function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run() );
+			$erp7sync_image_reads   = array();
+			foreach ( $rows as $row ) {
+				$erp7sync_pid = isset( $row['payload']['product_id'] ) ? absint( $row['payload']['product_id'] ) : 0;
+				$erp7sync_tid = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
+				if ( ! $erp7sync_pid || ! $erp7sync_tid || ( isset( $needs_extras[ $erp7sync_tid ] ) && false === $needs_extras[ $erp7sync_tid ] ) ) {
+					continue;
+				}
+				if ( ! $erp7sync_update_images && has_post_thumbnail( $erp7sync_pid ) ) {
+					continue;
+				}
+				$erp7sync_image_reads[] = $erp7sync_tid;
+			}
+			$api->plan_featured_image_reads( $erp7sync_image_reads );
+		}
+
 		foreach ( $rows as $row ) {
 			$product_id  = isset( $row['payload']['product_id'] ) ? absint( $row['payload']['product_id'] ) : 0;
 			$template_id = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
@@ -1127,7 +1417,15 @@ class ERP7Sync_Pro_Cron {
 				);
 			}
 
-			$result = $api->apply_product_import_extras( $product, $template_id );
+			// Inbound: the image and the description save the product, and a product
+			// save must not send what Odoo just gave us straight back to Odoo.
+			$result = function_exists( 'erp7sync_without_product_export' )
+				? erp7sync_without_product_export(
+					function () use ( $api, $product, $template_id ) {
+						return $api->apply_product_import_extras( $product, $template_id );
+					}
+				)
+				: $api->apply_product_import_extras( $product, $template_id );
 			if ( is_wp_error( $result ) ) {
 				$message = $result->get_error_message();
 				if ( $this->logger ) {
@@ -1154,8 +1452,11 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		$pending = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS, ERP7Sync_Api_Queue::STATUS_PENDING );
-		if ( 0 === $pending && function_exists( 'erp7sync_set_import_extras_activity' ) ) {
-			erp7sync_set_import_extras_activity( '' );
+		if ( 0 === $pending ) {
+			if ( function_exists( 'erp7sync_set_import_extras_activity' ) ) {
+				erp7sync_set_import_extras_activity( '' );
+			}
+			delete_option( 'erp7sync_image_import_run' );
 		}
 		if ( $reschedule && $pending > 0 ) {
 			$this->schedule_api_queue_all( 5 );
@@ -1252,7 +1553,7 @@ class ERP7Sync_Pro_Cron {
 					if ( get_option( 'erp7sync_product_import_stop', false ) ) {
 						break 2;
 					}
-					erp7sync_process_product_import_queue_row( $webhook_row );
+					erp7sync_process_product_import_queue_row( $webhook_row, isset( $webhook_row['middleware_job_id'] ) ? (string) $webhook_row['middleware_job_id'] : '' );
 				}
 			} while ( microtime( true ) < $apply_deadline );
 		}
@@ -1293,7 +1594,7 @@ class ERP7Sync_Pro_Cron {
 						for ( $i = 0; $i < $timed_out; $i++ ) {
 							$this->decrement_product_import_remaining();
 						}
-						$this->logger->warning( sprintf( '[Product Import] %d job(s) timed out waiting for the middleware webhook; marked failed so the run can complete.', $timed_out ), 'product-import' );
+						$this->logger->warning( sprintf( 'Product import: %d products got no answer from Odoo in time; they are marked failed so the run can finish.', $timed_out ), 'product-import' );
 						if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 							/* translators: %d: number of timed-out jobs */
 							erp7sync_append_realtime_sync_log( sprintf( __( '%d job(s) timed out waiting for the middleware webhook — marked failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $timed_out ), 'warning' );
@@ -1411,7 +1712,7 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 			
-			$this->logger->info( sprintf( 'Product import queue: requesting template %d from middleware', $template_id ), 'product-import' );
+			$this->logger->info( sprintf( 'Asking Odoo for product %d…', $template_id ), 'product-import' );
 			erp7sync_log_item(
 				'product-import',
 				/* translators: %d: Odoo product template id */
@@ -1459,7 +1760,8 @@ class ERP7Sync_Pro_Cron {
 			
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Product import queue: template %d queued on middleware (job_id: %s). waiting for response.', $template_id, $job_id ), 'product-import' );
+					$this->logger->info( sprintf( 'Asked Odoo for product %d — waiting for its details.', $template_id ), 'product-import' );
+					$this->logger->debug( sprintf( 'Odoo product %1$d: connector job %2$s', $template_id, $job_id ), 'product-import' );
 					if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 						erp7sync_append_realtime_sync_log(
 							sprintf(
@@ -1626,7 +1928,7 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 
-			$this->logger->info( sprintf( 'Inventory sync queue: requesting template %d from middleware', $template_id ), 'inventory-sync' );
+			$this->logger->info( sprintf( 'Asking Odoo for the stock and price of product %d…', $template_id ), 'inventory-sync' );
 			// Console + Logs tab. The console helper defaults to products-only, so
 			// an inventory run must name its own type or every line is dropped.
 			erp7sync_append_realtime_sync_log(
@@ -1797,7 +2099,7 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 
-			$this->logger->info( sprintf( 'Customer export queue: sending customer %d to middleware', $customer_id ), 'customer-export' );
+			$this->logger->info( sprintf( 'Sending customer #%d to Odoo…', $customer_id ), 'customer-export' );
 			$erp7sync_cu = get_userdata( (int) $customer_id );
 			erp7sync_log_item(
 				'customer-export',
@@ -1821,7 +2123,8 @@ class ERP7Sync_Pro_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Customer export queue: customer %d queued on middleware (job_id: %s). waiting for response.', $customer_id, $job_id ), 'customer-export' );
+					$this->logger->info( sprintf( 'Customer #%d sent to Odoo — waiting for Odoo to answer.', $customer_id ), 'customer-export' );
+					$this->logger->debug( sprintf( 'Customer #%1$d: connector job %2$s', $customer_id, $job_id ), 'customer-export' );
 				} else {
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
 				}
@@ -1899,10 +2202,11 @@ class ERP7Sync_Pro_Cron {
 		if ( function_exists( 'erp7sync_product_flow_busy' ) ) {
 			$erp7sync_busy = erp7sync_product_flow_busy( '' );
 			if ( '' !== $erp7sync_busy ) {
-				$this->logger->info(
-					sprintf( 'Scheduled product sync skipped: %s is still running', $erp7sync_busy ),
-					'cron'
-				);
+				// Deferred, not dropped. Skipping alone meant waiting for the next
+				// scheduled slot: a two-hour import made an hourly stock run two
+				// hours stale, and a flow that keeps overlapping could be skipped
+				// indefinitely without anything saying so.
+				$this->defer_run( 'erp7sync_sync_products', $erp7sync_busy );
 				return;
 			}
 		}
@@ -1932,9 +2236,20 @@ class ERP7Sync_Pro_Cron {
 			$this->sync_products_import();
 		}
 
-		// Handle inventory/price sync when enabled (independent of product import master).
+		// Inventory belongs to its own schedule.
+		//
+		// This job runs on the product import's interval — hourly by default — and
+		// used to run the inventory sync too, whatever the Inventory tab's Sync
+		// Frequency said: a store set to twice a day watched it run every hour.
+		// When stock or price has a job of its own, leave the work to it; only
+		// carry it here when nothing else is scheduled to do it.
 		if ( $run_inventory ) {
-			$this->sync_inventory_and_price();
+			$erp7sync_own_schedule = wp_next_scheduled( 'erp7sync_sync_stock' ) || wp_next_scheduled( 'erp7sync_sync_price' );
+			if ( $erp7sync_own_schedule ) {
+				$this->logger->debug( 'Product job: inventory left to its own schedule', 'cron' );
+			} else {
+				$this->sync_inventory_and_price();
+			}
 		}
 	}
 
@@ -2242,6 +2557,14 @@ class ERP7Sync_Pro_Cron {
 			$this->logger->info( 'Inventory/Price sync skipped - real-time sync already running', 'cron' );
 			return;
 		}
+		// The flag alone let an hourly run start on top of the last one's batches —
+		// a 19,999-product catalogue ended up queued eight times. Batches still
+		// queued mean the previous run is not finished.
+		$erp7sync_batches_left = erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' );
+		if ( $erp7sync_batches_left > 0 ) {
+			$this->logger->info( sprintf( 'Inventory/Price sync skipped - the previous run still has %d batch(es) queued', $erp7sync_batches_left ), 'cron' );
+			return;
+		}
 
 		$update_price_with_stock = ( $unified_settings['stock_sync_update_price'] ?? 'no' ) === 'yes';
 		
@@ -2359,6 +2682,15 @@ class ERP7Sync_Pro_Cron {
 			) );
 		}
 
+		// A fresh run: the realtime_* options are shared with every earlier run.
+		// `processed` in particular was never reset here, so it kept counting from
+		// the last run and every console line read "[19999/19999]" from the first
+		// product on.
+		if ( function_exists( 'erp7sync_reset_realtime_run' ) ) {
+			erp7sync_reset_realtime_run( 'inventory' );
+		}
+		delete_transient( 'erp7sync_realtime_sync_cancelled' );
+
 		$processor->save()->dispatch();
 
 		// Update status.
@@ -2394,10 +2726,7 @@ class ERP7Sync_Pro_Cron {
 		if ( function_exists( 'erp7sync_product_flow_busy' ) ) {
 			$erp7sync_busy = erp7sync_product_flow_busy( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC );
 			if ( '' !== $erp7sync_busy ) {
-				$this->logger->info(
-					sprintf( 'Scheduled inventory sync skipped: %s is still running', $erp7sync_busy ),
-					'cron'
-				);
+				$this->defer_run( 'erp7sync_sync_stock', $erp7sync_busy );
 				return;
 			}
 		}
@@ -2514,7 +2843,9 @@ class ERP7Sync_Pro_Cron {
 					// child_ids carries Odoo's separate delivery/invoice addresses,
 					// which is where a shipping address lives when it differs from
 					// the contact's own.
-					array( 'id', 'name', 'email', 'phone', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'vat', 'company_type', 'child_ids' ),
+					// is_company, not company_type: Odoo 20 removed company_type, and
+					// is_company carries the same answer on every version.
+					array( 'id', 'name', 'email', 'phone', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'vat', 'is_company', 'child_ids' ),
 				)
 			);
 

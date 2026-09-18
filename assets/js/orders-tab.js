@@ -961,7 +961,15 @@
 							alert(errorMsg);
 							$btn.prop('disabled', false).html('<span class="dashicons dashicons-upload" aria-hidden="true"></span>' + erp7syncOrdersI18n.start_export);
 							$orderExportStopBtn.hide();
-							if ($progressContainer.length) {
+							// A run that was declined never started, so the panel must not
+							// report the last one as Failed: "an order import is running"
+							// showed as "Status: Failed  80 / 275".
+							var declined = response.data && (response.data.already_running
+								|| response.data.code === 'other_flow_running'
+								|| response.data.code === 'flow_disabled'
+								|| response.data.code === 'quota_exceeded'
+								|| response.data.code === 'nothing_queued');
+							if (!declined && $progressContainer.length) {
 								$('#wc-odoo-order-export-status').text(erp7syncOrdersI18n.failed);
 							}
 							console.error('Order export error:', response);
@@ -1058,6 +1066,8 @@
 						fill:  '#wc-odoo-order-export-progress-fill',
 						count: '#wc-odoo-order-export-count',
 						total: '#wc-odoo-order-export-total',
+						percent: '#wc-odoo-order-export-percent',
+						state: '#wc-odoo-order-export-status',
 						stop:  '#wc-odoo-stop-order-export-btn',
 						log:   '#wc-odoo-order-export-log'
 					},
@@ -1117,6 +1127,11 @@
 							$(cfg.fill).css('width', (row.percent || 0) + '%');
 							if (cfg.count) { $(cfg.count).text(row.completed); }
 							if (cfg.total) { $(cfg.total).text(row.total); }
+							// The percentage used to be printed once, server-side, and
+							// never updated: the count climbed to 59/3996 beside a
+							// frozen "(0%)".
+							if (cfg.percent) { $(cfg.percent).text(row.percent || 0); }
+							if (cfg.state) { $(cfg.state).text(erp7syncOrdersI18n.running); }
 							if (cfg.status) {
 								$(cfg.status).text(
 									erp7syncOrdersI18n.progress + ' ' + row.completed + ' / ' + row.total +
@@ -1132,6 +1147,8 @@
 							// this page holds unsaved settings forms.
 							seen[flow] = false;
 							$(cfg.fill).css('width', '100%');
+							if (cfg.percent) { $(cfg.percent).text(100); }
+							if (cfg.state) { $(cfg.state).text(erp7syncOrdersI18n.completed); }
 							$(cfg.stop).hide();
 						}
 						if (data.logs && data.logs[flow]) { renderLog(cfg.log, data.logs[flow]); }
@@ -1141,7 +1158,7 @@
 				// Adaptive: every poll occupies a PHP worker, and hosts commonly
 				// allow very few. Fast only while a run is live, slow otherwise,
 				// and nothing at all while the tab is in the background.
-				var ACTIVE_MS = 3000, IDLE_MS = 20000, timer = null;
+				var ACTIVE_MS = 10000, IDLE_MS = 20000, timer = null;
 				function delay() { return (seen.order_export || seen.order_import) ? ACTIVE_MS : IDLE_MS; }
 				function poll() {
 					if (document.hidden) { timer = setTimeout(poll, delay()); return; }

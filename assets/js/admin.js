@@ -24,6 +24,7 @@
             this.bindLogPagination();
             this.initLastSyncTimer();
             this.bindUpgradeModal();
+            this.bindUpdateModal();
             this.bindLimitIntercept();
             this.scrollActiveTabIntoView();
             this.bindHelpMenu();
@@ -1676,7 +1677,7 @@
             const $dialog = $overlay.find('.erp7sync-upgrade-modal');
             const bucketSelectors = {
                 orders: '#wc-odoo-export-orders-btn, #manual-export-orders, #wc-odoo-import-all-orders-btn',
-                products: '#manual-import-products, #wc-odoo-export-products-btn, #wc-odoo-realtime-sync-products-btn, #wc-odoo-import-products-btn',
+                products: '#manual-import-products, #wc-odoo-export-products-btn, #wc-odoo-realtime-sync-products-btn, #wc-odoo-import-products-btn, #wc-odoo-import-images-btn',
                 customers: '#wc-odoo-export-customers-btn, #manual-export-customers'
             };
             const bucketLabels = {
@@ -1802,6 +1803,61 @@
             });
         },
 
+        /**
+         * "Version X is available" modal.
+         *
+         * Rendered only when WordPress already knows of an update and this user
+         * has not settled that version. Closing clears it for the page; heading
+         * off to the updater settles it, so a store that stops halfway through
+         * is not shown the same modal again.
+         */
+        bindUpdateModal: function() {
+            const $overlay = $('#erp7sync-update-modal-overlay');
+            if (!$overlay.length) {
+                return;
+            }
+            const $dialog = $overlay.find('.erp7sync-upgrade-modal');
+            const version = $overlay.data('erp7sync-update-version');
+            let previousFocus = null;
+
+            // Casual dismiss (×, overlay, Escape): this page only. The modal
+            // returns on the next load, as the Plugins screen notice would.
+            const closeOnly = function() {
+                $overlay.removeClass('open').attr('aria-hidden', 'true');
+                if (previousFocus) {
+                    $(previousFocus).trigger('focus');
+                }
+            };
+            const dismissVersion = function() {
+                $.post(erp7sync_ajax.ajax_url, {
+                    action: 'erp7sync_dismiss_update_modal',
+                    nonce: erp7sync_ajax.nonce,
+                    version: version
+                });
+                closeOnly();
+            };
+
+            setTimeout(function() {
+                previousFocus = document.activeElement;
+                $overlay.addClass('open').attr('aria-hidden', 'false');
+                $dialog.trigger('focus');
+            }, 1500);
+
+            $overlay.on('click', function(e) {
+                if (e.target === this) {
+                    closeOnly();
+                }
+            });
+            $overlay.on('click', '.erp7sync-upgrade-modal__close', closeOnly);
+            // Off to the updater: this version is dealt with either way.
+            $overlay.on('click', '.erp7sync-update-modal__cta', dismissVersion);
+            $(document).on('keydown.erp7syncUpdateModal', function(e) {
+                if ('Escape' === e.key && $overlay.hasClass('open')) {
+                    closeOnly();
+                }
+            });
+        },
+
         initLastSyncTimer: function() {
             const self = this;
             const $lastSyncElement = $('#last-sync-time');
@@ -1813,11 +1869,30 @@
             
             // Update immediately on page load
             self.updateLastSyncTime();
-            
-            // Update every 10 seconds
+
+            // Once a minute, not every ten seconds. This reports when the last
+            // sync happened — a value that only changes when a run finishes, and
+            // is rendered as a relative time ("18 hours ago"). Six requests a
+            // minute bought nothing except load: each one boots WordPress and
+            // queries the database to re-render the same sentence.
+            //
+            // Paused while the tab is hidden. A dashboard left open in a
+            // background tab otherwise polls for as long as the browser is
+            // running, which is where most of these requests came from.
             setInterval(function() {
+                if (document.hidden) {
+                    return;
+                }
                 self.updateLastSyncTime();
-            }, 10000);
+            }, 60000);
+
+            // Catch up on the way back, so returning to the tab does not show a
+            // figure that stopped updating when it was hidden.
+            document.addEventListener('visibilitychange', function() {
+                if (!document.hidden) {
+                    self.updateLastSyncTime();
+                }
+            });
         },
 
         /**

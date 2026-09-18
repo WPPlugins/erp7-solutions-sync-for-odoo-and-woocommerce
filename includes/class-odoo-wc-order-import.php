@@ -17,6 +17,24 @@ if ( ! defined( 'ABSPATH' ) ) {
 class ERP7Sync_Order_Import {
 
 	/**
+	 * Create a WooCommerce order from middleware order_for_wc payload, without
+	 * WooCommerce's order emails and stock changes — the order already happened in
+	 * Odoo. See erp7sync_without_order_side_effects().
+	 *
+	 * @param int             $odoo_order_id Odoo sale order ID.
+	 * @param array           $order         order_for_wc structure (billing, shipping, line_items).
+	 * @param ERP7Sync_Logger $logger        Logger instance.
+	 * @return array|WP_Error Result with wc_order_id and imported, or WP_Error on failure.
+	 */
+	public function create_order_from_order_for_wc( $odoo_order_id, $order, $logger ) {
+		return erp7sync_without_order_side_effects(
+			function () use ( $odoo_order_id, $order, $logger ) {
+				return $this->create_order_from_order_for_wc_now( $odoo_order_id, $order, $logger );
+			}
+		);
+	}
+
+	/**
 	 * Create a WooCommerce order from middleware order_for_wc payload.
 	 *
 	 * Used by the order-import webhook when middleware sends billing, shipping, line_items
@@ -27,7 +45,7 @@ class ERP7Sync_Order_Import {
 	 * @param ERP7Sync_Logger   $logger        Logger instance.
 	 * @return array|WP_Error Result with wc_order_id and imported, or WP_Error on failure.
 	 */
-	public function create_order_from_order_for_wc( $odoo_order_id, $order, $logger ) {
+	private function create_order_from_order_for_wc_now( $odoo_order_id, $order, $logger ) {
 		try {
 			// Idempotency: skip if already imported (either sync-marker family).
 			$args = array(

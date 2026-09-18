@@ -126,6 +126,26 @@ class ERP7Sync_Product_Sync {
 	 * @throws Exception If product sync fails.
 	 */
 	public function sync_product( $product_id ) {
+		// Skip outbound sync while an Odoo import is running, BEFORE taking the
+		// duplicate-sync lock.
+		//
+		// Importing a product fires woocommerce_new_product, which lands here, so
+		// every imported product used to write a lock transient and immediately
+		// delete it — two wp_options writes each, for work that was always going
+		// to be discarded. On a catalogue import that is thousands of pointless
+		// row locks, and it is where the "Deadlock found when trying to get lock"
+		// errors on wp_options came from. Answering the cheap question first
+		// costs nothing and removes both.
+		// Also while an inventory or price sync is saving products: exporting then
+		// sends Odoo's own figures back to it. See erp7sync_inbound_product_write_depth().
+		if ( self::$importing ||
+			( function_exists( 'erp7sync_product_export_suppressed' ) && erp7sync_product_export_suppressed() ) ||
+			get_option( 'erp7sync_product_import_running', false ) ||
+			get_transient( 'erp7sync_import_in_progress' ) ) {
+			$this->logger->debug( "Skipping product export for {$product_id} because import is running", 'product' );
+			return true;
+		}
+
 		// Prevent duplicate syncs within 5 seconds (both hooks might fire).
 		$sync_lock_key = 'erp7sync_sync_lock_' . $product_id;
 		if ( get_transient( $sync_lock_key ) ) {
@@ -133,15 +153,6 @@ class ERP7Sync_Product_Sync {
 			return true;
 		}
 		set_transient( $sync_lock_key, true, 5 ); // Lock for 5 seconds.
-
-		// Skip outbound sync while an Odoo import is running to avoid loopback errors.
-		if ( self::$importing ||
-			get_option( 'erp7sync_product_import_running', false ) ||
-			get_transient( 'erp7sync_import_in_progress' ) ) {
-			delete_transient( $sync_lock_key );
-			$this->logger->info( "Skipping product export for {$product_id} because import is running", 'product' );
-			return true;
-		}
 
 		// Skip if this product was just imported from Odoo (check recent import timestamp).
 		$last_import = get_option( 'erp7sync_product_import_last_sync', '' );
@@ -230,7 +241,27 @@ class ERP7Sync_Product_Sync {
 				delete_transient( $sync_lock_key );
 				return true;
 			} else {
-				$error_message = isset( $result['message'] ) ? $result['message'] : 'Unknown sync error';
+				// sync_products_json2() reports failures in 'errors' and never sets
+				// 'message', so reading only 'message' turned every real reason —
+				// a 401, a required Odoo field, a rejected payload — into
+				// "Unknown sync error" and threw the useful part away.
+				$error_message = '';
+				if ( isset( $result['message'] ) && '' !== (string) $result['message'] ) {
+					$error_message = (string) $result['message'];
+				} elseif ( ! empty( $result['errors'] ) && is_array( $result['errors'] ) ) {
+					$error_message = implode( '; ', array_map( 'strval', $result['errors'] ) );
+				} elseif ( ! empty( $result['error'] ) ) {
+					$error_message = (string) $result['error'];
+				}
+				if ( '' === $error_message ) {
+					// Nothing usable came back. Say what the response actually was,
+					// so the next person is not left guessing the way we were.
+					$error_message = sprintf(
+						/* translators: %s: keys present in the connector response */
+						__( 'the service reported failure without a reason (response keys: %s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						is_array( $result ) && $result ? implode( ', ', array_keys( $result ) ) : 'none'
+					);
+				}
 
 				// Provide user-friendly error messages.
 				if ( false !== strpos( $error_message, '401' ) || false !== strpos( $error_message, 'authentication' ) ) {
@@ -708,7 +739,7 @@ class ERP7Sync_Product_Sync {
 					sprintf( 'Product %d already exists and update is disabled', $existing_product_id ),
 					'product-import'
 				);
-				$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id );
+				$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id, $odoo_product_data );
 				return $existing_product_id;
 			}
 
@@ -734,7 +765,7 @@ class ERP7Sync_Product_Sync {
 							sprintf( 'Product %d unchanged in Odoo since %s — no WooCommerce update needed', $existing_product_id, $erp7sync_incoming_written ),
 							'product-import'
 						);
-						$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id );
+						$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id, $odoo_product_data );
 						return $existing_product_id;
 					}
 				}
@@ -772,13 +803,13 @@ class ERP7Sync_Product_Sync {
 				}
 			}
 
-			// Update price if setting allows.
-			if ( $update_price && isset( $odoo_product_data['list_price'] ) ) {
-				$product->set_regular_price( floatval( $odoo_product_data['list_price'] ) );
-			} elseif ( ! $existing_product_id && isset( $odoo_product_data['list_price'] ) ) {
-				// Set price on new products even if update is disabled.
-				$product->set_regular_price( floatval( $odoo_product_data['list_price'] ) );
-			}
+			// Price is not written here. The product import brings the catalogue —
+			// names, SKUs, descriptions, images, categories, variants — and the
+			// inventory sync owns price and stock, on its own schedule or on
+			// demand (erp7sync_apply_inventory_sync_data). Writing them in both
+			// places meant a product import could overwrite a figure the
+			// inventory run had just corrected, and could replace a price a
+			// merchant had set by hand in WooCommerce.
 
 			// Set description if included.
 			if ( $include_description ) {
@@ -791,21 +822,23 @@ class ERP7Sync_Product_Sync {
 				}
 			}
 
-			// Set stock if setting allows.
-			if ( $update_stocks && isset( $odoo_product_data['qty_available'] ) ) {
-				if ( ! $is_variable ) {
-					$product->set_manage_stock( true );
-					$qty = floatval( $odoo_product_data['qty_available'] );
-					$product->set_stock_quantity( $qty );
-					// Always set stock status from quantity: stock <= 0 → out of stock.
-					$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
-				}
-			} elseif ( ! $existing_product_id && isset( $odoo_product_data['qty_available'] ) && ! $is_variable ) {
-				// Set stock on new products even if update is disabled.
+			// Stock: a NEW product is created tracked and empty; an existing one is
+			// never touched.
+			//
+			// New products need a defined stock state — WooCommerce treats an
+			// untracked product as always in stock, so importing a catalogue
+			// without one would put every item on sale at a quantity nobody has
+			// confirmed. Zero and out-of-stock is the safe starting point: the
+			// inventory sync sets the real figure on its next run, and until then
+			// nothing can be oversold.
+			//
+			// Existing products are left exactly as they are. Their stock is
+			// whatever the inventory sync or the merchant last set, and a
+			// catalogue re-import must not reset that to zero.
+			if ( ! $existing_product_id && ! $is_variable ) {
 				$product->set_manage_stock( true );
-				$qty = floatval( $odoo_product_data['qty_available'] );
-				$product->set_stock_quantity( $qty );
-				$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+				$product->set_stock_quantity( 0 );
+				$product->set_stock_status( 'outofstock' );
 			}
 
 			// Set status.
@@ -879,24 +912,32 @@ class ERP7Sync_Product_Sync {
 				}
 			}
 
-			// Store-defined field mappings, Odoo -> WooCommerce. Written before
-			// the sync markers below so a mapping failure cannot leave a product
-			// marked synced with its custom fields missing.
-			if ( function_exists( 'erp7sync_get_field_map_for' ) ) {
-				foreach ( erp7sync_get_field_map_for( 'product', 'import' ) as $erp7sync_row ) {
-					$erp7sync_odoo_key = $erp7sync_row['odoo'];
-					// Odoo omits fields it was not asked for; absent is not empty,
-					// so skip rather than blanking what WooCommerce already holds.
-					if ( ! array_key_exists( $erp7sync_odoo_key, $odoo_product_data ) ) {
-						continue;
+			// Field mapping rules, Odoo -> WooCommerce. Written before the sync
+			// markers below so a mapping failure cannot leave a product marked synced
+			// with its mapped fields missing. A simple product is its one variant, so
+			// its variant rules read that variant's record. Inbound: the save must not
+			// send these values straight back to Odoo.
+			if ( function_exists( 'erp7sync_fm_apply_import' ) ) {
+				$erp7sync_mapped = wc_get_product( $product_id );
+				if ( $erp7sync_mapped ) {
+					$erp7sync_applied = erp7sync_fm_apply_import( $erp7sync_mapped, $odoo_product_data, 'product.template', 'product' );
+					if ( ! $erp7sync_mapped->is_type( 'variable' ) ) {
+						$erp7sync_variant_rows = ! empty( $odoo_product_data['product_variants'] ) && is_array( $odoo_product_data['product_variants'] )
+							? $odoo_product_data['product_variants']
+							: ( ( ! empty( $odoo_product_data['variants'] ) && is_array( $odoo_product_data['variants'] ) ) ? $odoo_product_data['variants'] : array() );
+						$erp7sync_first_variant = ( isset( $erp7sync_variant_rows[0] ) && is_array( $erp7sync_variant_rows[0] ) ) ? $erp7sync_variant_rows[0] : array();
+						$erp7sync_applied      += erp7sync_fm_apply_import( $erp7sync_mapped, $erp7sync_first_variant, 'product.product', 'product' );
 					}
-					erp7sync_write_mapped_value(
-						'product',
-						$product_id,
-						$erp7sync_row['wc'],
-						$odoo_product_data[ $erp7sync_odoo_key ],
-						$erp7sync_row['source']
-					);
+					if ( $erp7sync_applied > 0 ) {
+						$erp7sync_save_mapped = static function () use ( $erp7sync_mapped ) {
+							$erp7sync_mapped->save();
+						};
+						if ( function_exists( 'erp7sync_without_product_export' ) ) {
+							erp7sync_without_product_export( $erp7sync_save_mapped );
+						} else {
+							$erp7sync_save_mapped();
+						}
+					}
 				}
 			}
 
@@ -938,7 +979,7 @@ class ERP7Sync_Product_Sync {
 				update_post_meta( $product_id, '_erp7sync_odoo_write_date', trim( (string) $odoo_product_data['write_date'] ) );
 			}
 
-			$this->maybe_queue_ecommerce_extras( $product_id, $odoo_id );
+			$this->maybe_queue_ecommerce_extras( $product_id, $odoo_id, $odoo_product_data );
 
 			return $product_id;
 
@@ -991,7 +1032,7 @@ class ERP7Sync_Product_Sync {
 	 * @return void
 	 */
 	private function maybe_set_featured_image_from_odoo( $product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products ) {
-		$image_b64 = isset( $odoo_product_data['image_1920'] ) ? (string) $odoo_product_data['image_1920'] : '';
+		$image_b64 = function_exists( 'erp7sync_odoo_row_image_base64' ) ? erp7sync_odoo_row_image_base64( $odoo_product_data ) : ( isset( $odoo_product_data['image_1920'] ) ? erp7sync_odoo_binary_base64( $odoo_product_data['image_1920'] ) : '' );
 		if ( '' === $image_b64 ) {
 			return;
 		}
@@ -1001,9 +1042,18 @@ class ERP7Sync_Product_Sync {
 			return;
 		}
 
+		// The import extras step skips a product whose image it has read at this
+		// Odoo write_date, so an image that arrived inline records it too.
+		$odoo_write_date = ( isset( $odoo_product_data['write_date'] ) && is_string( $odoo_product_data['write_date'] ) ) ? trim( $odoo_product_data['write_date'] ) : '';
 		$hash = md5( $image_b64 );
+		// sha1 of the image bytes: the checksum Odoo keeps on the attachment.
+		$checksum = sha1( (string) base64_decode( $image_b64 ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Odoo image data, hashed only.
 		$prev = (string) get_post_meta( $product_id, '_odoo_image_hash', true );
 		if ( $prev && hash_equals( $prev, $hash ) ) {
+			update_post_meta( $product_id, '_erp7sync_image_checksum', $checksum );
+			if ( '' !== $odoo_write_date ) {
+				update_post_meta( $product_id, '_erp7sync_image_write_date', $odoo_write_date );
+			}
 			return;
 		}
 
@@ -1016,6 +1066,13 @@ class ERP7Sync_Product_Sync {
 
 		set_post_thumbnail( $product_id, $attach_id );
 		update_post_meta( $product_id, '_odoo_image_hash', $hash );
+		update_post_meta( $product_id, '_erp7sync_image_checksum', $checksum );
+		if ( function_exists( 'erp7sync_product_import_image_field' ) ) {
+			update_post_meta( $product_id, '_erp7sync_image_size', erp7sync_product_import_image_field() );
+		}
+		if ( '' !== $odoo_write_date ) {
+			update_post_meta( $product_id, '_erp7sync_image_write_date', $odoo_write_date );
+		}
 	}
 
 	/**
@@ -1031,7 +1088,7 @@ class ERP7Sync_Product_Sync {
 	 * @param int $odoo_id    Odoo product.template ID.
 	 * @return void
 	 */
-	private function maybe_queue_ecommerce_extras( $product_id, $odoo_id ) {
+	private function maybe_queue_ecommerce_extras( $product_id, $odoo_id, $odoo_product_data = null ) {
 		if ( ! function_exists( 'erp7sync_queue_product_import_extras' ) ) {
 			return;
 		}
@@ -1046,7 +1103,8 @@ class ERP7Sync_Product_Sync {
 			return;
 		}
 
-		erp7sync_queue_product_import_extras( $product_id, $odoo_id );
+		// The import data tells the queue whether Odoo has a new image to fetch.
+		erp7sync_queue_product_import_extras( $product_id, $odoo_id, $odoo_product_data );
 	}
 
 	/**
@@ -2321,6 +2379,20 @@ class ERP7Sync_Product_Sync {
 			// Set price - check pricelist setting first, then fallback to sales price
 			$variant_price = 0;
 			$price_source = '';
+
+			// The whole resolution below exists to decide a price, and nothing
+			// writes one any more — the inventory sync owns pricing. It still runs
+			// when the payload carries pricing, because its warnings tell a
+			// merchant why a price could not be determined. When the payload has
+			// no pricing at all (the import no longer asks the connector for it),
+			// every one of those warnings would fire for every variation and say
+			// only "the fields you did not request are missing".
+			$erp7sync_has_pricing = isset( $variation_data['lst_price'] )
+				|| isset( $variation_data['list_price'] )
+				|| isset( $variation_data['price_extra'] )
+				|| isset( $variation_data['standard_price'] )
+				|| isset( $variation_data['pricelist_price'] );
+			if ( $erp7sync_has_pricing ) {
 			
 			// Get pricelist setting
 			$unified_settings = get_option( 'erp7sync_integration_settings', array() );
@@ -2532,121 +2604,33 @@ class ERP7Sync_Product_Sync {
 				);
 			}
 
-			// New variations always get a price (they have none yet).
-			// Existing variations are only repriced when Price Sync is enabled.
-			$should_set_price = false;
-			if ( $variant_price > 0 ) {
-				if ( ! $existing_variation_id ) {
-					// Always set price for new variations
-					$should_set_price = true;
-					$this->logger->info(
-						sprintf( 
-							'Setting price %.2f (from %s) for NEW variation %d (Odoo ID: %d, SKU: %s)',
-							$variant_price,
-							$price_source,
-							$variation_odoo_id,
-							$variation_odoo_id,
-							$variation_sku
-						),
-						'product-import'
-					);
-				} elseif ( $update_price ) {
-					// Existing variation: only when the merchant enabled Price Sync.
-					//
-					// This used to have an earlier branch that overwrote the price
-					// whenever NO pricelist was configured, on the reasoning that the
-					// Odoo sales price was then the only source. But "no pricelist"
-					// is the default configuration, so in practice the Price Sync
-					// setting was ignored for every variation of every variable
-					// product — the checkbox only did anything once a pricelist was
-					// selected. An import then silently rewrote merchant-set
-					// variation prices with Odoo's, which is how 302 variable
-					// products here ended up with every variation at the same price.
-					// Simple products (see set_regular_price in import_product) have
-					// always honoured this setting; the two paths now agree.
-					$should_set_price = true;
-					$old_price = $variation->get_regular_price();
-					$this->logger->info(
-						sprintf(
-							'Updating price from %.2f to %.2f (from %s) for EXISTING variation %d (Odoo ID: %d, SKU: %s) - update_price setting enabled',
-							$old_price,
-							$variant_price,
-							$price_source,
-							$variation_odoo_id,
-							$variation_odoo_id,
-							$variation_sku
-						),
-						'product-import'
-					);
-				} else {
-					$this->logger->debug(
-						sprintf(
-							'Skipping price update for existing variation %d (Odoo ID: %d, SKU: %s) - Price Sync is disabled (pricelist: %s)',
-							$variation_odoo_id,
-							$variation_odoo_id,
-							$variation_sku,
-							$selected_pricelist ? $selected_pricelist : 'none'
-						),
-						'product-import'
-					);
-				}
-				
-				if ( $should_set_price ) {
-					$variation->set_regular_price( $variant_price );
-					// Sale price is deliberately NOT touched. The old post-save verify
-					// block looked like it cleared it, but it re-read _regular_price
-					// AFTER the save, so the prices always matched and the wipe almost
-					// never ran — in practice a WooCommerce-side sale on a variation
-					// survived imports, exactly as it does for simple products. Keeping
-					// that behaviour; an import updates the regular price only.
-					$this->logger->debug(
-						sprintf( 
-							'Called set_regular_price(%.2f) on variation object for variation %d (Odoo ID: %d, SKU: %s)',
-							$variant_price,
-							$variation_odoo_id,
-							$variation_odoo_id,
-							$variation_sku
-						),
-						'product-import'
-					);
-				}
-			} else {
-				// Log when no price is found
-					$pricelist_status = $has_pricelist_setting ? sprintf( 'configured (%s)', $selected_pricelist ) : sprintf( 'not configured (value: %s, treated as Default)', $selected_pricelist ? $selected_pricelist : 'empty' );
-				$this->logger->warning(
-					sprintf( 
-						'No valid price found for variation %d (Odoo ID: %d, SKU: %s). Pricelist setting: %s. Available price fields: pricelist_price=%s, lst_price=%s, list_price=%s, price_extra=%s, price=%s, standard_price=%s',
-						$variation_odoo_id,
-						$variation_odoo_id,
-						$variation_sku,
-						$pricelist_status,
-						isset( $variation_data['pricelist_price'] ) ? $variation_data['pricelist_price'] : 'not set',
-						isset( $variation_data['lst_price'] ) ? $variation_data['lst_price'] : 'not set',
-						isset( $variation_data['list_price'] ) ? $variation_data['list_price'] : 'not set',
-						isset( $variation_data['price_extra'] ) ? $variation_data['price_extra'] : 'not set',
-						isset( $variation_data['price'] ) ? $variation_data['price'] : 'not set',
-						isset( $variation_data['standard_price'] ) ? $variation_data['standard_price'] : 'not set'
-					),
-					'product-import'
-				);
-			}
+			} // end of the price resolution — skipped when the payload carries no pricing
 
-			// Set stock.
-			if ( $update_stocks && isset( $variation_data['qty_available'] ) ) {
+			// No price is written for a variation: the inventory sync owns pricing,
+			// for variations exactly as for simple products. The resolution above
+			// still runs when pricing IS present, because the warnings it emits
+			// explain why a price could not be determined — but it writes nothing.
+			$should_set_price = false;
+
+			// Stock follows the same rule as simple products: a NEW variation is
+			// created tracked and empty so it cannot be oversold before the
+			// inventory sync gives it a real figure; an existing one keeps
+			// whatever stock it already has.
+			if ( ! $existing_variation_id ) {
 				$variation->set_manage_stock( true );
-				$var_qty = floatval( $variation_data['qty_available'] );
-				$variation->set_stock_quantity( $var_qty );
-				$variation->set_stock_status( $var_qty > 0 ? 'instock' : 'outofstock' );
-			} elseif ( ! $existing_variation_id && isset( $variation_data['qty_available'] ) ) {
-				$variation->set_manage_stock( true );
-				$var_qty = floatval( $variation_data['qty_available'] );
-				$variation->set_stock_quantity( $var_qty );
-				$variation->set_stock_status( $var_qty > 0 ? 'instock' : 'outofstock' );
+				$variation->set_stock_quantity( 0 );
+				$variation->set_stock_status( 'outofstock' );
 			}
 
 			// Set status.
 			$is_active = isset( $variation_data['active'] ) ? (bool) $variation_data['active'] : true;
 			$variation->set_status( $is_active ? 'publish' : 'private' );
+
+			// Field mapping rules for variations, applied before the save so the
+			// variation is written once.
+			if ( function_exists( 'erp7sync_fm_apply_import' ) ) {
+				erp7sync_fm_apply_import( $variation, $variation_data, 'product.product', 'variation' );
+			}
 
 			// Save variation.
 			//

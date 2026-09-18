@@ -3,7 +3,7 @@
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
- * Version: 2.2.6
+ * Version: 2.2.8
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Requires at least: 5.8
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.2.6' );
+define( 'ERP7SYNC_VERSION', '2.2.8' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -856,7 +856,11 @@ class ERP7Sync_Integration {
 	 * AJAX handler to get last sync time for real-time updates
 	 */
 	public function ajax_get_last_sync_time() {
-		check_ajax_referer( 'erp7sync_ajax', 'nonce' );
+		// 'erp7sync_nonce', not 'erp7sync_ajax': the nonce the script sends is
+		// created for that action, and 'erp7sync_ajax' is the name of the
+		// localized object, not of any nonce. Verifying against the object name
+		// meant this handler answered 403 on every call it ever received.
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
 
 		if ( ! current_user_can( 'manage_woocommerce' ) ) {
 			wp_send_json_error( array( 'message' => __( 'You do not have permission to perform this action.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );

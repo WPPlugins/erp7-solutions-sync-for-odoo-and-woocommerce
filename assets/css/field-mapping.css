@@ -1,0 +1,263 @@
+/*
+ * Field mapping tab.
+ *
+ * Built on the settings screens' shared pieces from admin.css (subhead,
+ * subnav, subcard, setting rows, the purple toggle and buttons). This file
+ * only adds what those do not cover: the rule summary, the editor and the
+ * save row. Colours follow admin.css: Odoo purple on WordPress greys.
+ */
+.wc-odoo-settings .erp7sync-fm {
+	margin-top: 18px;
+}
+.wc-odoo-settings .erp7sync-fm .erp7sync-subcard {
+	padding-bottom: 18px;
+}
+.wc-odoo-settings .erp7sync-fm .erp7sync-subcard__intro {
+	max-width: 90ch;
+	line-height: 1.5;
+}
+
+/* Rule list */
+.wc-odoo-settings .erp7sync-fm-list {
+	margin-top: 12px;
+	border-top: 1px solid #f0f0f1;
+}
+.wc-odoo-settings .erp7sync-fm-rule .erp7sync-setting-row__control {
+	align-self: center;
+}
+.wc-odoo-settings .erp7sync-fm-rule.is-off .erp7sync-fm-flow {
+	color: #787c82;
+}
+.wc-odoo-settings .erp7sync-fm-flow {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 2px 8px;
+	overflow-wrap: anywhere;
+}
+.erp7sync-fm-flow__sys {
+	margin-right: 2px;
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: .04em;
+	text-transform: uppercase;
+	color: #787c82;
+}
+.erp7sync-fm-flow__arrow {
+	font-weight: 600;
+	color: #714b67;
+}
+.wc-odoo-settings .erp7sync-fm-tags {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	margin-top: 6px;
+}
+.erp7sync-fm-tag {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 8px;
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 1.6;
+	white-space: nowrap;
+	color: #50575e;
+	background: #f0f0f1;
+	border-radius: 6px;
+}
+.erp7sync-fm-tag.is-accent {
+	color: #714b67;
+	background: #f7f2f6;
+}
+.erp7sync-fm-tag.is-off {
+	color: #b32d2e;
+	background: #fcecec;
+}
+.erp7sync-fm-cond {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	font-size: 12px;
+	color: #646970;
+}
+.erp7sync-fm-cond .dashicons {
+	width: 14px;
+	height: 14px;
+	font-size: 14px;
+	color: #714b67;
+}
+.wc-odoo-settings .erp7sync-fm .button-link.erp7sync-fm-remove {
+	color: #b32d2e;
+	text-decoration: none;
+}
+.wc-odoo-settings .erp7sync-fm .button-link.erp7sync-fm-remove:hover,
+.wc-odoo-settings .erp7sync-fm .button-link.erp7sync-fm-remove:focus {
+	color: #8f2426;
+	text-decoration: underline;
+}
+.wc-odoo-settings .erp7sync-fm .button-link {
+	color: #714b67;
+	text-decoration: none;
+}
+.wc-odoo-settings .erp7sync-fm .button-link:hover,
+.wc-odoo-settings .erp7sync-fm .button-link:focus {
+	color: #5d3d55;
+	text-decoration: underline;
+}
+.wc-odoo-settings .erp7sync-fm-switch {
+	display: inline-flex;
+	align-items: center;
+}
+.wc-odoo-settings .erp7sync-fm-empty {
+	margin: 0;
+	padding: 16px 0 4px;
+	font-size: 13px;
+	color: #50575e;
+}
+
+/* Editor */
+.wc-odoo-settings .erp7sync-fm-editor {
+	margin: 12px 0;
+	padding: 16px 18px;
+	background: #fff;
+	border: 1px solid #dcc9d7;
+	border-left: 3px solid #714b67;
+	border-radius: 8px;
+}
+.erp7sync-fm-editor__head {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 12px;
+	margin-bottom: 12px;
+}
+.wc-odoo-settings .erp7sync-fm-editor__head h4 {
+	margin: 0;
+	font-size: 14px;
+	font-weight: 700;
+	color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-fm-section {
+	margin: 18px 0 8px;
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: .04em;
+	text-transform: uppercase;
+	color: #787c82;
+}
+.erp7sync-fm-grid {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 12px 16px;
+}
+.erp7sync-fm-grid--condition {
+	margin-top: 12px;
+}
+.erp7sync-fm-field {
+	min-width: 0;
+}
+.wc-odoo-settings .erp7sync-fm-field label {
+	display: block;
+	margin: 0 0 6px;
+	font-size: 13px;
+	font-weight: 600;
+	color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-fm-field select,
+.wc-odoo-settings .erp7sync-fm-field input[type="text"] {
+	width: 100%;
+	max-width: none;
+	min-height: 36px;
+	margin: 0;
+}
+.wc-odoo-settings .erp7sync-fm .description {
+	margin: 6px 0 0;
+	font-size: 12px;
+}
+.wc-odoo-settings .erp7sync-fm .description.is-error {
+	color: #b32d2e;
+}
+.wc-odoo-settings .erp7sync-fm-preview {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 4px 12px;
+	margin: 18px 0 14px;
+	padding: 10px 12px;
+	font-size: 13px;
+	background: #f6f7f7;
+	border-radius: 6px;
+}
+.wc-odoo-settings .erp7sync-fm-preview__label {
+	margin: 0;
+}
+.wc-odoo-settings .erp7sync-fm-inline-check {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	font-weight: 500;
+	color: #1d2327;
+}
+.erp7sync-fm-editor__actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+	margin-top: 16px;
+	padding-top: 14px;
+	border-top: 1px solid #f0f0f1;
+}
+.erp7sync-fm-editor__main {
+	display: inline-flex;
+	align-items: center;
+	gap: 12px;
+}
+.erp7sync-fm-editor__actions .erp7sync-fm-remove {
+	margin-left: auto;
+}
+
+/* Footer and save row */
+.erp7sync-fm-footer {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 14px;
+	margin-top: 14px;
+}
+.wc-odoo-settings .erp7sync-fm-footer .description {
+	margin: 0;
+}
+.erp7sync-fm-savebar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px 14px;
+	margin: 0 0 18px;
+}
+.erp7sync-fm-status {
+	font-size: 13px;
+	color: #8a5300;
+}
+.erp7sync-fm-notice {
+	padding: 6px 12px;
+	font-size: 13px;
+	border-radius: 6px;
+}
+.erp7sync-fm-notice.is-success {
+	color: #1e7a3c;
+	background: #e7f4ea;
+}
+.erp7sync-fm-notice.is-error {
+	color: #b32d2e;
+	background: #fcecec;
+}
+
+@media (max-width: 960px) {
+	.erp7sync-fm-grid {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.wc-odoo-settings .erp7sync-fm-rule {
+		flex-wrap: wrap;
+	}
+}

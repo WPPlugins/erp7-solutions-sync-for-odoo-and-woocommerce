@@ -93,6 +93,8 @@ class ERP7Sync_API {
 				$major      = $version_int;
 			}
 		} elseif ( is_string( $version ) ) {
+			// Odoo Online reports its rolling releases as "saas~19.4".
+			$version = preg_replace( '/^\s*saas~/i', '', $version );
 			// First try to match standard version format: X.Y or X.Y.Z
 			if ( preg_match( '/^(\\d{1,2})\\.(\\d{1,2})(?:\\.(\\d+))?/', $version, $matches ) ) {
 				$major_int = absint( $matches[1] );

@@ -4,7 +4,7 @@ Tags: odoo, erp, order-sync, inventory-sync, accounting
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.2.6
+Stable tag: 2.2.8
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -12,136 +12,76 @@ Orders, products & customers flow between WooCommerce and Odoo automatically —
 
 == Description ==
 
-**Stop copying orders into Odoo by hand.** Every order your customers place is typed, checked, and re-typed — or it just flows into Odoo on its own, seconds after checkout, with the customer, the products, the invoice, and the payment already in place. This plugin makes it the second one.
+**Establish an enterprise-grade data bridge between WooCommerce and Odoo, replacing manual overhead with reliable, real-time synchronization.**
 
-Odoo Integration for WooCommerce connects your store to your Odoo ERP through the OdooConnector cloud service. Set it up once, and your WooCommerce checkout becomes a direct feed into Odoo's sales, invoicing, and accounting — no CSV exports, no double data entry, no missed orders at month-end.
+The WooCommerce Odoo Integration bridges your storefront and your back office. Set it up once, and every order, customer, product, and payment flows directly into Odoo's sales, invoicing, and accounting modules automatically.
 
-**Compatible with Odoo 16, 17, 18, and 19+** · classic and block (Gutenberg) checkout · WooCommerce HPOS · works with your existing Odoo products via SKU matching.
+Built for stores that cannot afford synchronization errors, this connector runs on an asynchronous background queue. This means a slow Odoo server will never slow down your WooCommerce checkout.
 
-= ⚡ Sync WooCommerce orders to Odoo automatically =
+Fully compatible with Odoo 16, 17, 18, 19, and 20, WooCommerce HPOS, and block-based checkouts.
 
-* **Export on checkout** — the order is in Odoo before your customer sees the thank-you page, and you choose exactly which statuses qualify (Processing for paid orders, On hold for bank transfer / COD…)
-* Export on status change and one-click manual export, for full control
-* **Your numbering, your rules** — keep WooCommerce order numbers in Odoo (with optional prefix/suffix), create orders as quotations or confirmed sales orders, assign a default warehouse and sales team
-* Discounts, coupons, and shipping land on Odoo order lines the way your accountant expects
-* Flexible customer handling: real customer records, guest orders, or map everything to a single Odoo customer
+= Automated Order Management (Bi-Directional) =
 
-= 💳 Odoo invoices and payments, created automatically =
+* **Triggered on Checkout:** Orders export to Odoo before the customer even sees the thank-you page.
+* **Status-Based Rules:** Choose exactly which orders export. (e.g., Send "Processing" orders automatically, but hold "Pending Payment" or "COD" orders).
+* **Quotation or Sales Order:** Draft incoming WooCommerce orders as Odoo Quotations for manual review, or push them straight through as confirmed Sales Orders.
+* **Custom Numbering:** Keep your exact WooCommerce order numbers in Odoo (with optional prefixes/suffixes) so your referencing stays clean.
+* **Discount & Shipping Mapping:** Shipping costs and coupon codes land on their own specific Odoo order lines, keeping your accountant happy and reporting accurate.
+* **Odoo to WooCommerce Import:** Pull Odoo sales orders down into WooCommerce on a schedule or on demand.
+* **Built for Volume:** Orders travel to Odoo in batches of 25 rather than one at a time, which is what turns a backlog of several thousand orders into a job of hours rather than days.
 
-* Odoo invoices created automatically at the order statuses you choose
-* Payments registered and invoices marked paid — with per-payment-gateway journal mapping, so Stripe money and COD money land in the right books
-* Refund in WooCommerce → credit note in Odoo. Done.
+= Smart Invoicing & Payment Routing =
 
-= 🔄 Import Odoo sales orders into WooCommerce =
+* **Automated Financials:** Odoo invoices are created automatically based on the order statuses you define.
+* **Payment Journal Mapping:** Route funds correctly. Stripe payments, PayPal funds, and Cash on Delivery can each land in their own dedicated Odoo payment journal — eliminating month-end reclassification.
+* **Automated Credit Notes:** Processing a refund in WooCommerce automatically generates the corresponding credit note in Odoo.
+* **Invoice State Control:** Separate your triggers. Choose one status to mark an invoice in payment and another to mark it fully paid.
 
-* Import Odoo sales orders into WooCommerce, scheduled or on demand
-* Choose whether an imported order creates a WooCommerce customer account or stays a guest order — no surprise accounts unless you ask for them
+= Complete Product & Inventory Sync =
 
-= 🛡 Built for stores that can't afford sync surprises =
+* **Two-Way Product Sync:** Import and export products, including complex variations, attributes, nested categories, and high-res images.
+* **Intelligent Stock Rules:** Sync Quantity Available or Quantity On Hand based on what your fulfillment team actually trusts. Limit stock sync to specific Odoo warehouses.
+* **Field Mapping:** Carry custom data between systems. Map WooCommerce standard or custom fields directly to Odoo custom fields (`x_...`), in either direction, including fields on variants.
+* **Barcode & SKU Matching:** Prevent duplicates. Link your existing Odoo catalog to your store via Internal Reference (`default_code`) or Barcode matching.
+* **Safe Updates:** On re-import, choose to update everything, update price/stock only, or leave existing WooCommerce product details untouched.
+* **Images on Their Own Terms:** Import images on a dedicated Media tab, at the size you choose (thumbnail through to the full 1920px), and an image is downloaded again only when Odoo's copy has actually changed.
 
-* Background queue with automatic retries — a slow Odoo server never blocks your checkout
-* Secure, authenticated webhook callbacks for every sync result
-* **Human-readable logs**: plain-language messages ("Odoo returned a temporary error — retrying automatically"), with the technical details one click away when you want them
-* Dashboard with sync statistics and order history at a glance
-* **Live-chat support built into the settings pages** — real help, also on the free plan
+= Customer & CRM Alignment =
 
-Every feature listed above is fully functional in this plugin — there is no license unlock, trialware gate, or disabled code path.
+* **Flexible Customer Handling:** Create a unique Odoo contact for every buyer, log guest checkouts, route orders by tag, or map all B2C retail orders to one single "Web Sales" customer account.
+* **Role-Based Export:** Choose which WordPress user roles sync to Odoo, keeping your ERP contacts free of store administrators and subscribers.
 
-= 🚀 Ready in minutes =
+= Built for Enterprise Reliability =
 
-1. Install and activate the plugin
-2. Enter your Odoo URL and credentials, click Test Connection
-3. Place a test order — watch it appear in Odoo
+We know what happens when a sync fails during a busy sales event. We built this connector to be transparent, resilient, and honest.
 
-= 🧩 Product, customer and inventory sync built in =
+* **Asynchronous Background Queue:** Every sync runs through a background queue with automatic retries. Your site performance is completely isolated from Odoo's uptime.
+* **Human-Readable Logs:** No cryptic error codes. Get plain-language messages (e.g., "Odoo returned a temporary error — retrying automatically"). Full technical payloads are one click away for debugging.
+* **Secure Webhooks:** Authenticated webhook callbacks confirm every synchronization result.
+* **Honest Dashboards:** Live progress reporting. See exactly how many records synced and how many failed. Failures never quietly disappear from the total.
+* **Multi-Company Odoo Support:** Explicitly pick which Odoo company your store synchronizes with.
 
-Product and customer sync are part of this plugin (no add-on needed):
+= Pricing & Transparency =
 
-* **Product sync in both directions** — variations, attributes, categories, and images
-* **Customer export to Odoo**, including real-time export the moment an account changes
-* **Inventory and price sync**, scheduled or on demand, per warehouse (paid service plans)
+Every single feature listed above is fully functional in the plugin itself. There are no disabled code paths, trialware gates, or hidden "Pro-only" toggle switches inside WordPress. The connection runs through the OdooConnector service.
 
-The free OdooConnector service plan includes **10 orders, 10 products, and 10 customers synced per month**; a paid plan removes the limits — and you can try it with a **14-day free trial** (cancel anytime, first charge only after the trial). The Features tab shows a plain, honest comparison. All features are fully functional in the plugin itself — allowances are enforced by the service, never by disabled code.
+* **Free Plan:** Includes 10 orders, 10 products, and 10 customers synced per month forever. Ideal for testing and very low-volume setups.
+* **Paid Plans:** Removes the volume limits for growing stores. Every paid plan includes a 14-day free trial (cancel anytime, no charge until the trial ends).
+* **Real Support:** Live-chat support is built directly into the plugin settings page — and yes, we provide support to Free plan users, too.
 
-= Requirements =
+= Technical Requirements =
 
 * WooCommerce 7.0 or higher
-* An Odoo instance (URL, database, username, password)
+* Compatible with WooCommerce High-Performance Order Storage (HPOS)
+* An active Odoo instance (URL, database name, username, password)
+* Compatible with Odoo versions 16, 17, 18, 19, and 20
 * Network access to the OdooConnector service
 
-== Features ==
+= Ready in 3 Minutes =
 
-Everything below is built into this plugin and switchable from its settings screens. Each sync area has its own master switch, and import and export are controlled separately — so a store can pull its catalogue from Odoo without ever pushing anything back, or the reverse.
-
-= Orders — WooCommerce to Odoo =
-
-* Export automatically on checkout, on a schedule you choose, or one order at a time by hand
-* Choose exactly which order statuses qualify for export — Processing for card payments, On hold for bank transfer or COD, or any combination your workflow needs
-* Create the Odoo record as a **Quotation** or as a **confirmed Sale Order**, so orders can land in a queue for review or go straight through
-* Keep WooCommerce order numbers in Odoo, with an optional prefix and suffix, so the same reference works in both systems and in your accountant's inbox
-* Assign a default warehouse and sales team, picked from the lists that exist in your Odoo rather than typed by hand
-* Tax-inclusive pricing handled correctly, with a default tax and a separate shipping tax
-* Optional fiscal positions, applied per order for cross-border and tax-exempt trading
-* Discounts and shipping mapped to Odoo order lines, each pointing at the Odoo product you nominate, so your reporting stays clean
-* Payment method recorded as its own order line when you want it itemised
-* Customer handling your way: create a real Odoo customer per buyer, map every order to a single Odoo customer, or route orders to different Odoo customers by tag
-* Automatically validate the order and confirm the delivery in Odoo, when you want the whole flow hands-off
-
-= Invoices, payments and refunds =
-
-* Create the Odoo invoice automatically, at whichever order statuses you nominate
-* Separate control over which statuses mark an invoice *in payment* and which mark it *paid* — because "customer paid" and "money cleared" are rarely the same moment
-* Force the invoice date to the order date when your accounting period needs them aligned
-* Choose the Odoo journal invoices are posted to
-* **Per-gateway payment journal mapping** — Stripe money, PayPal money and cash-on-delivery each land in their own Odoo journal, with no month-end reclassification
-* A refund in WooCommerce becomes a credit note in Odoo, optionally posted and reconciled automatically
-
-= Orders — Odoo to WooCommerce =
-
-* Import Odoo sale orders into WooCommerce, on a schedule or on demand, in batches you size yourself
-* Decide what happens when an imported order's email has no WooCommerce account: **create a customer account, or keep it as a guest order**
-* Products missing from WooCommerce are created from the order line rather than the import failing
-* Optional status sync back from Odoo — fulfilment, cancellation and payment state, each switchable on its own, so you can take delivery status from Odoo while leaving payment state to WooCommerce
-
-= Products — both directions =
-
-* Import from Odoo with variations, attributes, categories and images
-* **Import variant attributes as local or global** attributes: local keeps them on the product, global creates shared WooCommerce taxonomies you can filter and facet by
-* Choose exactly what an imported product brings with it — description, images, barcode and cost, plus Odoo's eCommerce description and media gallery when the Website Sale module is installed
-* Exclude whole Odoo product categories from import, so internal or service products never reach your storefront
-* On re-import, update everything, update price and stock only, or never touch an existing product — three separate switches, not one
-* Export to Odoo automatically the moment a product is saved, or in bulk on demand
-* Choose what an export sends: price, stock, categories and featured image, with the image refreshed on every export or set only once
-* **Match products by Internal Reference (default_code) or by Barcode**, so an existing Odoo catalogue links up to your store rather than duplicating
-* Nested product categories are created in Odoo with their hierarchy intact, and a category filed in the wrong place is moved rather than duplicated
-
-= Inventory and pricing =
-
-* Scheduled or on-demand stock and price sync, with independent schedules for each
-* Sync **Quantity Available** or **Quantity On Hand**, whichever your fulfilment process actually trusts
-* Push WooCommerce stock up to Odoo, pull Odoo stock down, or neither — the direction is yours
-* Limit stock sync to chosen warehouses and chosen product categories
-* Skip zero-quantity records, so an unmanaged product is not forced out of stock by an empty Odoo row
-* Let Odoo stock levels drive the WooCommerce stock status, and set the backorder policy that goes with it
-* Take over stock management on products that were not previously managed
-
-= Customers =
-
-* Export customers to Odoo in bulk, or the moment an account is created or changed
-* Choose which WordPress roles are exported, so administrators and subscribers stay out of your Odoo contacts
-* Address, contact details and billing data carried across
-
-= Running it day to day =
-
-* Every sync runs through a background queue with automatic retries, so a slow Odoo server never blocks your checkout
-* Live progress with a Stop button on every sync screen, including runs started by a schedule
-* Sync results reported honestly: how many synced, how many failed, and the failures never quietly disappear from the total
-* Human-readable logs — what synced, what did not, and why — with the technical detail one click away, plus a debug mode and log level when you need more
-* Dashboard showing synced totals, recent activity, and anything that needs attention
-* **Odoo ID columns on the WooCommerce orders and products lists**, each linking straight to the matching record in Odoo
-* Odoo sale order and invoice linked directly from the order edit screen
-* Multi-company Odoo supported: pick the company a store syncs with
-* Works with WooCommerce HPOS, classic and block (Gutenberg) checkout, and Odoo 16 through 19+
+1. Install and activate the plugin.
+2. Enter your Odoo URL and credentials, then click "Test Connection."
+3. Place a test order in WooCommerce and watch it appear in Odoo instantly.
 
 == Installation ==
 
@@ -169,7 +109,7 @@ Yes. Product sync works in both directions: import your Odoo catalog into WooCom
 
 No — everything is built into this one plugin, with no license check, feature gate, or add-on to install. Here is what each plan of the OdooConnector service provides:
 
-**Free:**
+Free:
 
 * Order export to Odoo — automatic on checkout, on status change, and manual
 * Order import from Odoo, invoice creation, payment registration, and refund sync (credit notes)
@@ -177,7 +117,7 @@ No — everything is built into this one plugin, with no license check, feature 
 * 10 orders, 10 products, and 10 customers synced per month
 * Dashboard, sync logs, and live-chat support
 
-**Paid:**
+Paid:
 
 * Everything in Free, with unlimited syncs
 * Inventory and price sync (scheduled and on-demand, per warehouse)
@@ -193,7 +133,7 @@ Yes. Any Odoo instance the OdooConnector service can reach over the internet wor
 
 = Which Odoo versions are supported? =
 
-Odoo 16 and later are supported. For Odoo 16–18 the service communicates with your Odoo instance over XML-RPC; for Odoo 19 and later it uses Odoo's modern JSON-2 API. Your Odoo version is detected automatically when you connect — there is nothing to select or configure, and the detected version is shown in the API Connection bar.
+Odoo 16 through 20 are supported. For Odoo 16–18 the service communicates with your Odoo instance over XML-RPC; for Odoo 19 and later it uses Odoo's modern JSON-2 API. Your Odoo version is detected automatically when you connect — there is nothing to select or configure, and the detected version is shown in the API Connection bar.
 
 = How do I create an Odoo API key? =
 
@@ -214,6 +154,47 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 7. Plans — every feature is in the plugin; the service plan governs how much you sync, never what works
 
 == Changelog ==
+
+= 2.2.8 =
+* Added - Orders are sent to Odoo in batches of 25 instead of one at a time. An export of 3,996 orders that managed two orders a minute — about 33 hours — now runs at roughly 27 a minute with no failures. Order import is batched the same way
+* Added - Products has its own Media sub-tab. Images import on a button of their own, and the image size to import is a setting (from thumbnail up to the full 1920px) rather than always the largest one
+* Added - Field mapping for products: rules that carry your own WooCommerce fields into Odoo fields and back again, on their own tab, on by default
+* Added - Custom attributes of a variable product — the ones typed on the product rather than set up under Products > Attributes — are exported to Odoo
+* Added - Odoo 20 support: images, customers and order lines are read in the shapes Odoo 20 returns
+* Added - A "Version X is available" notice on the plugin's own screens, so an update is not missed by an owner who rarely opens the Plugins screen
+* Fixed - The inventory sync ran every hour whatever the Inventory tab's Sync Frequency said. Stock and price now run on the frequency that tab saves
+* Fixed - An out-of-stock product was left with no price at all. "Do not sync Zero Qty" skipped the whole product rather than just the stock figure, and a product Odoo holds at zero is at zero on every run, so its price never arrived
+* Fixed - The Export Orders button exported every order regardless of "Export order statuses" — 1,029 cancelled, refunded and failed orders out of 5,000 on one store
+* Fixed - Exporting several thousand orders failed with "Internal Server Error". The button read whole orders into memory, reaching 380 MB by the fifth page; it reads order ids now
+* Fixed - An order line whose product this store had never synced travelled as its WooCommerce id, and Odoo failed the whole order with "Record does not exist or has been deleted"
+* Fixed - A shipping, fee or discount product could be created again on every order: one store had the same shipping product 135 times across 10 orders
+* Fixed - Importing an order sent WooCommerce's customer emails and moved its stock. The order already happened in Odoo
+* Fixed - Order export and order import could run at once and neither moved — switching the import on mid-export started 8,730 imports beside 275 exports — and a stopped run's leftovers had each side reporting the other as running
+* Fixed - A long export vanished from the progress widget after 30 minutes, and progress counted an earlier run's rows alongside this one's
+* Fixed - Every product's image was downloaded on every import, changed or not: 20,000 image reads for 2,000 images on one catalogue. Odoo is now asked for a checksum first, and only a new or changed image is fetched
+* Fixed - Field mapping rules for variants were ignored on stores that sync over JSON-2 (Odoo 19 and up), so a mapped variant field stayed empty in Odoo
+* Fixed - Saving Product Sync or Inventory stored the image settings as off, because those fields were not on the form being saved
+* Changed - Sync log lines are written for shop owners: "Sent 12 orders to Odoo — waiting for Odoo to answer." The connector job id is still there, under debug
+* Changed - Products, Inventory, Orders and Customers share one Start button, one Stop button, one progress bar and one log console
+* Changed - The product sync panel refreshes every 5 seconds while a run is going, and every 20 when nothing is
+
+= 2.2.7 =
+* Fixed - Product imports stalled at the same point on every run on servers with default request size limits. Product images were sent back inside the import results, and nginx or PHP turned the larger results away before WordPress received them. Images are now fetched right after each product is imported, in a separate step
+* Fixed - An import could freeze for good once enough results had gone missing. Items still waiting for a result after a few minutes are now checked with the connector and recovered automatically
+* Fixed - The inventory sync could lower on-hand stock in Odoo. Saving the updated product sent WooCommerce's figure straight back to Odoo; inventory and price updates no longer trigger a product export
+* Fixed - One WooCommerce order could become two Odoo orders when an export at checkout overlapped a queued export of the same order
+* Fixed - Imported order lines take their tax from Odoo line by line, and exported orders match WooCommerce tax rates to Odoo taxes correctly
+* Fixed - The product and inventory frequency dropdowns and the "Update Stock Status" switch now take effect
+* Fixed - The scheduled stock sync no longer rewrites products whose stock and price did not change, and no longer reports them as warnings
+* Fixed - A sync whose completion was never recorded no longer stays "running" for ever, and a scheduled run that cannot start yet waits for the current one instead of being dropped
+* Fixed - Failed product exports show the reason from Odoo instead of "Unknown sync error"
+* Fixed - Admin pages no longer wait for the connector before loading, and the sync progress check runs less often
+* Added - A rebuilt dashboard: order sync totals, success rate, last order and inventory sync times, and a table of every synced or failed order with search, filters and a retry button
+* Added - Separate date ranges for order export and order import
+* Added - "Export order statuses" on the Orders tab: the statuses that reach Odoo when an order changes status later, by scheduled export or by the Export button
+* Added - Imported product images are fetched in their own step after the product, and unchanged images are not downloaded again
+* Changed - Settings that had no effect are hidden: order status sync from Odoo, automatic credit note reconciliation and the default delivery warehouse
+* Changed - The queue checks for work every 45 seconds, and asks for the next import batch as soon as the previous one has arrived
 
 = 2.2.6 =
 * Fixed - A product the importer had already matched could be imported again as a duplicate. When "update existing products" is off, or Odoo reported no change since the last run, the match was made and then discarded without recording the Odoo link — so a product whose Odoo record carries no SKU had nothing left to match on, and the next run created a second copy
@@ -322,6 +303,9 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 * Dashboard, logging, HPOS-compatible order handling
 
 == Upgrade Notice ==
+
+= 2.2.8 =
+Much faster order export and import — orders now travel in batches of 25 rather than one at a time. Adds product field mapping, a Media tab for images, and Odoo 20 support. Fixes an out-of-stock product being left with no price, and the inventory sync ignoring the frequency you set. Stores that export large numbers of orders, or that sync stock on a schedule, should update.
 
 = 2.2.6 =
 Fixes duplicate products on import, and sync results that reported failures as successes. Stores that import products from Odoo should update.

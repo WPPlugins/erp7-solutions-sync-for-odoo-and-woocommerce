@@ -291,6 +291,28 @@ class ERP7Sync_Order_Sync {
 				return;
 			}
 
+			// Outside the configured sync window? Never queue it.
+			//
+			// The bulk export filters by date when it selects orders, but a
+			// live order arrives here one at a time from a checkout hook, so
+			// without this an admin who set "sync from 1 September" would still
+			// see older orders exported the moment anything touched them — a
+			// status change, an address edit, a bulk action. The window has to
+			// be enforced where orders enter the queue, not only where they are
+			// selected in batches.
+			if ( ! $for_address_update && function_exists( 'erp7sync_order_within_sync_window' ) ) {
+				$erp7sync_order_date = $order->get_date_created();
+				$erp7sync_order_ts   = $erp7sync_order_date ? $erp7sync_order_date->getTimestamp() : 0;
+				if ( $erp7sync_order_ts && ! erp7sync_order_within_sync_window( $erp7sync_order_ts, 'export' ) ) {
+					$this->logger->debug(
+						sprintf( 'Order %d (%s) is outside the configured sync window; not queued.', $order_id, gmdate( 'Y-m-d', $erp7sync_order_ts ) ),
+						'order'
+					);
+					unset( self::$queuing_orders[ $order_id ] );
+					return;
+				}
+			}
+
 			// Check if order is already queued or synced (skip this for address update so we can push new shipping/billing to Odoo).
 			$odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
 			if ( ! $for_address_update && ! empty( $odoo_order_id ) ) {
@@ -473,6 +495,24 @@ class ERP7Sync_Order_Sync {
 
 		// Set sync lock for 30 seconds to prevent rapid-fire syncs.
 		set_transient( $sync_lock_key, true, 30 );
+
+		// One export path at a time for a first export. A queued export (the
+		// Export button, the scheduled run, a retry) creates the order through the
+		// connector; this direct path creates it through the plugin. Run together,
+		// each asks Odoo before the other's create has landed and both create: one
+		// WooCommerce order became two Odoo orders in testing. Once the order has
+		// an Odoo id this path only updates it, which cannot duplicate anything.
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) && function_exists( 'erp7sync_ensure_class' ) ) {
+			erp7sync_ensure_class( 'ERP7Sync_Api_Queue' );
+		}
+		$erp7sync_this_order = class_exists( 'ERP7Sync_Api_Queue' ) ? wc_get_order( $order_id ) : false;
+		if ( $erp7sync_this_order
+			&& ! erp7sync_get_order_meta( $erp7sync_this_order, '_erp7sync_order_id', true )
+			&& ( new ERP7Sync_Api_Queue() )->find_active_duplicate( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, array( 'order_id' => $order_id ) ) ) {
+			$this->logger->info( "Order {$order_id}: a queued export is already sending it to Odoo; skipping the direct export", 'order' );
+			delete_transient( $sync_lock_key );
+			return true;
+		}
 
 		// Master switch: do not export when WooCommerce → Odoo is disabled.
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );

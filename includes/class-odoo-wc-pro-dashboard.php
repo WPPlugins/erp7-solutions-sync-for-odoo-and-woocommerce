@@ -169,68 +169,56 @@ class ERP7Sync_Pro_Dashboard {
 			)
 		);
 		?>
-		<div class="wc-odoo-stat-card">
-			<div style="display: flex; align-items: center; justify-content: space-between;">
-				<div>
-					<h3 id="total-customers-synced"><?php echo esc_html( (string) $customers_synced ); ?></h3>
-					<p><?php esc_html_e( 'Total Customers Synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-				</div>
-				<div class="wc-odoo-stat-icon customers">
-					<span class="dashicons dashicons-groups" style="font-size: 24px;"></span>
-				</div>
-			</div>
+		<div class="erp7sync-dash__kpi">
+			<p class="erp7sync-dash__kpi-label"><?php esc_html_e( 'Products Synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+			<p class="erp7sync-dash__kpi-value" id="total-products-synced">
+				<?php echo esc_html( number_format_i18n( $products_synced ) . ' / ' . number_format_i18n( $products_total ) ); ?>
+				<?php if ( $products_failed > 0 ) : ?>
+					<span class="erp7sync-dash__kpi-note is-bad">
+						<a href="<?php echo esc_url( erp7sync_admin_tab_url( 'health', 'logs', array( 'log_type' => 'failed' ) ) ); ?>">
+							<?php
+							printf(
+								/* translators: %s: number of products that failed to sync */
+								esc_html( _n( '%s failed', '%s failed', $products_failed, 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+								esc_html( number_format_i18n( $products_failed ) )
+							);
+							?>
+						</a>
+					</span>
+				<?php endif; ?>
+			</p>
+			<?php if ( $products_linked > 0 && ( $erp7sync_show_imported || $erp7sync_show_exported ) ) : ?>
+				<p class="erp7sync-dash__kpi-note erp7sync-dash__kpi-split">
+					<?php if ( $erp7sync_show_imported ) : ?>
+						<span title="<?php esc_attr_e( 'Products created in WooCommerce by importing them from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+							<span class="dashicons dashicons-arrow-down-alt" aria-hidden="true"></span>
+							<?php
+							printf(
+								/* translators: %s: number of products imported from Odoo */
+								esc_html__( '%s imported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+								esc_html( number_format_i18n( $products_imported ) )
+							);
+							?>
+						</span>
+					<?php endif; ?>
+					<?php if ( $erp7sync_show_exported ) : ?>
+						<span title="<?php esc_attr_e( 'Products successfully sent up to Odoo. A product imported from Odoo and later exported is counted in both figures, so these do not add up to the total.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+							<span class="dashicons dashicons-arrow-up-alt" aria-hidden="true"></span>
+							<?php
+							printf(
+								/* translators: %s: number of products exported to Odoo */
+								esc_html__( '%s exported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+								esc_html( number_format_i18n( $products_exported ) )
+							);
+							?>
+						</span>
+					<?php endif; ?>
+				</p>
+			<?php endif; ?>
 		</div>
-		<div class="wc-odoo-stat-card">
-			<div style="display: flex; align-items: center; justify-content: space-between;">
-				<div>
-					<h3 id="total-products-synced"><?php echo esc_html( (string) (int) $products_synced . ' / ' . (int) $products_total ); ?></h3>
-					<p><?php esc_html_e( 'Products Synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-					<?php if ( $products_linked > 0 && ( $erp7sync_show_imported || $erp7sync_show_exported ) ) : ?>
-						<p class="wc-odoo-stat-split">
-							<?php if ( $erp7sync_show_imported ) : ?>
-							<span class="wc-odoo-stat-split__item" title="<?php esc_attr_e( 'Products created in WooCommerce by importing them from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
-								<span class="dashicons dashicons-arrow-down-alt" aria-hidden="true"></span>
-								<?php
-								printf(
-									/* translators: %s: number of products imported from Odoo */
-									esc_html__( '%s imported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-									esc_html( number_format_i18n( $products_imported ) )
-								);
-								?>
-							</span>
-							<?php endif; ?>
-							<?php if ( $erp7sync_show_exported ) : ?>
-							<span class="wc-odoo-stat-split__item" title="<?php esc_attr_e( 'Products successfully sent up to Odoo. A product imported from Odoo and later exported is counted in both figures, so these do not add up to the total.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
-								<span class="dashicons dashicons-arrow-up-alt" aria-hidden="true"></span>
-								<?php
-								printf(
-									/* translators: %s: number of products exported to Odoo */
-									esc_html__( '%s exported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-									esc_html( number_format_i18n( $products_exported ) )
-								);
-								?>
-							</span>
-							<?php endif; ?>
-						</p>
-					<?php endif; ?>
-					<?php if ( $products_failed > 0 ) : ?>
-						<p class="wc-odoo-stat-failed">
-							<a href="<?php echo esc_url( erp7sync_admin_tab_url( 'health', 'logs', array( 'log_type' => 'failed' ) ) ); ?>">
-								<?php
-								printf(
-									/* translators: %s: number of products that failed to sync */
-									esc_html( _n( '%s failed', '%s failed', $products_failed, 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
-									esc_html( number_format_i18n( $products_failed ) )
-								);
-								?>
-							</a>
-						</p>
-					<?php endif; ?>
-				</div>
-				<div class="wc-odoo-stat-icon inventory">
-					<span class="dashicons dashicons-products" style="font-size: 24px;"></span>
-				</div>
-			</div>
+		<div class="erp7sync-dash__kpi">
+			<p class="erp7sync-dash__kpi-label"><?php esc_html_e( 'Customers Synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+			<p class="erp7sync-dash__kpi-value" id="total-customers-synced"><?php echo esc_html( number_format_i18n( $customers_synced ) ); ?></p>
 		</div>
 		<?php
 	}

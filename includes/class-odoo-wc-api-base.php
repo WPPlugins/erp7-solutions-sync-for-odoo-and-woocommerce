@@ -567,6 +567,8 @@ abstract class ERP7Sync_API_Base {
 				$major      = $version_int;
 			}
 		} elseif ( is_string( $version ) ) {
+			// Odoo Online reports its rolling releases as "saas~19.4".
+			$version = preg_replace( '/^\s*saas~/i', '', $version );
 			// First try to match standard version format: X.Y or X.Y.Z
 			if ( preg_match( '/^(\\d{1,2})\\.(\\d{1,2})(?:\\.(\\d+))?/', $version, $matches ) ) {
 				$major_int = absint( $matches[1] );
@@ -780,32 +782,25 @@ abstract class ERP7Sync_API_Base {
 			$product_data['attributes'] = $this->prepare_attributes_data( $product );
 		}
 
-		// Store-defined field mappings, sent under their Odoo field names so the
-		// connector writes them straight onto product.template. Added last and
-		// only for keys the core payload does not already own, so a mapping
-		// cannot silently overwrite name, sku, price or stock.
-		if ( function_exists( 'erp7sync_get_field_map_for' ) ) {
-			$erp7sync_reserved = array_keys( $product_data );
-			$erp7sync_custom   = array();
-			foreach ( erp7sync_get_field_map_for( 'product', 'export' ) as $erp7sync_row ) {
-				$erp7sync_odoo_key = $erp7sync_row['odoo'];
-				if ( in_array( $erp7sync_odoo_key, $erp7sync_reserved, true ) ) {
-					continue;
-				}
-				$erp7sync_value = erp7sync_read_mapped_value(
-					'product',
-					$product_id,
-					$erp7sync_row['wc'],
-					$erp7sync_row['source']
-				);
-				// null means the product simply has no value for that field —
-				// sending it would blank whatever Odoo already holds.
-				if ( null !== $erp7sync_value ) {
-					$erp7sync_custom[ $erp7sync_odoo_key ] = $erp7sync_value;
-				}
-			}
+		// Field mapping rules (Settings → Field mapping). Template rules go under
+		// custom_fields, which the connector writes onto product.template; a
+		// simple product's variant rules go under variant_custom_fields, written
+		// onto its product.product. Added last and only for keys the core payload
+		// does not already own, so a mapping cannot silently overwrite name, sku,
+		// price or stock.
+		if ( function_exists( 'erp7sync_fm_export_fields' ) ) {
+			$erp7sync_custom = array_diff_key(
+				erp7sync_fm_export_fields( $product, 'product.template', 'product' ),
+				array_flip( array_keys( $product_data ) )
+			);
 			if ( ! empty( $erp7sync_custom ) ) {
 				$product_data['custom_fields'] = $erp7sync_custom;
+			}
+			if ( ! $product->is_type( 'variable' ) ) {
+				$erp7sync_variant_custom = erp7sync_fm_export_fields( $product, 'product.product', 'product' );
+				if ( ! empty( $erp7sync_variant_custom ) ) {
+					$product_data['variant_custom_fields'] = $erp7sync_variant_custom;
+				}
 			}
 		}
 
@@ -992,6 +987,14 @@ abstract class ERP7Sync_API_Base {
 				$variation_data['odoo_variation_id'] = absint( $odoo_variation_id );
 			}
 
+			// Field mapping rules for this variation, written onto its product.product.
+			if ( function_exists( 'erp7sync_fm_export_fields' ) ) {
+				$erp7sync_variation_custom = erp7sync_fm_export_fields( $variation, 'product.product', 'variation' );
+				if ( ! empty( $erp7sync_variation_custom ) ) {
+					$variation_data['custom_fields'] = $erp7sync_variation_custom;
+				}
+			}
+
 			$variations[] = $variation_data;
 		}
 
@@ -1037,21 +1040,35 @@ abstract class ERP7Sync_API_Base {
 			$attribute_name = $attribute->get_name();
 			$clean_name = str_replace( 'pa_', '', $attribute_name );
 
-			$terms = $attribute->get_terms();
 			$term_names = array();
 
-			if ( ! empty( $terms ) ) {
-				foreach ( $terms as $term ) {
-					$term_names[] = $term->name;
+			if ( ! $attribute->is_taxonomy() ) {
+				// A custom attribute (typed on the product rather than set up under
+				// Products > Attributes) keeps its values as plain text in the
+				// options. They used to be read as term ids here, found nothing, and
+				// the attribute was dropped: Odoo got a template with no attribute
+				// lines, so not one variation could be matched to a variant.
+				foreach ( (array) $attribute->get_options() as $option ) {
+					$option = trim( (string) $option );
+					if ( '' !== $option ) {
+						$term_names[] = $option;
+					}
 				}
 			} else {
-				// Get terms from options if terms not loaded (taxonomy attribute).
-				$options = $attribute->get_options();
-				if ( ! empty( $options ) ) {
-					foreach ( $options as $option_id ) {
-						$term = get_term( $option_id );
-						if ( $term && ! is_wp_error( $term ) ) {
-							$term_names[] = $term->name;
+				$terms = $attribute->get_terms();
+				if ( ! empty( $terms ) ) {
+					foreach ( $terms as $term ) {
+						$term_names[] = $term->name;
+					}
+				} else {
+					// Get terms from options if terms not loaded (taxonomy attribute).
+					$options = $attribute->get_options();
+					if ( ! empty( $options ) ) {
+						foreach ( $options as $option_id ) {
+							$term = get_term( $option_id );
+							if ( $term && ! is_wp_error( $term ) ) {
+								$term_names[] = $term->name;
+							}
 						}
 					}
 				}
@@ -1084,7 +1101,10 @@ abstract class ERP7Sync_API_Base {
 	protected function get_attribute_options_from_variations( $product, $attribute_name, $clean_name ) {
 		$values = array();
 		$children = $product->get_children();
-		$possible_keys = array( $attribute_name, $clean_name, 'pa_' . $clean_name, 'attribute_' . $attribute_name, 'attribute_' . $clean_name );
+		// A variation stores a custom attribute under its sanitized name ("zz-size"),
+		// not the label the product shows ("ZZ Size"), so try that too.
+		$slug          = sanitize_title( $attribute_name );
+		$possible_keys = array_unique( array( $attribute_name, $clean_name, $slug, 'pa_' . $clean_name, 'attribute_' . $attribute_name, 'attribute_' . $clean_name, 'attribute_' . $slug ) );
 
 		foreach ( $children as $variation_id ) {
 			$variation = wc_get_product( $variation_id );
@@ -1394,7 +1414,13 @@ abstract class ERP7Sync_API_Base {
 				$odoo_variant_id = $woo_product_id ? absint( function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_variation_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_variation_id', true ) ) : 0;
 			}
 
-			$product_id_for_odoo = $woo_product_id;
+			// 0, not the WooCommerce id. product_id is read by the connector as an
+			// ODOO product.product id, so a product this store has never synced
+			// travelled as, say, 125750 — a WooCommerce post id — and Odoo answered
+			// "Record does not exist or has been deleted. (Record: product.product
+			// (125750,))", failing the whole order. 0 means "no Odoo id known": the
+			// connector then finds the product by SKU, or creates it.
+			$product_id_for_odoo = 0;
 			if ( $odoo_variant_id ) {
 				$product_id_for_odoo = $odoo_variant_id;
 			} elseif ( $odoo_template_id ) {
@@ -1517,7 +1543,6 @@ abstract class ERP7Sync_API_Base {
 		$order_auto_confirm_shipment = ( $unified_settings['order_auto_confirm_shipment'] ?? 'no' ) === 'yes';
 		$order_force_invoice_date_to_order_date = ( $unified_settings['order_force_invoice_date_to_order_date'] ?? 'no' ) === 'yes';
 		$order_creation_state = $unified_settings['order_creation_state'] ?? 'quotation';
-		$order_sync_by_status = $unified_settings['order_sync_by_status'] ?? 'all';
 		$order_sync_tax_included = ( $unified_settings['order_sync_tax_included'] ?? 'no' ) === 'yes';
 		$default_tax_id = absint( $unified_settings['default_tax'] ?? 0 );
 		$shipping_tax_id = absint( $unified_settings['shipping_tax'] ?? 0 );
@@ -1721,7 +1746,6 @@ abstract class ERP7Sync_API_Base {
 				'auto_confirm_shipment' => $order_auto_confirm_shipment,
 				'force_invoice_date_to_order_date' => $order_force_invoice_date_to_order_date,
 				'creation_state' => sanitize_text_field( $order_creation_state ),
-				'sync_by_status' => sanitize_text_field( $order_sync_by_status ),
 				'sync_tax_included' => $order_sync_tax_included,
 				'default_tax' => $default_tax_id,
 				'shipping_tax' => $shipping_tax_id,

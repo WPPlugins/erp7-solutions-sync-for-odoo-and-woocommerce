@@ -62,12 +62,38 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 	}
 
 	/**
-	 * Task: Process a single sync item
+	 * Task: process one item without sending its writes back to Odoo.
+	 *
+	 * Every item here brings data in from Odoo (a product import, an inventory
+	 * or a price update) and saves products, and a product save triggers the
+	 * product export. See erp7sync_inbound_product_write_depth().
 	 *
 	 * @param mixed $item Sync item with type and id.
 	 * @return bool|mixed False to remove from queue, or item to retry
 	 */
 	protected function task( $item ) {
+		// Stopped: a worker still holding a batch drops its items instead of
+		// working through them.
+		if ( get_transient( 'erp7sync_realtime_sync_cancelled' ) ) {
+			return false;
+		}
+		if ( ! function_exists( 'erp7sync_without_product_export' ) ) {
+			return $this->run_task( $item );
+		}
+		return erp7sync_without_product_export(
+			function () use ( $item ) {
+				return $this->run_task( $item );
+			}
+		);
+	}
+
+	/**
+	 * Task: Process a single sync item
+	 *
+	 * @param mixed $item Sync item with type and id.
+	 * @return bool|mixed False to remove from queue, or item to retry
+	 */
+	private function run_task( $item ) {
 		if ( ! is_array( $item ) || ! isset( $item['type'] ) || ! isset( $item['id'] ) ) {
 			$this->logger->warning( 'Invalid sync item in real-time sync queue', 'product' );
 			return false;
@@ -234,6 +260,11 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 				// Fixed: Handle variable products - update each variation individually
 				$is_variable = $product->is_type( 'variable' );
 				$variants_updated = 0;
+				// Items the guard below skipped because Odoo sent what the store
+				// already had. Counted so "nothing to write" can be told apart from
+				// "nothing happened", which are the same thing to $update_messages
+				// and very much not the same thing to whoever reads the log.
+				$erp7sync_unchanged = 0;
 				$variants_price_updated = 0;
 				$variants_stock_updated = 0;
 				
@@ -276,7 +307,9 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 							$variation->set_manage_stock( true );
 							$variation->set_stock_quantity( $variant_qty );
 							// Always set stock status from quantity: stock <= 0 → out of stock.
-							$variation->set_stock_status( $variant_qty > 0 ? 'instock' : 'outofstock' );
+							if ( erp7sync_may_update_stock_status() ) {
+								$variation->set_stock_status( $variant_qty > 0 ? 'instock' : 'outofstock' );
+							}
 
 							$needs_stock_update = true;
 						}
@@ -297,6 +330,26 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 							} else {
 								$this->add_log( $logs, sprintf( '    ⚠ Variant %d: No pricelist price found', $variant_odoo_id ), 'warning' );
 							}
+						}
+
+						// Nothing to write when the payload matched what the store
+						// already had. WooCommerce records a prop only when the value
+						// actually differs, so get_changes() is the store's own answer
+						// to whether this save is a no-op — no reimplemented comparison,
+						// and none of the float-versus-string traps that come with one.
+						//
+						// A save that changes nothing still rewrites meta, updates the
+						// lookup tables, clears product transients and fires
+						// woocommerce_update_product: about fifty queries each. A
+						// recurring stock sync mostly re-sends what is already there,
+						// so most of that work was for nothing — and the run reported
+						// it as "updated", which is why the log was full of
+						// "Price 57 (was: 57)".
+						if ( ( $needs_stock_update || $needs_price_update ) && ! $variation->get_changes() ) {
+							$needs_stock_update = false;
+							$needs_price_update = false;
+							$erp7sync_unchanged++;
+							$this->add_log( $logs, sprintf( '    · Variant %d: already up to date', $variant_odoo_id ), 'info' );
 						}
 
 						if ( $needs_stock_update && $needs_price_update ) {
@@ -379,7 +432,9 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 						$old_qty = $product->get_stock_quantity();
 						$product->set_stock_quantity( $qty );
 						// Always set stock status from quantity: stock <= 0 → out of stock.
-						$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+						if ( erp7sync_may_update_stock_status() ) {
+							$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+						}
 
 						// Update backorder status if setting is configured.
 						if ( in_array( $backorder_status, array( 'no', 'notify', 'yes' ), true ) ) {
@@ -417,6 +472,25 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 						$this->add_log( $logs, sprintf( '  ⚠ Warning: list_price not found in Odoo data for product %d', $wc_product_id ), 'warning' );
 					} elseif ( ! $update_price ) {
 						$this->add_log( $logs, sprintf( '  ⚠ Info: Price sync disabled - skipping price update for product %d', $wc_product_id ), 'info' );
+					}
+
+					// Nothing to write when the payload matched what the store
+					// already had. WooCommerce records a prop only when the value
+					// actually differs, so get_changes() is the store's own answer
+					// to whether this save is a no-op — no reimplemented comparison,
+					// and none of the float-versus-string traps that come with one.
+					//
+					// A save that changes nothing still rewrites meta, updates the
+					// lookup tables, clears product transients and fires
+					// woocommerce_update_product: about fifty queries each. A
+					// recurring stock sync mostly re-sends what is already there,
+					// so most of that work was for nothing — and the run reported
+					// it as "updated", which is why the log was full of
+					// "Price 57 (was: 57)".
+					if ( ( $needs_stock_update || $needs_price_update ) && ! $product->get_changes() ) {
+						$needs_stock_update = false;
+						$needs_price_update = false;
+						$erp7sync_unchanged++;
 					}
 
 					if ( $needs_stock_update && $needs_price_update ) {
@@ -485,8 +559,25 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 						$reason_parts[] = 'list_price not set';
 					}
 					
-					$reason = ! empty( $reason_parts ) ? implode( ', ', $reason_parts ) : 'unknown reason';
-					$this->add_log( $logs, sprintf( '  ⚠ Warning: No updates applied for product %d (%s)', $wc_product_id, $reason ), 'warning' );
+					if ( $erp7sync_unchanged > 0 && empty( $reason_parts ) ) {
+						// Everything Odoo sent matched what was already stored. That is
+						// the normal state of a recurring stock sync, not a problem, and
+						// reporting it as "No updates applied (unknown reason)" made a
+						// healthy run look broken.
+						$this->add_log(
+							$logs,
+							sprintf(
+								/* translators: 1: WooCommerce product id, 2: number of items already current */
+								'  · Product %1$d already up to date (%2$d item(s) unchanged)',
+								$wc_product_id,
+								$erp7sync_unchanged
+							),
+							'info'
+						);
+					} else {
+						$reason = ! empty( $reason_parts ) ? implode( ', ', $reason_parts ) : 'unknown reason';
+						$this->add_log( $logs, sprintf( '  ⚠ Warning: No updates applied for product %d (%s)', $wc_product_id, $reason ), 'warning' );
+					}
 				}
 				update_option( 'erp7sync_realtime_sync_logs', $logs );
 			}
@@ -503,6 +594,28 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 	/**
 	 * Complete: Called when queue is empty
 	 */
+	/**
+	 * Nothing queued, and nothing working on it.
+	 *
+	 * is_queue_empty() and is_process_running() are protected on
+	 * WP_Background_Process, so a watchdog outside this class cannot ask. It
+	 * has to ask, because complete() is the ONLY thing that clears the run
+	 * flag for an inventory sweep — and complete() never runs if the dispatch
+	 * chain dies mid-run (a fatal, a timeout, a worker pool that was full when
+	 * the last batch tried to hand off). The run then shows as in progress
+	 * forever, at 100%, with a Stop button that has nothing to stop.
+	 *
+	 * This is the processor's own state, not a count of API-queue rows. That
+	 * distinction matters: a watchdog keyed on those counts once finalised a
+	 * live inventory run of 1,737 products seconds after it started, because
+	 * they say nothing about a background process.
+	 *
+	 * @return bool
+	 */
+	public function is_idle() {
+		return $this->is_queue_empty() && ! $this->is_process_running();
+	}
+
 	protected function complete() {
 		parent::complete();
 
@@ -680,15 +793,31 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 		delete_option( 'erp7sync_realtime_sync_stop' );
 		update_option( 'erp7sync_realtime_sync_running', false );
 
-		if ( ! $this->is_queue_empty() ) {
-			$batch = $this->get_batch();
-			if ( $batch ) {
-				$this->delete( $batch->key );
-			}
-			wp_clear_scheduled_hook( $this->cron_hook_identifier );
+		// Every batch, not the first one: a run queued several times over kept
+		// going after Stop. The marker stops a worker that is mid-batch from
+		// saving its batch back, and from working through what it holds.
+		set_transient( 'erp7sync_realtime_sync_cancelled', 1, 10 * MINUTE_IN_SECONDS );
+		if ( function_exists( 'erp7sync_delete_background_batches' ) ) {
+			erp7sync_delete_background_batches( $this->action );
 		}
+		wp_clear_scheduled_hook( $this->cron_hook_identifier );
 
 		parent::cancel_process();
+	}
+
+	/**
+	 * Save a batch's remaining items — unless the run was stopped meanwhile.
+	 *
+	 * @param string $key  Batch key.
+	 * @param array  $data Items left.
+	 * @return $this
+	 */
+	public function update( $key, $data ) {
+		if ( get_transient( 'erp7sync_realtime_sync_cancelled' ) ) {
+			$this->delete( $key );
+			return $this;
+		}
+		return parent::update( $key, $data );
 	}
 
 	/**

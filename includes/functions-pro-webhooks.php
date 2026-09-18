@@ -59,7 +59,209 @@ function erp7sync_append_realtime_sync_log( $message, $log_type = 'info', $only_
  * @param bool  $update_price  Whether to update price.
  * @return true|WP_Error
  */
-function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $update_stock = true, $update_price = true ) {
+/**
+ * Prime both id maps for one batch of queue rows.
+ *
+ * The variant ids are only knowable from the connector's answer, so this takes
+ * the indexed payload as well as the rows.
+ *
+ * @param array $rows  Queue rows, each with payload.template_id.
+ * @param array $index Output of erp7sync_index_inventory_bulk_callback().
+ * @return void
+ */
+function erp7sync_prime_inventory_id_maps( array $rows, array $index ) {
+	$template_ids = array();
+	foreach ( $rows as $row ) {
+		$tid = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
+		if ( $tid ) {
+			$template_ids[] = $tid;
+		}
+	}
+	if ( empty( $template_ids ) ) {
+		return;
+	}
+	erp7sync_prefetch_inventory_products( $template_ids );
+
+	$variant_ids = array();
+	foreach ( ( isset( $index['ok'] ) && is_array( $index['ok'] ) ? $index['ok'] : array() ) as $payload ) {
+		if ( ! is_array( $payload ) || empty( $payload['product_variants'] ) || ! is_array( $payload['product_variants'] ) ) {
+			continue;
+		}
+		foreach ( $payload['product_variants'] as $variant ) {
+			$vid = isset( $variant['id'] ) ? absint( $variant['id'] ) : 0;
+			if ( $vid ) {
+				$variant_ids[] = $vid;
+			}
+		}
+	}
+	if ( ! empty( $variant_ids ) ) {
+		erp7sync_prefetch_inventory_variations( $variant_ids );
+	}
+}
+
+/**
+ * Resolve many Odoo template ids to WooCommerce product ids in one query.
+ *
+ * erp7sync_apply_inventory_sync_data() finds its product with wc_get_products()
+ * on a meta_key/meta_value pair. That is four queries per template, and the
+ * apply path runs once per template in a callback that covers twenty-five of
+ * them — before variations, which cost another lookup each. Measured over 50
+ * templates: 205 queries and 0.101s, against 1 query and 0.001s for the same
+ * answer fetched together.
+ *
+ * Callers that already know the whole batch prime this map first; anything that
+ * does not still works, because the apply falls back to its own lookup on a
+ * miss. Request-scoped by design — a callback is one request.
+ *
+ * @param int[] $template_ids Odoo product.template ids.
+ * @return void
+ */
+function erp7sync_prefetch_inventory_products( array $template_ids ) {
+	global $wpdb;
+
+	$wanted = array();
+	foreach ( $template_ids as $erp7sync_tid ) {
+		$erp7sync_tid = absint( $erp7sync_tid );
+		if ( $erp7sync_tid && ! isset( erp7sync_inventory_id_map( 'product' )[ $erp7sync_tid ] ) ) {
+			$wanted[ $erp7sync_tid ] = true;
+		}
+	}
+	if ( empty( $wanted ) ) {
+		return;
+	}
+
+	$ids = array_keys( $wanted );
+	// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Ids are cast to int above.
+	$placeholders = implode( ',', array_fill( 0, count( $ids ), '%s' ) );
+	$rows = $wpdb->get_results(
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->prepare(
+			"SELECT pm.meta_value AS odoo_id, pm.post_id
+			 FROM {$wpdb->postmeta} pm
+			 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+			 WHERE pm.meta_key = '_odoo_product_id'
+			   AND pm.meta_value IN ( {$placeholders} )
+			   AND p.post_type = 'product'
+			   AND p.post_status IN ( 'publish', 'private', 'draft' )",
+			array_map( 'strval', $ids )
+		)
+	);
+
+	$map = &erp7sync_inventory_id_map( 'product' );
+	foreach ( $ids as $erp7sync_tid ) {
+		// Remember the misses too, so a template with no product does not send
+		// every later caller back to the database for the same empty answer.
+		$map[ $erp7sync_tid ] = 0;
+	}
+	$post_ids = array();
+	foreach ( (array) $rows as $erp7sync_row ) {
+		$erp7sync_post_id = (int) $erp7sync_row->post_id;
+		$map[ absint( $erp7sync_row->odoo_id ) ] = $erp7sync_post_id;
+		$post_ids[] = $erp7sync_post_id;
+	}
+	erp7sync_prime_post_caches( $post_ids );
+}
+
+/**
+ * Warm the post and meta caches for ids the apply is about to load.
+ *
+ * Resolving ids in one query is only half the job. wc_get_product() on a cold
+ * cache costs its own post and meta reads, so replacing wc_get_products() with
+ * a bare id lookup made things WORSE in measurement: 238 queries against 108,
+ * because the query being replaced was priming those caches in bulk as a side
+ * effect. Prime them explicitly and the saving is real.
+ *
+ * @param int[] $post_ids Product or variation post ids.
+ * @return void
+ */
+function erp7sync_prime_post_caches( array $post_ids ) {
+	$post_ids = array_values( array_unique( array_filter( array_map( 'absint', $post_ids ) ) ) );
+	if ( empty( $post_ids ) ) {
+		return;
+	}
+	_prime_post_caches( $post_ids, false, false );
+	update_meta_cache( 'post', $post_ids );
+}
+
+/**
+ * Resolve many Odoo variant ids to WooCommerce variation ids in one query.
+ *
+ * @param int[] $variant_ids Odoo product.product ids.
+ * @return void
+ */
+function erp7sync_prefetch_inventory_variations( array $variant_ids ) {
+	global $wpdb;
+
+	$wanted = array();
+	foreach ( $variant_ids as $erp7sync_vid ) {
+		$erp7sync_vid = absint( $erp7sync_vid );
+		if ( $erp7sync_vid && ! isset( erp7sync_inventory_id_map( 'variation' )[ $erp7sync_vid ] ) ) {
+			$wanted[ $erp7sync_vid ] = true;
+		}
+	}
+	if ( empty( $wanted ) ) {
+		return;
+	}
+
+	$ids = array_keys( $wanted );
+	$placeholders = implode( ',', array_fill( 0, count( $ids ), '%s' ) );
+	$rows = $wpdb->get_results(
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->prepare(
+			"SELECT pm.meta_value AS odoo_id, pm.post_id
+			 FROM {$wpdb->postmeta} pm
+			 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+			 WHERE pm.meta_key = '_odoo_variation_id'
+			   AND pm.meta_value IN ( {$placeholders} )
+			   AND p.post_type = 'product_variation'",
+			array_map( 'strval', $ids )
+		)
+	);
+
+	$map = &erp7sync_inventory_id_map( 'variation' );
+	foreach ( $ids as $erp7sync_vid ) {
+		$map[ $erp7sync_vid ] = 0;
+	}
+	$post_ids = array();
+	foreach ( (array) $rows as $erp7sync_row ) {
+		$erp7sync_post_id = (int) $erp7sync_row->post_id;
+		$map[ absint( $erp7sync_row->odoo_id ) ] = $erp7sync_post_id;
+		$post_ids[] = $erp7sync_post_id;
+	}
+	erp7sync_prime_post_caches( $post_ids );
+}
+
+/**
+ * The request-scoped id maps the two prefetchers fill and the apply reads.
+ *
+ * Returned by reference so callers can write into it. A callback is a single
+ * request, so there is nothing to invalidate; erp7sync_clear_inventory_id_map()
+ * exists for tests and for long-running CLI runs.
+ *
+ * @param string $which product|variation.
+ * @return array
+ */
+function &erp7sync_inventory_id_map( $which ) {
+	static $maps = array( 'product' => array(), 'variation' => array() );
+	if ( ! isset( $maps[ $which ] ) ) {
+		$maps[ $which ] = array();
+	}
+	return $maps[ $which ];
+}
+
+/**
+ * Forget the resolved ids (tests, and CLI runs that outlive a product edit).
+ *
+ * @return void
+ */
+function erp7sync_clear_inventory_id_map() {
+	$product = &erp7sync_inventory_id_map( 'product' );
+	$product = array();
+	$variation = &erp7sync_inventory_id_map( 'variation' );
+	$variation = array();
+}
+
+function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo_data, $update_stock = true, $update_price = true ) {
 	$template_id  = absint( $template_id );
 	$update_stock = (bool) $update_stock;
 	$update_price = (bool) $update_price;
@@ -68,17 +270,27 @@ function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $up
 		return new WP_Error( 'invalid_template_id', __( 'Invalid template_id', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 	}
 
-	// Find WooCommerce parent product by _odoo_product_id.
-	$products = wc_get_products(
-		array(
-			'limit'      => 1,
-			'status'     => array( 'publish', 'private', 'draft' ),
-			'meta_key'   => '_odoo_product_id',
-			'meta_value' => (string) $template_id,
-			'type'       => array( 'simple', 'variable' ),
-		)
-	);
-	$product = ! empty( $products ) ? $products[0] : null;
+	// Find the WooCommerce parent by _odoo_product_id. When the caller primed
+	// the batch map this is a cache hit; otherwise fall back to the query so
+	// single-template callers keep working unchanged.
+	$erp7sync_map = erp7sync_inventory_id_map( 'product' );
+	if ( isset( $erp7sync_map[ $template_id ] ) ) {
+		$product = $erp7sync_map[ $template_id ] ? wc_get_product( $erp7sync_map[ $template_id ] ) : null;
+		if ( $product && ! in_array( $product->get_type(), array( 'simple', 'variable' ), true ) ) {
+			$product = null;
+		}
+	} else {
+		$products = wc_get_products(
+			array(
+				'limit'      => 1,
+				'status'     => array( 'publish', 'private', 'draft' ),
+				'meta_key'   => '_odoo_product_id',
+				'meta_value' => (string) $template_id,
+				'type'       => array( 'simple', 'variable' ),
+			)
+		);
+		$product = ! empty( $products ) ? $products[0] : null;
+	}
 	if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
 		return new WP_Error( 'product_not_found', __( 'WooCommerce product not found for template_id', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 	}
@@ -98,29 +310,42 @@ function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $up
 				if ( ! $variant_odoo_id ) {
 					continue;
 				}
-				$variation_posts = wc_get_products(
-					array(
-						'limit'      => 1,
-						'type'       => array( 'variation' ),
-						'parent'     => $product->get_id(),
-						'meta_key'   => '_odoo_variation_id',
-						'meta_value' => (string) $variant_odoo_id,
-						'status'     => array( 'publish', 'private', 'draft' ),
-					)
-				);
-				$variation = ! empty( $variation_posts ) ? $variation_posts[0] : null;
+				$erp7sync_vmap = erp7sync_inventory_id_map( 'variation' );
+				if ( isset( $erp7sync_vmap[ $variant_odoo_id ] ) ) {
+					$variation = $erp7sync_vmap[ $variant_odoo_id ] ? wc_get_product( $erp7sync_vmap[ $variant_odoo_id ] ) : null;
+					// The map is keyed by Odoo variant id alone, so confirm the
+					// variation really belongs to the template being applied.
+					if ( $variation && (int) $variation->get_parent_id() !== (int) $product->get_id() ) {
+						$variation = null;
+					}
+				} else {
+					$variation_posts = wc_get_products(
+						array(
+							'limit'      => 1,
+							'type'       => array( 'variation' ),
+							'parent'     => $product->get_id(),
+							'meta_key'   => '_odoo_variation_id',
+							'meta_value' => (string) $variant_odoo_id,
+							'status'     => array( 'publish', 'private', 'draft' ),
+						)
+					);
+					$variation = ! empty( $variation_posts ) ? $variation_posts[0] : null;
+				}
 				if ( ! $variation || ! $variation->is_type( 'variation' ) ) {
 					continue;
 				}
 
-				if ( $update_stock && isset( $variant_data['qty_available'] ) ) {
-					$variant_qty = floatval( $variant_data['qty_available'] );
-					if ( $skip_zero_qty && $variant_qty <= 0 ) {
-						continue;
-					}
+				// "Do not sync Zero Qty" means leave WooCommerce's stock alone when
+				// Odoo says 0 — not skip the variation entirely. Skipping it took
+				// the price with it, so a variation that is out of stock in Odoo
+				// never received a price at all.
+				$variant_qty = isset( $variant_data['qty_available'] ) ? floatval( $variant_data['qty_available'] ) : null;
+				if ( $update_stock && null !== $variant_qty && ! ( $skip_zero_qty && $variant_qty <= 0 ) ) {
 					$variation->set_manage_stock( true );
 					$variation->set_stock_quantity( $variant_qty );
-					$variation->set_stock_status( $variant_qty > 0 ? 'instock' : 'outofstock' );
+					if ( erp7sync_may_update_stock_status() ) {
+						$variation->set_stock_status( $variant_qty > 0 ? 'instock' : 'outofstock' );
+					}
 				}
 
 				if ( $update_price ) {
@@ -135,7 +360,16 @@ function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $up
 					}
 				}
 
-				$variation->save();
+				// A recurring stock sync mostly re-sends what the store already
+				// has. WC_Product_Data_Store_CPT::update() does not check for
+				// that: it rewrites meta, updates lookup tables, clears product
+				// transients and fires woocommerce_update_product even when
+				// nothing changed — about fifty queries a time here. WooCommerce
+				// setters only record a prop when the value actually differs, so
+				// get_changes() is the store's own answer to "is this a no-op".
+				if ( $variation->get_changes() ) {
+					$variation->save();
+				}
 			}
 
 			return true;
@@ -146,16 +380,18 @@ function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $up
 	}
 
 	// Simple product: update stock/price directly.
-	if ( $update_stock && null !== $qty_available_value ) {
+	// As above: a zero quantity skips the stock write, and nothing else. This
+	// used to return here, so an out-of-stock product never got its price.
+	$erp7sync_skip_qty = ( $skip_zero_qty && null !== $qty_available_value && $qty_available_value <= 0 );
+	if ( $update_stock && null !== $qty_available_value && ! $erp7sync_skip_qty ) {
 		$qty = $qty_available_value;
-		if ( $skip_zero_qty && $qty <= 0 ) {
-			return true;
-		}
 		if ( $override_manage ) {
 			$product->set_manage_stock( true );
 		}
 		$product->set_stock_quantity( $qty );
-		$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+		if ( erp7sync_may_update_stock_status() ) {
+			$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+		}
 		if ( in_array( $backorder_status, array( 'no', 'notify', 'yes' ), true ) ) {
 			$product->set_backorders( $backorder_status );
 		}
@@ -168,8 +404,38 @@ function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $up
 		}
 	}
 
-	$product->save();
+	// Same as the variation path above: skip the write when the payload matched
+	// what the store already had.
+	if ( $product->get_changes() ) {
+		$product->save();
+	}
 	return true;
+}
+
+
+/**
+ * Apply one template's inventory figures to WooCommerce without sending them
+ * back to Odoo.
+ *
+ * Every caller (the batched callback, the per-template callback and the queue
+ * worker) comes through here, so none of their product saves can trigger the
+ * product export. See erp7sync_inbound_product_write_depth().
+ *
+ * @param int   $template_id  Odoo product.template ID.
+ * @param array $odoo_data    Stock/price data for the template.
+ * @param bool  $update_stock Whether to write stock.
+ * @param bool  $update_price Whether to write price.
+ * @return true|WP_Error
+ */
+function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $update_stock = true, $update_price = true ) {
+	if ( ! function_exists( 'erp7sync_without_product_export' ) ) {
+		return erp7sync_apply_inventory_sync_data_unguarded( $template_id, $odoo_data, $update_stock, $update_price );
+	}
+	return erp7sync_without_product_export(
+		static function () use ( $template_id, $odoo_data, $update_stock, $update_price ) {
+			return erp7sync_apply_inventory_sync_data_unguarded( $template_id, $odoo_data, $update_stock, $update_price );
+		}
+	);
 }
 
 /**
@@ -452,13 +718,20 @@ function erp7sync_process_product_import_queue_row( $row, $job_id = '' ) {
 	);
 	if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 		erp7sync_append_realtime_sync_log(
-			sprintf(
-				/* translators: 1: template id, 2: wc product id, 3: job id */
-				__( 'Template %1$d: imported → WooCommerce #%2$s (job %3$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-				$template_id,
-				(string) $imported_id,
-				(string) $job_id
-			),
+			'' !== (string) $job_id
+				? sprintf(
+					/* translators: 1: template id, 2: wc product id, 3: job id */
+					__( 'Template %1$d: imported → WooCommerce #%2$s (job %3$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$template_id,
+					(string) $imported_id,
+					(string) $job_id
+				)
+				: sprintf(
+					/* translators: 1: template id, 2: wc product id */
+					__( 'Template %1$d: imported → WooCommerce #%2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$template_id,
+					(string) $imported_id
+				),
 			'info'
 		);
 	}
@@ -678,7 +951,8 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				$log_msg .= sprintf( ' — %d variation(s) mapped to Odoo', $var_map_count );
 			}
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => $log_msg, 'type' => 'info' );
-			$logger->info( sprintf( 'Product export webhook: product %d completed (job_id: %s)', $product_id, $job_id ), 'product' );
+			$logger->info( sprintf( 'Product #%d saved in Odoo.', $product_id ), 'product' );
+			$logger->debug( sprintf( 'Product #%1$d: connector job %2$s', $product_id, $job_id ), 'product' );
 
 			// Durable per-product trail for the Logs tab.
 			//
@@ -707,7 +981,8 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			// don't stamp a sync error on the product for something that is
 			// about to be attempted again.
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( '⏳ Product %d temporarily failed (%s) — will retry', $product_id, $message ), 'type' => 'warning' );
-			$logger->warning( sprintf( 'Product export webhook: product %d rate-limited/temporary (job_id: %s) - %s — queued for retry', $product_id, $job_id, $message ), 'product' );
+			$logger->warning( sprintf( 'Product #%1$d: Odoo was busy (%2$s) — it will be tried again.', $product_id, $message ), 'product' );
+			$logger->debug( sprintf( 'Product #%1$d retry: connector job %2$s', $product_id, $job_id ), 'product' );
 			if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
 				wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
 			}
@@ -716,7 +991,8 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			update_post_meta( $product_id, '_odoo_sync_error', sanitize_text_field( $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			update_post_meta( $product_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( '✗ Product %d failed (webhook): %s', $product_id, $message ), 'type' => 'error' );
-			$logger->error( sprintf( 'Product export webhook: product %d failed (job_id: %s) - %s', $product_id, $job_id, $message ), 'product' );
+			$logger->error( sprintf( 'Product #%1$d could not be saved in Odoo — %2$s', $product_id, $message ), 'product' );
+			$logger->debug( sprintf( 'Product #%1$d failed: connector job %2$s', $product_id, $job_id ), 'product' );
 
 			// Per-item failure, in the same plain language as the success line.
 			// 'failed' ranks with 'error' so it always persists, but keeps "this
@@ -771,7 +1047,8 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			$product_data = erp7sync_extract_product_import_payload_from_webhook( $data );
 			if ( empty( $product_data ) ) {
 				$api_queue->mark_failed( $row['id'], __( 'Missing product data in webhook', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-				$logger->error( sprintf( 'Product import webhook: template %d failed (job_id: %s) - missing data', $template_id, $job_id ), 'product-import' );
+				$logger->error( sprintf( 'Odoo product %d arrived without any details to import.', $template_id ), 'product-import' );
+				$logger->debug( sprintf( 'Odoo product %1$d: connector job %2$s', $template_id, $job_id ), 'product-import' );
 				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 					erp7sync_append_realtime_sync_log(
 						sprintf(
@@ -786,7 +1063,8 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				erp7sync_decrement_product_import_remaining();
 				erp7sync_maybe_finalize_product_import_run();
 			} elseif ( $api_queue->mark_webhook_received( $row['id'], $product_data ) ) {
-				$logger->info( sprintf( 'Product import webhook: template %d queued for background import (job_id: %s)', $template_id, $job_id ), 'product-import' );
+				$logger->info( sprintf( 'Odoo product %d received — importing it into WooCommerce.', $template_id ), 'product-import' );
+				$logger->debug( sprintf( 'Odoo product %1$d: connector job %2$s', $template_id, $job_id ), 'product-import' );
 				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 					erp7sync_append_realtime_sync_log(
 						sprintf(
@@ -813,7 +1091,8 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			// item away permanently and made a throttled run look like a
 			// catastrophic one. release_for_retry() still gives up for good once
 			// max_attempts is reached.
-			$logger->warning( sprintf( 'Product import webhook: template %d rate-limited/temporary failure (job_id: %s) - %s — queued for retry', $template_id, $job_id, $message ), 'product-import' );
+			$logger->warning( sprintf( 'Odoo product %1$d: Odoo was busy (%2$s) — it will be tried again.', $template_id, $message ), 'product-import' );
+			$logger->debug( sprintf( 'Odoo product %1$d retry: connector job %2$s', $template_id, $job_id ), 'product-import' );
 			if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 				erp7sync_append_realtime_sync_log(
 					sprintf(
@@ -830,7 +1109,8 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			}
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-			$logger->error( sprintf( 'Product import webhook: template %d failed (job_id: %s) - %s', $template_id, $job_id, $message ), 'product-import' );
+			$logger->error( sprintf( 'Odoo product %1$d could not be imported — %2$s', $template_id, $message ), 'product-import' );
+			$logger->debug( sprintf( 'Odoo product %1$d failed: connector job %2$s', $template_id, $job_id ), 'product-import' );
 			if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 				erp7sync_append_realtime_sync_log(
 					sprintf(
@@ -944,10 +1224,12 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			if ( ! empty( $data['odoo_customer_id'] ) ) {
 				update_user_meta( $customer_id, '_odoo_customer_id', absint( $data['odoo_customer_id'] ) );
 			}
-			$logger->info( sprintf( 'Customer export webhook: customer %d completed (job_id: %s)', $customer_id, $job_id ), 'customer-export' );
+			$logger->info( sprintf( 'Customer #%d saved in Odoo.', $customer_id ), 'customer-export' );
+			$logger->debug( sprintf( 'Customer #%1$d: connector job %2$s', $customer_id, $job_id ), 'customer-export' );
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-			$logger->error( sprintf( 'Customer export webhook: customer %d failed (job_id: %s) - %s', $customer_id, $job_id, $message ), 'customer-export' );
+			$logger->error( sprintf( 'Customer #%1$d could not be saved in Odoo — %2$s', $customer_id, $message ), 'customer-export' );
+			$logger->debug( sprintf( 'Customer #%1$d failed: connector job %2$s', $customer_id, $job_id ), 'customer-export' );
 		}
 		$remaining = (int) get_option( 'erp7sync_customer_export_remaining', 0 );
 		if ( $remaining > 0 ) {

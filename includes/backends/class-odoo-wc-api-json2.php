@@ -344,6 +344,75 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * Ask the connector what became of a queued job.
+	 *
+	 * Read-only companion to the queued flows: rows the plugin parks as
+	 * awaiting_webhook reference a middleware job id, and when the callback for
+	 * that job is lost — store fatal, WAF, connector restart mid-delivery — this
+	 * is how the sweep finds out whether the job finished, failed, or is still
+	 * running, instead of the row waiting forever.
+	 *
+	 * @param string $job_id Middleware job id.
+	 * @return array|WP_Error array( 'state' => ..., 'failed_reason' => ... ),
+	 *                        'state' => 'not_found' for a vanished job.
+	 */
+	public function get_middleware_job( $job_id ) {
+		$job_id  = trim( (string) $job_id );
+		$api_url = $this->get_middleware_api_url();
+		if ( '' === $job_id || empty( $api_url ) ) {
+			return new WP_Error( 'missing_job_id', __( 'A middleware job id is required.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		if ( empty( $this->token ) ) {
+			$this->token = get_option( 'erp7sync_api_token', '' );
+		}
+		if ( empty( $this->token ) || $this->is_token_expired( $this->token ) ) {
+			$auth_result = $this->authenticate();
+			if ( is_wp_error( $auth_result ) ) {
+				return $auth_result;
+			}
+			if ( empty( $this->token ) ) {
+				$this->token = get_option( 'erp7sync_api_token', '' );
+			}
+		}
+
+		$response = wp_remote_get(
+			$api_url . '/queue/jobs/' . rawurlencode( $job_id ),
+			array(
+				'headers' => array( 'Authorization' => 'Bearer ' . $this->token ),
+				'timeout' => 15,
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$status = wp_remote_retrieve_response_code( $response );
+		$body   = json_decode( wp_remote_retrieve_body( $response ), true );
+
+		// The connector answers 404 for a job that expired out of its queue —
+		// and, deliberately, for one belonging to another store. Both mean the
+		// same thing here: this row's result is not coming.
+		if ( 404 === $status ) {
+			return array( 'state' => 'not_found' );
+		}
+		if ( 200 !== $status || ! is_array( $body ) || empty( $body['job'] ) ) {
+			return new WP_Error(
+				'job_status_unavailable',
+				sprintf( 'Job status returned HTTP %d', $status ),
+				array( 'status' => $status )
+			);
+		}
+
+		$job = $body['job'];
+		return array(
+			'state'         => isset( $job['state'] ) ? (string) $job['state'] : '',
+			'failed_reason' => isset( $job['failedReason'] ) ? (string) $job['failedReason'] : '',
+		);
+	}
+
+	/**
 	 * Send JSON-2 request directly to Odoo.
 	 *
 	 * @param string $model Odoo model.
@@ -466,20 +535,37 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
 		}
 
-		// Same as Legacy: on 403, force re-auth and retry once.
+		// 403 is an answer, not an auth failure — do not re-authenticate.
+		//
+		// 401 means "this token is no longer good", which a fresh login fixes,
+		// and that is handled above. 403 means the service recognised us and
+		// said no: a feature gate, a lapsed subscription, an entitlement the
+		// plan does not carry. Logging in again cannot change that answer.
+		//
+		// This branch used to discard the token, log in again and retry anyway.
+		// For a store whose every call is gated, that turned one refused request
+		// into a permanent loop — login, 403, login, 403 — roughly once a second
+		// per store, each iteration paying a full authentication round trip. It
+		// filled the connector's log with 2.9 GB of the pair
+		//
+		//     POST /api/auth/login   -> 200
+		//     POST /odoo/callmethod  -> 403 "Feature gate denied"
+		//
+		// and none of it could ever succeed. The token is kept (it is valid;
+		// the permission is what is missing) and the service's own message is
+		// returned so the store owner sees why.
 		if ( 403 === $status_code ) {
-			$this->logger->warning( 'API returned 403, forcing re-authentication (attempt ' . ( $retry_count + 1 ) . '/4)', 'api' );
-			delete_option( 'erp7sync_api_token' );
-			$this->token = '';
-			if ( $retry_count > 0 ) {
-				$detail = is_array( $body ) && isset( $body['message'] ) ? $body['message'] : '';
-				return new WP_Error( 'api_forbidden', __( 'API request forbidden', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . ( $detail ? ' (' . $detail . ')' : '' ), array( 'status' => 403 ) );
-			}
-			$auth_result = $this->authenticate();
-			if ( is_wp_error( $auth_result ) ) {
-				return $auth_result;
-			}
-			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+			$detail = is_array( $body ) && isset( $body['message'] ) ? $body['message'] : '';
+			$this->logger->warning(
+				sprintf( 'API refused %s/%s with 403%s — not retrying; this is a permissions answer, not an expired session.', $model, $method, $detail ? ': ' . $detail : '' ),
+				'api'
+			);
+
+			return new WP_Error(
+				'api_forbidden',
+				__( 'API request forbidden', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . ( $detail ? ' (' . $detail . ')' : '' ),
+				array( 'status' => 403 )
+			);
 		}
 
 		// Rate limited (Odoo Online throttles bursts, e.g. during a bulk import).
@@ -942,6 +1028,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$result = $this->sync_single_product_json2( $product, $product_data );
 
 				if ( is_wp_error( $result ) ) {
+					// Log it here, where the reason is still known. Collecting it
+					// into 'errors' was not enough: callers read 'message', which
+					// this method never sets, so the reason reached nobody.
+					$this->logger->error(
+						sprintf(
+							'Product export failed for WC #%d: [%s] %s',
+							$product->get_id(),
+							$result->get_error_code(),
+							$result->get_error_message()
+						),
+						'api'
+					);
 					$results['errors'][] = $result->get_error_message();
 					$results['success']  = false;
 					continue;
@@ -1011,6 +1109,53 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param int|WC_Order $order Order ID or object.
 	 * @return array|WP_Error Connector response (queued + job id) or error.
 	 */
+	/**
+	 * Send several WooCommerce orders to the connector in one queued request.
+	 *
+	 * One order per request costs about eight Odoo calls — customer, two
+	 * duplicate checks, SKUs, create, read back, confirm — and Odoo Online
+	 * answers "Too Many Requests" long before a few thousand orders are through.
+	 * A batch does each lookup once for all of them.
+	 *
+	 * @param WC_Order[] $orders   Orders to export.
+	 * @param int[]      $sent     Filled with the WooCommerce ids actually sent.
+	 * @param array      $rejected Filled with id => reason for orders left out.
+	 * @return array|WP_Error Job wrapper when queued, or WP_Error.
+	 */
+	public function sync_orders_middleware_queued_bulk( array $orders, &$sent = null, &$rejected = null ) {
+		$payloads = array();
+		$sent     = array();
+		$rejected = array();
+		foreach ( $orders as $order ) {
+			if ( is_numeric( $order ) ) {
+				$order = wc_get_order( $order );
+			}
+			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+				continue;
+			}
+			try {
+				$order_data = $this->prepare_order_data( $order );
+			} catch ( Exception $e ) {
+				// Reported per order: the caller must not mark this one as sent.
+				$this->logger->error( sprintf( 'Order %d: prepare_order_data failed: %s', $order->get_id(), $e->getMessage() ), 'order' );
+				$rejected[ $order->get_id() ] = $e->getMessage();
+				continue;
+			}
+			$order_data = $this->normalize_order_datetime_fields( $order_data );
+			$order_data = $this->sanitize_order_datetime_fields( $order_data );
+			$order_data['odoo_server_version'] = $this->get_odoo_server_version_formatted();
+			$payloads[] = $order_data;
+			$sent[]     = $order->get_id();
+		}
+
+		if ( empty( $payloads ) ) {
+			return new WP_Error( 'no_orders', __( 'No orders could be prepared for export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$this->logger->info( sprintf( 'Preparing %d orders to send to Odoo…', count( $payloads ) ), 'order' );
+		return $this->middleware_request( 'POST', '/orders/sync/bulk', array( 'orders' => $payloads ), 1 );
+	}
+
 	public function sync_order_middleware_queued( $order ) {
 		if ( is_numeric( $order ) ) {
 			$order = wc_get_order( $order );
@@ -1021,7 +1166,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$order_id = $order->get_id();
-		$this->logger->info( sprintf( 'Order %d: preparing payload for middleware /orders/sync (X-Queue)', $order_id ), 'order' );
+		$this->logger->info( sprintf( 'Preparing order #%d to send to Odoo…', $order_id ), 'order' );
 
 		try {
 			$order_data = $this->prepare_order_data( $order );
@@ -1786,6 +1931,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'partner_shipping_id' => $order_shipping_id,
 			'date_order'         => $date_order,
 			'origin'             => 'Woo #' . $order->get_id(),
+			'client_order_ref'   => $order_number, // What the connector path stamps; see find_existing_odoo_order_by_origin().
 			'state'              => $odoo_state, // Set state based on setting
 		);
 
@@ -2429,10 +2575,24 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$this->logger->warning( sprintf( 'Order %d: Failed to update invoice/shipping on existing Odoo order: %s', $order_id, $write->get_error_message() ), 'api' );
 			}
 		} else {
-			// Create new order in Odoo
-			$created_order_id = $this->create_record( 'sale.order', $order_vals );
-			if ( is_wp_error( $created_order_id ) ) {
-				return $created_order_id;
+			// The local meta is not proof the order was never exported: a create
+			// can succeed in Odoo while the confirmation back to WordPress is
+			// lost (timeout, dropped callback), leaving no meta — and the next
+			// attempt would create the order a second time. Every export stamps
+			// origin with 'Woo #<id>', so ask Odoo before creating and adopt the
+			// existing order instead of duplicating it. A failed lookup falls
+			// through to create: duplicating on a broken connection is the
+			// lesser evil to silently exporting nothing.
+			$erp7sync_adopted = $this->find_existing_odoo_order_by_origin( $order_id, $order_number );
+			if ( $erp7sync_adopted > 0 ) {
+				$created_order_id = $erp7sync_adopted;
+				$this->logger->warning( sprintf( 'Order %d: An Odoo order with origin "Woo #%d" already exists (ID: %d) — adopting it instead of creating a duplicate. The previous export likely succeeded without its confirmation reaching WordPress.', $order_id, $order_id, $created_order_id ), 'order' );
+			} else {
+				// Create new order in Odoo
+				$created_order_id = $this->create_record( 'sale.order', $order_vals );
+				if ( is_wp_error( $created_order_id ) ) {
+					return $created_order_id;
+				}
 			}
 		}
 
@@ -2505,10 +2665,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$this->logger->info( sprintf( 'Order %d: Triggering tax recalculation for Odoo order %d', $order_id, $created_order_id ), 'api' );
 		
 		// Read all order lines to get their IDs and values.
+		// One tax field name, detected — not both. Requesting tax_id and tax_ids
+		// together meant the read carried a field the instance does not have,
+		// whichever major it runs, and Odoo rejects a read for an unknown field.
+		$erp7sync_tax_field = $this->get_tax_field_name_for_sale_order_line();
 		$order_lines_read = $this->search_then_read(
 			'sale.order.line',
 			array( array( 'order_id', '=', $created_order_id ) ),
-			array( 'id', 'product_id', 'product_uom_qty', 'price_unit', 'tax_id', 'tax_ids' )
+			array( 'id', 'product_id', 'product_uom_qty', 'price_unit', $erp7sync_tax_field ? $erp7sync_tax_field : 'tax_ids' )
 		);
 		
 		if ( ! is_wp_error( $order_lines_read ) && ! empty( $order_lines_read ) ) {
@@ -3763,6 +3927,89 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param string $sku Product SKU.
 	 * @return int|null Odoo product ID or null if not found.
 	 */
+	/**
+	 * Odoo product this store has already created for a service SKU.
+	 *
+	 * Shipping, fee and discount lines have no product in WooCommerce, so the
+	 * export makes one in Odoo and finds it again by its reference. When that
+	 * search comes back empty for any reason — a reference that never reached the
+	 * variant, a company filter, a customisation — the export creates another
+	 * one, on every order and every retry. One store ended up with the same
+	 * shipping product 135 times for 10 orders.
+	 *
+	 * So the id is remembered here as well, per Odoo database, and checked before
+	 * anything is created. The entry is dropped if the product is no longer there.
+	 *
+	 * @param string $sku Service product reference.
+	 * @return int Odoo product.product id, or 0.
+	 */
+	protected function recall_service_product_id( $sku ) {
+		$map = get_option( 'erp7sync_service_product_ids', array() );
+		$key = $this->service_product_key( $sku );
+		if ( ! is_array( $map ) || empty( $map[ $key ] ) ) {
+			return 0;
+		}
+
+		$id  = absint( $map[ $key ] );
+		$row = $this->search_read( 'product.product', array( array( 'id', '=', $id ) ), array( 'id' ), 1 );
+		if ( ! is_wp_error( $row ) && ! empty( $row[0]['id'] ) ) {
+			return $id;
+		}
+		if ( is_wp_error( $row ) ) {
+			// Could not ask Odoo. Keep what we know rather than create a duplicate.
+			return $id;
+		}
+
+		unset( $map[ $key ] );
+		update_option( 'erp7sync_service_product_ids', $map, false );
+		return 0;
+	}
+
+	/**
+	 * Remember the Odoo product created or found for a service SKU.
+	 *
+	 * @param string $sku        Service product reference.
+	 * @param int    $product_id Odoo product.product id.
+	 * @return void
+	 */
+	protected function remember_service_product_id( $sku, $product_id ) {
+		$product_id = absint( $product_id );
+		if ( ! $product_id || '' === (string) $sku ) {
+			return;
+		}
+		$map = get_option( 'erp7sync_service_product_ids', array() );
+		if ( ! is_array( $map ) ) {
+			$map = array();
+		}
+		$key = $this->service_product_key( $sku );
+		if ( isset( $map[ $key ] ) && absint( $map[ $key ] ) === $product_id ) {
+			return;
+		}
+		// Bounded: one entry per shipping method, fee and discount the store uses.
+		if ( count( $map ) > 200 ) {
+			$map = array_slice( $map, -100, null, true );
+		}
+		$map[ $key ] = $product_id;
+		update_option( 'erp7sync_service_product_ids', $map, false );
+	}
+
+	/**
+	 * Key for the remembered-service-product map: the SKU, scoped to the Odoo database.
+	 *
+	 * @param string $sku Service product reference.
+	 * @return string
+	 */
+	private function service_product_key( $sku ) {
+		$erp7sync_db = '';
+		if ( method_exists( $this, 'get_odoo_db_name' ) ) {
+			$erp7sync_db = (string) $this->get_odoo_db_name();
+		}
+		if ( '' === $erp7sync_db ) {
+			$erp7sync_db = (string) erp7sync_get_setting( 'odoo_db', '' );
+		}
+		return md5( $erp7sync_db ) . '|' . sanitize_text_field( (string) $sku );
+	}
+
 	protected function find_product_in_odoo_by_sku( $sku ) {
 		if ( empty( $sku ) ) {
 			return null;
@@ -3784,11 +4031,54 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$ids = $this->search_records( 'product.product', $conditions, 1 );
-		if ( is_wp_error( $ids ) || empty( $ids ) || ! is_array( $ids ) ) {
-			return null;
+		if ( ! is_wp_error( $ids ) && ! empty( $ids ) && is_array( $ids ) ) {
+			return absint( $ids[0] );
 		}
 
-		return absint( $ids[0] );
+		// Nothing among the variants. Two things still hide a product that IS
+		// there, and both end the same way: the order export decides the product
+		// does not exist and creates another one. A store reported the same
+		// shipping product created 135 times for 10 orders.
+		//
+		// 1. The reference sits on the template but not on its variant. The
+		//    export creates these service products on product.template, and
+		//    whether the reference reaches the variant depends on the Odoo
+		//    version and on any customisation of the field.
+		// 2. The company filter above does not match the company the product was
+		//    created in.
+		$erp7sync_sku       = sanitize_text_field( $sku );
+		$erp7sync_fallbacks = array( array( array( $sku_field, '=', $erp7sync_sku ) ) );
+		if ( count( $conditions ) > 1 ) {
+			// Same search as above, company filter and all, but on the template.
+			$erp7sync_template_conditions = $conditions;
+			array_unshift( $erp7sync_fallbacks, $erp7sync_template_conditions );
+		}
+		foreach ( $erp7sync_fallbacks as $erp7sync_conditions ) {
+			$erp7sync_templates = $this->search_records( 'product.template', $erp7sync_conditions, 1 );
+			if ( is_wp_error( $erp7sync_templates ) || empty( $erp7sync_templates ) || ! is_array( $erp7sync_templates ) ) {
+				continue;
+			}
+			$erp7sync_variant = $this->resolve_variant_id_from_template( absint( $erp7sync_templates[0] ) );
+			if ( $erp7sync_variant ) {
+				$this->logger->info(
+					sprintf( 'Product with SKU "%s" found on template %d (its variant carries no reference)', $erp7sync_sku, absint( $erp7sync_templates[0] ) ),
+					'api'
+				);
+				return absint( $erp7sync_variant );
+			}
+		}
+
+		// Last resort before creating a duplicate: the same variant search without
+		// the company filter.
+		if ( count( $conditions ) > 1 ) {
+			$erp7sync_any_company = $this->search_records( 'product.product', array( array( $sku_field, '=', $erp7sync_sku ) ), 1 );
+			if ( ! is_wp_error( $erp7sync_any_company ) && ! empty( $erp7sync_any_company ) && is_array( $erp7sync_any_company ) ) {
+				$this->logger->info( sprintf( 'Product with SKU "%s" found in another company (ID: %d)', $erp7sync_sku, absint( $erp7sync_any_company[0] ) ), 'api' );
+				return absint( $erp7sync_any_company[0] );
+			}
+		}
+
+		return null;
 	}
 
 	/**
@@ -3804,7 +4094,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// First, try to find existing product
 		$existing_product_id = $this->find_product_in_odoo_by_sku( $sku );
+		if ( ! $existing_product_id ) {
+			// Odoo's answer was empty; use the id this store created last time.
+			$existing_product_id = $this->recall_service_product_id( $sku );
+		}
 		if ( $existing_product_id ) {
+			$this->remember_service_product_id( $sku, $existing_product_id );
 			$this->logger->info( sprintf( 'Discount product with SKU "%s" already exists (ID: %d)', $sku, $existing_product_id ), 'api' );
 			return $existing_product_id;
 		}
@@ -3886,6 +4181,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
+		$this->remember_service_product_id( $sku, $product_id );
 		$this->logger->info( sprintf( 'Discount product created successfully: template=%d, variant=%d, SKU="%s"', $template_id, $product_id, $sku ), 'api' );
 		
 		return $product_id;
@@ -3905,7 +4201,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// First, try to find existing product
 		$existing_product_id = $this->find_product_in_odoo_by_sku( $sku );
+		if ( ! $existing_product_id ) {
+			// Odoo's answer was empty; use the id this store created last time.
+			$existing_product_id = $this->recall_service_product_id( $sku );
+		}
 		if ( $existing_product_id ) {
+			$this->remember_service_product_id( $sku, $existing_product_id );
 			$this->logger->info( sprintf( 'Shipping product with SKU "%s" already exists (ID: %d)', $sku, $existing_product_id ), 'api' );
 			return $existing_product_id;
 		}
@@ -3986,6 +4287,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
+		$this->remember_service_product_id( $sku, $product_id );
 		$this->logger->info( sprintf( 'Shipping product created successfully: template=%d, variant=%d, SKU="%s"', $template_id, $product_id, $sku ), 'api' );
 		
 		return $product_id;
@@ -4005,7 +4307,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$existing_product_id = $this->find_product_in_odoo_by_sku( $sku );
+		if ( ! $existing_product_id ) {
+			// Odoo's answer was empty; use the id this store created last time.
+			$existing_product_id = $this->recall_service_product_id( $sku );
+		}
 		if ( $existing_product_id ) {
+			$this->remember_service_product_id( $sku, $existing_product_id );
 			$this->logger->info( sprintf( 'Shipping product with SKU "%s" already exists (ID: %d)', $sku, $existing_product_id ), 'api' );
 			return $existing_product_id;
 		}
@@ -4073,6 +4380,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
+		$this->remember_service_product_id( $sku, $product_id );
 		$this->logger->info( sprintf( 'Shipping service product created: variant=%d, name="%s", SKU="%s"', $product_id, $product_name, $sku ), 'api' );
 		return $product_id;
 	}
@@ -4158,14 +4466,20 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 			
 			// Find the tax rate details from WooCommerce tax rates
-			$tax_rate = WC_Tax::_get_tax_rate( $clean_tax_rate_id );
+			// WC_Tax::_get_tax_rate() returns the database row: tax_rate,
+			// tax_rate_name and so on. This read 'rate' and 'name', keys that row
+			// never has, so every lookup failed, the loop hit `continue`, and
+			// find_odoo_tax_by_rate() was never reached — automatic WooCommerce ->
+			// Odoo tax mapping could not work on any store. Both spellings are
+			// accepted so a caller passing a normalised array still works.
+			$tax_rate = erp7sync_normalize_wc_tax_rate( WC_Tax::_get_tax_rate( $clean_tax_rate_id ) );
 			if ( ! $tax_rate || ! isset( $tax_rate['rate'] ) ) {
 				// Try alternative method: get from order tax items
 				$order_tax_items = $order->get_items( 'tax' );
 				foreach ( $order_tax_items as $tax_item ) {
 					$tax_item_rate_id = $tax_item->get_rate_id();
 					if ( $tax_item_rate_id == $clean_tax_rate_id ) {
-						$tax_rate = WC_Tax::_get_tax_rate( $tax_item_rate_id );
+						$tax_rate = erp7sync_normalize_wc_tax_rate( WC_Tax::_get_tax_rate( $tax_item_rate_id ) );
 						break;
 					}
 				}
@@ -4270,6 +4584,27 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 	
 	/**
+	 * Unit of measure field on sale.order.line for this Odoo.
+	 *
+	 * Odoo 19 renamed product_uom to product_uom_id, in the same release that
+	 * renamed tax_id to tax_ids, so an unknown version follows the tax field
+	 * answer instead of asking Odoo a second time.
+	 *
+	 * @return string product_uom_id or product_uom.
+	 */
+	protected function get_uom_field_name_for_sale_order_line() {
+		$version = $this->get_effective_odoo_version();
+		$major   = isset( $version['major'] ) ? absint( $version['major'] ) : 0;
+		if ( $major >= 19 ) {
+			return 'product_uom_id';
+		}
+		if ( $major > 0 ) {
+			return 'product_uom';
+		}
+		return 'tax_ids' === $this->get_tax_field_name_for_sale_order_line() ? 'product_uom_id' : 'product_uom';
+	}
+
+	/**
 	 * Get the correct tax field name for sale.order.line based on Odoo version.
 	 *
 	 * @return string|null Field name ('tax_id' or 'tax_ids') or null if cannot determine.
@@ -4291,11 +4626,19 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// 4 req/s budget, for an answer that cannot change between orders.
 		$erp7sync_version_info = $this->get_effective_odoo_version();
 		$erp7sync_major        = isset( $erp7sync_version_info['major'] ) ? absint( $erp7sync_version_info['major'] ) : 0;
-		if ( $erp7sync_major > 0 ) {
-			// Renamed in Odoo 19: sale.order.line.tax_id became tax_ids.
-			$cached_field_name = $erp7sync_major >= 19 ? 'tax_ids' : 'tax_id';
+		if ( $erp7sync_major >= 19 ) {
+			// Proven live: Odoo 19 rejects tax_id with "Invalid field".
+			$cached_field_name = 'tax_ids';
 			return $cached_field_name;
 		}
+		if ( $erp7sync_major > 0 && $erp7sync_major <= 17 ) {
+			$cached_field_name = 'tax_id';
+			return $cached_field_name;
+		}
+		// Major 18 (or unknown): the rename may already apply there, and no 18
+		// instance has been available to prove it either way — so fall through
+		// to the probe below and let the instance answer for itself. The result
+		// is remembered in a transient, so it costs one call per install.
 
 		// Version unknown: fall back to asking Odoo, but remember the answer
 		// across requests so it costs one call per install, not one per order.
@@ -4956,6 +5299,474 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * The fields the product import reads for each template.
+	 *
+	 * Single source of truth so prefetch_templates() asks for exactly what the
+	 * per-product path needs; a prefetched row missing any of them is rejected
+	 * and re-read live, which would silently undo the batching.
+	 *
+	 * @return array
+	 */
+	public function get_product_import_template_fields() {
+		return array(
+			'id',
+			'name',
+			'default_code',
+			'barcode',
+			'list_price',
+			'standard_price',
+			'type',
+			'categ_id',
+			'description',
+			'description_sale',
+			'active',
+			'product_variant_count',
+			'product_variant_ids',
+			'attribute_line_ids',
+		);
+	}
+
+	/**
+	 * Company context for a batch prefetch, matching the per-product read.
+	 *
+	 * @return array
+	 */
+	public function get_import_call_options() {
+		$context = $this->get_company_context_for_read();
+		return empty( $context ) ? array() : array( 'context' => $context );
+	}
+
+	/**
+	 * Templates fetched ahead of a bulk import, keyed by template id.
+	 *
+	 * Empty unless prefetch_templates() has been called for the batch in hand.
+	 *
+	 * @var array<int,array>
+	 */
+	protected $erp7sync_template_prefetch = array();
+
+	/**
+	 * Image blobs fetched ahead of a bulk import, keyed by template id.
+	 *
+	 * Held apart from the main record because images are read separately (older
+	 * Odoo instances have no image_* fields, and a failed image read must not
+	 * fail the import).
+	 *
+	 * @var array<int,string>
+	 */
+	protected $erp7sync_image_prefetch = array();
+
+	/**
+	 * Main images for the image step, read a few products per Odoo call.
+	 *
+	 * The step used to read each product's image with its own call, and those
+	 * calls queue behind the connector's per-Odoo request rate — on a catalogue
+	 * with photos that was most of the step's time. plan_featured_image_reads()
+	 * groups the batch by count and by the byte size Odoo reports for each image;
+	 * read_planned_featured_image() fetches a group when its first product comes
+	 * up and hands the rows out one by one, so memory holds one group at a time.
+	 *
+	 * @var array
+	 */
+	protected $erp7sync_featured_plan = array();
+
+	/** @var array<int,int[]> Group index => template IDs. */
+	protected $erp7sync_featured_chunks = array();
+
+	/** @var array<int,array> Template ID => row read for the current group. */
+	protected $erp7sync_featured_rows = array();
+
+	/** @var array<int,bool> Template ID => whether its main image has to be fetched. */
+	protected $erp7sync_featured_needed = array();
+
+	/** @var array<int,int> Template ID => size of its main image in bytes, from the checksum lookup. */
+	protected $erp7sync_image_sizes = array();
+
+	/** @var array<int,string> Template ID => Odoo attachment checksum of the original image. */
+	protected $erp7sync_odoo_image_checksums = array();
+
+	/**
+	 * Variants fetched ahead of a bulk import, keyed by product.product id.
+	 *
+	 * @var array<int,array>
+	 */
+	protected $erp7sync_variant_prefetch = array();
+
+	/**
+	 * The fields the import reads for each variant.
+	 *
+	 * Mirrors the list built inline in import_product_via_callmethod so a batch
+	 * prefetch asks for exactly the same thing; a cached row missing any of
+	 * them is rejected and re-read live.
+	 *
+	 * @param array $warehouses Warehouse ids; when empty the quantity fields
+	 *                          come from product.product directly.
+	 * @return array
+	 */
+	public function get_product_import_variant_fields( $warehouses = array() ) {
+		$fields = array(
+			'id',
+			'name',
+			'default_code',
+			'barcode',
+			'list_price',
+			'lst_price',
+			'price_extra',
+			'standard_price',
+			'active',
+			'product_template_attribute_value_ids',
+		);
+		if ( empty( $warehouses ) ) {
+			$fields[] = 'qty_available';
+			$fields[] = 'virtual_available';
+		}
+		return $fields;
+	}
+
+	/**
+	 * Read every variant of an already-prefetched batch in one call.
+	 *
+	 * The template prefetch has product_variant_ids for the whole batch, so the
+	 * variants can be fetched together rather than one call per template —
+	 * which, after the template reads were batched, was the largest remaining
+	 * cost of an import (80 of 85 calls on a 40-template run).
+	 *
+	 * @param array $fields       Variant fields to read.
+	 * @param array $call_options Context options.
+	 * @return int Number of variants prefetched.
+	 */
+	public function prefetch_variants_for_batch( array $fields = array(), $call_options = array() ) {
+		$ids = array();
+		foreach ( $this->erp7sync_template_prefetch as $row ) {
+			if ( empty( $row['product_variant_ids'] ) || ! is_array( $row['product_variant_ids'] ) ) {
+				continue;
+			}
+			foreach ( $row['product_variant_ids'] as $vid ) {
+				$vid = absint( is_array( $vid ) ? ( $vid[0] ?? 0 ) : $vid );
+				if ( $vid > 0 ) {
+					$ids[ $vid ] = true;
+				}
+			}
+		}
+		$ids = array_keys( $ids );
+		// Variants already held from an earlier pass do not need re-reading.
+		$ids = array_values( array_filter( $ids, function ( $id ) {
+			return ! isset( $this->erp7sync_variant_prefetch[ $id ] );
+		} ) );
+		if ( count( $ids ) < 2 ) {
+			return 0;
+		}
+		if ( empty( $fields ) ) {
+			$fields = $this->get_product_import_variant_fields();
+		}
+
+		$stored = 0;
+		foreach ( array_chunk( $ids, 200 ) as $chunk ) {
+			$rows = $this->call_method(
+				'product.product',
+				'read',
+				array( $chunk, array( 'fields' => array_values( array_unique( $fields ) ) ) ),
+				$call_options,
+				0
+			);
+			if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
+				$this->logger->warning(
+					sprintf( 'Variant prefetch failed for %d ids; falling back to per-template reads.', count( $chunk ) ),
+					'api'
+				);
+				continue;
+			}
+			foreach ( $rows as $row ) {
+				if ( is_array( $row ) && isset( $row['id'] ) ) {
+					$this->erp7sync_variant_prefetch[ absint( $row['id'] ) ] = $row;
+					++$stored;
+				}
+			}
+		}
+		if ( $stored > 0 ) {
+			$this->logger->info( sprintf( 'Variant prefetch: %d variants for the batch.', $stored ), 'api' );
+		}
+		return $stored;
+	}
+
+	/**
+	 * Prefetched variant rows for these ids, or null when the batch cannot
+	 * satisfy all of them with all the fields asked for.
+	 *
+	 * All-or-nothing on purpose: a partial answer would mean merging cached and
+	 * live rows, and the live read is cheap enough that correctness wins.
+	 * Rows are NOT consumed — a variant can belong to more than one read.
+	 *
+	 * @param array $ids    Variant ids.
+	 * @param array $fields Fields the caller needs.
+	 * @return array|null
+	 */
+	protected function take_prefetched_variants( array $ids, array $fields = array() ) {
+		if ( empty( $ids ) || empty( $this->erp7sync_variant_prefetch ) ) {
+			return null;
+		}
+		$out = array();
+		foreach ( $ids as $id ) {
+			$id = absint( $id );
+			if ( ! isset( $this->erp7sync_variant_prefetch[ $id ] ) ) {
+				return null;
+			}
+			$row = $this->erp7sync_variant_prefetch[ $id ];
+			foreach ( $fields as $field ) {
+				if ( 'id' !== $field && ! array_key_exists( $field, $row ) ) {
+					return null;
+				}
+			}
+			$out[] = $row;
+		}
+		return $out;
+	}
+
+	/**
+	 * Fetch a whole batch of templates in two calls instead of two per product.
+	 *
+	 * A bulk import previously cost 2N round trips: one read for the record and
+	 * one for its image, per product, strictly in sequence. Each of those pays a
+	 * fresh TLS handshake because WordPress opens a new connection per request,
+	 * so on a live store 66 calls took 36 seconds while Odoo itself accounted
+	 * for about 12 of them. Odoo is happy to read many ids at once, so the same
+	 * work is two calls for the entire batch.
+	 *
+	 * Best-effort by design: anything not prefetched (a failed call, an id the
+	 * batch missed) simply falls through to the original per-product read, so a
+	 * prefetch failure costs speed and never correctness.
+	 *
+	 * @param array $template_ids  Odoo product.template ids.
+	 * @param array $fields        Fields to read for each template.
+	 * @param bool  $include_images Also fetch image_1920 for the batch.
+	 * @param array $call_options  Context options (company, etc.) to pass through.
+	 * @return int Number of templates successfully prefetched.
+	 */
+	public function prefetch_templates( array $template_ids, array $fields = array(), $include_images = true, $call_options = array() ) {
+		$ids = array_values( array_unique( array_filter( array_map( 'absint', $template_ids ) ) ) );
+
+		// Anything still sitting in the cache from an earlier pass does not need
+		// fetching again. This matters in the real import flow, not the tests:
+		// a batch cut short by the time budget is saved with its remainder, and
+		// the next request prefetches that remainder — which is still held here,
+		// unconsumed. Without this filter those templates were read from Odoo
+		// once per resumed pass.
+		$ids = array_values( array_filter( $ids, function ( $id ) {
+			return ! isset( $this->erp7sync_template_prefetch[ $id ] );
+		} ) );
+
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+
+		$read_options = array();
+		if ( ! empty( $fields ) ) {
+			$read_options['fields'] = array_values( array_unique( $fields ) );
+		}
+
+		$rows = $this->call_method(
+			'product.template',
+			'read',
+			array( $ids, $read_options ),
+			$call_options,
+			0
+		);
+		if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
+			$this->logger->warning(
+				sprintf(
+					'Template prefetch failed for %d ids (%s); falling back to per-product reads.',
+					count( $ids ),
+					is_wp_error( $rows ) ? $rows->get_error_message() : 'unexpected response'
+				),
+				'api'
+			);
+			return 0;
+		}
+
+		$stored = 0;
+		foreach ( $rows as $row ) {
+			if ( is_array( $row ) && isset( $row['id'] ) ) {
+				$this->erp7sync_template_prefetch[ absint( $row['id'] ) ] = $row;
+				++$stored;
+			}
+		}
+
+		if ( $include_images && $stored > 0 ) {
+			$image_field = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
+			$images = $this->call_method(
+				'product.template',
+				'read',
+				array( $ids, array( 'fields' => array( $image_field ) ) ),
+				$call_options,
+				0
+			);
+			if ( ! is_wp_error( $images ) && is_array( $images ) ) {
+				foreach ( $images as $row ) {
+					if ( is_array( $row ) && isset( $row['id'] ) ) {
+						$blob = function_exists( 'erp7sync_odoo_row_image_base64' ) ? erp7sync_odoo_row_image_base64( $row ) : ( isset( $row['image_1920'] ) ? erp7sync_odoo_binary_base64( $row['image_1920'] ) : '' );
+						if ( '' !== $blob ) {
+							$this->erp7sync_image_prefetch[ absint( $row['id'] ) ] = $blob;
+						}
+					}
+				}
+			}
+			// An image failure is not an import failure: the per-product path
+			// will try again for anything missing here.
+		}
+
+		$this->logger->info(
+			sprintf( 'Template prefetch: %d of %d templates in 2 calls instead of %d.', $stored, count( $ids ), count( $ids ) * ( $include_images ? 2 : 1 ) ),
+			'api'
+		);
+		return $stored;
+	}
+
+	/**
+	 * Drop the prefetch caches. Call when a batch finishes so a long-running
+	 * process does not hold a whole catalogue in memory.
+	 *
+	 * @return void
+	 */
+	public function clear_template_prefetch() {
+		$this->erp7sync_template_prefetch = array();
+		$this->erp7sync_image_prefetch = array();
+		$this->erp7sync_variant_prefetch = array();
+	}
+
+	/**
+	 * A prefetched template record, or null when the batch did not include it.
+	 *
+	 * Consumed once: a record handed out here is removed, so memory falls as the
+	 * batch is processed and a re-import within the same run re-reads live.
+	 *
+	 * @param int   $template_id Template id.
+	 * @param array $fields      Fields the caller needs; a cached row missing any
+	 *                           of them is rejected so the caller reads live.
+	 * @return array|null
+	 */
+	protected function take_prefetched_template( $template_id, array $fields = array() ) {
+		$template_id = absint( $template_id );
+		if ( ! isset( $this->erp7sync_template_prefetch[ $template_id ] ) ) {
+			return null;
+		}
+		$row = $this->erp7sync_template_prefetch[ $template_id ];
+		foreach ( $fields as $field ) {
+			if ( 'id' !== $field && ! array_key_exists( $field, $row ) ) {
+				return null;
+			}
+		}
+		unset( $this->erp7sync_template_prefetch[ $template_id ] );
+		return $row;
+	}
+
+	/**
+	 * Whether this template is in the prefetch cache, without consuming it.
+	 *
+	 * Used to skip the "is this id really a template?" probe: holding the
+	 * record already answers that question.
+	 *
+	 * @param int $template_id Template id.
+	 * @return bool
+	 */
+	protected function has_prefetched_template( $template_id ) {
+		return isset( $this->erp7sync_template_prefetch[ absint( $template_id ) ] );
+	}
+
+	/**
+	 * A prefetched image blob, or null. Consumed like the template record.
+	 *
+	 * @param int $template_id Template id.
+	 * @return string|null
+	 */
+	protected function take_prefetched_image( $template_id ) {
+		$template_id = absint( $template_id );
+		if ( ! array_key_exists( $template_id, $this->erp7sync_image_prefetch ) ) {
+			return null;
+		}
+		$blob = $this->erp7sync_image_prefetch[ $template_id ];
+		unset( $this->erp7sync_image_prefetch[ $template_id ] );
+		return $blob;
+	}
+
+	/**
+	 * Whether any local product is already linked to this Odoo template.
+	 *
+	 * Checks both link keys the plugin has ever written (product import uses
+	 * _odoo_product_id, order import _erp7sync_product_id). get_posts, not
+	 * wc_get_products: the latter silently drops raw meta_query.
+	 *
+	 * @param int $template_id Odoo product.template id.
+	 * @return bool
+	 */
+	protected function template_already_imported( $template_id ) {
+		$template_id = absint( $template_id );
+		if ( $template_id <= 0 ) {
+			return false;
+		}
+		$found = get_posts(
+			array(
+				'post_type'      => 'product',
+				'post_status'    => 'any',
+				'posts_per_page' => 1,
+				'fields'         => 'ids',
+				'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+					'relation' => 'OR',
+					array(
+						'key'   => '_odoo_product_id',
+						'value' => (string) $template_id,
+					),
+					array(
+						'key'   => '_erp7sync_product_id',
+						'value' => (string) $template_id,
+					),
+				),
+			)
+		);
+		return ! empty( $found );
+	}
+
+	/**
+	 * Look for a sale order this WooCommerce order already created in Odoo.
+	 *
+	 * Exports stamp origin with 'Woo #<order id>' (see prepare_order_data), so
+	 * that field is the durable link when the local sync meta is missing. Only
+	 * non-cancelled orders count: a cancelled Odoo order is not a duplicate to
+	 * adopt, and re-exporting over it is the intended behaviour.
+	 *
+	 * @param int $order_id WooCommerce order ID.
+	 * @param string $client_ref The order's client_order_ref as the connector path stamps it (optional).
+	 * @return int Odoo sale.order ID, or 0 when none found or the lookup failed.
+	 */
+	protected function find_existing_odoo_order_by_origin( $order_id, $client_ref = '' ) {
+		// origin is this path's stamp. client_order_ref is the connector path's:
+		// an order created there before it also wrote origin carries only that,
+		// and a check blind to it let one WooCommerce order become two Odoo
+		// orders. Asked one after the other, stopping at the first match.
+		$lookups = array( array( 'origin', '=', 'Woo #' . absint( $order_id ) ) );
+		if ( '' !== (string) $client_ref ) {
+			$lookups[] = array( 'client_order_ref', '=', (string) $client_ref );
+		}
+		foreach ( $lookups as $lookup ) {
+			$result = $this->search_records(
+				'sale.order',
+				array(
+					$lookup,
+					array( 'state', '!=', 'cancel' ),
+				),
+				1
+			);
+			if ( is_wp_error( $result ) ) {
+				$this->logger->warning( sprintf( 'Order %d: Pre-create duplicate check failed (%s); proceeding with create.', $order_id, $result->get_error_message() ), 'order' );
+				return 0;
+			}
+			if ( is_array( $result ) && ! empty( $result[0] ) ) {
+				return absint( $result[0] );
+			}
+		}
+		return 0;
+	}
+
+	/**
 	 * Call a middleware REST endpoint directly (non-callmethod).
 	 *
 	 * @param string $method  HTTP method.
@@ -5033,7 +5844,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Bounded at one re-auth: if a fresh token is refused as well, the problem
 		// is the credentials, and retrying would only spin.
 		if ( 401 === $status_code && $retry_count < 1 ) {
-			$this->logger->info( 'Middleware returned 401; clearing token and re-authenticating once', 'api' );
+			$this->logger->info( 'The connector asked this site to sign in again; retrying once.', 'api' );
 			$this->token = '';
 			delete_option( 'erp7sync_api_token' );
 			return $this->middleware_request( $method, $endpoint, $data, $queue, $retry_count + 1 );
@@ -5653,8 +6464,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 */
 	public function import_product( $template_id, $warehouses = array(), $quantity_type = 'available' ) {
 		// The per-record import read is the metered event on the free tier —
-		// one imported product = one product credit (server-enforced).
-		$this->set_intent_header( 'X-ERP7-Import-Product', (string) absint( $template_id ) );
+		// one imported product = one product credit (server-enforced). Only a
+		// FIRST import is marked: a template already linked to a local product
+		// is a re-sync, and re-syncs ride free, mirroring the export rule that
+		// only creates consume credits. Otherwise a store whose products keep
+		// changing in Odoo would burn its whole monthly allowance on the same
+		// few products re-importing every hour.
+		if ( ! $this->template_already_imported( $template_id ) ) {
+			$this->set_intent_header( 'X-ERP7-Import-Product', (string) absint( $template_id ) );
+		}
 		try {
 			// Run direct, never queued. X-Queue: 1 makes the connector answer
 			// 202 { success: true, queued: true, message: "Job queued. Poll …" }
@@ -5702,6 +6520,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		// CRITICAL: Check product.template FIRST (prioritize template over variant).
+		//
+		// A batch prefetch has already read this record, and holding it is proof
+		// the id is a template — which is the only thing this probe establishes.
+		// Skipping it removes the third of three per-template reads a bulk
+		// import used to make.
+		if ( $this->has_prefetched_template( $template_id ) ) {
+			return $this->import_product_via_callmethod( $template_id, $warehouses, $quantity_type, $queue );
+		}
+
 		$template_check = $this->call_method(
 			'product.template',
 			'read',
@@ -5832,6 +6659,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				'attribute_line_ids',
 			),
 		);
+		// Fields the field mapping rules import.
+		$read_options['fields'] = array_values( array_unique( array_merge( $read_options['fields'], $this->mapped_import_fields( 'product.template' ) ) ) );
 
 		// Use callmethod to read product.template directly.
 		// Format: [[ids], {fields: [...]}].
@@ -5847,16 +6676,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
-		$template_result = $this->call_method(
-			'product.template',
-			'read',
-			array(
-				array( $template_id ),
-				$read_options,
-			),
-			$call_options,
-			$queue
+		// A bulk import fills this ahead of the loop, turning 2N round trips into
+		// two for the whole batch. A miss falls straight through to the live read.
+		$erp7sync_prefetched = $this->take_prefetched_template(
+			$template_id,
+			isset( $read_options['fields'] ) ? (array) $read_options['fields'] : array()
 		);
+		if ( null !== $erp7sync_prefetched ) {
+			$template_result = array( $erp7sync_prefetched );
+		} else {
+			$template_result = $this->call_method(
+				'product.template',
+				'read',
+				array(
+					array( $template_id ),
+					$read_options,
+				),
+				$call_options,
+				$queue
+			);
+		}
 
 		if ( is_wp_error( $template_result ) ) {
 			$this->logger->error( 'Failed to read product template: ' . $template_result->get_error_message(), 'api' );
@@ -5876,21 +6715,36 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// Optionally fetch template image (base64) for product import.
 		// Done as a separate call so older Odoo instances without image_* fields won't break import.
+		// The setting lives in erp7sync_integration_settings, where the settings
+		// screen saves it. wc_odoo_integration_settings is an old name that never
+		// holds this key, so reading it there always meant "on": with Include
+		// Images off every product still downloaded its image, only to discard it.
 		$unified_settings = get_option( 'wc_odoo_integration_settings', array() );
-		$include_images   = ( $unified_settings['product_import_include_images'] ?? 'yes' ) === 'yes';
+		$include_images   = 'yes' === erp7sync_get_setting( 'product_import_include_images', 'yes' );
 		if ( $include_images ) {
-			$image_result = $this->call_method(
-				'product.template',
-				'read',
-				array(
-					array( $template_id ),
-					array( 'fields' => array( 'image_1920' ) ),
-				),
-				$call_options,
-				$queue
-			);
-			if ( ! is_wp_error( $image_result ) && is_array( $image_result ) && isset( $image_result[0]['image_1920'] ) ) {
-				$product_template['image_1920'] = $image_result[0]['image_1920'];
+			// Prefetched with the batch where possible — this is the second of the
+			// two calls per product that a bulk import used to pay.
+			$erp7sync_prefetched_image = $this->take_prefetched_image( $template_id );
+			if ( null !== $erp7sync_prefetched_image ) {
+				$product_template['image_1920'] = $erp7sync_prefetched_image;
+			} else {
+				$image_field = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
+				$image_result = $this->call_method(
+					'product.template',
+					'read',
+					array(
+						array( $template_id ),
+						array( 'fields' => array( $image_field ) ),
+					),
+					$call_options,
+					$queue
+				);
+				if ( ! is_wp_error( $image_result ) && is_array( $image_result ) && isset( $image_result[0] ) ) {
+					$image_b64 = function_exists( 'erp7sync_odoo_row_image_base64' ) ? erp7sync_odoo_row_image_base64( $image_result[0] ) : '';
+					if ( '' !== $image_b64 ) {
+						$product_template['image_1920'] = $image_b64;
+					}
+				}
 			}
 		}
 
@@ -6027,20 +6881,28 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 				// With warehouses: quantities will be fetched from stock.quant separately
 
+				// Fields the field mapping rules import.
+				$variant_fields = array_values( array_unique( array_merge( $variant_fields, $this->mapped_import_fields( 'product.product' ) ) ) );
+
 				$variant_read_options = array(
 					'fields' => $variant_fields,
 				);
 
-				$variants_result = $this->call_method(
-					'product.product',
-					'read',
-						array(
-							array( $variant_ids_normalized ),
-							$variant_read_options,
-						),
-					$variant_call_options,
-					$queue
-				);
+				// Served from the batch prefetch when the whole set is held with
+				// every field this read needs; otherwise straight to Odoo.
+				$variants_result = $this->take_prefetched_variants( $variant_ids_normalized, $variant_fields );
+				if ( null === $variants_result ) {
+					$variants_result = $this->call_method(
+						'product.product',
+						'read',
+							array(
+								array( $variant_ids_normalized ),
+								$variant_read_options,
+							),
+						$variant_call_options,
+						$queue
+					);
+				}
 
 				if ( ! is_wp_error( $variants_result ) && ! empty( $variants_result ) ) {
 					$variant_ids_for_pricing = array();
@@ -6174,16 +7036,20 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				// Fetch both quantity fields
 				$variant_fields = array( 'qty_available', 'virtual_available' );
 				
-				$variant_result = $this->call_method(
-					'product.product',
-					'read',
-					array(
-						array( $first_variant_id ),
-						array( 'fields' => $variant_fields ),
-					),
-					array(),
-					$queue
-				);
+				// Served from the batch prefetch when held; otherwise read live.
+				$variant_result = $this->take_prefetched_variants( array( $first_variant_id ), $variant_fields );
+				if ( null === $variant_result ) {
+					$variant_result = $this->call_method(
+						'product.product',
+						'read',
+						array(
+							array( $first_variant_id ),
+							array( 'fields' => $variant_fields ),
+						),
+						array(),
+						$queue
+					);
+				}
 
 				if ( ! is_wp_error( $variant_result ) && ! empty( $variant_result ) ) {
 					$variant_data = $variant_result[0];
@@ -6693,9 +7559,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 								'product_uom_qty',
 								'price_unit',
 								'name',
-								'product_uom',
+								// Renamed in Odoo 19 (product_uom_id, tax_ids): the old names fail the read.
+								$this->get_uom_field_name_for_sale_order_line(),
 								'discount',
-								'tax_id',
+								$this->get_tax_field_name_for_sale_order_line(),
 							),
 						),
 						$call_options,
@@ -6780,6 +7647,24 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'success' => true,
 			'data' => $formatted_order,
 		);
+	}
+
+	/**
+	 * Queue a read of several Odoo sale orders, formatted for WooCommerce.
+	 *
+	 * One connector job for the group: the connector reads each Odoo model once
+	 * for all of them and answers with one callback, instead of one job and about
+	 * eight Odoo calls per order. Each order still consumes one order credit.
+	 *
+	 * @param int[] $order_ids Odoo sale.order IDs.
+	 * @return array|WP_Error Job wrapper when queued, or WP_Error.
+	 */
+	public function import_orders_bulk( array $order_ids ) {
+		$ids = array_values( array_unique( array_filter( array_map( 'absint', $order_ids ) ) ) );
+		if ( empty( $ids ) ) {
+			return new WP_Error( 'invalid_order_ids', __( 'No valid order IDs provided', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		return $this->middleware_request( 'POST', '/orders/import/bulk', array( 'order_ids' => $ids ), 1 );
 	}
 
 	/**
@@ -7097,6 +7982,40 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	// (ERP7Sync_API_JSON2_Pro): product export/import plumbing, attributes,
 	// variants, stock, and image export.
 	// -----------------------------------------------------------------------
+
+	/**
+	 * Add a variant's mapped custom fields to its product.product write.
+	 *
+	 * The template gets its mapped fields where $vals is built; variants are
+	 * written separately, so without this a field mapping rule on the Odoo
+	 * variant model never reached Odoo from a store that syncs over JSON-2.
+	 * Same rule as the template: never over a key the sync computed itself.
+	 *
+	 * @param array      $vals          The product.product values about to be written.
+	 * @param array|null $custom_fields Mapped fields from prepare_product_data().
+	 * @param int        $woo_id        WooCommerce product or variation ID, for the log.
+	 * @return array
+	 */
+	private function merge_variant_custom_fields( array $vals, $custom_fields, $woo_id ) {
+		if ( empty( $custom_fields ) || ! is_array( $custom_fields ) ) {
+			return $vals;
+		}
+		$applied = 0;
+		foreach ( $custom_fields as $field => $value ) {
+			if ( array_key_exists( $field, $vals ) ) {
+				continue;
+			}
+			$vals[ $field ] = $value;
+			$applied++;
+		}
+		if ( $applied && $this->logger ) {
+			$this->logger->info(
+				sprintf( 'WooCommerce #%d: applying %d custom mapped field(s) to product.product', absint( $woo_id ), $applied ),
+				'api'
+			);
+		}
+		return $vals;
+	}
 
 	/**
 	 * Build attribute_line_ids for Odoo product template from WooCommerce attributes.
@@ -7722,16 +8641,51 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		return $state;
 	}
 
+	/**
+	 * Odoo fields the field mapping rules need an import to read.
+	 *
+	 * Only fields Odoo is known to have, from the cached field list, are asked
+	 * for: one unknown name makes Odoo reject the whole read, and with it the
+	 * batch. Media fields are left out; the import extras step reads those.
+	 *
+	 * @param string $model product.template or product.product.
+	 * @return string[]
+	 */
+	protected function mapped_import_fields( $model ) {
+		if ( ! function_exists( 'erp7sync_fm_import_fields' ) ) {
+			return array();
+		}
+		$wanted = erp7sync_fm_import_fields( $model, false );
+		if ( empty( $wanted ) ) {
+			return array();
+		}
+		$known = function_exists( 'erp7sync_get_odoo_fields' ) ? erp7sync_get_odoo_fields( $model ) : array();
+		if ( empty( $known ) ) {
+			$this->logger->warning( sprintf( 'Field mapping: the %s field list is unavailable, so mapped fields are not read on this import.', $model ), 'product-import' );
+			return array();
+		}
+		return array_values( array_intersect( $wanted, array_keys( $known ) ) );
+	}
+
 	public function import_products_bulk( $template_ids ) {
 		$template_ids = is_array( $template_ids ) ? array_values( array_unique( array_filter( array_map( 'absint', $template_ids ) ) ) ) : array();
 		if ( empty( $template_ids ) ) {
 			return new WP_Error( 'invalid_template_ids', __( 'No valid product template IDs provided', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		// Ask for images only when the store imports them. Odoo returns image_1920
-		// as base64, so a batch of 25 can be tens of megabytes — worth fetching
-		// when it is wanted, worth never touching when it is not.
-		$include_images = 'yes' === erp7sync_get_setting( 'product_import_include_images', 'yes' );
+		// Images do not travel in the import callback. Odoo returns image_1920 as
+		// base64, so ten products with real photos make a callback of several
+		// megabytes, and a store behind nginx's default client_max_body_size (1 MB)
+		// or a low post_max_size turns it away before WordPress sees it. The
+		// callback never lands, its rows wait for ever, and a live store's import
+		// stalled at the same batches on every run. The main image is fetched
+		// afterwards by the import extras step instead, as the response to a
+		// request this site makes, which those limits do not apply to.
+		//
+		// erp7sync_import_images_inline restores the single pass for a store whose
+		// server is known to accept large requests.
+		$include_images = 'yes' === erp7sync_get_setting( 'product_import_include_images', 'yes' )
+			&& erp7sync_import_images_inline();
 
 		// Images are the most expensive thing this integration moves: Odoo returns
 		// them base64, so re-fetching one that has not changed wastes the transfer
@@ -7747,16 +8701,34 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$image_state = $this->collect_image_state_for_templates( $template_ids );
 		}
 
-		return $this->middleware_request(
-			'POST',
-			'/products/import/bulk',
-			array(
-				'template_ids'   => $template_ids,
-				'include_images' => $include_images,
-				'image_state'    => (object) $image_state,
-			),
-			1
+		// Price and stock are not asked for: the product import does not write
+		// them, the inventory sync owns them, and a field nobody reads is payload
+		// on every template and every variant of every batch. A connector that
+		// predates this flag ignores it and returns the fields anyway, which is
+		// harmless — they are simply unused.
+		$body = array(
+			'template_ids'    => $template_ids,
+			'include_images'  => $include_images,
+			'image_field'     => function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920',
+			'image_state'     => (object) $image_state,
+			'include_pricing' => false,
+			// Which products have a main image, and which one, so the image step
+			// only downloads what is new. Ignored by a connector that predates it.
+			'image_checksums' => ! $include_images && function_exists( 'erp7sync_deferred_image_import_enabled' ) && erp7sync_deferred_image_import_enabled(),
 		);
+
+		// Fields the field mapping rules import. A connector that predates this
+		// ignores it and the mapped fields simply are not read.
+		$extra_template = $this->mapped_import_fields( 'product.template' );
+		$extra_variant  = $this->mapped_import_fields( 'product.product' );
+		if ( ! empty( $extra_template ) || ! empty( $extra_variant ) ) {
+			$body['extra_fields'] = array(
+				'template' => $extra_template,
+				'variant'  => $extra_variant,
+			);
+		}
+
+		return $this->middleware_request( 'POST', '/products/import/bulk', $body, 1 );
 	}
 
 	public function import_inventory_bulk( $template_ids, $warehouses = array(), $quantity_type = 'available' ) {
@@ -8099,6 +9071,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					
 					$this->logger->info( sprintf( '[Variant] Updating variant %d: SKU "%s", lst_price %.2f (from WC variation %d)', $variation_id, $variation_sku, $variant_price, $woo_variation_id ), 'api' );
 					
+					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					
 					if ( is_wp_error( $update_result ) ) {
@@ -8160,6 +9133,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							}
 						}
 					}
+					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					if ( ! is_wp_error( $update_result ) ) {
 						$this->logger->info( sprintf( '[Variant] Retry: updated variant %d with SKU "%s" and lst_price %.2f', $variation_id, $variation_sku, $variant_price ), 'api' );
@@ -8232,6 +9206,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 									}
 								}
 							}
+							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
 								$this->logger->info( sprintf( '[Variant] By-index: variant %d → SKU "%s", lst_price %s (woo_id %d)', $odoo_variant_id, $variation_sku, $variation_price, $woo_variation_id ), 'api' );
@@ -8269,6 +9244,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 									}
 								}
 							}
+							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
 								$this->logger->info( sprintf( '[Variant] By-index: variant %d → SKU "%s", lst_price %.2f', $odoo_variant_id, $variation_sku, $variation_price ), 'api' );
@@ -8332,6 +9308,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				);
 				$variant_update_data[ $sku_field ] = $sku;
 				
+				$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $product_data['variant_custom_fields'] ?? null, $product->get_id() );
 				$this->update_record( 'product.product', $variant_id, $variant_update_data );
 				$this->logger->info( sprintf( 'Updated variant %d for product %d', $variant_id, $product->get_id() ), 'api' );
 				if ( $simple_price > 0 ) {
@@ -8675,15 +9652,34 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return array();
 		}
 
-		$fields = $this->detect_ecommerce_fields();
-		if ( is_wp_error( $fields ) ) {
-			return $fields;
-		}
-
 		$settings = get_option( 'erp7sync_integration_settings', array() );
 		$settings = is_array( $settings ) ? $settings : array();
 		$want_description = 'yes' === ( isset( $settings['product_import_ecommerce_description'] ) ? $settings['product_import_ecommerce_description'] : 'no' );
 		$want_gallery     = 'yes' === ( isset( $settings['product_import_ecommerce_gallery'] ) ? $settings['product_import_ecommerce_gallery'] : 'no' );
+		$want_image       = function_exists( 'erp7sync_deferred_image_import_enabled' ) && erp7sync_deferred_image_import_enabled();
+		$want_media       = function_exists( 'erp7sync_fm_media_import_enabled' ) && erp7sync_fm_media_import_enabled();
+
+		if ( function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run() ) {
+			$want_description = false;
+			$want_image       = 'yes' === ( isset( $settings['product_import_include_images'] ) ? $settings['product_import_include_images'] : 'yes' );
+		}
+
+		$fields = array(
+			'description' => '',
+			'gallery'     => '',
+		);
+		if ( $want_description || $want_gallery ) {
+			$detected = $this->detect_ecommerce_fields();
+			if ( is_wp_error( $detected ) ) {
+				// The main image does not need the eCommerce module; only the
+				// eCommerce half is lost when detection fails.
+				if ( ! $want_image ) {
+					return $detected;
+				}
+			} else {
+				$fields = $detected;
+			}
+		}
 
 		$read = array( 'id' );
 		if ( $want_description && '' !== $fields['description'] ) {
@@ -8691,6 +9687,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		if ( $want_gallery && '' !== $fields['gallery'] ) {
 			$read[] = $fields['gallery'];
+		}
+		if ( $want_image || $want_media ) {
+			$read[] = 'write_date';
 		}
 
 		// Nothing enabled, or the module is absent: no template needs anything.
@@ -8707,6 +9706,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $rows ) ) {
 			return $rows;
 		}
+
+		$image_state     = ( $want_image || $want_media ) ? $this->collect_deferred_image_state( $template_ids ) : array();
+		$update_existing = 'yes' === erp7sync_get_setting( 'product_import_update', 'no' )
+			|| ( function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run() );
+		// One lookup for the batch says which templates have an image and which
+		// one; null when Odoo did not answer, and the write_date rule applies.
+		$checksums       = $want_image ? $this->fetch_image_checksums( $template_ids ) : null;
+		$this->erp7sync_odoo_image_checksums = is_array( $checksums ) ? $checksums : array();
+		$image_field     = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
 
 		// A template Odoo did not return no longer exists; nothing to import.
 		$needs = array_fill_keys( $template_ids, false );
@@ -8727,11 +9735,194 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( ! $has && $want_gallery && '' !== $fields['gallery'] && ! empty( $row[ $fields['gallery'] ] ) ) {
 				$has = true;
 			}
+			if ( $want_image ) {
+				$tpl_state  = isset( $image_state[ $tid ] ) ? $image_state[ $tid ] : null;
+				$image_need = is_array( $checksums )
+					? $this->image_download_needed( $tpl_state, $checksums[ $tid ] ?? '', $update_existing )
+					: $this->deferred_image_needed(
+						$tpl_state,
+						isset( $row['write_date'] ) && is_string( $row['write_date'] ) ? trim( $row['write_date'] ) : '',
+						$update_existing
+					);
+				// Switching size on Media re-fetches even when the original is unchanged.
+				if ( ! $image_need && $update_existing && is_array( $tpl_state ) && ! empty( $tpl_state['has_image'] ) ) {
+					$stored_size = (string) ( $tpl_state['image_size'] ?? '' );
+					if ( '' === $stored_size ) {
+						$stored_size = 'image_1920';
+					}
+					if ( $stored_size !== $image_field ) {
+						$image_need = true;
+					}
+				}
+				// Kept for the image reads that follow: only these are fetched.
+				$this->erp7sync_featured_needed[ $tid ] = $image_need;
+				$has = $has || $image_need;
+			}
+			// Media from field mapping rules: re-read whenever Odoo changed the
+			// template since the media was last read.
+			if ( ! $has && $want_media ) {
+				$media_state = isset( $image_state[ $tid ] ) ? $image_state[ $tid ] : null;
+				$odoo_date   = isset( $row['write_date'] ) && is_string( $row['write_date'] ) ? trim( $row['write_date'] ) : '';
+				$has         = ! is_array( $media_state ) || '' === $odoo_date || $odoo_date !== (string) $media_state['media_write_date'];
+			}
 
 			$needs[ $tid ] = $has;
 		}
 
 		return $needs;
+	}
+
+	/**
+	 * Whether a product's main image has to be fetched from Odoo.
+	 *
+	 * Odoo has no image-only change date, so the template's write_date stands in
+	 * for it: an image is re-read when the template changed since the image was
+	 * last read. A product with no image in Odoo is read once per change, not on
+	 * every run. An existing image is only replaced when updates are allowed,
+	 * the same rule the in-callback import followed.
+	 *
+	 * @param array|null $state           has_image + image_write_date, or null when not linked yet.
+	 * @param string     $odoo_write_date Template write_date from Odoo.
+	 * @param bool       $update_existing Whether "Update existing products" is on.
+	 * @return bool
+	 */
+	protected function deferred_image_needed( $state, $odoo_write_date, $update_existing ) {
+		if ( ! is_array( $state ) ) {
+			return true;
+		}
+		$seen_this_version = '' !== $odoo_write_date && $odoo_write_date === (string) $state['image_write_date'];
+		if ( empty( $state['has_image'] ) ) {
+			return ! $seen_this_version;
+		}
+		return $update_existing && ! $seen_this_version;
+	}
+
+	/**
+	 * Checksums of the main image of each template, without reading any image.
+	 *
+	 * Odoo stores image_1920 as an attachment that carries a sha1 of its bytes, so
+	 * one small read for the batch says which templates have an image and which
+	 * one. The image step used to download every product's image to find that
+	 * out: on a catalogue where one product in ten had a photo, nine downloads in
+	 * ten came back empty.
+	 *
+	 * @param array $template_ids Odoo product.template IDs.
+	 * @return array<int,string>|null Template ID => checksum ('' when it has no image); null when the lookup failed.
+	 */
+	protected function fetch_image_checksums( array $template_ids ) {
+		$ids = array_values( array_unique( array_filter( array_map( 'absint', $template_ids ) ) ) );
+		if ( empty( $ids ) ) {
+			return array();
+		}
+		$rows = $this->call_method(
+			'ir.attachment',
+			'search_read',
+			array(
+				array(
+					array( 'res_model', '=', 'product.template' ),
+					array( 'res_field', '=', 'image_1920' ),
+					array( 'res_id', 'in', $ids ),
+				),
+				array( 'fields' => array( 'res_id', 'checksum', 'file_size' ) ),
+			)
+		);
+		if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
+			if ( $this->logger ) {
+				$this->logger->warning(
+					'Image checksum lookup failed; checking images by Odoo write date instead: ' . ( is_wp_error( $rows ) ? $rows->get_error_message() : 'unexpected reply' ),
+					'product-import'
+				);
+			}
+			return null;
+		}
+		$checksums = array_fill_keys( $ids, '' );
+		foreach ( $rows as $row ) {
+			$tid = isset( $row['res_id'] ) ? absint( $row['res_id'] ) : 0;
+			if ( $tid && isset( $checksums[ $tid ] ) && ! empty( $row['checksum'] ) && is_string( $row['checksum'] ) ) {
+				$checksums[ $tid ] = strtolower( $row['checksum'] );
+				// Sizes group the image reads that follow without going over a byte cap.
+				$this->erp7sync_image_sizes[ $tid ] = isset( $row['file_size'] ) ? absint( $row['file_size'] ) : 0;
+			}
+		}
+		return $checksums;
+	}
+
+	/**
+	 * Whether a product's main image has to be downloaded, judged by checksum.
+	 *
+	 * The rules of deferred_image_needed(), with the checksum of Odoo's image in
+	 * place of the template's write_date, which moves on any edit: no image in
+	 * Odoo means nothing to fetch (an existing WooCommerce image is left alone),
+	 * and an existing image is replaced only when "Update existing products" is
+	 * on and the image itself changed.
+	 *
+	 * @param array|null $state           has_image + image_checksum, or null when not linked yet.
+	 * @param string     $odoo_checksum   Checksum of Odoo's image, '' when it has none.
+	 * @param bool       $update_existing Whether "Update existing products" is on.
+	 * @return bool
+	 */
+	protected function image_download_needed( $state, $odoo_checksum, $update_existing ) {
+		if ( ! is_array( $state ) ) {
+			return true;
+		}
+		if ( '' === (string) $odoo_checksum ) {
+			return false;
+		}
+		if ( empty( $state['has_image'] ) ) {
+			return true;
+		}
+		return $update_existing && ! hash_equals( (string) ( $state['image_checksum'] ?? '' ), (string) $odoo_checksum );
+	}
+
+	/**
+	 * Image state of the WooCommerce products linked to these templates.
+	 *
+	 * One query for the batch: whether each has a featured image, and the Odoo
+	 * write_date at which its image was last read.
+	 *
+	 * @param array $template_ids Odoo product.template IDs.
+	 * @return array<int,array{has_image:bool,image_write_date:string}>
+	 */
+	protected function collect_deferred_image_state( array $template_ids ) {
+		global $wpdb;
+		$ids = array_values( array_filter( array_map( 'absint', $template_ids ) ) );
+		if ( empty( $ids ) ) {
+			return array();
+		}
+		$ids_sql = implode( ',', $ids );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Integer list built above.
+		$rows = $wpdb->get_results(
+			"SELECT tpl.meta_value AS template_id,
+				MAX( img.meta_value ) AS thumbnail_id,
+				MAX( iwd.meta_value ) AS image_write_date,
+				MAX( mwd.meta_value ) AS media_write_date,
+				MAX( ics.meta_value ) AS image_checksum,
+				MAX( isz.meta_value ) AS image_size
+			 FROM {$wpdb->postmeta} tpl
+			 INNER JOIN {$wpdb->posts} p ON p.ID = tpl.post_id AND p.post_type = 'product' AND p.post_status <> 'trash'
+			 LEFT JOIN {$wpdb->postmeta} img ON img.post_id = tpl.post_id AND img.meta_key = '_thumbnail_id'
+			 LEFT JOIN {$wpdb->postmeta} iwd ON iwd.post_id = tpl.post_id AND iwd.meta_key = '_erp7sync_image_write_date'
+			 LEFT JOIN {$wpdb->postmeta} mwd ON mwd.post_id = tpl.post_id AND mwd.meta_key = '_erp7sync_fm_media_write_date'
+			 LEFT JOIN {$wpdb->postmeta} ics ON ics.post_id = tpl.post_id AND ics.meta_key = '_erp7sync_image_checksum'
+			 LEFT JOIN {$wpdb->postmeta} isz ON isz.post_id = tpl.post_id AND isz.meta_key = '_erp7sync_image_size'
+			 WHERE tpl.meta_key = '_odoo_product_id' AND tpl.meta_value IN ({$ids_sql})
+			 GROUP BY tpl.meta_value",
+			ARRAY_A
+		);
+		$state = array();
+		foreach ( (array) $rows as $row ) {
+			$tid = absint( $row['template_id'] );
+			if ( $tid ) {
+				$state[ $tid ] = array(
+					'has_image'        => absint( $row['thumbnail_id'] ) > 0,
+					'image_write_date' => (string) $row['image_write_date'],
+					'media_write_date' => (string) $row['media_write_date'],
+					'image_checksum'   => strtolower( (string) $row['image_checksum'] ),
+					'image_size'       => (string) $row['image_size'],
+				);
+			}
+		}
+		return $state;
 	}
 
 	/**
@@ -8756,6 +9947,46 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$want_description = 'yes' === ( isset( $settings['product_import_ecommerce_description'] ) ? $settings['product_import_ecommerce_description'] : 'no' );
 		$want_gallery     = 'yes' === ( isset( $settings['product_import_ecommerce_gallery'] ) ? $settings['product_import_ecommerce_gallery'] : 'no' );
 
+		$want_image       = function_exists( 'erp7sync_deferred_image_import_enabled' ) && erp7sync_deferred_image_import_enabled();
+		$want_media       = function_exists( 'erp7sync_fm_media_import_enabled' ) && erp7sync_fm_media_import_enabled();
+
+		if ( function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run() ) {
+			$want_description = false;
+			$want_image       = 'yes' === ( isset( $settings['product_import_include_images'] ) ? $settings['product_import_include_images'] : 'yes' );
+		}
+
+		if ( ! $want_description && ! $want_gallery && ! $want_image && ! $want_media ) {
+			return true;
+		}
+
+		// The main image first: it is what shoppers see in the catalogue, and it
+		// no longer arrives with the product itself.
+		if ( $want_image ) {
+			$result = $this->maybe_import_featured_image( $product, $template_id );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+		}
+
+		// Media from field mapping rules: base64 again, so read here rather than
+		// inside the import callback.
+		if ( $want_media && function_exists( 'erp7sync_fm_import_media' ) ) {
+			$result = erp7sync_fm_import_media(
+				$product,
+				$template_id,
+				function ( $model, $domain, $fields ) {
+					return $this->call_method( $model, 'search_read', array( $domain, array( 'fields' => $fields ) ) );
+				}
+			);
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+			$stamp = $this->call_method( 'product.template', 'read', array( array( $template_id ), array( 'fields' => array( 'write_date' ) ) ) );
+			if ( ! is_wp_error( $stamp ) && isset( $stamp[0]['write_date'] ) && is_string( $stamp[0]['write_date'] ) ) {
+				update_post_meta( $product->get_id(), '_erp7sync_fm_media_write_date', trim( $stamp[0]['write_date'] ) );
+			}
+		}
+
 		if ( ! $want_description && ! $want_gallery ) {
 			return true;
 		}
@@ -8777,6 +10008,204 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( is_wp_error( $result ) ) {
 				return $result;
 			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Group a batch's main image reads into a few Odoo calls.
+	 *
+	 * Templates the checksum check cleared (no image, or the same one) are left
+	 * out: nothing is read for them. A group closes at a count or at a byte size,
+	 * whichever comes first, using the sizes Odoo reported with the checksums; an
+	 * image bigger than the cap gets a group to itself.
+	 *
+	 * @param int[] $template_ids Templates in the order the step will import them.
+	 * @return array<int,int[]> The groups, for inspection.
+	 */
+	public function plan_featured_image_reads( array $template_ids ) {
+		$this->erp7sync_featured_plan   = array();
+		$this->erp7sync_featured_chunks = array();
+		$this->erp7sync_featured_rows   = array();
+
+		$count_cap = max( 1, (int) apply_filters( 'erp7sync_import_image_batch_size', 10 ) );
+		$byte_cap  = max( 1, (int) apply_filters( 'erp7sync_import_image_batch_bytes', 8 * MB_IN_BYTES ) );
+
+		$chunk = array();
+		$bytes = 0;
+		foreach ( array_values( array_unique( array_filter( array_map( 'absint', $template_ids ) ) ) ) as $tid ) {
+			if ( isset( $this->erp7sync_featured_needed[ $tid ] ) && false === $this->erp7sync_featured_needed[ $tid ] ) {
+				continue;
+			}
+			$size = isset( $this->erp7sync_image_sizes[ $tid ] ) ? (int) $this->erp7sync_image_sizes[ $tid ] : 0;
+			if ( $chunk && ( count( $chunk ) >= $count_cap || $bytes + $size > $byte_cap ) ) {
+				$this->erp7sync_featured_chunks[] = $chunk;
+				$chunk = array();
+				$bytes = 0;
+			}
+			$chunk[] = $tid;
+			$bytes  += $size;
+		}
+		if ( $chunk ) {
+			$this->erp7sync_featured_chunks[] = $chunk;
+		}
+		foreach ( $this->erp7sync_featured_chunks as $index => $ids ) {
+			foreach ( $ids as $tid ) {
+				$this->erp7sync_featured_plan[ $tid ] = $index;
+			}
+		}
+		return $this->erp7sync_featured_chunks;
+	}
+
+	/**
+	 * A planned template's image row, reading its whole group on first use.
+	 *
+	 * @param int $template_id Odoo product.template ID.
+	 * @return array|null Rows in the shape of a one-template read, or null when
+	 *                    the template was not planned or its group's read failed
+	 *                    (the caller then reads it alone).
+	 */
+	protected function read_planned_featured_image( $template_id ) {
+		$template_id = absint( $template_id );
+		if ( array_key_exists( $template_id, $this->erp7sync_featured_rows ) ) {
+			$row = $this->erp7sync_featured_rows[ $template_id ];
+			unset( $this->erp7sync_featured_rows[ $template_id ] );
+			return empty( $row ) ? array() : array( $row );
+		}
+		if ( ! isset( $this->erp7sync_featured_plan[ $template_id ] ) ) {
+			return null;
+		}
+
+		$index = $this->erp7sync_featured_plan[ $template_id ];
+		$ids   = isset( $this->erp7sync_featured_chunks[ $index ] ) ? $this->erp7sync_featured_chunks[ $index ] : array( $template_id );
+		foreach ( $ids as $tid ) {
+			unset( $this->erp7sync_featured_plan[ $tid ] );
+		}
+		unset( $this->erp7sync_featured_chunks[ $index ] );
+		// The previous group's leftovers belong to products that were skipped;
+		// dropping them keeps memory to one group of images.
+		$this->erp7sync_featured_rows = array();
+
+		$rows = $this->call_method(
+			'product.template',
+			'read',
+			array(
+				$ids,
+				array( 'fields' => array( 'id', function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920', 'write_date' ) ),
+			)
+		);
+		if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
+			if ( $this->logger ) {
+				$this->logger->warning(
+					sprintf(
+						'Grouped image read for %d product(s) failed, reading them one at a time: %s',
+						count( $ids ),
+						is_wp_error( $rows ) ? $rows->get_error_message() : 'unexpected reply'
+					),
+					'product-import'
+				);
+			}
+			return null;
+		}
+		foreach ( $rows as $row ) {
+			if ( is_array( $row ) && ! empty( $row['id'] ) ) {
+				$this->erp7sync_featured_rows[ absint( $row['id'] ) ] = $row;
+			}
+		}
+		// A template Odoo did not return no longer exists: an empty answer, as a
+		// read of that template alone would give.
+		foreach ( $ids as $tid ) {
+			if ( ! array_key_exists( $tid, $this->erp7sync_featured_rows ) ) {
+				$this->erp7sync_featured_rows[ $tid ] = array();
+			}
+		}
+		return $this->read_planned_featured_image( $template_id );
+	}
+
+	/**
+	 * Set the product's featured image from Odoo's main image.
+	 *
+	 * Read here rather than inside the import callback (see
+	 * import_products_bulk()), in groups when the image step planned them. Unchanged images are not uploaded again, and an
+	 * existing image is only replaced when "Update existing products" is on.
+	 *
+	 * @param WC_Product $product     WooCommerce product.
+	 * @param int        $template_id Odoo product.template ID.
+	 * @return true|WP_Error
+	 */
+	protected function maybe_import_featured_image( $product, $template_id ) {
+		$product_id  = $product->get_id();
+		$template_id = absint( $template_id );
+
+		$force_images = function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run();
+		if ( ! $force_images && 'yes' !== erp7sync_get_setting( 'product_import_update', 'no' ) && has_post_thumbnail( $product_id ) ) {
+			return true;
+		}
+
+		// With the rest of its group when the image step planned one: one call for
+		// several products instead of one each. Otherwise — or when that group's
+		// read failed — this template alone, as before.
+		$rows = $this->read_planned_featured_image( $template_id );
+		if ( null === $rows ) {
+			$rows = $this->call_method(
+				'product.template',
+				'read',
+				array(
+					array( $template_id ),
+					array( 'fields' => array( function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920', 'write_date' ) ),
+				)
+			);
+		}
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		$row        = ( is_array( $rows ) && isset( $rows[0] ) && is_array( $rows[0] ) ) ? $rows[0] : array();
+		$image_b64  = function_exists( 'erp7sync_odoo_row_image_base64' ) ? erp7sync_odoo_row_image_base64( $row ) : ( isset( $row['image_1920'] ) ? erp7sync_odoo_binary_base64( $row['image_1920'] ) : '' );
+		$write_date = ( isset( $row['write_date'] ) && is_string( $row['write_date'] ) ) ? trim( $row['write_date'] ) : '';
+		$image_field = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
+
+		// Odoo sends false for "no image": nothing to set, and the existing
+		// WooCommerce image, if any, is left alone.
+		if ( '' !== $image_b64 ) {
+			$hash = md5( $image_b64 );
+			$prev = (string) get_post_meta( $product_id, '_odoo_image_hash', true );
+			if ( ! ( $prev && hash_equals( $prev, $hash ) && has_post_thumbnail( $product_id ) ) ) {
+				$attach_id = erp7sync_sideload_base64_image( $image_b64, 'odoo-product-' . $template_id . '.jpg', $product_id, 'Odoo Product ' . $template_id );
+				if ( is_wp_error( $attach_id ) ) {
+					return $attach_id;
+				}
+				set_post_thumbnail( $product_id, $attach_id );
+				update_post_meta( $product_id, '_odoo_image_hash', $hash );
+				$this->logger->activity(
+					sprintf( 'Product image imported: %1$s (WooCommerce #%2$d, Odoo template %3$d)', get_the_title( $product_id ), $product_id, $template_id ),
+					'product-import'
+				);
+			}
+		}
+
+		// The checksum Odoo keeps for this image is the sha1 of its original
+		// bytes (image_1920). A smaller import size still uses that checksum so
+		// the next run can skip an unchanged photo. Fall back to hashing the
+		// bytes we downloaded when the lookup did not run.
+		if ( '' !== $image_b64 ) {
+			$odoo_checksum = isset( $this->erp7sync_odoo_image_checksums[ $template_id ] ) ? strtolower( (string) $this->erp7sync_odoo_image_checksums[ $template_id ] ) : '';
+			update_post_meta(
+				$product_id,
+				'_erp7sync_image_checksum',
+				'' !== $odoo_checksum ? $odoo_checksum : sha1( (string) base64_decode( $image_b64 ) ) // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Odoo image data, hashed only.
+			);
+			update_post_meta( $product_id, '_erp7sync_image_size', $image_field );
+		} else {
+			delete_post_meta( $product_id, '_erp7sync_image_checksum' );
+			delete_post_meta( $product_id, '_erp7sync_image_size' );
+		}
+
+		// Recorded whether or not Odoo had an image, so the next run skips this
+		// product until Odoo changes it.
+		if ( '' !== $write_date ) {
+			update_post_meta( $product_id, '_erp7sync_image_write_date', $write_date );
 		}
 
 		return true;
@@ -8857,8 +10286,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return true|WP_Error
 	 */
 	protected function maybe_import_ecommerce_gallery( $product, $template_id ) {
-		$product_id = $product->get_id();
-		$max_images = max( 1, (int) apply_filters( 'erp7sync_gallery_max_images', 20 ) );
+		$product_id  = $product->get_id();
+		$max_images  = max( 1, (int) apply_filters( 'erp7sync_gallery_max_images', 20 ) );
+		$image_field = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
 
 		// Cheap pass: ids, order and write stamps only — no image bytes.
 		$listing = $this->search_read(
@@ -8878,7 +10308,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$listing = is_array( $listing ) ? $listing : array();
 
-		$fingerprint = array();
+		$fingerprint = array( $image_field );
 		foreach ( $listing as $row ) {
 			$fingerprint[] = array(
 				absint( isset( $row['id'] ) ? $row['id'] : 0 ),
@@ -8927,11 +10357,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 			$known = isset( $previous_map[ $odoo_image_id ] ) ? $previous_map[ $odoo_image_id ] : null;
 			$stamp = isset( $row['write_date'] ) ? (string) $row['write_date'] : '';
+			$stored_size = is_array( $known ) && ! empty( $known['image_size'] ) ? (string) $known['image_size'] : 'image_1920';
 
 			$reusable = is_array( $known )
 				&& ! empty( $known['attachment'] )
 				&& isset( $known['write_date'] )
 				&& (string) $known['write_date'] === $stamp
+				&& $stored_size === $image_field
 				&& 'attachment' === get_post_type( absint( $known['attachment'] ) );
 
 			if ( ! $reusable ) {
@@ -8964,7 +10396,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					'read',
 					array(
 						$slice,
-						array( 'fields' => array( 'id', 'image_1920' ) ),
+						array( 'fields' => array( 'id', $image_field ) ),
 					)
 				);
 
@@ -8974,8 +10406,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 				foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 					$row_id = absint( isset( $row['id'] ) ? $row['id'] : 0 );
-					if ( $row_id && isset( $row['image_1920'] ) && is_string( $row['image_1920'] ) && '' !== $row['image_1920'] ) {
-						$blobs[ $row_id ] = $row['image_1920'];
+					$blob   = function_exists( 'erp7sync_odoo_row_image_base64' ) ? erp7sync_odoo_row_image_base64( $row ) : ( isset( $row['image_1920'] ) ? erp7sync_odoo_binary_base64( $row['image_1920'] ) : '' );
+					if ( $row_id && '' !== $blob ) {
+						$blobs[ $row_id ] = $blob;
 					}
 				}
 			}
@@ -9011,6 +10444,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$new_map[ $odoo_image_id ] = array(
 						'attachment' => $attachment_id,
 						'write_date' => $stamp,
+						'image_size' => isset( $wanted[ $odoo_image_id ] ) && ! empty( $known['image_size'] )
+							? (string) $known['image_size']
+							: $image_field,
 					);
 					$gallery_ids[] = $attachment_id;
 					continue;
@@ -9065,6 +10501,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$new_map[ $odoo_image_id ] = array(
 				'attachment' => (int) $attachment_id,
 				'write_date' => $stamp,
+				'image_size' => $image_field,
 			);
 			$gallery_ids[] = (int) $attachment_id;
 		}

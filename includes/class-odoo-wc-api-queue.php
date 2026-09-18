@@ -133,6 +133,79 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
+	 * Enqueue many requests of one type.
+	 *
+	 * The same rules as enqueue() — a disabled flow takes nothing, and a payload
+	 * already active in the queue is not added again — with one lookup for the
+	 * active rows and one INSERT per chunk, instead of two queries per row.
+	 *
+	 * @param string  $type     Request type (e.g. product_import).
+	 * @param array[] $payloads Payloads (e.g. [['template_id' => 7], ...]).
+	 * @return array{inserted:int,skipped:int} Rows added, and payloads already queued.
+	 */
+	public function enqueue_many( $type, array $payloads ) {
+		global $wpdb;
+
+		$result = array(
+			'inserted' => 0,
+			'skipped'  => 0,
+		);
+		if ( empty( $payloads ) ) {
+			return $result;
+		}
+		if ( function_exists( 'erp7sync_flow_enabled' ) && ! erp7sync_flow_enabled( $type ) ) {
+			return $result;
+		}
+
+		$this->ensure_table_exists();
+		$active = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT payload FROM {$this->table} WHERE type = %s AND status IN (%s, %s, %s, %s)",
+				$type,
+				self::STATUS_PENDING,
+				self::STATUS_PROCESSING,
+				self::STATUS_AWAITING_WEBHOOK,
+				self::STATUS_WEBHOOK_RECEIVED
+			)
+		);
+		$seen = array_fill_keys( is_array( $active ) ? $active : array(), true );
+
+		$rows = array();
+		foreach ( $payloads as $payload ) {
+			$json = wp_json_encode( is_array( $payload ) ? $payload : array() );
+			if ( isset( $seen[ $json ] ) ) {
+				++$result['skipped'];
+				continue;
+			}
+			$seen[ $json ] = true;
+			$rows[]        = $json;
+		}
+
+		$now          = current_time( 'mysql' );
+		$max_attempts = max( 1, min( 10, (int) apply_filters( 'erp7sync_queue_max_attempts', 5 ) ) );
+		$chunk        = max( 1, (int) apply_filters( 'erp7sync_queue_insert_chunk', 500 ) );
+		foreach ( array_chunk( $rows, $chunk ) as $slice ) {
+			$placeholders = array();
+			$values       = array();
+			foreach ( $slice as $json ) {
+				$placeholders[] = '(%s, %s, %s, %d, %d, %s, %s)';
+				array_push( $values, $type, $json, self::STATUS_PENDING, 0, $max_attempts, $now, $now );
+			}
+			$sql  = "INSERT INTO {$this->table} (type, payload, status, attempts, max_attempts, created_at, available_at) VALUES " . implode( ', ', $placeholders );
+			$done = $wpdb->query( $wpdb->prepare( $sql, $values ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- placeholders built above.
+			if ( false === $done ) {
+				if ( class_exists( 'ERP7Sync_Logger' ) ) {
+					( new ERP7Sync_Logger() )->error( 'Odoo API Queue bulk enqueue failed: table=' . $this->table . ' error=' . $wpdb->last_error, 'api_queue' );
+				}
+				continue;
+			}
+			$result['inserted'] += (int) $done;
+		}
+
+		return $result;
+	}
+
+	/**
 	 * Check if same type+payload already exists in active queue states.
 	 *
 	 * @param string $type    Request type.
@@ -323,7 +396,7 @@ class ERP7Sync_Api_Queue {
 		$wpdb->query( 'START TRANSACTION' );
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT id, type, payload, attempts, max_attempts FROM {$this->table}
+				"SELECT id, type, payload, attempts, max_attempts, middleware_job_id FROM {$this->table}
 				WHERE type = %s AND status = %s AND available_at <= %s
 				ORDER BY id ASC
 				LIMIT %d
@@ -564,6 +637,42 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
+	 * Rows that sent a request and have waited too long for its callback.
+	 *
+	 * A row parks in awaiting_webhook when the middleware accepts a job; the
+	 * callback normally moves it on within seconds. One that has sat there
+	 * beyond $age_seconds has lost its callback — store fatal during delivery,
+	 * WAF, connector restart — and nothing else ever looks at it again.
+	 *
+	 * @param int $age_seconds How long a row may wait before it counts as stale.
+	 * @param int $limit       Rows per call.
+	 * @return array[] Rows: id, type, middleware_job_id, attempts, max_attempts.
+	 */
+	public function stale_awaiting_webhook( $age_seconds = 300, $limit = 10 ) {
+		global $wpdb;
+
+		$age_seconds = max( 60, (int) $age_seconds );
+		$limit       = max( 1, min( 50, (int) $limit ) );
+
+		// reserved_at is stamped when the row is sent to the middleware, so its
+		// age is exactly how long the callback has been owed.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT id, type, middleware_job_id, attempts, max_attempts FROM {$this->table}
+				 WHERE status = %s AND reserved_at < %s
+				 ORDER BY reserved_at ASC
+				 LIMIT %d",
+				self::STATUS_AWAITING_WEBHOOK,
+				$this->local_mysql( -$age_seconds ),
+				$limit
+			),
+			ARRAY_A
+		);
+
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
 	 * Mark a row as failed.
 	 *
 	 * @param int    $id      Row ID.
@@ -787,6 +896,30 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
+	 * How many rows sit in a status across every type.
+	 *
+	 * count_by_status() requires a type and returns 0 without one, which is
+	 * right for per-flow reporting and wrong for the sweep: a callback outage
+	 * strands rows of every kind at once, and the recovery has to size itself
+	 * to the whole backlog.
+	 *
+	 * @param string $status Row status.
+	 * @return int
+	 */
+	public function count_all_by_status( $status ) {
+		global $wpdb;
+		$status = sanitize_text_field( (string) $status );
+		if ( '' === $status ) {
+			return 0;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		return (int) $wpdb->get_var( $wpdb->prepare(
+			"SELECT COUNT(*) FROM {$this->table} WHERE status = %s",
+			$status
+		) );
+	}
+
+	/**
 	 * Fail rows stuck in awaiting_webhook longer than the given age. Webhooks
 	 * normally arrive within seconds; a row still waiting after several minutes
 	 * means the middleware job died or its callback could not be delivered —
@@ -957,6 +1090,48 @@ class ERP7Sync_Api_Queue {
 	 * @param string|null $type          Optional type filter.
 	 * @return array{requeued:int, failed:int} Counts of affected rows.
 	 */
+	/**
+	 * Rows of a type that are actually moving.
+	 *
+	 * Like count_by_status() over the unfinished statuses, except that a row left
+	 * in "processing" by a stopped run only counts while it is fresh. Three rows
+	 * abandoned mid-pass by a stopped import read as a live import for the
+	 * fifteen minutes until the reaper requeues them — long enough to refuse
+	 * every export the shop owner started, each side reporting the other.
+	 *
+	 * @param string $type           Queue type.
+	 * @param int    $fresh_minutes  How recently a reserved row must have been taken.
+	 * @return int
+	 */
+	public function count_live_work( $type, $fresh_minutes = 2 ) {
+		global $wpdb;
+		$this->ensure_table_exists();
+
+		$type          = sanitize_text_field( (string) $type );
+		$fresh_minutes = max( 1, absint( $fresh_minutes ) );
+		if ( '' === $type ) {
+			return 0;
+		}
+
+		$cutoff = gmdate( 'Y-m-d H:i:s', strtotime( current_time( 'mysql' ) ) - ( $fresh_minutes * MINUTE_IN_SECONDS ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Live queue state.
+		return (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(*) FROM {$this->table}
+				 WHERE type = %s
+				   AND ( status IN ( %s, %s, %s )
+				         OR ( status = %s AND reserved_at IS NOT NULL AND reserved_at >= %s ) )",
+				$type,
+				self::STATUS_PENDING,
+				self::STATUS_AWAITING_WEBHOOK,
+				self::STATUS_WEBHOOK_RECEIVED,
+				self::STATUS_PROCESSING,
+				$cutoff
+			)
+		);
+	}
+
 	public function requeue_stale_processing( $stale_minutes = 15, $type = null ) {
 		global $wpdb;
 		$this->ensure_table_exists();

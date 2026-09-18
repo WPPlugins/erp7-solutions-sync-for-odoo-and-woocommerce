@@ -825,3 +825,346 @@
 		grid-template-columns: 1fr;
 	}
 }
+
+/* ==========================================================================
+   Dashboard — KPIs and the order sync table
+   ========================================================================== */
+.erp7sync-dash {
+	--ed-card: #ffffff;
+	--ed-border: #e4dfe3;
+	--ed-ink: #1d2327;
+	--ed-muted: #646970;
+	--ed-soft: #f8f6f8;
+	--ed-tab: #efe9ee;
+	--ed-accent: #714b67;
+	--ed-ok: #1e7a3c;
+	--ed-ok-bg: #e7f4ea;
+	--ed-bad: #b32d2e;
+	--ed-bad-bg: #fcecec;
+	--ed-info: #1f5fae;
+	--ed-info-bg: #e8f0fb;
+	--ed-wait: #8a5300;
+	--ed-wait-bg: #fff3dc;
+	display: flex;
+	flex-direction: column;
+	gap: 18px;
+	margin-top: 18px;
+	color: var(--ed-ink);
+}
+
+/* KPI tiles: two rows of four. */
+.erp7sync-dash__kpis {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 14px;
+}
+.erp7sync-dash__kpi {
+	min-width: 0;
+	padding: 16px 18px;
+	background: var(--ed-card);
+	border: 1px solid var(--ed-border);
+	border-radius: 10px;
+}
+.erp7sync-dash__kpi-label {
+	margin: 0;
+	font-size: 13px;
+	font-weight: 500;
+	color: var(--ed-muted);
+}
+.erp7sync-dash__kpi-value {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 4px 8px;
+	margin: 12px 0 0;
+	font-size: 18px;
+	font-weight: 600;
+	line-height: 1.3;
+	font-variant-numeric: tabular-nums;
+	color: var(--ed-ink);
+}
+.erp7sync-dash__kpi-value.is-bad { color: var(--ed-bad); }
+.erp7sync-dash__kpi-note {
+	font-size: 12px;
+	font-weight: 400;
+	color: var(--ed-muted);
+}
+.erp7sync-dash__kpi-note a {
+	color: var(--ed-muted);
+	text-decoration: underline;
+	text-underline-offset: 2px;
+}
+@media (max-width: 1100px) {
+	.erp7sync-dash__kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+	.erp7sync-dash__kpis { grid-template-columns: 1fr; }
+}
+
+/* Orders card. */
+.erp7sync-dash__orders {
+	background: var(--ed-card);
+	border: 1px solid var(--ed-border);
+	border-radius: 10px;
+	overflow: hidden;
+}
+.erp7sync-dash__toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px 16px;
+	padding: 12px 16px;
+	background: var(--ed-soft);
+	border-bottom: 1px solid var(--ed-border);
+}
+.erp7sync-dash__toolbar-left,
+.erp7sync-dash__actions,
+.erp7sync-dash__tools {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+}
+.erp7sync-dash__toolbar-left label {
+	font-size: 13px;
+	color: var(--ed-ink);
+}
+.erp7sync-dash__per {
+	min-width: 68px;
+	height: 32px;
+	border-radius: 6px;
+}
+.erp7sync-dash__showing {
+	font-size: 13px;
+	color: var(--ed-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+/* Buttons. Own class rather than .button so wp-admin's button rules never fight it. */
+.erp7sync-dash__btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 32px;
+	padding: 0 12px;
+	font-size: 13px;
+	font-weight: 500;
+	line-height: 1;
+	color: var(--ed-ink);
+	text-decoration: none;
+	background: var(--ed-card);
+	border: 1px solid var(--ed-border);
+	border-radius: 6px;
+	cursor: pointer;
+	-webkit-appearance: none;
+	appearance: none;
+}
+.erp7sync-dash__btn:hover { border-color: #c9c0c7; color: var(--ed-ink); }
+.erp7sync-dash__btn.is-primary {
+	color: #fff;
+	background: var(--ed-ink);
+	border-color: var(--ed-ink);
+}
+.erp7sync-dash__btn.is-primary:hover { background: #32373c; color: #fff; }
+.erp7sync-dash__btn[disabled] { opacity: .6; cursor: default; }
+.erp7sync-dash__btn .dashicons { width: 16px; height: 16px; font-size: 16px; }
+
+.erp7sync-dash__icon-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 30px;
+	height: 30px;
+	padding: 0;
+	color: var(--ed-muted);
+	text-decoration: none;
+	background: var(--ed-card);
+	border: 1px solid var(--ed-border);
+	border-radius: 6px;
+	cursor: pointer;
+	-webkit-appearance: none;
+	appearance: none;
+}
+.erp7sync-dash__icon-btn:hover { color: var(--ed-accent); border-color: #c9c0c7; }
+.erp7sync-dash__icon-btn[disabled] { opacity: .5; cursor: default; }
+.erp7sync-dash__icon-btn .dashicons { width: 18px; height: 18px; font-size: 18px; }
+
+.erp7sync-dash :focus-visible {
+	outline: 2px solid var(--ed-accent);
+	outline-offset: 2px;
+	box-shadow: none;
+}
+
+/* Tabs and the search/sort tools. */
+.erp7sync-dash__tabs-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 10px 16px;
+	border-bottom: 1px solid var(--ed-border);
+}
+.erp7sync-dash__tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+.erp7sync-dash__tab {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 12px;
+	font-size: 13px;
+	font-weight: 500;
+	color: var(--ed-ink);
+	text-decoration: none;
+	border-radius: 6px;
+}
+.erp7sync-dash__tab:hover { background: var(--ed-soft); color: var(--ed-ink); }
+.erp7sync-dash__tab.is-active { background: var(--ed-tab); }
+.erp7sync-dash__tab-count {
+	font-size: 12px;
+	font-weight: 400;
+	color: var(--ed-muted);
+	font-variant-numeric: tabular-nums;
+}
+.erp7sync-dash__search {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+.erp7sync-dash__search[hidden] { display: none; }
+.erp7sync-dash__search input[type="search"] {
+	width: 220px;
+	max-width: 100%;
+	height: 32px;
+	border-radius: 6px;
+}
+
+.erp7sync-dash__notice {
+	margin: 12px 16px 0;
+	padding: 8px 12px;
+	font-size: 13px;
+	border-radius: 6px;
+}
+.erp7sync-dash__notice[hidden] { display: none; }
+.erp7sync-dash__notice.is-success { color: var(--ed-ok); background: var(--ed-ok-bg); }
+.erp7sync-dash__notice.is-error { color: var(--ed-bad); background: var(--ed-bad-bg); }
+
+/* Table. */
+.erp7sync-dash__table-wrap { overflow-x: auto; }
+.erp7sync-dash__table {
+	width: 100%;
+	min-width: 720px;
+	border-collapse: collapse;
+	font-size: 13px;
+}
+.erp7sync-dash__table th {
+	padding: 10px 16px;
+	font-size: 13px;
+	font-weight: 500;
+	text-align: left;
+	color: var(--ed-muted);
+	background: var(--ed-soft);
+	border-bottom: 1px solid var(--ed-border);
+	white-space: nowrap;
+}
+.erp7sync-dash__table td {
+	padding: 11px 16px;
+	vertical-align: middle;
+	border-bottom: 1px solid #f0edf0;
+}
+.erp7sync-dash__table tbody tr:last-child td { border-bottom: 0; }
+.erp7sync-dash__table tbody tr:hover td { background: #fbfafb; }
+.erp7sync-dash__order {
+	font-weight: 600;
+	color: var(--ed-ink);
+	text-decoration: none;
+}
+.erp7sync-dash__order:hover { color: var(--ed-accent); }
+.erp7sync-dash__odoo {
+	color: var(--ed-muted);
+	text-decoration: none;
+	font-variant-numeric: tabular-nums;
+}
+.erp7sync-dash__odoo:hover { color: var(--ed-accent); }
+.erp7sync-dash__odoo .dashicons { width: 14px; height: 14px; font-size: 14px; vertical-align: -2px; }
+.erp7sync-dash__date { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.erp7sync-dash__status {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+.erp7sync-dash__badge,
+.erp7sync-dash__tag {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 1.5;
+	border-radius: 6px;
+	white-space: nowrap;
+}
+.erp7sync-dash__badge.is-success { color: var(--ed-ok); background: var(--ed-ok-bg); }
+.erp7sync-dash__badge.is-failed { color: var(--ed-bad); background: var(--ed-bad-bg); }
+.erp7sync-dash__badge.is-queued { color: var(--ed-wait); background: var(--ed-wait-bg); }
+.erp7sync-dash__tag { color: var(--ed-info); background: var(--ed-info-bg); }
+.erp7sync-dash__err {
+	width: 16px;
+	height: 16px;
+	font-size: 16px;
+	color: var(--ed-bad);
+	cursor: help;
+}
+.erp7sync-dash__row-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+.erp7sync-dash__empty {
+	padding: 36px 16px;
+	text-align: center;
+	color: var(--ed-muted);
+}
+
+/* Pager. */
+.erp7sync-dash__pager {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 10px 16px;
+	border-top: 1px solid var(--ed-border);
+}
+.erp7sync-dash__pager-nav {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 13px;
+	color: var(--ed-muted);
+	font-variant-numeric: tabular-nums;
+}
+.erp7sync-dash__pager-nav .is-disabled {
+	opacity: .45;
+	pointer-events: none;
+}
+.erp7sync-dash__logs-link {
+	font-size: 13px;
+	color: var(--ed-accent);
+}
+
+/* A note on its own line under the value (Products Synced's import/export split). */
+.erp7sync-dash__kpi > .erp7sync-dash__kpi-note {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 12px;
+	margin: 6px 0 0;
+}
+.erp7sync-dash__kpi-note .dashicons { width: 14px; height: 14px; font-size: 14px; vertical-align: -2px; }
+.erp7sync-dash__kpi-note.is-bad,
+.erp7sync-dash__kpi-note.is-bad a { color: var(--ed-bad); }
