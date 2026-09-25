@@ -3671,7 +3671,11 @@ class ERP7Sync_Pro_Settings {
 		// flag is set; mark the run as starting so every admin page shows it
 		// meanwhile. Removed when this request ends however it ends — the responses
 		// below exit, so a finally block would never run.
-		set_transient( 'erp7sync_realtime_sync_preparing', 'products', 10 * MINUTE_IN_SECONDS );
+		if ( function_exists( 'erp7sync_begin_realtime_preparing' ) ) {
+			erp7sync_begin_realtime_preparing( 'products' );
+		} else {
+			set_transient( 'erp7sync_realtime_sync_preparing', 'products', 10 * MINUTE_IN_SECONDS );
+		}
 		register_shutdown_function(
 			static function () {
 				delete_transient( 'erp7sync_realtime_sync_preparing' );
@@ -3850,7 +3854,11 @@ class ERP7Sync_Pro_Settings {
 			return;
 		}
 
-		set_transient( 'erp7sync_realtime_sync_preparing', 'media', 10 * MINUTE_IN_SECONDS );
+		if ( function_exists( 'erp7sync_begin_realtime_preparing' ) ) {
+			erp7sync_begin_realtime_preparing( 'media' );
+		} else {
+			set_transient( 'erp7sync_realtime_sync_preparing', 'media', 10 * MINUTE_IN_SECONDS );
+		}
 		register_shutdown_function(
 			static function () {
 				delete_transient( 'erp7sync_realtime_sync_preparing' );
@@ -3998,7 +4006,11 @@ class ERP7Sync_Pro_Settings {
 		// flag is set; mark the run as starting so every admin page shows it
 		// meanwhile. Removed when this request ends however it ends — the responses
 		// below exit, so a finally block would never run.
-		set_transient( 'erp7sync_realtime_sync_preparing', 'inventory', 10 * MINUTE_IN_SECONDS );
+		if ( function_exists( 'erp7sync_begin_realtime_preparing' ) ) {
+			erp7sync_begin_realtime_preparing( 'inventory' );
+		} else {
+			set_transient( 'erp7sync_realtime_sync_preparing', 'inventory', 10 * MINUTE_IN_SECONDS );
+		}
 		register_shutdown_function(
 			static function () {
 				delete_transient( 'erp7sync_realtime_sync_preparing' );

@@ -1502,7 +1502,6 @@ class ERP7Sync_Settings {
 					</form>
 					<?php $this->render_trust_signals(); ?>
 				<?php endif; ?>
-				<?php $this->render_social_proof(); ?>
 			</footer>
 		</aside>
 		</div>
@@ -1529,37 +1528,6 @@ class ERP7Sync_Settings {
 			echo $erp7sync_compare_html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 			?>
 		</details>
-		<?php
-	}
-
-	/**
-	 * Cross-platform social proof: the team's Shopify app rating.
-	 * Values verified against apps.shopify.com/odoo-integrator — update the
-	 * numbers here when the listing meaningfully changes.
-	 */
-	private function render_social_proof() {
-		$erp7sync_app_icon = ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png';
-		?>
-		<a class="erp7sync-social-proof" href="https://apps.shopify.com/odoo-integrator" target="_blank" rel="noopener noreferrer">
-			<span class="erp7sync-social-proof__badge"><?php esc_html_e( 'Shopify App Store', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-			<img class="erp7sync-social-proof__icon" src="<?php echo esc_url( $erp7sync_app_icon ); ?>" alt="<?php esc_attr_e( 'Odoo Integration app icon', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>" width="44" height="44" />
-			<span class="erp7sync-social-proof__body">
-				<span class="erp7sync-social-proof__rating">
-					<span class="erp7sync-social-proof__stars" aria-hidden="true">★★★★★</span>
-					<strong class="erp7sync-social-proof__score">5.0</strong>
-					<span class="erp7sync-social-proof__count">
-						<?php
-						/* translators: %d: number of reviews */
-						echo esc_html( sprintf( __( '(%d reviews)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 58 ) );
-						?>
-					</span>
-				</span>
-				<span class="erp7sync-social-proof__text">
-					<?php esc_html_e( 'Our Odoo Integration app on the Shopify App Store — built by the same team as this plugin.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-					<span class="screen-reader-text"><?php esc_html_e( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-				</span>
-			</span>
-		</a>
 		<?php
 	}
 

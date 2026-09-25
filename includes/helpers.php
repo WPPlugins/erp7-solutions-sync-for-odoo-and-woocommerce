@@ -320,6 +320,45 @@ function erp7sync_realtime_sync_preparing() {
 }
 
 /**
+ * Mark a run as preparing, and clear the console it is about to write to.
+ *
+ * Collecting what a run will work on happens before anything is queued, and
+ * the console was only cleared once queueing had succeeded. A run that was
+ * stopped — or that never finished collecting — therefore left the previous
+ * run's lines on screen beneath a bar reading 0%, which reads as a run already
+ * well under way rather than one that has not started. The lines are cleared
+ * here instead, at the first moment there is a new run to speak for.
+ *
+ * @param string $type Realtime run type: products | inventory | media.
+ * @return void
+ */
+function erp7sync_begin_realtime_preparing( $type ) {
+	$type = in_array( $type, array( 'products', 'inventory', 'media' ), true ) ? $type : 'products';
+	set_transient( 'erp7sync_realtime_sync_preparing', $type, 10 * MINUTE_IN_SECONDS );
+
+	$notes = array(
+		'media'     => __( 'Collecting products to import images for…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'inventory' => __( 'Collecting products to sync stock and price for…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'products'  => __( 'Collecting products from Odoo…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+	update_option(
+		'erp7sync_realtime_sync_logs',
+		array(
+			array(
+				'time'    => current_time( 'mysql' ),
+				'message' => $notes[ $type ],
+				'type'    => 'info',
+			),
+		),
+		false
+	);
+	update_option( 'erp7sync_realtime_sync_processed', 0, false );
+	update_option( 'erp7sync_realtime_sync_failed', 0, false );
+	update_option( 'erp7sync_realtime_sync_count', 0, false );
+	update_option( 'erp7sync_realtime_sync_remaining', 0, false );
+}
+
+/**
  * Whether a given flow is currently running.
  *
  * @param string $flow Flow key from erp7sync_sync_flows().
@@ -1854,6 +1893,16 @@ function erp7sync_stop_sync_flow( $flow ) {
 		// and a worker holding one must not save it back.
 		set_transient( 'erp7sync_realtime_sync_cancelled', 1, 10 * MINUTE_IN_SECONDS );
 		$deleted += erp7sync_delete_background_batches( 'odoo_wc_realtime_sync' );
+	}
+	if ( in_array( $flow, array( 'realtime_sync', 'product_import' ), true ) ) {
+		// A run stopped while it was still collecting products from Odoo had
+		// queued nothing yet, so everything above found nothing to cancel and
+		// this marker was left behind. It outlives the flag it accompanies by
+		// ten minutes, and the active-sync list synthesises a "Preparing —
+		// collecting products…" row from it on its own: the widget went on
+		// saying "Sync in progress" and Stop could be pressed all afternoon
+		// without changing anything.
+		delete_transient( 'erp7sync_realtime_sync_preparing' );
 	}
 
 	// Mark the store as just-stopped. Work already handed to the connector keeps
@@ -4902,26 +4951,32 @@ function erp7sync_image_import_run() {
  * @return array<int, array{product_id:int, template_id:int}>
  */
 function erp7sync_linked_products_for_image_import() {
-	$ids = get_posts(
-		array(
-			'post_type'      => 'product',
-			'post_status'    => array( 'publish', 'draft', 'pending', 'private' ),
-			'posts_per_page' => -1,
-			'fields'         => 'ids',
-			'no_found_rows'  => true,
-			'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Selects the Odoo-linked set for an admin-started run.
-				array(
-					'key'     => '_odoo_product_id',
-					'compare' => 'EXISTS',
-				),
-			),
-		)
+	global $wpdb;
+
+	// One query for both halves of the answer. This used to ask for the ids and
+	// then read _odoo_product_id back one product at a time: on a catalogue of
+	// 19,829 products that is 19,829 further queries inside a single admin
+	// request, which is long enough to be cut off by a request timeout. The run
+	// then died before it queued anything or cleared the console, leaving the
+	// previous run's lines on screen under a bar at 0% — and, until the Stop
+	// path learned to clear it, a "preparing" marker nothing could shift.
+	$rows = $wpdb->get_results(
+		$wpdb->prepare(
+			"SELECT pm.post_id AS product_id, pm.meta_value AS template_id
+			 FROM {$wpdb->postmeta} pm
+			 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+			 WHERE pm.meta_key = %s
+			   AND p.post_type = 'product'
+			   AND p.post_status IN ( 'publish', 'draft', 'pending', 'private' )",
+			'_odoo_product_id'
+		),
+		ARRAY_A
 	);
 
 	$payloads = array();
-	foreach ( (array) $ids as $product_id ) {
-		$product_id  = absint( $product_id );
-		$template_id = $product_id ? absint( get_post_meta( $product_id, '_odoo_product_id', true ) ) : 0;
+	foreach ( (array) $rows as $row ) {
+		$product_id  = isset( $row['product_id'] ) ? absint( $row['product_id'] ) : 0;
+		$template_id = isset( $row['template_id'] ) ? absint( $row['template_id'] ) : 0;
 		if ( $product_id && $template_id > 0 ) {
 			$payloads[] = array(
 				'product_id'  => $product_id,

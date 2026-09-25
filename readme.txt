@@ -4,7 +4,7 @@ Tags: odoo, erp, order-sync, inventory-sync, accounting
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.2.8
+Stable tag: 2.2.9
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -155,6 +155,12 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 
 == Changelog ==
 
+= 2.2.9 =
+* Changed - The Shopify App Store rating panel has been removed from the Plans screen
+* Fixed - Stop could not end a sync that was still collecting the products it was about to work on. Nothing had been queued yet, so Stop found nothing to cancel and left the run marked as preparing: the widget went on reporting "Sync in progress" and the button could be pressed repeatedly with no effect
+* Fixed - A new sync opened showing the previous run's log lines beneath a progress bar reading 0%, which reads as a run already well under way. The console is now cleared the moment a run starts collecting, and says what it is doing
+* Fixed - Starting an image import on a large catalogue read the Odoo link back one product at a time — twenty thousand extra database queries inside a single admin request, long enough to be cut off before the run had queued anything
+
 = 2.2.8 =
 * Added - Orders are sent to Odoo in batches of 25 instead of one at a time. An export of 3,996 orders that managed two orders a minute — about 33 hours — now runs at roughly 27 a minute with no failures. Order import is batched the same way
 * Added - Products has its own Media sub-tab. Images import on a button of their own, and the image size to import is a setting (from thumbnail up to the full 1920px) rather than always the largest one
@@ -303,6 +309,9 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 * Dashboard, logging, HPOS-compatible order handling
 
 == Upgrade Notice ==
+
+= 2.2.9 =
+Fixes a sync that could not be stopped while it was still collecting products, and a console that showed the previous run's lines on a run that had not started. Recommended for anyone who imports images or syncs a large catalogue.
 
 = 2.2.8 =
 Much faster order export and import — orders now travel in batches of 25 rather than one at a time. Adds product field mapping, a Media tab for images, and Odoo 20 support. Fixes an out-of-stock product being left with no price, and the inventory sync ignoring the frequency you set. Stores that export large numbers of orders, or that sync stock on a schedule, should update.
