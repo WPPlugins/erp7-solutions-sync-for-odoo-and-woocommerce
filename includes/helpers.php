@@ -292,6 +292,181 @@ function erp7sync_sync_flows() {
 }
 
 /**
+ * Where this store's notifications should go.
+ *
+ * Everything the service sends about the account — the welcome mail, payment
+ * problems, subscription changes — went to WordPress's own admin email, which
+ * on plenty of stores is one person's inbox, or a no-reply address nobody
+ * reads. The Notification email field overrides it; left empty, nothing
+ * changes and the admin email is still used.
+ *
+ * Applied to what this plugin sends AND to what it tells the connector to
+ * send, so one field covers both sides.
+ *
+ * @return string An email address; never empty unless the site has none.
+ */
+function erp7sync_notification_email() {
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	$custom   = is_array( $settings ) ? trim( (string) ( $settings['notification_email'] ?? '' ) ) : '';
+	if ( '' !== $custom && is_email( $custom ) ) {
+		return sanitize_email( $custom );
+	}
+	return sanitize_email( (string) get_option( 'admin_email' ) );
+}
+
+/**
+ * Whether the invoice settings ask for an invoice at this order status.
+ *
+ * @param string     $status   WooCommerce status, with or without the wc- prefix.
+ * @param array|null $settings Unified settings; read from the option when null.
+ * @return string '' when an invoice is wanted, otherwise why it is not.
+ */
+function erp7sync_invoice_wanted_for_status( $status, $settings = null ) {
+	if ( null === $settings ) {
+		$settings = get_option( 'erp7sync_integration_settings', array() );
+	}
+	if ( ! is_array( $settings ) || 'yes' !== ( $settings['order_export_invoice'] ?? 'no' ) ) {
+		return 'disabled';
+	}
+
+	$statuses = $settings['order_invoice_create_for'] ?? array();
+	if ( ! is_array( $statuses ) || empty( $statuses ) ) {
+		return 'no_statuses';
+	}
+
+	// A status is written both ways: "completed" on the order, "wc-completed" in
+	// the saved settings. Match either, from either side.
+	$plain = ( 0 === strpos( (string) $status, 'wc-' ) ) ? substr( (string) $status, 3 ) : (string) $status;
+	if ( in_array( $plain, $statuses, true ) || in_array( 'wc-' . $plain, $statuses, true ) ) {
+		return '';
+	}
+
+	return 'status_not_selected';
+}
+
+/**
+ * Invoice an order that has just been exported to Odoo.
+ *
+ * Invoicing lived in two places, and every export missed both. The plugin's own
+ * export path invoices as it creates the sale order, but nothing uses it now:
+ * exports go to the connector (POST /orders/sync), which creates the sale order
+ * and knows nothing about invoices. The only other route was a later status
+ * change, which fires solely when an order ALREADY in Odoo moves between two
+ * exportable statuses — so an order exported while Completed, which is most of
+ * them, never invoiced at all. A store that ticked "Export Invoice" got sale
+ * orders and no invoices, silently, with nothing in the log to say why.
+ *
+ * So invoice here, at the one moment every path passes through: an export that
+ * came back with an Odoo order id. The work itself is unchanged — it is the
+ * same create_invoice_for_order() the status-change path calls, which asks the
+ * connector to drive Odoo's own invoicing wizard, honours the invoice date and
+ * payment settings, and stores the invoice id.
+ *
+ * Never throws and never fails the export: an order that reached Odoo has
+ * synced, whatever the accounting step then says.
+ *
+ * @param WC_Order|int $order         Order, or its id.
+ * @param int|string   $odoo_order_id Odoo sale order id; read from the order when omitted.
+ * @return array{invoiced:bool,reason:string}
+ */
+function erp7sync_invoice_exported_order( $order, $odoo_order_id = 0 ) {
+	if ( ! $order instanceof WC_Order ) {
+		$order = wc_get_order( $order );
+	}
+	if ( ! $order instanceof WC_Order ) {
+		return array( 'invoiced' => false, 'reason' => 'no_order' );
+	}
+
+	$odoo_order_id = absint( $odoo_order_id );
+	if ( ! $odoo_order_id ) {
+		$odoo_order_id = absint( erp7sync_get_order_meta( $order, '_erp7sync_order_id', true ) );
+	}
+	if ( ! $odoo_order_id ) {
+		return array( 'invoiced' => false, 'reason' => 'not_in_odoo' );
+	}
+
+	// Orders that came FROM Odoo are invoiced there; the settings page says so.
+	if ( 'yes' === erp7sync_get_order_meta( $order, '_erp7sync_imported', true ) ) {
+		return array( 'invoiced' => false, 'reason' => 'imported_from_odoo' );
+	}
+
+	// Already invoiced — by an earlier export, a status change, or a retry of
+	// this same job. Asking again would be a second invoice for one order.
+	if ( absint( erp7sync_get_order_meta( $order, '_erp7sync_invoice_id', true ) ) > 0 ) {
+		return array( 'invoiced' => false, 'reason' => 'already_invoiced' );
+	}
+
+	$status = $order->get_status();
+	$wanted = erp7sync_invoice_wanted_for_status( $status );
+	if ( '' !== $wanted ) {
+		return array( 'invoiced' => false, 'reason' => $wanted );
+	}
+
+	$logger = class_exists( 'ERP7Sync_Logger' ) ? new ERP7Sync_Logger() : null;
+
+	if ( ! class_exists( 'ERP7Sync_API' ) ) {
+		return array( 'invoiced' => false, 'reason' => 'no_api' );
+	}
+
+	try {
+		$backend = ( new ERP7Sync_API() )->get_backend();
+		if ( ! $backend || ! method_exists( $backend, 'create_invoice_for_order' ) ) {
+			if ( $logger ) {
+				$logger->warning( sprintf( 'Order %d: invoicing is not supported by this Odoo backend', $order->get_id() ), 'order' );
+			}
+			return array( 'invoiced' => false, 'reason' => 'backend_cannot_invoice' );
+		}
+
+		$result = $backend->create_invoice_for_order( $order, $odoo_order_id, $status );
+		if ( is_wp_error( $result ) ) {
+			// Odoo refusing is an answer, not a failure of the export: a product
+			// invoiced on delivered quantities cannot be invoiced until it ships.
+			if ( $logger ) {
+				$logger->warning(
+					sprintf( 'Order #%1$s: no invoice created — %2$s', $order->get_order_number(), $result->get_error_message() ),
+					'order'
+				);
+			}
+			return array( 'invoiced' => false, 'reason' => $result->get_error_code() );
+		}
+	} catch ( Exception $e ) {
+		if ( $logger ) {
+			$logger->error( sprintf( 'Order %1$d: invoicing failed — %2$s', $order->get_id(), $e->getMessage() ), 'order' );
+		}
+		return array( 'invoiced' => false, 'reason' => 'exception' );
+	}
+
+	return array( 'invoiced' => true, 'reason' => '' );
+}
+
+/**
+ * Queue types whose sync is running right now.
+ *
+ * The queue clean-up leaves these alone. It deleted finished rows older than
+ * two hours whatever was running, so an import longer than that shrank in the
+ * widget as it went: a 20,000 product run read 12,074/14,454.
+ *
+ * @return string[]
+ */
+function erp7sync_running_queue_types() {
+	$types = array();
+	foreach ( erp7sync_sync_flows() as $key => $config ) {
+		if ( ! erp7sync_sync_flow_running( $key ) ) {
+			continue;
+		}
+		$type = 'realtime_sync' === $key ? erp7sync_realtime_queue_type() : (string) $config['queue_type'];
+		if ( '' !== $type ) {
+			$types[] = $type;
+		}
+	}
+	// Still being started: the IDs are being queued and the flag is not set yet.
+	if ( erp7sync_product_import_preparing() ) {
+		$types[] = 'product_import';
+	}
+	return array_values( array_unique( $types ) );
+}
+
+/**
  * Whether a product import is still being started.
  *
  * Starting a run reads every product ID from Odoo and queues them, and only
@@ -335,6 +510,14 @@ function erp7sync_realtime_sync_preparing() {
 function erp7sync_begin_realtime_preparing( $type ) {
 	$type = in_array( $type, array( 'products', 'inventory', 'media' ), true ) ? $type : 'products';
 	set_transient( 'erp7sync_realtime_sync_preparing', $type, 10 * MINUTE_IN_SECONDS );
+
+	// A new run is a new answer. Whatever stopped the last one — a plan that
+	// did not cover it, since upgraded — must not keep explaining this one.
+	if ( function_exists( 'erp7sync_set_sync_blocked_reason' ) ) {
+		foreach ( array( 'product_import', 'product_export', 'inventory_sync' ) as $erp7sync_flow ) {
+			erp7sync_set_sync_blocked_reason( $erp7sync_flow, '' );
+		}
+	}
 
 	$notes = array(
 		'media'     => __( 'Collecting products to import images for…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -3103,6 +3286,572 @@ function erp7sync_get_usage( $force_refresh = false ) {
 }
 
 /**
+ * This store's recent payments, from the connector.
+ *
+ * Read with the store's own token: the connector answers for the store the
+ * token belongs to and nothing else. A Stripe invoice page shows the payer's
+ * name, email and billing address, so this never goes through the /pricing
+ * endpoints, which answer for whatever domain they are handed.
+ *
+ * Cached for ten minutes; a payment is not something that changes by the second,
+ * and the Plans tab should not wait on Stripe's data each time it opens.
+ *
+ * @param bool $force_refresh Skip the cache.
+ * @param int  $limit         How many rows, newest first (1–100).
+ * @return array|null Rows newest first, or null when unavailable.
+ */
+function erp7sync_get_billing_history( $force_refresh = false, $limit = 12 ) {
+	$limit     = max( 1, min( 100, (int) $limit ) );
+	// The card and the full Billing history page ask for different amounts;
+	// each keeps its own cache so one never serves the other a short list.
+	$cache_key = 12 === $limit ? 'erp7sync_billing_history' : 'erp7sync_billing_history_' . $limit;
+	$cached    = get_transient( $cache_key );
+	if ( ! $force_refresh && false !== $cached ) {
+		return is_array( $cached ) ? $cached : null;
+	}
+
+	$token    = get_option( 'erp7sync_api_token', '' );
+	$settings = function_exists( 'erp7sync_get_settings' ) ? erp7sync_get_settings() : array();
+	$api_url  = isset( $settings['api_url'] ) ? trailingslashit( (string) $settings['api_url'] ) : '';
+	if ( '' === $token || '' === $api_url ) {
+		set_transient( $cache_key, 'unavailable', 2 * MINUTE_IN_SECONDS );
+		return null;
+	}
+
+	// $limit belongs in the closure too: without it the request went out as
+	// "?limit=" and the page's choice of how many rows to show never left the
+	// store — every caller silently got the service's default.
+	$fetch = static function ( $token ) use ( $api_url, $limit ) {
+		return wp_remote_get(
+			$api_url . 'billing/transactions?limit=' . $limit,
+			array(
+				'timeout' => 10,
+				'headers' => array( 'Authorization' => 'Bearer ' . $token ),
+			)
+		);
+	};
+
+	$response = $fetch( $token );
+	$code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+
+	// Expired token (30-min JWTs): re-authenticate once and retry.
+	if ( 401 === $code && class_exists( 'ERP7Sync_API' ) ) {
+		$erp7sync_api = new ERP7Sync_API();
+		if ( method_exists( $erp7sync_api, 'authenticate' ) ) {
+			$erp7sync_api->authenticate();
+			$token = get_option( 'erp7sync_api_token', '' );
+			if ( '' !== $token ) {
+				$response = $fetch( $token );
+				$code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+			}
+		}
+	}
+
+	if ( 200 !== $code ) {
+		set_transient( $cache_key, 'unavailable', 2 * MINUTE_IN_SECONDS );
+		return null;
+	}
+
+	$body = json_decode( wp_remote_retrieve_body( $response ), true );
+	if ( ! is_array( $body ) || ! isset( $body['data'] ) || ! is_array( $body['data'] ) ) {
+		set_transient( $cache_key, 'unavailable', 2 * MINUTE_IN_SECONDS );
+		return null;
+	}
+
+	set_transient( $cache_key, $body['data'], 10 * MINUTE_IN_SECONDS );
+	return $body['data'];
+}
+
+/**
+ * The monthly and yearly Pro plans offered side by side on the Plans tab.
+ *
+ * Monthly is the first plan that does not bill yearly — the same plan the card
+ * showed before yearly billing existed, since the connector lists plans
+ * cheapest first. Yearly is the first plan billed once a year. No yearly plan
+ * means no switch: the card is exactly what it was.
+ *
+ * @param array $plans Slug => plan, as the connector lists them.
+ * @return array { monthly: string, yearly: string } Slugs, '' when absent.
+ */
+function erp7sync_plan_pair( $plans ) {
+	$pair = array(
+		'monthly' => '',
+		'yearly'  => '',
+	);
+	foreach ( (array) $plans as $slug => $plan ) {
+		$period   = is_array( $plan ) && isset( $plan['billing_period'] ) ? strtolower( (string) $plan['billing_period'] ) : 'month';
+		$interval = is_array( $plan ) && isset( $plan['billing_interval'] ) ? (int) $plan['billing_interval'] : 1;
+		if ( 'year' === $period ) {
+			if ( '' === $pair['yearly'] && $interval <= 1 ) {
+				$pair['yearly'] = (string) $slug;
+			}
+		} elseif ( '' === $pair['monthly'] ) {
+			$pair['monthly'] = (string) $slug;
+		}
+	}
+	return $pair;
+}
+
+/**
+ * What paying yearly saves over twelve monthly payments.
+ *
+ * "2 months free" only when that is exactly what it is; otherwise the real
+ * percentage, worked out from the prices set in the connector — never a
+ * number written into the plugin.
+ *
+ * @param float $monthly Price per month.
+ * @param float $yearly  Price per year.
+ * @return array { amount: float, percent: int, per_month: float, label: string } — label '' when there is no saving.
+ */
+function erp7sync_yearly_saving( $monthly, $yearly ) {
+	$monthly = (float) $monthly;
+	$yearly  = (float) $yearly;
+	$twelve  = $monthly * 12;
+	$saved   = round( $twelve - $yearly, 2 );
+	$result  = array(
+		'amount'    => max( 0, $saved ),
+		'percent'   => 0,
+		'per_month' => $yearly > 0 ? round( $yearly / 12, 2 ) : 0,
+		'label'     => '',
+	);
+	if ( $monthly <= 0 || $yearly <= 0 || $saved <= 0 ) {
+		return $result;
+	}
+	$result['percent'] = (int) round( $saved / $twelve * 100 );
+	$free_months       = $saved / $monthly;
+	if ( abs( $free_months - round( $free_months ) ) < 0.005 && round( $free_months ) >= 1 ) {
+		$months          = (int) round( $free_months );
+		/* translators: %d: number of months */
+		$result['label'] = sprintf( _n( '%d month free', '%d months free', $months, 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $months );
+	} elseif ( $result['percent'] >= 1 ) {
+		/* translators: %d: percentage saved, e.g. 17 */
+		$result['label'] = sprintf( __( 'Save %d%%', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $result['percent'] );
+	}
+	return $result;
+}
+
+/**
+ * Forget every cached answer about this store's subscription, so the Plans tab
+ * shows the change it just made rather than what was true a minute ago.
+ *
+ * @param int $user_id Admin whose validator cache to clear.
+ * @return void
+ */
+function erp7sync_clear_subscription_caches( $user_id = 0 ) {
+	$domain = site_url();
+	if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+		erp7sync_flush_usage_cache();
+	}
+	foreach ( array( 'erp7sync_subscription_' . md5( $domain ), 'erp7sync_payment_method', 'erp7sync_billing_history', 'erp7sync_billing_history_100', 'erp7sync_usage_summary' ) as $key ) {
+		delete_transient( $key );
+	}
+	if ( class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
+		$validator = new ERP7Sync_SaaS_Validator();
+		$validator->clear_domain_cache( $domain );
+		if ( $user_id ) {
+			$validator->clear_cache( $user_id );
+		}
+	}
+}
+
+/**
+ * The confirmation for switching to yearly: what is charged today, the credit
+ * for the unused part of the month, and when it renews — then the button.
+ *
+ * @param array|WP_Error|null $preview   From the connector, or why it could not be priced.
+ * @param string              $plan_slug The yearly plan.
+ * @return string HTML.
+ */
+function erp7sync_render_plan_change( $preview, $plan_slug ) {
+	if ( is_wp_error( $preview ) ) {
+		return '<p class="erp7sync-plan-change__problem" role="alert">' . esc_html( $preview->get_error_message() ) . '</p>';
+	}
+	if ( ! is_array( $preview ) ) {
+		return '<p class="erp7sync-card-on-file__note">' . esc_html__( 'We couldn’t price the switch right now. Try again in a few minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
+	}
+	$currency = isset( $preview['currency'] ) ? (string) $preview['currency'] : 'usd';
+	$due      = (float) ( $preview['due_now'] ?? 0 );
+	$credit   = (float) ( $preview['credit'] ?? 0 );
+	$price    = (float) ( $preview['new_price'] ?? 0 );
+	$renews   = ! empty( $preview['renews_at'] ) ? date_i18n( get_option( 'date_format' ), (int) $preview['renews_at'] ) : '';
+	$in_trial = ! empty( $preview['in_trial'] );
+
+	$rows  = '<div class="erp7sync-subscription-dates__row"><dt>' . esc_html__( 'Yearly plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</dt><dd>' . esc_html( erp7sync_format_billing_amount( $price, $currency ) ) . '</dd></div>';
+	if ( $credit > 0 ) {
+		$rows .= '<div class="erp7sync-subscription-dates__row"><dt>' . esc_html__( 'Credit for the unused part of this month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</dt><dd>−' . esc_html( erp7sync_format_billing_amount( $credit, $currency ) ) . '</dd></div>';
+	}
+	// Every step Stripe applies, so what is shown adds up to what is charged.
+	$adjust  = round( (float) ( $preview['adjustments'] ?? 0 ), 2 );
+	$balance = round( (float) ( $preview['balance_applied'] ?? 0 ), 2 );
+	if ( abs( $adjust ) >= 0.01 ) {
+		$rows .= '<div class="erp7sync-subscription-dates__row"><dt>' . esc_html__( 'Tax and adjustments', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</dt><dd>' . ( $adjust < 0 ? '−' : '' ) . esc_html( erp7sync_format_billing_amount( abs( $adjust ), $currency ) ) . '</dd></div>';
+	}
+	if ( $balance >= 0.01 ) {
+		$rows .= '<div class="erp7sync-subscription-dates__row"><dt>' . esc_html__( 'Credit already on your account', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</dt><dd>−' . esc_html( erp7sync_format_billing_amount( $balance, $currency ) ) . '</dd></div>';
+	}
+	$rows .= '<div class="erp7sync-subscription-dates__row erp7sync-plan-change__total"><dt>' . esc_html__( 'Due today', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</dt><dd>' . esc_html( erp7sync_format_billing_amount( $due, $currency ) ) . '</dd></div>';
+
+	$then = $in_trial
+		? ( '' !== $renews
+			/* translators: 1: yearly price, 2: date */
+			? sprintf( __( 'Your free trial continues. The first yearly charge of %1$s is on %2$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), erp7sync_format_billing_amount( $price, $currency ), $renews )
+			: __( 'Your free trial continues. The first yearly charge is when it ends.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) )
+		: ( '' !== $renews
+			/* translators: 1: yearly price, 2: date */
+			? sprintf( __( 'Then %1$s a year, next on %2$s. Your monthly billing stops.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), erp7sync_format_billing_amount( $price, $currency ), $renews )
+			: __( 'Then billed yearly. Your monthly billing stops.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+
+	$label = $due > 0
+		/* translators: %s: amount charged today, e.g. $90.00 */
+		? sprintf( __( 'Switch to yearly and pay %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), erp7sync_format_billing_amount( $due, $currency ) )
+		: __( 'Switch to yearly', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+
+	return '<dl class="erp7sync-subscription-dates erp7sync-plan-change__breakdown">' . $rows . '</dl>'
+		. '<p class="erp7sync-plan-change__then">' . esc_html( $then ) . '</p>'
+		. '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="erp7sync-plan-change__form">'
+		. '<input type="hidden" name="action" value="erp7sync_change_plan" />'
+		. '<input type="hidden" name="plan_slug" value="' . esc_attr( $plan_slug ) . '" />'
+		. wp_nonce_field( 'erp7sync_change_plan', 'erp7sync_change_plan_nonce', true, false )
+		. '<button type="submit" class="button button-primary erp7sync-card-on-file__primary">' . esc_html( $label ) . '</button>'
+		. '</form>'
+		. '<p class="erp7sync-card-on-file__hint">' . esc_html__( 'Charged to the card on file. If the payment doesn’t go through, nothing changes and you stay on monthly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
+}
+
+/**
+ * One call to the connector's /api, as this store.
+ *
+ * Carries the store's token, and re-authenticates once when a 30-minute JWT has
+ * expired. The connector answers for the store the token belongs to, so these
+ * calls can only ever read or change this store's own billing.
+ *
+ * @param string     $method  GET or POST.
+ * @param string     $path    Relative to the API base, e.g. 'billing/payment-method'.
+ * @param array|null $body    JSON body for POST.
+ * @param int        $timeout Seconds.
+ * @return array|WP_Error { code: int, data: mixed, message: string }
+ */
+function erp7sync_connector_request( $method, $path, $body = null, $timeout = 15 ) {
+	$settings = function_exists( 'erp7sync_get_settings' ) ? erp7sync_get_settings() : array();
+	$api_url  = isset( $settings['api_url'] ) ? trailingslashit( (string) $settings['api_url'] ) : '';
+	if ( '' === $api_url || '' === (string) get_option( 'erp7sync_api_token', '' ) ) {
+		return new WP_Error( 'erp7sync_not_connected', __( 'This store is not connected to the OdooConnector service.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+
+	$send = static function () use ( $method, $path, $body, $timeout, $api_url ) {
+		$args = array(
+			'method'  => strtoupper( $method ),
+			'timeout' => $timeout,
+			'headers' => array(
+				'Authorization' => 'Bearer ' . get_option( 'erp7sync_api_token', '' ),
+				'Content-Type'  => 'application/json',
+			),
+		);
+		if ( null !== $body ) {
+			$args['body'] = wp_json_encode( $body );
+		}
+		return wp_remote_request( $api_url . ltrim( $path, '/' ), $args );
+	};
+
+	$response = $send();
+	if ( ! is_wp_error( $response ) && 401 === (int) wp_remote_retrieve_response_code( $response ) && class_exists( 'ERP7Sync_API' ) ) {
+		$erp7sync_api = new ERP7Sync_API();
+		if ( method_exists( $erp7sync_api, 'authenticate' ) ) {
+			$erp7sync_api->authenticate();
+			$response = $send();
+		}
+	}
+	if ( is_wp_error( $response ) ) {
+		return $response;
+	}
+
+	$decoded = json_decode( wp_remote_retrieve_body( $response ), true );
+	return array(
+		'code'    => (int) wp_remote_retrieve_response_code( $response ),
+		'data'    => is_array( $decoded ) && array_key_exists( 'data', $decoded ) ? $decoded['data'] : null,
+		'message' => is_array( $decoded ) && isset( $decoded['message'] ) ? (string) $decoded['message'] : '',
+	);
+}
+
+/**
+ * The card this store pays with, and whether a payment is failing.
+ *
+ * Cached for ten minutes, and cleared the moment the card is changed.
+ *
+ * @param bool $force_refresh Skip the cache.
+ * @return array|null { card, renewal_at, expires_before_renewal, payment_failed }, or null.
+ */
+function erp7sync_get_payment_method( $force_refresh = false ) {
+	$cached = get_transient( 'erp7sync_payment_method' );
+	if ( ! $force_refresh && false !== $cached ) {
+		return is_array( $cached ) ? $cached : null;
+	}
+	$result = erp7sync_connector_request( 'GET', 'billing/payment-method', null, 10 );
+	if ( is_wp_error( $result ) || 200 !== $result['code'] || ! is_array( $result['data'] ) ) {
+		set_transient( 'erp7sync_payment_method', 'unavailable', 2 * MINUTE_IN_SECONDS );
+		return null;
+	}
+	set_transient( 'erp7sync_payment_method', $result['data'], 10 * MINUTE_IN_SECONDS );
+	return $result['data'];
+}
+
+/**
+ * "Visa •••• 4242" — the only card detail this plugin ever shows or holds.
+ *
+ * @param array $card { brand, last4 }.
+ * @return string
+ */
+function erp7sync_card_label( $card ) {
+	$names = array(
+		'visa'       => 'Visa',
+		'mastercard' => 'Mastercard',
+		'amex'       => 'American Express',
+		'discover'   => 'Discover',
+		'jcb'        => 'JCB',
+		'diners'     => 'Diners Club',
+		'unionpay'   => 'UnionPay',
+	);
+	$brand = isset( $card['brand'] ) ? strtolower( (string) $card['brand'] ) : '';
+	$name  = isset( $names[ $brand ] ) ? $names[ $brand ] : ( '' !== $brand ? ucfirst( $brand ) : __( 'Card', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	$last4 = isset( $card['last4'] ) ? preg_replace( '/\D/', '', (string) $card['last4'] ) : '';
+	return '' !== $last4 ? $name . ' •••• ' . $last4 : $name;
+}
+
+/**
+ * The payment method row in the Pro plan card.
+ *
+ * Three states: the card on file (with Update card); a card that will not
+ * survive to the next renewal (warned before it fails); and a payment that has
+ * failed (a banner, and the button becomes the main action, retrying at once).
+ *
+ * @param array|null $status From erp7sync_get_payment_method().
+ * @return string HTML.
+ */
+function erp7sync_render_payment_method( $status ) {
+	if ( ! is_array( $status ) ) {
+		return '<p class="erp7sync-card-on-file__note">' . esc_html__( 'Your payment method isn’t available right now. Try again in a few minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
+	}
+
+	$card    = isset( $status['card'] ) && is_array( $status['card'] ) ? $status['card'] : null;
+	// Whatever is on file, card or not. A store that paid with Link has no card
+	// details, and was told "No card on file" straight after paying.
+	$method  = isset( $status['payment_method'] ) && is_array( $status['payment_method'] ) ? $status['payment_method'] : null;
+	$failed  = isset( $status['payment_failed'] ) && is_array( $status['payment_failed'] ) ? $status['payment_failed'] : null;
+	$expires = ! $failed && ! empty( $status['expires_before_renewal'] );
+	$format  = get_option( 'date_format' );
+
+	$html = '';
+	if ( $failed ) {
+		$amount = erp7sync_format_billing_amount( isset( $failed['amount'] ) ? $failed['amount'] : 0, isset( $failed['currency'] ) ? $failed['currency'] : 'usd' );
+		$when   = ! empty( $failed['failed_at'] ) ? date_i18n( $format, (int) $failed['failed_at'] ) : '';
+		$next   = ! empty( $failed['next_attempt'] ) ? date_i18n( $format, (int) $failed['next_attempt'] ) : '';
+		$html  .= '<div class="erp7sync-card-on-file__alert" role="alert"><strong>'
+			. esc_html(
+				'' !== $when
+					/* translators: 1: amount, e.g. $15.00, 2: date */
+					? sprintf( __( 'Your %1$s payment failed on %2$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $amount, $when )
+					/* translators: %s: amount, e.g. $15.00 */
+					: sprintf( __( 'Your %s payment failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $amount )
+			)
+			. '</strong> '
+			. esc_html(
+				'' !== $next
+					/* translators: %s: date of the next payment attempt */
+					? sprintf( __( 'Update your card to keep Pro. We’ll try again on %s; if that fails too, your store moves to the Free plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $next )
+					: __( 'Update your card to keep Pro. If the payment can’t be collected, your store moves to the Free plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			)
+			. '</div>';
+	}
+
+	$state = $failed ? 'is-failed' : ( $expires ? 'is-expiring' : 'is-ok' );
+	$html .= '<div class="erp7sync-card-on-file__row ' . esc_attr( $state ) . '">';
+	$html .= '<span class="dashicons dashicons-' . ( $failed ? 'warning' : 'id-alt' ) . '" aria-hidden="true"></span>';
+	$html .= '<div class="erp7sync-card-on-file__details">';
+	if ( $card ) {
+		$html .= '<span class="erp7sync-card-on-file__card">' . esc_html( erp7sync_card_label( $card ) ) . '</span>';
+		$expiry = ( ! empty( $card['exp_month'] ) && ! empty( $card['exp_year'] ) )
+			? sprintf( '%02d/%d', (int) $card['exp_month'], (int) $card['exp_year'] )
+			: '';
+		if ( $failed ) {
+			$sub = __( 'Declined', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		} elseif ( $expires ) {
+			$renewal = ! empty( $status['renewal_at'] ) ? date_i18n( $format, (int) $status['renewal_at'] ) : '';
+			$sub     = '' !== $renewal
+				/* translators: 1: card expiry, e.g. 08/2026, 2: renewal date */
+				? sprintf( __( 'Expires %1$s — your %2$s renewal will fail', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $expiry, $renewal )
+				/* translators: %s: card expiry, e.g. 08/2026 */
+				: sprintf( __( 'Expires %s — before your next renewal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $expiry );
+		} else {
+			/* translators: %s: card expiry, e.g. 08/2028 */
+			$sub = '' !== $expiry ? sprintf( __( 'Expires %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $expiry ) : '';
+		}
+		if ( '' !== $sub ) {
+			$html .= '<span class="erp7sync-card-on-file__sub">' . esc_html( $sub ) . '</span>';
+		}
+	} elseif ( $method ) {
+		$html .= '<span class="erp7sync-card-on-file__card">' . esc_html( erp7sync_payment_method_label( $method ) ) . '</span>';
+		if ( $failed ) {
+			$html .= '<span class="erp7sync-card-on-file__sub">' . esc_html__( 'Declined', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</span>';
+		}
+	} else {
+		$html .= '<span class="erp7sync-card-on-file__card">' . esc_html__( 'No payment method on file', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</span>';
+	}
+	$html .= '</div>';
+	if ( ! $failed ) {
+		// The Stripe page collects a card, so the button says what it will do.
+		$label = $card
+			? __( 'Update card', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			: ( $method ? __( 'Use a card instead', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : __( 'Add card', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		$html .= erp7sync_update_card_form( $label, 'button' );
+	}
+	$html .= '</div>';
+
+	if ( $failed ) {
+		$html .= erp7sync_update_card_form( __( 'Update card and retry payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'button button-primary erp7sync-card-on-file__primary' );
+	}
+	$html .= '<p class="erp7sync-card-on-file__hint"><span class="dashicons dashicons-lock" aria-hidden="true"></span> '
+		. esc_html__( 'Card details are entered on Stripe and never stored on your site.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
+	return $html;
+}
+
+/**
+ * A payment method that is not necessarily a card: "Link (you@shop.com)",
+ * "STRIPE TEST BANK •••• 6789", or a card as erp7sync_card_label() writes it.
+ *
+ * @param array $method { type, label, last4 } from the connector.
+ * @return string
+ */
+function erp7sync_payment_method_label( $method ) {
+	$type  = isset( $method['type'] ) ? (string) $method['type'] : '';
+	$label = isset( $method['label'] ) ? (string) $method['label'] : '';
+	$last4 = isset( $method['last4'] ) ? preg_replace( '/\D/', '', (string) $method['last4'] ) : '';
+	if ( 'card' === $type ) {
+		return erp7sync_card_label( array( 'brand' => $label, 'last4' => $last4 ) );
+	}
+	$label = '' !== $label ? $label : __( 'Payment method', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	return '' !== $last4 ? $label . ' •••• ' . $last4 : $label;
+}
+
+/**
+ * The Update card button: a POST to admin-post, which asks the connector for a
+ * Stripe page and sends the browser there.
+ *
+ * @param string $label Button text.
+ * @param string $class Button classes.
+ * @return string HTML.
+ */
+function erp7sync_update_card_form( $label, $class ) {
+	return '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="erp7sync-card-on-file__form">'
+		. '<input type="hidden" name="action" value="erp7sync_update_card" />'
+		. wp_nonce_field( 'erp7sync_update_card', 'erp7sync_update_card_nonce', true, false )
+		. '<button type="submit" class="' . esc_attr( $class ) . '">' . esc_html( $label ) . '</button>'
+		. '</form>';
+}
+
+/**
+ * An amount in the currency it was charged in.
+ *
+ * @param float  $amount   Major units (dollars, not cents).
+ * @param string $currency ISO code, any case.
+ * @return string
+ */
+function erp7sync_format_billing_amount( $amount, $currency ) {
+	$symbols  = array(
+		'usd' => '$',
+		'eur' => '€',
+		'gbp' => '£',
+		'inr' => '₹',
+		'aud' => 'A$',
+		'cad' => 'C$',
+	);
+	$currency = strtolower( (string) $currency );
+	$number   = number_format_i18n( (float) $amount, 2 );
+	return isset( $symbols[ $currency ] ) ? $symbols[ $currency ] . $number : $number . ' ' . strtoupper( $currency );
+}
+
+/**
+ * Payment rows for the Pro plan card, or the full Billing history page.
+ *
+ * The card shows the newest three and links to the full page when there are
+ * more; the page shows every row it was given.
+ *
+ * @param array|null $rows From erp7sync_get_billing_history().
+ * @param array      $args {
+ *     @type int    $visible  Rows to show. Default 3.
+ *     @type string $more_url Where "View all" goes when rows are left over.
+ *     @type int    $fetched  How many rows were asked for, to tell an exact
+ *                            count from a list that may go further back.
+ *
+ * }
+ * @return string HTML.
+ */
+function erp7sync_render_billing_history( $rows, $args = array() ) {
+	$args = wp_parse_args(
+		$args,
+		array(
+			'visible'  => 3,
+			'more_url' => '',
+			'fetched'  => 12,
+		)
+	);
+
+	if ( ! is_array( $rows ) ) {
+		return '<p class="erp7sync-billing-history__note">' . esc_html__( 'Your payment history isn’t available right now. Try again in a few minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
+	}
+	if ( empty( $rows ) ) {
+		return '<p class="erp7sync-billing-history__note">' . esc_html__( 'No payments yet. Your first charge will appear here.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
+	}
+
+	$labels = array(
+		'paid'               => array( __( 'Paid', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'is-paid' ),
+		'failed'             => array( __( 'Failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'is-failed' ),
+		'refunded'           => array( __( 'Refunded', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'is-refunded' ),
+		'partially_refunded' => array( __( 'Part refunded', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'is-refunded' ),
+	);
+	$visible = max( 1, (int) $args['visible'] );
+
+	$html = '<ul class="erp7sync-billing-history__list">';
+	foreach ( array_slice( array_values( $rows ), 0, $visible ) as $row ) {
+		$row      = is_array( $row ) ? $row : array();
+		$status   = isset( $row['status'], $labels[ $row['status'] ] ) ? $row['status'] : 'paid';
+		$currency = isset( $row['currency'] ) ? (string) $row['currency'] : 'usd';
+		$time     = isset( $row['date'] ) ? strtotime( (string) $row['date'] ) : false;
+		$date     = $time ? date_i18n( get_option( 'date_format' ), $time ) : '—';
+		$amount   = erp7sync_format_billing_amount( isset( $row['amount'] ) ? $row['amount'] : 0, $currency );
+		$label    = $labels[ $status ][0];
+		if ( 'partially_refunded' === $status && ! empty( $row['refunded_amount'] ) ) {
+			/* translators: %s: amount refunded, e.g. $5.00 */
+			$label = sprintf( __( '%s refunded', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), erp7sync_format_billing_amount( $row['refunded_amount'], $currency ) );
+		}
+		$url = isset( $row['invoice_url'] ) ? esc_url( (string) $row['invoice_url'], array( 'https' ) ) : '';
+
+		$html .= '<li class="erp7sync-billing-history__row">';
+		$html .= '<span class="erp7sync-billing-history__date">' . esc_html( $date ) . '</span>';
+		$html .= '<span class="erp7sync-billing-history__amount">' . esc_html( $amount ) . '</span>';
+		$html .= '<span class="erp7sync-billing-history__status ' . esc_attr( $labels[ $status ][1] ) . '">' . esc_html( $label ) . '</span>';
+		$html .= '' !== $url
+			? '<a class="erp7sync-billing-history__invoice" href="' . $url . '" target="_blank" rel="noopener noreferrer">'
+				. '<span class="dashicons dashicons-media-text" aria-hidden="true"></span>' . esc_html__( 'Invoice', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+				. '<span class="screen-reader-text"> ' . esc_html( $date ) . ' ' . esc_html__( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</span></a>'
+			: '<span class="erp7sync-billing-history__invoice is-none" aria-hidden="true">—</span>';
+		$html .= '</li>';
+	}
+	$html .= '</ul>';
+
+	$extra = count( $rows ) - $visible;
+	if ( $extra > 0 && '' !== (string) $args['more_url'] ) {
+		// An exact total only when the list came back short of what was asked
+		// for; a full page may well have more behind it.
+		$label = count( $rows ) < (int) $args['fetched']
+			/* translators: %d: total number of payments */
+			? sprintf( _n( 'View all %d payment', 'View all %d payments', count( $rows ), 'erp7-solutions-sync-for-odoo-and-woocommerce' ), count( $rows ) )
+			: __( 'View all payments', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		$html .= '<a class="erp7sync-billing-history__more" href="' . esc_url( $args['more_url'] ) . '">' . esc_html( $label )
+			. ' <span aria-hidden="true">&rarr;</span></a>';
+	}
+	return $html;
+}
+
+/**
  * The usage summary, without ever going to the network.
  *
  * erp7sync_get_usage() blocks on a 10s HTTP call whenever its 5-minute cache
@@ -3421,16 +4170,26 @@ function erp7sync_render_wp_dashboard_banner() {
 			<?php else : ?>
 				<a href="<?php echo esc_url( erp7sync_upgrade_cta_href( $plans_url ) ); ?>" class="button button-primary erp7sync-wpdash-banner__btn"><?php echo esc_html( erp7sync_upgrade_cta_label( __( 'Upgrade to Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ); ?></a>
 			<?php endif; ?>
-			<a href="<?php echo esc_url( $settings_url ); ?>" class="button"><?php esc_html_e( 'Open Odoo Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+			<a href="<?php echo esc_url( $settings_url ); ?>" class="button"><?php esc_html_e( 'Open Odoo Connector', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
 			<span class="erp7sync-wpdash-banner__note">
 				<span class="dashicons dashicons-lock" aria-hidden="true"></span>
 				<?php esc_html_e( 'Secure checkout via Stripe · Cancel anytime', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 			</span>
-			<a class="erp7sync-wpdash-banner__proof" href="https://apps.shopify.com/odoo-integrator" target="_blank" rel="noopener noreferrer">
+			<?php $erp7sync_proof = erp7sync_social_proof(); ?>
+			<?php if ( ! empty( $erp7sync_proof['enabled'] ) ) : ?>
+			<a class="erp7sync-wpdash-banner__proof" href="<?php echo esc_url( $erp7sync_proof['url'] ); ?>" target="_blank" rel="noopener noreferrer">
 				<img src="<?php echo esc_url( ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png' ); ?>" alt="" width="22" height="22" />
-				<span class="erp7sync-wpdash-banner__stars" aria-hidden="true">★★★★★</span>
-				<?php esc_html_e( 'From the team behind the 5.0-rated Odoo Integration app on Shopify', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<span class="erp7sync-wpdash-banner__stars" aria-hidden="true"><?php echo esc_html( erp7sync_social_proof_stars( $erp7sync_proof['rating'] ) ); ?></span>
+				<?php
+				printf(
+					/* translators: 1: star rating, e.g. 5.0; 2: store name, e.g. Shopify App Store */
+					esc_html__( 'From the team behind our %1$s-rated app on the %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					esc_html( number_format_i18n( $erp7sync_proof['rating'], 1 ) ),
+					esc_html( $erp7sync_proof['badge'] )
+				);
+				?>
 			</a>
+			<?php endif; ?>
 		</div>
 	</div>
 	<script>
@@ -3791,11 +4550,21 @@ function erp7sync_render_upgrade_sidebar() {
 			<span class="dashicons dashicons-lock" aria-hidden="true"></span>
 			<?php esc_html_e( 'Secure checkout via Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 		</span>
-		<a class="erp7sync-upgrade-sidebar__proof" href="https://apps.shopify.com/odoo-integrator" target="_blank" rel="noopener noreferrer">
+		<?php $erp7sync_proof = erp7sync_social_proof(); ?>
+		<?php if ( ! empty( $erp7sync_proof['enabled'] ) ) : ?>
+		<a class="erp7sync-upgrade-sidebar__proof" href="<?php echo esc_url( $erp7sync_proof['url'] ); ?>" target="_blank" rel="noopener noreferrer">
 			<img src="<?php echo esc_url( ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png' ); ?>" alt="" width="20" height="20" />
-			<span aria-hidden="true">★★★★★</span>
-			<?php esc_html_e( '5.0 on Shopify', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			<span aria-hidden="true"><?php echo esc_html( erp7sync_social_proof_stars( $erp7sync_proof['rating'] ) ); ?></span>
+			<?php
+			printf(
+				/* translators: 1: star rating; 2: store name */
+				esc_html__( '%1$s on %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				esc_html( number_format_i18n( $erp7sync_proof['rating'], 1 ) ),
+				esc_html( $erp7sync_proof['badge'] )
+			);
+			?>
 		</a>
+		<?php endif; ?>
 	</aside>
 	<?php
 }
@@ -4034,7 +4803,7 @@ function erp7sync_render_sync_widget() {
 		</div>
 		<div class="erp7sync-sw__body" id="erp7sync-sw-body"></div>
 		<div class="erp7sync-sw__foot">
-			<a href="<?php echo esc_url( $erp7sync_settings_url ); ?>"><?php esc_html_e( 'Open Odoo Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+			<a href="<?php echo esc_url( $erp7sync_settings_url ); ?>"><?php esc_html_e( 'Open Odoo Connector', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
 			<button type="button" class="erp7sync-sw__stop-all" id="erp7sync-sw-stop-all" hidden><?php esc_html_e( 'Stop all', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
 		</div>
 	</div>
@@ -4533,11 +5302,21 @@ function erp7sync_render_upgrade_modal() {
 					<span class="dashicons dashicons-lock" aria-hidden="true"></span>
 					<?php esc_html_e( 'Secure checkout by Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 				</span>
+				<?php $erp7sync_proof = erp7sync_social_proof(); ?>
+				<?php if ( ! empty( $erp7sync_proof['enabled'] ) ) : ?>
 				<span class="erp7sync-upgrade-modal__proof">
 					<img src="<?php echo esc_url( $app_icon ); ?>" alt="" width="24" height="24" />
-					<span class="erp7sync-upgrade-modal__stars" aria-hidden="true">★★★★★</span>
-					<?php esc_html_e( '5.0 on Shopify', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					<span class="erp7sync-upgrade-modal__stars" aria-hidden="true"><?php echo esc_html( erp7sync_social_proof_stars( $erp7sync_proof['rating'] ) ); ?></span>
+					<?php
+					printf(
+						/* translators: 1: star rating; 2: store name */
+						esc_html__( '%1$s on %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( number_format_i18n( $erp7sync_proof['rating'], 1 ) ),
+						esc_html( $erp7sync_proof['badge'] )
+					);
+					?>
 				</span>
+				<?php endif; ?>
 			</div>
 		</div>
 	</div>
@@ -4592,11 +5371,21 @@ function erp7sync_render_limit_modal() {
 					<span class="dashicons dashicons-lock" aria-hidden="true"></span>
 					<?php esc_html_e( 'Secure checkout by Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 				</span>
+				<?php $erp7sync_proof = erp7sync_social_proof(); ?>
+				<?php if ( ! empty( $erp7sync_proof['enabled'] ) ) : ?>
 				<span class="erp7sync-upgrade-modal__proof">
 					<img src="<?php echo esc_url( ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png' ); ?>" alt="" width="24" height="24" />
-					<span class="erp7sync-upgrade-modal__stars" aria-hidden="true">★★★★★</span>
-					<?php esc_html_e( '5.0 on Shopify', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					<span class="erp7sync-upgrade-modal__stars" aria-hidden="true"><?php echo esc_html( erp7sync_social_proof_stars( $erp7sync_proof['rating'] ) ); ?></span>
+					<?php
+					printf(
+						/* translators: 1: star rating; 2: store name */
+						esc_html__( '%1$s on %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( number_format_i18n( $erp7sync_proof['rating'], 1 ) ),
+						esc_html( $erp7sync_proof['badge'] )
+					);
+					?>
 				</span>
+				<?php endif; ?>
 			</div>
 		</div>
 	</div>
@@ -4658,7 +5447,15 @@ function erp7sync_render_quota_progress_note( $bucket ) {
 
 /**
  * Remaining free-quota for a bucket, or null when no cap applies
- * (paid/unlimited plan, or usage unavailable — always fail open).
+ * (a paid/unlimited plan).
+ *
+ * When the service cannot be asked, the last answer it gave is used. Failing
+ * open on an unanswered question was how a free store queued its whole
+ * catalogue: one GET /usage answered 401 while a token was being refreshed,
+ * the cap was skipped, and 18,988 products went into the queue under a banner
+ * still reading "Products 0/10". A store whose plan has never been read at all
+ * is treated as free — the free allowance is small and one more run finishes
+ * the job, while the alternative is an unbounded import nobody asked for.
  *
  * @param string $bucket orders|products|customers.
  * @return int|null
@@ -4669,7 +5466,21 @@ function erp7sync_get_quota_remaining( $bucket ) {
 	// and it is reached from cron and from the plugin's own settings screens,
 	// where a blocking call is affordable and a stale cap is not.
 	$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
-	if ( ! is_array( $usage ) || ! empty( $usage['unlimited'] ) ) {
+
+	if ( ! is_array( $usage ) ) {
+		// Unanswered, not unlimited. Fall back to the last answer the service
+		// gave: a paid store stays uncapped, a free one stays capped.
+		$last = get_option( 'erp7sync_usage_summary_last', null );
+		$usage = is_array( $last ) ? $last : null;
+	}
+
+	if ( ! is_array( $usage ) ) {
+		// Never answered. Assume the plan every store starts on.
+		$erp7sync_free_default = (int) apply_filters( 'erp7sync_unknown_plan_quota', 10, $bucket );
+		return max( 0, $erp7sync_free_default );
+	}
+
+	if ( ! empty( $usage['unlimited'] ) ) {
 		return null;
 	}
 	if ( ! isset( $usage['buckets'][ $bucket ]['remaining'] ) ) {
@@ -5699,6 +6510,896 @@ function erp7sync_get_synced_record_counts( $force = false ) {
 		'products'  => $products,
 		'orders'    => $orders,
 		'customers' => $customers,
+	);
+
+	set_transient( $cache_key, $counts, HOUR_IN_SECONDS );
+
+	return $counts;
+}
+
+/**
+ * Whether an error is the service saying this store's plan does not cover it.
+ *
+ * A 403 from the connector is not a transient failure: the token is valid and
+ * the permission is what is missing, so the same call will be refused every
+ * time. Retried anyway, it filled one store's log with the same five rows
+ * requeued every two hours for six days, while the progress bar sat at 50%
+ * with nothing saying why.
+ *
+ * @param WP_Error|mixed $error
+ * @return bool
+ */
+function erp7sync_is_plan_refusal( $error ) {
+	if ( ! is_wp_error( $error ) ) {
+		return false;
+	}
+	if ( 'api_forbidden' === $error->get_error_code() ) {
+		return true;
+	}
+	$data = $error->get_error_data();
+	if ( is_array( $data ) && isset( $data['status'] ) && 403 === (int) $data['status'] ) {
+		return true;
+	}
+	// Older connectors answered 200 with the message in the body.
+	return (bool) preg_match( '/active OdooConnector plan is required|Feature gate denied/i', (string) $error->get_error_message() );
+}
+
+/**
+ * Record why a sync stopped, so the progress panel can say so.
+ *
+ * A run that halts because the plan does not cover it looks identical to one
+ * that is merely slow: the bar stops and nothing explains it. The store owner
+ * reads that as a broken sync, and support hears "stuck at 50%".
+ *
+ * @param string $flow   product_import | product_export | inventory_sync | …
+ * @param string $reason Message to show; '' clears it.
+ * @return void
+ */
+function erp7sync_set_sync_blocked_reason( $flow, $reason ) {
+	$flow = sanitize_key( $flow );
+	if ( '' === $flow ) {
+		return;
+	}
+	if ( '' === (string) $reason ) {
+		delete_option( 'erp7sync_sync_blocked_' . $flow );
+		return;
+	}
+	update_option(
+		'erp7sync_sync_blocked_' . $flow,
+		array(
+			'reason' => sanitize_text_field( (string) $reason ),
+			'at'     => current_time( 'mysql' ),
+		),
+		false
+	);
+}
+
+/**
+ * Why a sync stopped, if it did.
+ *
+ * @param string $flow
+ * @return array{reason:string,at:string}|null
+ */
+function erp7sync_get_sync_blocked_reason( $flow ) {
+	$stored = get_option( 'erp7sync_sync_blocked_' . sanitize_key( $flow ), null );
+	if ( ! is_array( $stored ) || empty( $stored['reason'] ) ) {
+		return null;
+	}
+	return array(
+		'reason' => (string) $stored['reason'],
+		'at'     => isset( $stored['at'] ) ? (string) $stored['at'] : '',
+	);
+}
+
+/**
+ * Bring credit notes raised in Odoo back to WooCommerce as refunds.
+ *
+ * The other direction has worked for a long time: refund in WooCommerce and a
+ * credit note appears in Odoo. This one did not exist at all — the Import
+ * Refunds setting was registered, shown and saved, and nothing ever read it —
+ * so a refund issued by whoever does the accounting stayed invisible to the
+ * store. The order still looked fully payable, and the two systems disagreed
+ * about money with nothing to say so.
+ *
+ * A credit note is matched to its order through the invoice it reverses, which
+ * is the only link that survives: the store knows which Odoo invoice belongs to
+ * which WooCommerce order because it recorded it when the invoice was created.
+ *
+ * Only ever ADDS a refund. Nothing here edits or removes one, so a refund made
+ * in WooCommerce is never overwritten by this.
+ *
+ * @param int  $limit How many credit notes to take in one pass.
+ * @param bool $force Ignore the "since" cursor and look at everything recent.
+ * @return array{checked:int,imported:int,skipped:int,failed:int,message:string}
+ */
+function erp7sync_import_odoo_credit_notes( $limit = 25, $force = false ) {
+	$result = array( 'checked' => 0, 'imported' => 0, 'skipped' => 0, 'failed' => 0, 'message' => '' );
+
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	$settings = is_array( $settings ) ? $settings : array();
+	if ( 'yes' !== ( $settings['order_odoo_to_wc_enabled'] ?? 'no' ) ) {
+		$result['message'] = __( 'Odoo → WooCommerce is switched off.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		return $result;
+	}
+	if ( ! get_option( 'erp7sync_import_refunds', false ) ) {
+		$result['message'] = __( 'Import Refunds is switched off.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		return $result;
+	}
+	if ( ! class_exists( 'ERP7Sync_API' ) || ! function_exists( 'wc_create_refund' ) ) {
+		$result['message'] = __( 'WooCommerce or the Odoo API is not available.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		return $result;
+	}
+
+	$logger  = class_exists( 'ERP7Sync_Logger' ) ? new ERP7Sync_Logger() : null;
+	$backend = ( new ERP7Sync_API() )->get_backend();
+	if ( ! $backend || ! method_exists( $backend, 'call_method' ) ) {
+		$result['message'] = __( 'This Odoo backend cannot read credit notes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		return $result;
+	}
+
+	// Posted customer credit notes only: a draft is not a refund yet, and a
+	// vendor credit note is not this store's business.
+	$domain = array(
+		array( 'move_type', '=', 'out_refund' ),
+		array( 'state', '=', 'posted' ),
+	);
+	$since = $force ? '' : (string) get_option( 'erp7sync_refund_import_last_sync', '' );
+	if ( '' === $since ) {
+		// First run looks back a week rather than importing a history of credit
+		// notes as fresh refunds against orders that were settled long ago.
+		$since = gmdate( 'Y-m-d H:i:s', strtotime( '-7 days' ) );
+	}
+	$domain[] = array( 'write_date', '>=', $since );
+
+	$notes = $backend->call_method(
+		'account.move',
+		'search_read',
+		array(
+			$domain,
+			array(
+				'fields' => array( 'id', 'name', 'amount_total', 'amount_untaxed', 'amount_tax', 'reversed_entry_id', 'invoice_origin', 'ref', 'write_date' ),
+				'limit'  => max( 1, absint( $limit ) ),
+				'order'  => 'id asc',
+			),
+		)
+	);
+	if ( is_wp_error( $notes ) ) {
+		$result['failed']  = 1;
+		$result['message'] = $notes->get_error_message();
+		if ( $logger ) {
+			$logger->error( sprintf( 'Refund import: could not read credit notes from Odoo — %s', $notes->get_error_message() ), 'order-import' );
+		}
+		return $result;
+	}
+
+	$notes            = is_array( $notes ) ? $notes : array();
+	$result['checked'] = count( $notes );
+	$newest            = $since;
+
+	foreach ( $notes as $note ) {
+		$note_id = isset( $note['id'] ) ? absint( $note['id'] ) : 0;
+		if ( ! $note_id ) {
+			continue;
+		}
+		if ( ! empty( $note['write_date'] ) && $note['write_date'] > $newest ) {
+			$newest = (string) $note['write_date'];
+		}
+
+		$outcome = erp7sync_apply_odoo_credit_note( $note, $logger );
+		if ( 'imported' === $outcome ) {
+			++$result['imported'];
+		} elseif ( 'failed' === $outcome ) {
+			++$result['failed'];
+		} else {
+			++$result['skipped'];
+		}
+	}
+
+	// Move the cursor only as far as what was actually read, so a credit note
+	// posted during this pass is picked up by the next one.
+	update_option( 'erp7sync_refund_import_last_sync', $newest, false );
+
+	$result['message'] = sprintf(
+		/* translators: 1: credit notes read, 2: refunds created, 3: skipped, 4: failed */
+		__( '%1$d credit note(s) read: %2$d imported, %3$d skipped, %4$d failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		$result['checked'],
+		$result['imported'],
+		$result['skipped'],
+		$result['failed']
+	);
+	if ( $logger && $result['checked'] > 0 ) {
+		$logger->info( 'Refund import: ' . $result['message'], 'order-import' );
+	}
+
+	return $result;
+}
+
+/**
+ * One credit note, as a WooCommerce refund.
+ *
+ * @param array                $note   Odoo account.move row.
+ * @param ERP7Sync_Logger|null $logger
+ * @return string imported | skipped | failed
+ */
+function erp7sync_apply_odoo_credit_note( array $note, $logger = null ) {
+	$note_id = absint( $note['id'] ?? 0 );
+	$amount  = round( (float) ( $note['amount_total'] ?? 0 ), 2 );
+	if ( $amount <= 0 ) {
+		return 'skipped';
+	}
+
+	// The invoice this credits is the only reliable way back to the order: the
+	// store recorded that invoice id when it created it.
+	$invoice = $note['reversed_entry_id'] ?? null;
+	$invoice = is_array( $invoice ) ? absint( $invoice[0] ) : absint( $invoice );
+
+	$order = $invoice ? erp7sync_find_order_by_meta( '_erp7sync_invoice_id', $invoice ) : null;
+	if ( ! $order && ! empty( $note['invoice_origin'] ) ) {
+		// Credit notes raised against a sale order rather than by reversing an
+		// invoice carry the order's name instead.
+		$order = erp7sync_find_order_by_odoo_order_name( (string) $note['invoice_origin'] );
+	}
+	if ( ! $order ) {
+		if ( $logger ) {
+			$logger->info( sprintf( 'Refund import: credit note %1$s (%2$d) belongs to no order in this store; skipped.', $note['name'] ?? '?', $note_id ), 'order-import' );
+		}
+		return 'skipped';
+	}
+
+	// Already here — by this import, or because WooCommerce raised it and the
+	// other direction created this very credit note.
+	$already = 0.0;
+	foreach ( $order->get_refunds() as $existing ) {
+		if ( (int) erp7sync_get_order_meta( $existing, '_erp7sync_refund_id', true ) === $note_id ) {
+			return 'skipped';
+		}
+		$already += (float) $existing->get_amount();
+	}
+
+	// Never refund more than the order still has to give.
+	//
+	// Counted from the refunds themselves, not only get_total_refunded(): that
+	// figure is cached, and a second credit note arriving in the same pass as
+	// the first read it as still zero — so an 80.00 order could take 120.00 of
+	// refunds. Whichever total is larger is the one to trust.
+	$refunded  = max( (float) $order->get_total_refunded(), $already );
+	$remaining = round( (float) $order->get_total() - $refunded, 2 );
+	if ( $remaining <= 0 ) {
+		if ( $logger ) {
+			$logger->warning( sprintf( 'Refund import: order #%1$s is already fully refunded; credit note %2$s not applied.', $order->get_order_number(), $note['name'] ?? $note_id ), 'order-import' );
+		}
+		return 'skipped';
+	}
+	if ( $amount > $remaining ) {
+		// Odoo credited more than WooCommerce still has to give — usually a
+		// credit note covering several orders, or one raised against an order
+		// already partly refunded here. Refund what is left, and say so: a
+		// quietly smaller refund is a discrepancy nobody would find.
+		if ( $logger ) {
+			$logger->warning(
+				sprintf(
+					'Refund import: credit note %1$s is %2$s but order #%3$s has only %4$s left to refund; refunding that.',
+					$note['name'] ?? $note_id,
+					erp7sync_format_price( $amount ),
+					$order->get_order_number(),
+					erp7sync_format_price( $remaining )
+				),
+				'order-import'
+			);
+		}
+		$amount = $remaining;
+	}
+
+	// Line by line where the credit note's lines are order items — that is what
+	// puts "-1" beside the item, and what every per-product report needs. Where
+	// they are not, the amount alone still refunds the right money.
+	$line_items = null;
+	if ( $amount === round( (float) ( $note['amount_total'] ?? 0 ), 2 ) ) {
+		$lines = erp7sync_credit_note_lines( $note_id );
+		if ( ! empty( $lines ) ) {
+			$line_items = erp7sync_credit_note_line_items( $order, $lines, $logger );
+		}
+	}
+
+	$refund = erp7sync_without_order_side_effects(
+		function () use ( $order, $amount, $note, $note_id, $line_items ) {
+			$args = array(
+				'order_id'       => $order->get_id(),
+				'amount'         => $amount,
+				/* translators: 1: Odoo credit note name */
+				'reason'         => sprintf( __( 'Credit note %s in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $note['name'] ?? $note_id ),
+				// Stock is Odoo's to decide: a credit note says money was
+				// returned, not that goods came back to this store's shelves.
+				'restock_items'  => false,
+			);
+			if ( ! empty( $line_items ) ) {
+				$args['line_items'] = $line_items;
+			}
+			return wc_create_refund( $args );
+		}
+	);
+
+	if ( is_wp_error( $refund ) || ! $refund ) {
+		if ( $logger ) {
+			$logger->error(
+				sprintf(
+					'Refund import: could not refund order #%1$s for credit note %2$s — %3$s',
+					$order->get_order_number(),
+					$note['name'] ?? $note_id,
+					is_wp_error( $refund ) ? $refund->get_error_message() : __( 'unknown error', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+				),
+				'order-import'
+			);
+		}
+		return 'failed';
+	}
+
+	// The same markers the other direction writes, so neither creates work for
+	// the other: this refund already has its credit note.
+	//
+	// Written straight onto the object rather than through
+	// erp7sync_update_order_meta(): that helper takes WC_Order, and a refund is
+	// a WC_Order_Refund — a sibling, not a subclass — so it silently declines
+	// and the refund comes back unmarked. The export path writes refund meta
+	// the same way, for the same reason.
+	$refund->update_meta_data( '_erp7sync_refund_id', (string) $note_id );
+	$refund->update_meta_data( '_erp7sync_refund_synced', 'yes' );
+	$refund->update_meta_data( '_erp7sync_refund_imported', 'yes' );
+	$refund->update_meta_data( '_erp7sync_refund_synced_date', current_time( 'mysql' ) );
+	$refund->save();
+
+	if ( $logger ) {
+		$logger->success(
+			sprintf(
+				'Refund imported from Odoo: credit note %1$s → WooCommerce order #%2$s, %3$s.',
+				$note['name'] ?? $note_id,
+				$order->get_order_number(),
+				erp7sync_format_price( $amount )
+			),
+			'order-import'
+		);
+	}
+
+	return 'imported';
+}
+
+/**
+ * The product lines of one credit note.
+ *
+ * Section and note rows are not products and would map to nothing, so only
+ * lines Odoo itself calls product lines are read.
+ *
+ * @param int $note_id Odoo account.move id.
+ * @return array Rows, or empty when they cannot be read.
+ */
+function erp7sync_credit_note_lines( $note_id ) {
+	if ( ! class_exists( 'ERP7Sync_API' ) ) {
+		return array();
+	}
+	$backend = ( new ERP7Sync_API() )->get_backend();
+	if ( ! $backend || ! method_exists( $backend, 'call_method' ) ) {
+		return array();
+	}
+	$rows = $backend->call_method(
+		'account.move.line',
+		'search_read',
+		array(
+			array(
+				array( 'move_id', '=', absint( $note_id ) ),
+				array( 'display_type', '=', 'product' ),
+			),
+			array( 'fields' => array( 'id', 'product_id', 'quantity', 'price_unit', 'price_subtotal', 'price_total' ) ),
+		)
+	);
+	return is_wp_error( $rows ) ? array() : (array) $rows;
+}
+
+/**
+ * A credit note's lines, as WooCommerce refund line items.
+ *
+ * An amount-only refund shows the money and nothing else: the item still reads
+ * as fully sold, and every per-product report is wrong by the quantity that
+ * came back. A line-level refund is what puts "-1" beside the item, the way a
+ * refund made in WooCommerce does.
+ *
+ * Mapping can legitimately fail — a credit note may carry a goodwill discount,
+ * a shipping charge or a service line that was never an order item, and Odoo
+ * can credit an amount with no quantity at all. So this is all or nothing: map
+ * every line or return null, and let the caller fall back to the amount, which
+ * always works.
+ *
+ * @param WC_Order             $order   The order being refunded.
+ * @param array                $lines   Odoo account.move.line rows (product lines only).
+ * @param ERP7Sync_Logger|null $logger
+ * @return array|null WooCommerce line_items, or null when any line cannot be mapped.
+ */
+function erp7sync_credit_note_line_items( $order, array $lines, $logger = null ) {
+	if ( empty( $lines ) ) {
+		return null;
+	}
+
+	// Odoo product id -> the order item it belongs to. Matched on the stored
+	// Odoo link first, then on SKU, which is what survives a re-import.
+	$items = array();
+	foreach ( $order->get_items() as $item_id => $item ) {
+		$product = $item->get_product();
+		if ( ! $product ) {
+			continue;
+		}
+		$keys = array();
+		foreach ( array( '_odoo_variation_id', '_erp7sync_variation_id', '_odoo_product_id', '_erp7sync_product_id' ) as $meta ) {
+			$value = absint( $product->get_meta( $meta ) );
+			if ( $value ) {
+				$keys[] = 'odoo:' . $value;
+			}
+		}
+		$sku = trim( (string) $product->get_sku() );
+		if ( '' !== $sku ) {
+			$keys[] = 'sku:' . strtolower( $sku );
+		}
+		foreach ( $keys as $key ) {
+			if ( ! isset( $items[ $key ] ) ) {
+				$items[ $key ] = $item_id;
+			}
+		}
+	}
+
+	$line_items = array();
+	foreach ( $lines as $line ) {
+		$product = isset( $line['product_id'] ) ? $line['product_id'] : null;
+		$odoo_id = is_array( $product ) ? absint( $product[0] ) : absint( $product );
+		// Odoo's display name carries the SKU in brackets: "[SKU] Name".
+		$label = is_array( $product ) && isset( $product[1] ) ? (string) $product[1] : '';
+		$sku   = ( preg_match( '/^\[([^\]]+)\]/', $label, $m ) ) ? strtolower( trim( $m[1] ) ) : '';
+
+		$item_id = 0;
+		if ( $odoo_id && isset( $items[ 'odoo:' . $odoo_id ] ) ) {
+			$item_id = $items[ 'odoo:' . $odoo_id ];
+		} elseif ( '' !== $sku && isset( $items[ 'sku:' . $sku ] ) ) {
+			$item_id = $items[ 'sku:' . $sku ];
+		}
+		if ( ! $item_id ) {
+			if ( $logger ) {
+				$logger->info( sprintf( 'Refund import: credit note line "%s" matches no item on order #%s; refunding by amount instead.', $label ?: '?', $order->get_order_number() ), 'order-import' );
+			}
+			return null;
+		}
+
+		$item = $order->get_item( $item_id );
+		$qty  = abs( (float) ( $line['quantity'] ?? 0 ) );
+		$net  = round( abs( (float) ( $line['price_subtotal'] ?? 0 ) ), 2 );
+		if ( $qty <= 0 || $net <= 0 ) {
+			// A credit with no quantity — a goodwill discount, say — is money, not
+			// a returned item, and belongs on the refund as an amount.
+			return null;
+		}
+
+		// Never refund more of a line than it still has: WooCommerce rejects it,
+		// and a second credit note for the same goods would otherwise do so.
+		$qty_left = (int) $item->get_quantity() - absint( $order->get_qty_refunded_for_item( $item_id ) );
+		$net_left = round( (float) $item->get_total() - abs( (float) $order->get_total_refunded_for_item( $item_id ) ), 2 );
+		if ( $qty_left <= 0 || $net_left <= 0 ) {
+			return null;
+		}
+		// WooCommerce counts refunded items in whole units. Odoo can credit 2.5
+		// of something sold by weight, and rounding that would quietly refund a
+		// different quantity than the credit note says — so hand those to the
+		// amount-only path, where the money is still exactly right.
+		if ( abs( $qty - round( $qty ) ) > 0.001 ) {
+			return null;
+		}
+		$qty = (int) min( (int) round( $qty ), $qty_left );
+		$net = min( $net, $net_left );
+
+		// Tax, in WooCommerce's terms: its own rate ids, shared out in the same
+		// proportion as the amount being refunded. Odoo's tax ids mean nothing
+		// here, and a refund whose tax is not keyed by rate is silently untaxed.
+		$refund_tax = array();
+		$taxes      = $item->get_taxes();
+		$item_total = (float) $item->get_total();
+		if ( ! empty( $taxes['total'] ) && $item_total > 0 ) {
+			$share = $net / $item_total;
+			foreach ( (array) $taxes['total'] as $rate_id => $tax_amount ) {
+				$refund_tax[ (int) $rate_id ] = round( (float) $tax_amount * $share, 2 );
+			}
+		}
+
+		$line_items[ $item_id ] = array(
+			'qty'          => $qty,
+			'refund_total' => $net,
+			'refund_tax'   => $refund_tax,
+		);
+	}
+
+	return empty( $line_items ) ? null : $line_items;
+}
+
+/**
+ * The order carrying a given Odoo id in a given meta key.
+ *
+ * @param string $key   Meta key.
+ * @param int    $value Odoo id.
+ * @return WC_Order|null
+ */
+function erp7sync_find_order_by_meta( $key, $value ) {
+	$orders = wc_get_orders(
+		array(
+			'limit'      => 1,
+			'type'       => 'shop_order',
+			'meta_query' => array(
+				array(
+					'key'     => $key,
+					'value'   => (string) $value,
+					'compare' => '=',
+				),
+			),
+		)
+	);
+	$order = ( is_array( $orders ) && ! empty( $orders[0] ) ) ? $orders[0] : null;
+	return ( $order instanceof WC_Order ) ? $order : null;
+}
+
+/**
+ * The order behind an Odoo sale order NAME, e.g. "S00011".
+ *
+ * @param string $name
+ * @return WC_Order|null
+ */
+function erp7sync_find_order_by_odoo_order_name( $name ) {
+	$name = trim( (string) $name );
+	if ( '' === $name || ! class_exists( 'ERP7Sync_API' ) ) {
+		return null;
+	}
+	$backend = ( new ERP7Sync_API() )->get_backend();
+	if ( ! $backend || ! method_exists( $backend, 'call_method' ) ) {
+		return null;
+	}
+	$rows = $backend->call_method(
+		'sale.order',
+		'search_read',
+		array( array( array( 'name', '=', $name ) ), array( 'fields' => array( 'id' ), 'limit' => 1 ) )
+	);
+	if ( is_wp_error( $rows ) || empty( $rows[0]['id'] ) ) {
+		return null;
+	}
+	return erp7sync_find_order_by_meta( '_erp7sync_order_id', absint( $rows[0]['id'] ) );
+}
+
+/**
+ * The social-proof card, as the connector currently has it.
+ *
+ * The rating, review count and wording were literals in five places in this
+ * plugin. Changing "58 reviews" meant a release, and every store kept the old
+ * number until it updated — so the figure on screen was only ever right by
+ * accident. The connector holds it now: typed once, switched off without
+ * shipping anything, and targetable at free stores only.
+ *
+ * Decoration on an admin page, so it fails quiet and fast: a connector that is
+ * slow, down or says nothing leaves `enabled` false and every caller renders
+ * nothing. There is deliberately no built-in fallback — a hardcoded rating is
+ * the problem this replaces.
+ *
+ * @param bool $force Skip the cache.
+ * @return array{enabled:bool,rating:float,reviews:int,url:string,badge:string,text:string}
+ */
+function erp7sync_social_proof( $force = false ) {
+	$off = array( 'enabled' => false, 'rating' => 0.0, 'reviews' => 0, 'url' => '', 'badge' => '', 'text' => '' );
+
+	$cached = get_transient( 'erp7sync_social_proof' );
+	if ( ! $force && false !== $cached ) {
+		// 'none' is the negative-cache sentinel; a real card is an array.
+		return is_array( $cached ) ? $cached : $off;
+	}
+
+	if ( ! class_exists( 'ERP7Sync_Middleware_API' ) ) {
+		return $off;
+	}
+
+	$response = ( new ERP7Sync_Middleware_API() )->get_social_proof();
+	if ( is_wp_error( $response ) ) {
+		// Short negative cache: a connector that is briefly unreachable should
+		// not cost every admin page a five-second wait.
+		set_transient( 'erp7sync_social_proof', 'none', 5 * MINUTE_IN_SECONDS );
+		return $off;
+	}
+
+	$card = ( is_array( $response ) && isset( $response['data'] ) && is_array( $response['data'] ) ) ? $response['data'] : array();
+
+	// A card with nothing to say is not a card. Rating and link are what make
+	// it a recommendation; without them there is nothing worth showing.
+	$rating = isset( $card['rating'] ) ? (float) $card['rating'] : 0.0;
+	$url    = isset( $card['url'] ) ? esc_url_raw( (string) $card['url'] ) : '';
+	if ( empty( $card['enabled'] ) || $rating <= 0 || '' === $url ) {
+		set_transient( 'erp7sync_social_proof', 'none', 10 * MINUTE_IN_SECONDS );
+		return $off;
+	}
+
+	$proof = array(
+		'enabled' => true,
+		'rating'  => min( 5.0, round( $rating, 1 ) ),
+		'reviews' => isset( $card['reviews'] ) ? absint( $card['reviews'] ) : 0,
+		'url'     => $url,
+		'badge'   => isset( $card['badge'] ) ? sanitize_text_field( (string) $card['badge'] ) : '',
+		'text'    => isset( $card['text'] ) ? sanitize_text_field( (string) $card['text'] ) : '',
+	);
+
+	// Ten minutes: a change made in the connector should reach stores while
+	// whoever made it is still looking, without every admin page asking.
+	set_transient( 'erp7sync_social_proof', $proof, 10 * MINUTE_IN_SECONDS );
+	return $proof;
+}
+
+/**
+ * The card itself, rendered wherever an upgrade is offered.
+ *
+ * Nothing at all when the connector has no card or has it switched off — the
+ * space simply closes up, which is why this returns early rather than
+ * rendering an empty shell.
+ *
+ * @param array|null $proof Pre-fetched card, to avoid asking twice on one page.
+ * @return void
+ */
+function erp7sync_render_social_proof( $proof = null ) {
+	$proof = is_array( $proof ) ? $proof : erp7sync_social_proof();
+	if ( empty( $proof['enabled'] ) ) {
+		return;
+	}
+	$icon = ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png';
+	?>
+	<a class="erp7sync-social-proof" href="<?php echo esc_url( $proof['url'] ); ?>" target="_blank" rel="noopener noreferrer">
+		<?php if ( '' !== $proof['badge'] ) : ?>
+			<span class="erp7sync-social-proof__badge"><?php echo esc_html( $proof['badge'] ); ?></span>
+		<?php endif; ?>
+		<img class="erp7sync-social-proof__icon" src="<?php echo esc_url( $icon ); ?>" alt="" width="44" height="44" />
+		<span class="erp7sync-social-proof__body">
+			<span class="erp7sync-social-proof__rating">
+				<span class="erp7sync-social-proof__stars" aria-hidden="true"><?php echo esc_html( erp7sync_social_proof_stars( $proof['rating'] ) ); ?></span>
+				<strong class="erp7sync-social-proof__score"><?php echo esc_html( number_format_i18n( $proof['rating'], 1 ) ); ?></strong>
+				<?php if ( $proof['reviews'] > 0 ) : ?>
+					<span class="erp7sync-social-proof__count">
+					<?php
+					printf(
+						/* translators: %s: number of reviews */
+						esc_html__( '(%s reviews)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( number_format_i18n( $proof['reviews'] ) )
+					);
+					?>
+					</span>
+				<?php endif; ?>
+			</span>
+			<?php if ( '' !== $proof['text'] ) : ?>
+				<span class="erp7sync-social-proof__text">
+					<?php echo esc_html( $proof['text'] ); ?>
+					<span class="screen-reader-text"><?php esc_html_e( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				</span>
+			<?php endif; ?>
+		</span>
+	</a>
+	<?php
+}
+
+/**
+ * Five stars, filled to the rating. A 4.5 shows four and a half, not five —
+ * printing five stars beside "4.5" is the kind of detail that makes a real
+ * rating look invented.
+ *
+ * @param float $rating 0–5.
+ * @return string
+ */
+function erp7sync_social_proof_stars( $rating ) {
+	$rating = max( 0, min( 5, (float) $rating ) );
+	$full   = (int) floor( $rating );
+	$half   = ( $rating - $full ) >= 0.25 && ( $rating - $full ) < 0.75;
+	if ( ( $rating - $full ) >= 0.75 ) {
+		++$full;
+	}
+	return str_repeat( '★', $full ) . ( $half ? '⯨' : '' ) . str_repeat( '☆', max( 0, 5 - $full - ( $half ? 1 : 0 ) ) );
+}
+
+/**
+ * When this store installed the plugin.
+ *
+ * Activation records it, so every install from now on has an exact date. A
+ * store that installed before this existed has no such option, and pretending
+ * it installed today would make every long-standing store look brand new — so
+ * fall back to the oldest thing the plugin wrote about itself, its first log
+ * line, which is the earliest moment it is known to have run. Stored once, so
+ * the estimate does not drift as logs are pruned.
+ *
+ * @return string 'Y-m-d H:i:s' in UTC, or '' when nothing can be established.
+ */
+function erp7sync_installed_at() {
+	$stored = (string) get_option( 'erp7sync_installed_at', '' );
+	if ( '' !== $stored ) {
+		return $stored;
+	}
+
+	global $wpdb;
+	$table = $wpdb->prefix . 'odoo_logs';
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$exists = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) );
+	if ( $exists !== $table ) {
+		return '';
+	}
+
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	$oldest = $wpdb->get_var( "SELECT MIN(log_time) FROM {$table}" );
+	if ( ! $oldest ) {
+		return '';
+	}
+
+	$estimated = gmdate( 'Y-m-d H:i:s', strtotime( (string) $oldest ) );
+	update_option( 'erp7sync_installed_at', $estimated, false );
+	return $estimated;
+}
+
+/**
+ * How many records went each way, as the store itself can count them.
+ *
+ * The mapped totals next to these say how much of the store is linked to Odoo;
+ * they do not say which way the work went. A store that imported a catalogue
+ * and one that exported the same catalogue report identical figures, and the
+ * connector cannot tell them apart — its own logs count API calls, and one
+ * batched create carrying fifty orders is a single call.
+ *
+ * Direction comes from the markers each path leaves:
+ *  - imported: the import marker, which is where the record came FROM;
+ *  - exported: the marker a path writes only once Odoo has accepted the push.
+ *
+ * The two may overlap on a store that imports a catalogue and pushes it back,
+ * so they describe activity rather than slices of one total, exactly as the
+ * plugin's own dashboard reports them.
+ *
+ * @param bool $force Skip the cache.
+ * @return array{products_imported:int,products_exported:int,orders_imported:int,orders_exported:int,customers_exported:int}
+ */
+function erp7sync_get_directional_record_counts( $force = false ) {
+	$cache_key = 'erp7sync_directional_record_counts';
+	if ( ! $force ) {
+		$cached = get_transient( $cache_key );
+		if ( is_array( $cached ) ) {
+			return $cached;
+		}
+	}
+
+	global $wpdb;
+
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$products_imported = (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT COUNT(DISTINCT pm.post_id)
+			FROM {$wpdb->postmeta} pm
+			INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
+			WHERE pm.meta_key IN ( %s, %s )
+			AND pm.meta_value = %s
+			AND p.post_type IN ( %s, %s )
+			AND p.post_status <> %s",
+			'_erp7sync_imported',
+			'_odoo_imported',
+			'yes',
+			'product',
+			'product_variation',
+			'trash'
+		)
+	);
+
+	// Written only once Odoo has accepted the product, so it means "sent up",
+	// whatever the product's origin was.
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$products_exported = (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT COUNT(DISTINCT pm.post_id)
+			FROM {$wpdb->postmeta} pm
+			INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
+			WHERE pm.meta_key = %s AND pm.meta_value <> ''
+			AND p.post_type IN ( %s, %s )
+			AND p.post_status <> %s",
+			'_erp7sync_export_hash',
+			'product',
+			'product_variation',
+			'trash'
+		)
+	);
+
+	// Orders: HPOS keeps its meta in its own table, so the join differs. An
+	// order carries the import marker only when Odoo created it; everything
+	// else linked to Odoo got there by being exported.
+	if ( erp7sync_is_hpos_enabled() ) {
+		$orders_table = $wpdb->prefix . 'wc_orders';
+		$meta_table   = $wpdb->prefix . 'wc_orders_meta';
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$orders_imported = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT m.order_id)
+				FROM {$meta_table} m
+				INNER JOIN {$orders_table} o ON o.id = m.order_id
+				WHERE m.meta_key IN ( %s, %s ) AND m.meta_value = %s
+				AND o.status <> %s",
+				'_erp7sync_imported',
+				'_odoo_imported',
+				'yes',
+				'trash'
+			)
+		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$orders_exported = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT m.order_id)
+				FROM {$meta_table} m
+				INNER JOIN {$orders_table} o ON o.id = m.order_id
+				LEFT JOIN {$meta_table} im ON im.order_id = m.order_id
+					AND im.meta_key IN ( %s, %s ) AND im.meta_value = %s
+				WHERE m.meta_key IN ( %s, %s )
+				AND m.meta_value <> '' AND m.meta_value <> '0'
+				AND im.order_id IS NULL
+				AND o.status <> %s",
+				'_erp7sync_imported',
+				'_odoo_imported',
+				'yes',
+				'_erp7sync_order_id',
+				'_odoo_order_id',
+				'trash'
+			)
+		);
+	} else {
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$orders_imported = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT pm.post_id)
+				FROM {$wpdb->postmeta} pm
+				INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
+				WHERE pm.meta_key IN ( %s, %s ) AND pm.meta_value = %s
+				AND p.post_type = %s AND p.post_status <> %s",
+				'_erp7sync_imported',
+				'_odoo_imported',
+				'yes',
+				'shop_order',
+				'trash'
+			)
+		);
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$orders_exported = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT pm.post_id)
+				FROM {$wpdb->postmeta} pm
+				INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
+				LEFT JOIN {$wpdb->postmeta} im ON im.post_id = pm.post_id
+					AND im.meta_key IN ( %s, %s ) AND im.meta_value = %s
+				WHERE pm.meta_key IN ( %s, %s )
+				AND pm.meta_value <> '' AND pm.meta_value <> '0'
+				AND im.post_id IS NULL
+				AND p.post_type = %s AND p.post_status <> %s",
+				'_erp7sync_imported',
+				'_odoo_imported',
+				'yes',
+				'_erp7sync_order_id',
+				'_odoo_order_id',
+				'shop_order',
+				'trash'
+			)
+		);
+	}
+
+	// Customers only ever travel upwards: a WordPress user carrying an Odoo
+	// partner id was exported, or was matched to one during an export.
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$customers_exported = (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT COUNT(DISTINCT um.user_id)
+			FROM {$wpdb->usermeta} um
+			WHERE um.meta_key IN ( %s, %s )
+			AND um.meta_value <> '' AND um.meta_value <> '0'",
+			'_erp7sync_customer_id',
+			'_odoo_customer_id'
+		)
+	);
+
+	$counts = array(
+		'products_imported'  => $products_imported,
+		'products_exported'  => $products_exported,
+		'orders_imported'    => $orders_imported,
+		'orders_exported'    => $orders_exported,
+		'customers_exported' => $customers_exported,
 	);
 
 	set_transient( $cache_key, $counts, HOUR_IN_SECONDS );

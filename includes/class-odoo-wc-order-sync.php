@@ -713,6 +713,12 @@ class ERP7Sync_Order_Sync {
 				$order->delete_meta_data( '_erp7sync_syncing' );
 				$order->save(); // Final save to remove the flag
 
+				// The connector's export creates the sale order only, so the
+				// invoice settings are acted on here rather than never.
+				if ( function_exists( 'erp7sync_invoice_exported_order' ) ) {
+					erp7sync_invoice_exported_order( $order );
+				}
+
 				$this->logger->info( "Order {$order_id} synced successfully to Odoo (Odoo Order ID: {$odoo_order_id})", 'order' );
 				delete_transient( $sync_lock_key );
 				return true;

@@ -24,6 +24,168 @@ class ERP7Sync_Subscription_Frontend {
 		add_action( 'admin_post_erp7sync_start_checkout', array( $this, 'handle_direct_checkout' ) );
 		add_action( 'admin_post_cancel_subscription', array( $this, 'handle_cancel_subscription' ) );
 		add_action( 'admin_post_reactivate_subscription', array( $this, 'handle_reactivate_subscription' ) );
+		add_action( 'admin_post_erp7sync_update_card', array( $this, 'handle_update_card' ) );
+		add_action( 'admin_post_erp7sync_change_plan', array( $this, 'handle_change_plan' ) );
+		add_action( 'admin_init', array( $this, 'handle_card_return' ) );
+	}
+
+	/**
+	 * Update card: ask the connector for a Stripe page (Checkout, setup mode)
+	 * and send the browser there. The card is typed into Stripe, never here.
+	 */
+	public function handle_update_card() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage subscriptions.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		check_admin_referer( 'erp7sync_update_card', 'erp7sync_update_card_nonce' );
+
+		$plans = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+		// Stripe sends the browser back here. A WP nonce cannot survive that
+		// external redirect, so it carries the same stored token the checkout
+		// return does (see ERP7Sync_Subscription_Callback).
+		$return_url = add_query_arg( 'erp7sync_cb', $this->subscription_manager->get_return_token(), $plans );
+
+		$result = function_exists( 'erp7sync_connector_request' )
+			? erp7sync_connector_request( 'POST', 'billing/card-update-session', array( 'return_url' => $return_url ), 20 )
+			: new WP_Error( 'erp7sync_missing', '' );
+		$url = ( ! is_wp_error( $result ) && 200 === $result['code'] && is_array( $result['data'] ) && ! empty( $result['data']['url'] ) )
+			? (string) $result['data']['url']
+			: '';
+
+		// Only ever to Stripe's own checkout host: this is where a card is typed.
+		if ( '' === $url || 'checkout.stripe.com' !== wp_parse_url( $url, PHP_URL_HOST ) || 'https' !== wp_parse_url( $url, PHP_URL_SCHEME ) ) {
+			$this->set_card_notice( 'error', __( 'We couldn’t open the card page. Try again in a moment, or contact support if it keeps happening.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			wp_safe_redirect( $plans );
+			exit;
+		}
+		add_filter(
+			'allowed_redirect_hosts',
+			static function ( $hosts ) {
+				$hosts[] = 'checkout.stripe.com';
+				return $hosts;
+			}
+		);
+		wp_safe_redirect( $url );
+		exit;
+	}
+
+	/**
+	 * Back from Stripe's card page: make the new card the one paid with (and
+	 * retry a failing payment), then land on a clean Plans URL with a notice.
+	 */
+	public function handle_card_return() {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- The erp7sync_cb token below is the CSRF check for this external redirect.
+		if ( ! isset( $_GET['page'], $_GET['erp7sync_card'] ) || 'wc-odoo-settings' !== $_GET['page'] ) {
+			return;
+		}
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		$outcome = sanitize_key( wp_unslash( $_GET['erp7sync_card'] ) );
+		$token   = isset( $_GET['erp7sync_cb'] ) ? sanitize_text_field( wp_unslash( $_GET['erp7sync_cb'] ) ) : '';
+		$session = isset( $_GET['card_session'] ) ? sanitize_text_field( wp_unslash( $_GET['card_session'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		$plans = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+
+		if ( ! $this->subscription_manager->verify_return_token( $token ) ) {
+			wp_safe_redirect( $plans );
+			exit;
+		}
+
+		if ( 'canceled' === $outcome ) {
+			$this->set_card_notice( 'info', __( 'Your card wasn’t changed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		} elseif ( 'updated' === $outcome && 0 === strpos( $session, 'cs_' ) ) {
+			$result = erp7sync_connector_request( 'POST', 'billing/card-update-complete', array( 'session_id' => $session ), 30 );
+			delete_transient( 'erp7sync_payment_method' );
+			delete_transient( 'erp7sync_billing_history' );
+			delete_transient( 'erp7sync_billing_history_100' );
+			delete_transient( 'erp7sync_usage_summary' );
+
+			if ( is_wp_error( $result ) || 200 !== $result['code'] || ! is_array( $result['data'] ) ) {
+				$this->set_card_notice( 'error', __( 'Stripe saved your card, but we couldn’t confirm it here yet. It will show up within a few minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			} else {
+				$data  = $result['data'];
+				$label = ! empty( $data['card'] ) && function_exists( 'erp7sync_card_label' ) ? erp7sync_card_label( $data['card'] ) : '';
+				$base  = '' !== $label
+					/* translators: %s: card, e.g. Visa •••• 4242 */
+					? sprintf( __( 'Card updated. Future payments use %s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $label )
+					: __( 'Card updated.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				$retry = isset( $data['retry'] ) ? (string) $data['retry'] : '';
+				if ( 'paid' === $retry ) {
+					$this->set_card_notice( 'success', $base . ' ' . __( 'Your overdue payment went through, and Pro continues as normal.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				} elseif ( 'failed' === $retry ) {
+					$reason = ! empty( $data['retry_message'] ) ? ' ' . (string) $data['retry_message'] : '';
+					$this->set_card_notice( 'error', $base . ' ' . __( 'But the overdue payment was declined on this card too.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . $reason );
+				} else {
+					$this->set_card_notice( 'success', $base );
+				}
+			}
+		}
+		wp_safe_redirect( $plans );
+		exit;
+	}
+
+	/**
+	 * Switch to yearly, after the admin has seen the amount on the confirmation
+	 * page. The connector charges the difference and changes the subscription
+	 * all or nothing: a declined charge leaves it on monthly.
+	 */
+	public function handle_change_plan() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage subscriptions.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		check_admin_referer( 'erp7sync_change_plan', 'erp7sync_change_plan_nonce' );
+		$plans = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+
+		// The plan is worked out again here, not taken from the form: only the
+		// yearly plan this store is offered can be switched to.
+		$pair   = erp7sync_plan_pair( erp7sync_get_connector_pricing_plans() );
+		$posted = isset( $_POST['plan_slug'] ) ? sanitize_key( wp_unslash( $_POST['plan_slug'] ) ) : '';
+		if ( '' === $pair['yearly'] || $posted !== $pair['yearly'] ) {
+			$this->set_card_notice( 'error', __( 'Yearly billing isn’t available at the moment. Nothing was changed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			wp_safe_redirect( $plans );
+			exit;
+		}
+
+		$result = erp7sync_connector_request( 'POST', 'billing/change-plan', array( 'plan_slug' => $pair['yearly'] ), 45 );
+		erp7sync_clear_subscription_caches( get_current_user_id() );
+
+		if ( is_wp_error( $result ) ) {
+			$this->set_card_notice( 'error', __( 'We couldn’t reach the billing service, so nothing was changed. Try again in a moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		} elseif ( 200 !== $result['code'] || ! is_array( $result['data'] ) ) {
+			$why = '' !== $result['message'] ? ' ' . $result['message'] : '';
+			$this->set_card_notice( 'error', __( 'The switch didn’t go through, and you’re still on monthly billing.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . $why );
+		} else {
+			$data  = $result['data'];
+			$when  = ! empty( $data['renews_at'] ) ? date_i18n( get_option( 'date_format' ), (int) $data['renews_at'] ) : '';
+			$price = isset( $data['price'] ) ? erp7sync_format_billing_amount( $data['price'], 'usd' ) : '';
+			$this->set_card_notice(
+				'success',
+				'' !== $when
+					/* translators: 1: yearly price, 2: date */
+					? sprintf( __( 'You’re now on yearly billing: %1$s a year, next on %2$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $price, $when )
+					: __( 'You’re now on yearly billing.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			);
+		}
+		wp_safe_redirect( $plans );
+		exit;
+	}
+
+	/**
+	 * A one-time notice for the next Plans tab view, for this user only.
+	 *
+	 * @param string $type    success | error | info.
+	 * @param string $message Plain text.
+	 */
+	private function set_card_notice( $type, $message ) {
+		set_transient(
+			'erp7sync_card_notice_' . get_current_user_id(),
+			array(
+				'type'    => $type,
+				'message' => $message,
+			),
+			5 * MINUTE_IN_SECONDS
+		);
 	}
 
 	public function get_default_plans() {

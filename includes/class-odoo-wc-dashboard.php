@@ -652,12 +652,22 @@ class ERP7Sync_Dashboard {
 					<span class="dashicons dashicons-lock" aria-hidden="true"></span>
 					<?php esc_html_e( 'Secure checkout via Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 				</span>
-				<a class="erp7sync-dash-upsell__proof" href="https://apps.shopify.com/odoo-integrator" target="_blank" rel="noopener noreferrer">
+				<?php $erp7sync_proof = function_exists( 'erp7sync_social_proof' ) ? erp7sync_social_proof() : array( 'enabled' => false ); ?>
+				<?php if ( ! empty( $erp7sync_proof['enabled'] ) ) : ?>
+				<a class="erp7sync-dash-upsell__proof" href="<?php echo esc_url( $erp7sync_proof['url'] ); ?>" target="_blank" rel="noopener noreferrer">
 					<img src="<?php echo esc_url( ERP7SYNC_PLUGIN_URL . 'assets/images/shopify-app-icon.png' ); ?>" alt="" width="20" height="20" />
 					<span aria-hidden="true">★★★★★</span>
-					<?php esc_html_e( 'Rated 5.0 on the Shopify App Store', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					<?php
+					printf(
+						/* translators: 1: star rating, e.g. 5.0; 2: store name, e.g. Shopify App Store */
+						esc_html__( 'Rated %1$s on the %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( number_format_i18n( (float) $erp7sync_proof['rating'], 1 ) ),
+						esc_html( $erp7sync_proof['badge'] )
+					);
+					?>
 					<span class="screen-reader-text"><?php esc_html_e( '(opens in a new tab)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 				</a>
+				<?php endif; ?>
 			</div>
 		</div>
 		<?php

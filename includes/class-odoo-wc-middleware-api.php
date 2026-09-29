@@ -127,6 +127,16 @@ class ERP7Sync_Middleware_API {
 		return $this->get( '/pricing/announcement', array( 'domain' => get_site_url() ), 5 );
 	}
 
+	/**
+	 * The social-proof card, as the connector currently has it.
+	 *
+	 * Short timeout: this is decoration on an admin page, and a slow connector
+	 * must not hold the page up for it.
+	 */
+	public function get_social_proof() {
+		return $this->get( '/pricing/social-proof', array( 'domain' => get_site_url() ), 5 );
+	}
+
 	public function get_pricing_plans() {
 		// Send the site domain so the connector can filter plans by billing
 		// mode (live stores only see plans with a live-mode Stripe price).

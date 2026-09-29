@@ -1052,6 +1052,34 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
+	 * Fail every unfinished row of a type with one reason.
+	 *
+	 * For answers that settle the whole run rather than one row — a plan that
+	 * does not cover the feature, a blocked site. Deleting them would be
+	 * tidier but leaves the store with a queue that emptied itself and no
+	 * record of why; failing them keeps the reason beside each row.
+	 *
+	 * @param string $type   Request type.
+	 * @param string $reason Message to record on each row.
+	 * @return int|false Number of rows failed, or false on query failure.
+	 */
+	public function fail_pending_by_type( $type, $reason = '' ) {
+		global $wpdb;
+		return $wpdb->query( $wpdb->prepare(
+			"UPDATE {$this->table} SET status = %s, processed_at = %s, error_message = %s
+			 WHERE type = %s AND status IN (%s, %s, %s, %s)",
+			self::STATUS_FAILED,
+			current_time( 'mysql' ),
+			$reason,
+			$type,
+			self::STATUS_PENDING,
+			self::STATUS_PROCESSING,
+			self::STATUS_AWAITING_WEBHOOK,
+			self::STATUS_WEBHOOK_RECEIVED
+		) );
+	}
+
+	/**
 	 * Delete completed and failed rows for a type.
 	 *
 	 * Prevents the next import run from mixing prior completed/failed rows into progress totals
@@ -1226,10 +1254,13 @@ class ERP7Sync_Api_Queue {
 	 *
 	 * Uses processed_at when present; falls back to created_at.
 	 *
-	 * @param int $hours Age threshold in hours (default: 2).
+	 * @param int      $hours      Age threshold in hours (default: 2).
+	 * @param string[] $keep_types Queue types to leave alone — those of a sync
+	 *                             still running. Its finished rows are how the
+	 *                             progress widget counts the run.
 	 * @return int Number of rows deleted.
 	 */
-	public function delete_old_processed( $hours = 2 ) {
+	public function delete_old_processed( $hours = 2, $keep_types = array() ) {
 		global $wpdb;
 		$this->ensure_table_exists();
 
@@ -1239,6 +1270,18 @@ class ERP7Sync_Api_Queue {
 		// (UTC-), which corrupts the "X imported, Y failed" run totals.
 		$cutoff = $this->local_mysql( -1 * $hours * HOUR_IN_SECONDS );
 
+		// A run that takes longer than $hours lost its oldest finished rows while
+		// it was still going, and the widget, which counts the run's rows, showed
+		// 12,074/14,454 for a 20,000 product import.
+		$keep_types = array_values( array_unique( array_filter( array_map( 'sanitize_text_field', (array) $keep_types ) ) ) );
+		$keep_sql   = '';
+		$args       = array( self::STATUS_COMPLETED, self::STATUS_FAILED, $cutoff, $cutoff );
+		if ( $keep_types ) {
+			$keep_sql = ' AND type NOT IN (' . implode( ', ', array_fill( 0, count( $keep_types ), '%s' ) ) . ')';
+			$args     = array_merge( $args, $keep_types );
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$deleted = (int) $wpdb->query(
 			$wpdb->prepare(
 				"DELETE FROM {$this->table}
@@ -1246,11 +1289,8 @@ class ERP7Sync_Api_Queue {
 				AND (
 					( processed_at IS NOT NULL AND processed_at < %s )
 					OR ( processed_at IS NULL AND created_at < %s )
-				)",
-				self::STATUS_COMPLETED,
-				self::STATUS_FAILED,
-				$cutoff,
-				$cutoff
+				){$keep_sql}",
+				$args
 			)
 		);
 

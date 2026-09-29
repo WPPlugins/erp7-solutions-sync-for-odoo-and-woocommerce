@@ -225,7 +225,9 @@ class ERP7Sync_Subscription_Callback {
 			return;
 		}
 
-		$admin_email = sanitize_email( get_option( 'admin_email' ) );
+		$admin_email = function_exists( 'erp7sync_notification_email' )
+			? erp7sync_notification_email()
+			: sanitize_email( get_option( 'admin_email' ) );
 		if ( empty( $admin_email ) ) {
 			return;
 		}

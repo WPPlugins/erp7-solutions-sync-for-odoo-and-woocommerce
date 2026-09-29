@@ -31,7 +31,7 @@ class ERP7Sync_Pro_Product_Metabox {
 	public function add_product_metabox() {
 		add_meta_box(
 			'erp7sync_product',
-			__( 'Odoo Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			__( 'Odoo Connector', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			array( $this, 'render_product_metabox' ),
 			array( 'product', 'product_variation' ),
 			'side',

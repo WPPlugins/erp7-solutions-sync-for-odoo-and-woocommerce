@@ -96,6 +96,13 @@
 	.erp7sync-plan-cards {
 		grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
 	}
+
+	/* A subscriber sees only their own plan, so the Pro card takes the row
+	   rather than stretching to twice its width beside an empty column. */
+	.erp7sync-plan-cards--single {
+		grid-template-columns: minmax(0, 620px);
+		justify-content: center;
+	}
 }
 
 @media ( max-width: 899px ) {
@@ -734,6 +741,464 @@
 	color: var(--e7s-ink);
 }
 
+/* Monthly / Yearly switch on the Pro card. */
+.erp7sync-period-switch {
+	display: inline-flex;
+	/* The card lays out in a stretching column; hug the two buttons instead. */
+	align-self: flex-start;
+	width: max-content;
+	max-width: 100%;
+	gap: 2px;
+	margin: 4px 0 14px;
+	padding: 3px;
+	background: #f6f7f7;
+	border: 1px solid var(--e7s-border);
+	border-radius: 999px;
+}
+.erp7sync-period-switch button {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 14px;
+	border: 0;
+	border-radius: 999px;
+	background: transparent;
+	color: var(--e7s-muted);
+	font-size: 13px;
+	font-weight: 600;
+	cursor: pointer;
+}
+.erp7sync-period-switch button[aria-checked="true"] {
+	background: var(--e7s-accent);
+	color: #fff;
+}
+.erp7sync-period-switch button:focus-visible {
+	outline: 2px solid var(--e7s-accent);
+	outline-offset: 2px;
+}
+.erp7sync-period-switch__save {
+	padding: 1px 7px;
+	border-radius: 999px;
+	background: #edfaef;
+	color: var(--e7s-ok);
+	font-size: 11px;
+}
+.erp7sync-period-switch button[aria-checked="true"] .erp7sync-period-switch__save {
+	background: rgba(255, 255, 255, 0.22);
+	color: #fff;
+}
+.erp7sync-plan-price__was {
+	margin-right: 6px;
+	color: var(--e7s-muted);
+	font-size: 20px;
+	font-weight: 500;
+	text-decoration: line-through;
+	text-decoration-thickness: 2px;
+}
+.erp7sync-period-variant[hidden],
+.odoo-plan-form[hidden] {
+	display: none !important;
+}
+.erp7sync-period-variant__note {
+	margin: 4px 0 10px;
+	font-size: 12.5px;
+	color: var(--e7s-muted);
+}
+.erp7sync-period-variant__note.is-saving {
+	color: var(--e7s-ok);
+	font-weight: 600;
+}
+
+/* Switch to yearly — the offer on the card, and the confirmation page. */
+.erp7sync-yearly-offer {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 12px;
+	padding: 10px 12px;
+	border: 1px solid #b8e6bf;
+	border-radius: 8px;
+	background: #edfaef;
+	color: var(--e7s-ok);
+	font-size: 12.5px;
+}
+.erp7sync-yearly-offer .dashicons { flex: none; }
+.erp7sync-yearly-offer__text { flex: 1; }
+.erp7sync-yearly-offer__link {
+	flex: none;
+	font-weight: 600;
+	color: var(--e7s-ok);
+	white-space: nowrap;
+}
+.erp7sync-plan-change__breakdown { margin-bottom: 10px; }
+.erp7sync-plan-change__total {
+	margin-top: 4px;
+	padding-top: 7px;
+	border-top: 1px solid var(--e7s-border);
+}
+.erp7sync-plan-change__total dt,
+.erp7sync-plan-change__total dd {
+	font-size: 14px;
+	font-weight: 700;
+	color: var(--e7s-ink);
+}
+.erp7sync-plan-change__then {
+	margin: 0 0 4px;
+	font-size: 13px;
+	color: var(--e7s-ink);
+}
+.erp7sync-plan-change__problem {
+	margin: 0;
+	padding: 10px 12px;
+	border-radius: 8px;
+	background: #fcf9e8;
+	color: var(--e7s-warn);
+	font-size: 13px;
+}
+
+/* Payment method — the card on file, and what to do when it fails. */
+.erp7sync-card-on-file {
+	margin-top: 12px;
+	padding: 12px 16px;
+	border: 1px solid var(--e7s-border);
+	border-radius: 10px;
+}
+.erp7sync-card-on-file.has-failed-payment {
+	border-color: var(--e7s-danger);
+}
+.erp7sync-card-on-file__row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	font-size: 13px;
+	color: var(--e7s-ink);
+}
+.erp7sync-card-on-file__row > .dashicons {
+	color: var(--e7s-muted);
+	flex: none;
+}
+.erp7sync-card-on-file__row.is-expiring > .dashicons,
+.erp7sync-card-on-file__row.is-expiring .erp7sync-card-on-file__sub {
+	color: var(--e7s-warn);
+}
+.erp7sync-card-on-file__row.is-failed > .dashicons,
+.erp7sync-card-on-file__row.is-failed .erp7sync-card-on-file__sub {
+	color: var(--e7s-danger);
+}
+.erp7sync-card-on-file__details {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	flex: 1;
+}
+.erp7sync-card-on-file__card {
+	font-weight: 600;
+}
+.erp7sync-card-on-file__sub {
+	font-size: 12px;
+	color: var(--e7s-muted);
+}
+.erp7sync-card-on-file__form {
+	margin: 0;
+	flex: none;
+}
+.erp7sync-card-on-file__form .button:not(.button-primary) {
+	border-color: var(--e7s-accent);
+	color: var(--e7s-accent);
+}
+.erp7sync-card-on-file__form .button:not(.button-primary):hover,
+.erp7sync-card-on-file__form .button:not(.button-primary):focus {
+	background: var(--e7s-accent-tint);
+	border-color: var(--e7s-accent-dark);
+	color: var(--e7s-accent-dark);
+}
+.erp7sync-card-on-file__primary.button-primary {
+	display: block;
+	width: 100%;
+	margin-top: 10px;
+	background: var(--e7s-accent);
+	border-color: var(--e7s-accent);
+	color: #fff;
+	text-align: center;
+}
+.erp7sync-card-on-file__primary.button-primary:hover,
+.erp7sync-card-on-file__primary.button-primary:focus {
+	background: var(--e7s-accent-dark);
+	border-color: var(--e7s-accent-dark);
+	color: #fff;
+}
+.erp7sync-card-on-file__alert {
+	margin: 0 0 10px;
+	padding: 10px 12px;
+	border-radius: 8px;
+	background: #fcf0f1;
+	color: var(--e7s-danger);
+	font-size: 12.5px;
+	line-height: 1.5;
+}
+.erp7sync-card-on-file__hint {
+	margin: 8px 0 0;
+	font-size: 11.5px;
+	color: var(--e7s-muted);
+}
+.erp7sync-card-on-file__hint .dashicons {
+	width: 14px;
+	height: 14px;
+	font-size: 14px;
+	vertical-align: -2px;
+}
+.erp7sync-card-on-file__note {
+	margin: 0;
+	font-size: 12.5px;
+	color: var(--e7s-muted);
+}
+.erp7sync-card-notice {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	margin-top: 12px;
+	padding: 10px 12px;
+	border-radius: 8px;
+	font-size: 12.5px;
+	line-height: 1.5;
+}
+.erp7sync-card-notice.is-success { background: #edfaef; color: var(--e7s-ok); }
+.erp7sync-card-notice.is-error { background: #fcf0f1; color: var(--e7s-danger); }
+.erp7sync-card-notice.is-info { background: #f0f6fc; color: #135e96; }
+.erp7sync-card-notice .dashicons { flex: none; }
+
+/* Recent payments — sits under the billing dates, in the same quiet box style. */
+.erp7sync-billing-history {
+	margin-top: 12px;
+	padding: 12px 16px;
+	border: 1px solid var(--e7s-border);
+	border-radius: 10px;
+}
+.erp7sync-billing-history__title {
+	margin: 0 0 6px;
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--e7s-ink);
+}
+.erp7sync-billing-history__list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+.erp7sync-billing-history__row {
+	display: grid;
+	/* Fixed widths, not auto: each row is its own grid, so auto columns sized
+	   per row and "$5.00 refunded" pushed its amount out of line with the rest. */
+	grid-template-columns: minmax(0, 1fr) 64px 112px 64px;
+	align-items: center;
+	gap: 10px;
+	margin: 0;
+	padding: 7px 0;
+	border-top: 1px solid #f0f0f1;
+	font-size: 12.5px;
+	color: var(--e7s-ink);
+}
+.erp7sync-billing-history__row:first-child {
+	border-top: 0;
+}
+.erp7sync-billing-history__date {
+	color: var(--e7s-muted);
+}
+.erp7sync-billing-history__amount {
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	text-align: right;
+}
+.erp7sync-billing-history__status {
+	justify-self: start;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 11.5px;
+	font-weight: 600;
+	white-space: nowrap;
+}
+.erp7sync-billing-history__status.is-paid {
+	background: #edfaef;
+	color: var(--e7s-ok);
+}
+.erp7sync-billing-history__status.is-failed {
+	background: #fcf0f1;
+	color: var(--e7s-danger);
+}
+.erp7sync-billing-history__status.is-refunded {
+	background: #fcf9e8;
+	color: var(--e7s-warn);
+}
+.erp7sync-billing-history__invoice {
+	display: inline-flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 3px;
+	color: var(--e7s-accent);
+	text-decoration: none;
+	white-space: nowrap;
+}
+.erp7sync-billing-history__invoice:hover,
+.erp7sync-billing-history__invoice:focus {
+	color: var(--e7s-accent-dark);
+	text-decoration: underline;
+}
+.erp7sync-billing-history__invoice .dashicons {
+	width: 16px;
+	height: 16px;
+	font-size: 16px;
+}
+.erp7sync-billing-history__invoice.is-none {
+	color: var(--e7s-muted);
+	text-align: right;
+}
+.erp7sync-billing-history__note {
+	margin: 0;
+	font-size: 12.5px;
+	color: var(--e7s-muted);
+}
+.erp7sync-billing-history__more {
+	display: inline-block;
+	margin-top: 8px;
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--e7s-accent);
+	text-decoration: none;
+}
+.erp7sync-billing-history__more:hover,
+.erp7sync-billing-history__more:focus {
+	color: var(--e7s-accent-dark);
+	text-decoration: underline;
+}
+
+/* Billing history page */
+.erp7sync-billing-page {
+	max-width: 760px;
+}
+.erp7sync-billing-page__back {
+	display: inline-block;
+	margin: 4px 0 14px;
+	font-size: 13px;
+	color: var(--e7s-accent);
+	text-decoration: none;
+}
+.erp7sync-billing-page__back:hover,
+.erp7sync-billing-page__back:focus {
+	color: var(--e7s-accent-dark);
+	text-decoration: underline;
+}
+.erp7sync-billing-history--page {
+	margin-top: 0;
+	padding: 20px 24px;
+	background: #fff;
+	border-radius: 12px;
+}
+.erp7sync-billing-page__title {
+	margin: 0 0 4px;
+	font-size: 18px;
+	color: var(--e7s-ink);
+}
+.erp7sync-billing-page__intro {
+	margin: 0 0 14px;
+	font-size: 13px;
+	color: var(--e7s-muted);
+}
+.erp7sync-billing-history--page .erp7sync-billing-history__row {
+	padding: 10px 0;
+	font-size: 13px;
+}
+
+@media (max-width: 480px) {
+	.erp7sync-billing-history__row {
+		grid-template-columns: minmax(0, 1fr) auto;
+	}
+	.erp7sync-billing-history__amount {
+		text-align: left;
+	}
+}
+
+/* ---- Social proof (Shopify app rating) ---- */
+.erp7sync-social-proof {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	margin-top: 14px;
+	padding: 16px 14px 14px;
+	border: 1px solid #cfe0ae;
+	border-left: 4px solid #5e8e3e;
+	border-radius: 0 10px 10px 0;
+	background: linear-gradient(135deg, #f4f9ea 0%, #fff 70%);
+	text-decoration: none;
+	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.erp7sync-social-proof:hover,
+.erp7sync-social-proof:focus {
+	border-color: #5e8e3e;
+	box-shadow: 0 3px 10px rgba(94, 142, 62, 0.22);
+}
+
+.erp7sync-social-proof__badge {
+	position: absolute;
+	top: -9px;
+	left: 10px;
+	padding: 1px 10px;
+	border-radius: 999px;
+	background: #5e8e3e;
+	color: #fff;
+	font-size: 10px;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+	line-height: 16px;
+	white-space: nowrap;
+}
+
+.erp7sync-social-proof__icon {
+	width: 44px;
+	height: 44px;
+	border-radius: 10px;
+	flex-shrink: 0;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.erp7sync-social-proof__body {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.erp7sync-social-proof__rating {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	line-height: 1.3;
+}
+
+.erp7sync-social-proof__stars {
+	color: #e8a33d;
+	font-size: 15px;
+	letter-spacing: 1px;
+}
+
+.erp7sync-social-proof__score {
+	font-size: 15px;
+	color: var(--e7s-ink);
+}
+
+.erp7sync-social-proof__count {
+	font-size: 12px;
+	color: var(--e7s-muted);
+}
+
+.erp7sync-social-proof__text {
+	font-size: 12px;
+	line-height: 1.45;
+	color: #3c434a;
+}
+
 /* ---- Responsive: small screens ---- */
 .erp7sync-compare-table {
 	min-width: 520px;
@@ -773,6 +1238,10 @@
 
 	.erp7sync-compare-details > summary {
 		font-size: 13px;
+	}
+
+	.erp7sync-social-proof {
+		flex-wrap: wrap;
 	}
 
 	.erp7sync-pricing-card__footer .odoo-plan-form button,

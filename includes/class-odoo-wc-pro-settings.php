@@ -724,6 +724,15 @@ class ERP7Sync_Pro_Settings {
 							?>
 						</span>
 					</div>
+					<?php
+					$erp7sync_blocked = function_exists( 'erp7sync_get_sync_blocked_reason' )
+						? erp7sync_get_sync_blocked_reason( ( 'export' === get_option( 'erp7sync_realtime_sync_type', '' ) ) ? 'product_export' : 'product_import' )
+						: null;
+					?>
+					<div id="erp7sync-realtime-blocked-note" class="erp7sync-blocked-note" style="<?php echo $erp7sync_blocked ? '' : 'display:none;'; ?>">
+						<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+						<span class="erp7sync-blocked-note__text"><?php echo $erp7sync_blocked ? esc_html( $erp7sync_blocked['reason'] ) : ''; ?></span>
+					</div>
 					<h3><?php esc_html_e( 'Sync Progress', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
 					<div class="wc-odoo-progress-bar erp7sync-progress-fluid">
 						<div id="wc-odoo-realtime-progress-bar" class="wc-odoo-progress-fill" style="width: 0%;"></div>
@@ -1679,6 +1688,15 @@ class ERP7Sync_Pro_Settings {
 								var progressWidth = progress > 0 ? progress + '%' : '2%';
 								$('#wc-odoo-realtime-progress-bar').css('width', progressWidth);
 								$('#wc-odoo-realtime-progress-text').text(progress + '%');
+
+								// Why the run stopped, when it stopped for good. Shown in
+								// place of a bar that would otherwise just sit there.
+								if (data.blocked && data.blocked.reason) {
+									$('#erp7sync-realtime-blocked-note .erp7sync-blocked-note__text').text(data.blocked.reason);
+									$('#erp7sync-realtime-blocked-note').show();
+								} else {
+									$('#erp7sync-realtime-blocked-note').hide();
+								}
 
 								// Free-plan cap note: "Syncing X of Y — free plan limit".
 								if (data.quota_skipped > 0 && data.batch_total > 0) {
@@ -3268,6 +3286,15 @@ class ERP7Sync_Pro_Settings {
 			set_transient( 'erp7sync_product_import_preparing', time(), 10 * MINUTE_IN_SECONDS );
 			$erp7sync_marked_preparing = true;
 
+			// A new run is a new answer. The realtime entry point clears the last
+			// run's blocked note in erp7sync_begin_realtime_preparing(); this one
+			// never did, so a store that upgraded and pressed Import Products
+			// again still read "an active plan is required" under a bar that was
+			// in fact moving.
+			if ( function_exists( 'erp7sync_set_sync_blocked_reason' ) ) {
+				erp7sync_set_sync_blocked_reason( 'product_import', '' );
+			}
+
 			$logger->info( 'Product import: Starting import process', 'product-import' );
 
 			$api = new ERP7Sync_API();
@@ -4515,6 +4542,12 @@ class ERP7Sync_Pro_Settings {
 				'summary' => $summary, // Include summary with variant counts.
 				'batch_total'   => (int) get_option( $erp7sync_rt_quota_prefix . '_batch_total', 0 ),
 				'quota_skipped' => (int) get_option( $erp7sync_rt_quota_prefix . '_quota_skipped', 0 ),
+				// Why a run stopped, when it stopped for a reason no amount of
+				// waiting fixes. Without this the bar simply holds its last
+				// position and reads as a broken sync.
+				'blocked'       => function_exists( 'erp7sync_get_sync_blocked_reason' )
+					? erp7sync_get_sync_blocked_reason( 'products' === $type ? 'product_import' : ( 'inventory' === $type ? 'inventory_sync' : 'product_export' ) )
+					: null,
 			)
 		);
 	}

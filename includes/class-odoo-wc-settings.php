@@ -101,6 +101,9 @@ class ERP7Sync_Settings {
 		add_action( 'wp_ajax_erp7sync_refresh_cache', array( $this, 'ajax_refresh_cache' ) );
 		add_action( 'wp_ajax_erp7sync_snooze_upgrade_modal', array( $this, 'ajax_snooze_upgrade_modal' ) );
 		add_action( 'wp_ajax_erp7sync_dismiss_update_modal', array( $this, 'ajax_dismiss_update_modal' ) );
+		add_action( 'wp_ajax_erp7sync_billing_history', array( $this, 'ajax_billing_history' ) );
+		add_action( 'wp_ajax_erp7sync_payment_method', array( $this, 'ajax_payment_method' ) );
+		add_action( 'wp_ajax_erp7sync_plan_change_preview', array( $this, 'ajax_plan_change_preview' ) );
 		add_action( 'wp_ajax_erp7sync_get_active_syncs', array( $this, 'ajax_get_active_syncs' ) );
 		add_action( 'wp_ajax_erp7sync_stop_sync', array( $this, 'ajax_stop_sync' ) );
 		// Customer export had no stop endpoint at all — only a "reset stuck
@@ -595,7 +598,7 @@ class ERP7Sync_Settings {
 				return $b['ms'] <=> $a['ms'];
 			} );
 			echo '<div class="notice notice-info" style="margin: 15px 0; padding: 12px 15px;">';
-			echo '<p><strong>' . esc_html__( 'Odoo Sync: File load times (ms)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong></p>';
+			echo '<p><strong>' . esc_html__( 'Odoo Connector: File load times (ms)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong></p>';
 			echo '<table style="border-collapse: collapse; margin-top: 8px; font-size: 12px;">';
 			echo '<tr style="background: #f0f0f1;"><th style="text-align: left; padding: 4px 12px 4px 0;">' . esc_html__( 'File', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</th><th style="text-align: right; padding: 4px 0;">ms</th></tr>';
 			foreach ( $times as $row ) {
@@ -1077,6 +1080,16 @@ class ERP7Sync_Settings {
 	 * Render pricing tab (subscription plans and status).
 	 */
 	private function render_pricing_tab() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only view switch.
+		$erp7sync_view = isset( $_GET['view'] ) ? sanitize_key( wp_unslash( $_GET['view'] ) ) : '';
+		if ( 'billing' === $erp7sync_view && current_user_can( 'manage_options' ) ) {
+			$this->render_billing_history_page();
+			return;
+		}
+		if ( 'switch-yearly' === $erp7sync_view && current_user_can( 'manage_options' ) ) {
+			$this->render_plan_change_page();
+			return;
+		}
 		$user_id = get_current_user_id();
 		if ( ! class_exists( 'ERP7Sync_Subscription_Manager' ) || ! class_exists( 'ERP7Sync_Subscription_Frontend' ) ) {
 			echo '<div class="notice notice-error"><p>' . esc_html__( 'Subscription management classes are not available. Please ensure the plugin is properly installed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p></div>';
@@ -1214,10 +1227,99 @@ class ERP7Sync_Settings {
 	 * @param array|null $subscription Subscription data.
 	 * @param bool       $has_active_subscription Whether OdooConnector paid service is active.
 	 */
+	/**
+	 * Billing history: every payment for this store's subscription.
+	 *
+	 * Reached from "View all payments" in the Pro plan card. The rows load after
+	 * the page has drawn, as they do on the card, so the page opens at once.
+	 */
+	private function render_billing_history_page() {
+		?>
+		<div class="erp7sync-pricing-wrap erp7sync-billing-page">
+			<a class="erp7sync-billing-page__back" href="<?php echo esc_url( erp7sync_admin_tab_url( 'features' ) ); ?>">
+				<span aria-hidden="true">&larr;</span> <?php esc_html_e( 'Back to Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</a>
+			<section class="erp7sync-billing-history erp7sync-billing-history--page" data-erp7sync-billing-history data-scope="all" aria-labelledby="erp7sync-billing-page-title">
+				<h2 id="erp7sync-billing-page-title" class="erp7sync-billing-page__title"><?php esc_html_e( 'Billing history', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+				<p class="erp7sync-billing-page__intro"><?php esc_html_e( 'Every payment for your OdooConnector subscription, newest first. Invoices open on Stripe, where you can download them as a PDF.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<div class="erp7sync-billing-history__body" aria-live="polite">
+					<p class="erp7sync-billing-history__note"><?php esc_html_e( 'Loading your payments…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				</div>
+			</section>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Switch to yearly: the exact amount first, then the button.
+	 *
+	 * The price comes from Stripe (a preview of the change), loaded after the
+	 * page draws. The yearly plan is worked out here from the connector's plans,
+	 * never taken from the URL.
+	 */
+	private function render_plan_change_page() {
+		$pair   = function_exists( 'erp7sync_plan_pair' ) && function_exists( 'erp7sync_get_connector_pricing_plans' )
+			? erp7sync_plan_pair( erp7sync_get_connector_pricing_plans() )
+			: array( 'yearly' => '' );
+		$plans  = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+		?>
+		<div class="erp7sync-pricing-wrap erp7sync-billing-page">
+			<a class="erp7sync-billing-page__back" href="<?php echo esc_url( $plans ); ?>"><span aria-hidden="true">&larr;</span> <?php esc_html_e( 'Back to Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+			<section class="erp7sync-billing-history erp7sync-billing-history--page erp7sync-plan-change" data-erp7sync-plan-change<?php echo '' === $pair['yearly'] ? ' data-erp7sync-unavailable' : ''; ?> aria-labelledby="erp7sync-plan-change-title">
+				<h2 id="erp7sync-plan-change-title" class="erp7sync-billing-page__title"><?php esc_html_e( 'Switch to yearly billing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+				<p class="erp7sync-billing-page__intro"><?php esc_html_e( 'Nothing changes about what syncs. You pay once a year instead of monthly, and the unused part of this month is credited.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<div class="erp7sync-plan-change__body" aria-live="polite">
+					<?php if ( '' === $pair['yearly'] ) : ?>
+						<p class="erp7sync-card-on-file__note"><?php esc_html_e( 'Yearly billing isn’t available at the moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					<?php else : ?>
+						<p class="erp7sync-card-on-file__note"><?php esc_html_e( 'Working out the price…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					<?php endif; ?>
+				</div>
+				<p><a href="<?php echo esc_url( $plans ); ?>"><?php esc_html_e( 'Keep paying monthly', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a></p>
+			</section>
+		</div>
+		<?php
+	}
+
+	/**
+	 * The priced confirmation for the switch-to-yearly page.
+	 */
+	public function ajax_plan_change_preview() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), 403 );
+		}
+		$pair = erp7sync_plan_pair( erp7sync_get_connector_pricing_plans() );
+		if ( '' === $pair['yearly'] ) {
+			wp_send_json_success( array( 'html' => erp7sync_render_plan_change( new WP_Error( 'erp7sync_no_yearly', __( 'Yearly billing isn’t available at the moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), '' ) ) );
+		}
+		$result = erp7sync_connector_request( 'POST', 'billing/change-plan/preview', array( 'plan_slug' => $pair['yearly'] ), 20 );
+		if ( is_wp_error( $result ) ) {
+			$preview = null;
+		} elseif ( 200 !== $result['code'] ) {
+			// The connector explains refusals in plain words: a failing payment,
+			// a subscription set to end, already yearly.
+			$preview = new WP_Error( 'erp7sync_plan_change', '' !== $result['message'] ? $result['message'] : __( 'The switch isn’t possible right now.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		} else {
+			$preview = $result['data'];
+		}
+		wp_send_json_success( array( 'html' => erp7sync_render_plan_change( $preview, $pair['yearly'] ) ) );
+	}
+
 	private function render_pricing_tier_cards( $plans, $subscription, $has_active_subscription ) {
 		$order_limit     = function_exists( 'erp7sync_get_lite_order_sync_monthly_limit' ) ? erp7sync_get_lite_order_sync_monthly_limit() : 10;
 		$plan_slug       = is_array( $plans ) && ! empty( $plans ) ? (string) array_key_first( $plans ) : '';
 		$plan            = ( '' !== $plan_slug && isset( $plans[ $plan_slug ] ) ) ? $plans[ $plan_slug ] : null;
+		// Monthly and yearly side by side. Monthly is the first non-yearly plan —
+		// what this card showed before yearly existed. With no yearly plan in the
+		// connector, $erp7sync_yearly stays null and the card is unchanged.
+		$erp7sync_pair = function_exists( 'erp7sync_plan_pair' ) ? erp7sync_plan_pair( $plans ) : array( 'monthly' => '', 'yearly' => '' );
+		if ( '' !== $erp7sync_pair['monthly'] ) {
+			$plan_slug = $erp7sync_pair['monthly'];
+			$plan      = $plans[ $plan_slug ];
+		}
+		$erp7sync_yearly_slug = $erp7sync_pair['yearly'];
+		$erp7sync_yearly      = '' !== $erp7sync_yearly_slug ? $plans[ $erp7sync_yearly_slug ] : null;
 		$status          = is_array( $subscription ) ? ( $subscription['status'] ?? '' ) : '';
 		$can_cancel      = is_array( $subscription ) && in_array( $status, array( 'active', 'paused', 'pending' ), true );
 		$is_canceled     = in_array( $status, array( 'canceled', 'cancelled' ), true );
@@ -1239,6 +1341,12 @@ class ERP7Sync_Settings {
 		// Key spelling differs by source: local DB rows use created_at, fresh
 		// connector API responses use createdAt (Sequelize) — accept both.
 		$has_subscription = is_array( $subscription ) && ! empty( $subscription );
+		// Only when the store is choosing a subscription: a live one shows its own
+		// plan, and moving an existing subscriber to yearly is a separate flow.
+		$erp7sync_show_switch = ! $has_active_subscription && is_array( $plan ) && is_array( $erp7sync_yearly );
+		$erp7sync_periods     = $erp7sync_show_switch
+			? array( 'month' => $plan_slug, 'year' => $erp7sync_yearly_slug )
+			: array( 'month' => $plan_slug );
 		$erp7sync_format_sub_date = static function ( $erp7sync_dt ) {
 			$erp7sync_ts = ! empty( $erp7sync_dt ) ? strtotime( (string) $erp7sync_dt ) : 0;
 			return ( $erp7sync_ts && $erp7sync_ts > 0 ) ? date_i18n( get_option( 'date_format' ), $erp7sync_ts ) : '';
@@ -1247,7 +1355,8 @@ class ERP7Sync_Settings {
 		$subscription_next_bill_display = $has_subscription ? $erp7sync_format_sub_date( $subscription['next_payment_date'] ?? '' ) : '';
 		$subscription_end_display       = $has_subscription ? $erp7sync_format_sub_date( $subscription['end_date'] ?? '' ) : '';
 		?>
-		<div class="erp7sync-plan-cards">
+		<div class="erp7sync-plan-cards<?php echo $has_active_subscription ? ' erp7sync-plan-cards--single' : ''; ?>">
+			<?php if ( ! $has_active_subscription ) : ?>
 			<article class="erp7sync-pricing-card erp7sync-plan-card--free">
 				<header class="erp7sync-pricing-card__header">
 					<h2><?php esc_html_e( 'Free', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
@@ -1275,6 +1384,7 @@ class ERP7Sync_Settings {
 				</ul>
 				<?php $this->render_usage_meters( $has_active_subscription ); ?>
 			</article>
+			<?php endif; ?>
 			<?php
 			// The comparison table is captured here and re-emitted inside the
 			// collapsed "full comparison" section after the plan cards.
@@ -1371,12 +1481,7 @@ class ERP7Sync_Settings {
 								<?php elseif ( $has_active_subscription ) : ?>
 									<span class="erp7sync-card__badge erp7sync-card__badge--active"><?php esc_html_e( 'Current plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 								<?php elseif ( is_array( $plan ) && '' !== $plan_slug ) : ?>
-									<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form">
-										<input type="hidden" name="action" value="subscribe" />
-										<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $plan_slug ); ?>" />
-										<?php wp_nonce_field( 'odoo_subscribe_' . $plan_slug, 'odoo_subscribe_nonce' ); ?>
-										<button type="submit" class="button button-primary erp7sync-plan-cta"><?php esc_html_e( 'Upgrade to Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
-									</form>
+									<?php $this->render_subscribe_forms( $erp7sync_periods, __( 'Upgrade to Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>
 									<p class="erp7sync-trust-mini">
 										<span class="dashicons dashicons-lock" aria-hidden="true"></span>
 										<?php esc_html_e( 'Secure checkout by Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
@@ -1399,7 +1504,9 @@ class ERP7Sync_Settings {
 					</span>
 				<?php endif; ?>
 			</header>
-			<?php if ( $plan_price > 0 || $plan_name ) : ?>
+			<?php if ( $erp7sync_show_switch ) : ?>
+				<?php $this->render_plan_period_choice( $plan, $erp7sync_yearly ); ?>
+			<?php elseif ( $plan_price > 0 || $plan_name ) : ?>
 				<div class="erp7sync-plan-price">
 					<?php if ( $plan_price > 0 ) : ?>
 						<span class="erp7sync-plan-price__amount">$<?php echo esc_html( number_format( $plan_price, 2 ) ); ?></span>
@@ -1410,7 +1517,7 @@ class ERP7Sync_Settings {
 					<?php endif; ?>
 				</div>
 			<?php endif; ?>
-			<?php if ( $erp7sync_trial_days > 0 ) : ?>
+			<?php if ( $erp7sync_trial_days > 0 && ! $erp7sync_show_switch ) : ?>
 				<div class="erp7sync-trial-badge">
 					<span class="dashicons dashicons-clock" aria-hidden="true"></span>
 					<?php
@@ -1466,6 +1573,58 @@ class ERP7Sync_Settings {
 					<?php endif; ?>
 				</dl>
 			<?php endif; ?>
+			<?php
+			// A monthly subscriber can move to yearly in place. Only offered while
+			// the subscription is healthy; the connector refuses otherwise anyway.
+			$erp7sync_offer_yearly = $has_active_subscription && ! $is_canceled && ! $is_terminated
+				&& is_array( $erp7sync_yearly ) && 'month' === strtolower( (string) $billing_period )
+				&& current_user_can( 'manage_options' );
+			if ( $erp7sync_offer_yearly ) :
+				$erp7sync_offer_saving = erp7sync_yearly_saving( $plan_price, $erp7sync_yearly['price'] ?? 0 );
+				?>
+				<div class="erp7sync-yearly-offer">
+					<span class="dashicons dashicons-tag" aria-hidden="true"></span>
+					<span class="erp7sync-yearly-offer__text">
+						<?php
+						echo esc_html(
+							$erp7sync_offer_saving['amount'] > 0
+								/* translators: 1: yearly price, e.g. $100, 2: twelve monthly payments, e.g. $180, 3: amount saved, e.g. $80 */
+								? sprintf( __( 'Pay %1$s a year instead of %2$s — save %3$s by switching to yearly billing.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), '$' . number_format( (float) ( $erp7sync_yearly['price'] ?? 0 ), 0 ), '$' . number_format( $plan_price * 12, 0 ), '$' . number_format( $erp7sync_offer_saving['amount'], 0 ) )
+								: __( 'Yearly billing is available.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						);
+						?>
+					</span>
+					<a class="erp7sync-yearly-offer__link" href="<?php echo esc_url( erp7sync_admin_tab_url( 'features', '', array( 'view' => 'switch-yearly' ) ) ); ?>"><?php esc_html_e( 'Switch to yearly', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				</div>
+			<?php endif; ?>
+			<?php
+			// Back from Stripe's card page: one notice, for this admin, once.
+			$erp7sync_card_notice = current_user_can( 'manage_options' ) ? get_transient( 'erp7sync_card_notice_' . get_current_user_id() ) : false;
+			if ( is_array( $erp7sync_card_notice ) && ! empty( $erp7sync_card_notice['message'] ) ) :
+				delete_transient( 'erp7sync_card_notice_' . get_current_user_id() );
+				$erp7sync_notice_type = in_array( $erp7sync_card_notice['type'], array( 'success', 'error', 'info' ), true ) ? $erp7sync_card_notice['type'] : 'info';
+				?>
+				<div class="erp7sync-card-notice is-<?php echo esc_attr( $erp7sync_notice_type ); ?>" role="<?php echo 'error' === $erp7sync_notice_type ? 'alert' : 'status'; ?>">
+					<span class="dashicons dashicons-<?php echo 'success' === $erp7sync_notice_type ? 'yes-alt' : ( 'error' === $erp7sync_notice_type ? 'warning' : 'info-outline' ); ?>" aria-hidden="true"></span>
+					<?php echo esc_html( $erp7sync_card_notice['message'] ); ?>
+				</div>
+			<?php endif; ?>
+			<?php if ( $has_subscription && ! $is_terminated && current_user_can( 'manage_options' ) ) : ?>
+				<section class="erp7sync-card-on-file" data-erp7sync-payment-method aria-labelledby="erp7sync-card-on-file-title">
+					<h4 id="erp7sync-card-on-file-title" class="erp7sync-billing-history__title"><?php esc_html_e( 'Payment method', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
+					<div class="erp7sync-card-on-file__body" aria-live="polite">
+						<p class="erp7sync-card-on-file__note"><?php esc_html_e( 'Loading your payment method…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					</div>
+				</section>
+			<?php endif; ?>
+			<?php if ( $has_subscription && current_user_can( 'manage_options' ) ) : ?>
+				<section class="erp7sync-billing-history" data-erp7sync-billing-history aria-labelledby="erp7sync-billing-history-title">
+					<h4 id="erp7sync-billing-history-title" class="erp7sync-billing-history__title"><?php esc_html_e( 'Recent payments', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
+					<div class="erp7sync-billing-history__body" aria-live="polite">
+						<p class="erp7sync-billing-history__note"><?php esc_html_e( 'Loading your payments…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					</div>
+				</section>
+			<?php endif; ?>
 			<footer class="erp7sync-pricing-card__footer">
 				<?php if ( $has_active_subscription && $can_cancel ) : ?>
 					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-cancel-subscription-form"
@@ -1478,12 +1637,7 @@ class ERP7Sync_Settings {
 				<?php elseif ( $is_terminated ) : ?>
 					<p class="erp7sync-pricing-card__hint"><?php esc_html_e( 'This service subscription was ended by the OdooConnector service and can no longer be reactivated. Subscribe again to continue using the paid service.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 					<?php if ( is_array( $plan ) && '' !== $plan_slug ) : ?>
-						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form">
-							<input type="hidden" name="action" value="subscribe" />
-							<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $plan_slug ); ?>" />
-							<?php wp_nonce_field( 'odoo_subscribe_' . $plan_slug, 'odoo_subscribe_nonce' ); ?>
-							<button type="submit" class="button button-primary erp7sync-plan-cta"><?php echo esc_html( $erp7sync_subscribe_label ); ?></button>
-						</form>
+						<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label ); ?>
 						<?php $this->render_trust_signals(); ?>
 					<?php endif; ?>
 				<?php elseif ( $has_active_subscription && $is_canceled ) : ?>
@@ -1494,14 +1648,10 @@ class ERP7Sync_Settings {
 						<button type="submit" class="button button-primary erp7sync-plan-cta"><?php esc_html_e( 'Resubscribe — keep my plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
 					</form>
 				<?php elseif ( is_array( $plan ) && '' !== $plan_slug ) : ?>
-					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form">
-						<input type="hidden" name="action" value="subscribe" />
-						<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $plan_slug ); ?>" />
-						<?php wp_nonce_field( 'odoo_subscribe_' . $plan_slug, 'odoo_subscribe_nonce' ); ?>
-						<button type="submit" class="button button-primary erp7sync-plan-cta"><?php echo esc_html( $erp7sync_subscribe_label ); ?></button>
-					</form>
+					<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label ); ?>
 					<?php $this->render_trust_signals(); ?>
 				<?php endif; ?>
+				<?php if ( function_exists( 'erp7sync_render_social_proof' ) ) { erp7sync_render_social_proof(); } ?>
 			</footer>
 		</aside>
 		</div>
@@ -1529,6 +1679,112 @@ class ERP7Sync_Settings {
 			?>
 		</details>
 		<?php
+	}
+
+	/**
+	 * Monthly / Yearly switch, and the price and trial for each.
+	 *
+	 * Both variants are in the page; the admin script shows one. Without the
+	 * script the monthly price shows alone, as the card did before yearly.
+	 *
+	 * @param array $monthly Monthly plan.
+	 * @param array $yearly  Yearly plan.
+	 */
+	private function render_plan_period_choice( $monthly, $yearly ) {
+		$saving = erp7sync_yearly_saving( $monthly['price'] ?? 0, $yearly['price'] ?? 0 );
+		$variants = array(
+			'month' => $monthly,
+			'year'  => $yearly,
+		);
+		?>
+		<div class="erp7sync-period-switch" role="radiogroup" aria-label="<?php esc_attr_e( 'Billing period', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+			<button type="button" role="radio" aria-checked="true" data-erp7sync-choose-period="month"><?php esc_html_e( 'Monthly', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+			<button type="button" role="radio" aria-checked="false" data-erp7sync-choose-period="year">
+				<?php esc_html_e( 'Yearly', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php if ( '' !== $saving['label'] ) : ?>
+					<span class="erp7sync-period-switch__save"><?php echo esc_html( $saving['label'] ); ?></span>
+				<?php endif; ?>
+			</button>
+		</div>
+		<?php foreach ( $variants as $period => $variant ) : ?>
+			<?php
+			$price = (float) ( $variant['price'] ?? 0 );
+			$trial = absint( $variant['trial_days'] ?? 0 );
+			?>
+			<div class="erp7sync-period-variant" data-erp7sync-period="<?php echo esc_attr( $period ); ?>"<?php echo 'year' === $period ? ' hidden' : ''; ?>>
+				<div class="erp7sync-plan-price">
+					<?php if ( 'year' === $period && $saving['amount'] > 0 ) : ?>
+						<?php // The real cost of twelve monthly payments — a comparison, not an invented "was" price. ?>
+						<del class="erp7sync-plan-price__was">
+							<span class="screen-reader-text"><?php esc_html_e( 'Instead of', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?> </span>$<?php echo esc_html( number_format( (float) ( $monthly['price'] ?? 0 ) * 12, 2 ) ); ?>
+						</del>
+					<?php endif; ?>
+					<span class="erp7sync-plan-price__amount">$<?php echo esc_html( number_format( $price, 2 ) ); ?></span>
+					<span class="erp7sync-plan-price__period">/<?php echo esc_html( 'year' === $period ? __( 'year', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : __( 'month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></span>
+				</div>
+				<p class="erp7sync-period-variant__note<?php echo 'year' === $period && $saving['amount'] > 0 ? ' is-saving' : ''; ?>">
+					<?php
+					if ( 'year' === $period ) {
+						echo esc_html(
+							$saving['amount'] > 0
+								/* translators: 1: price per month, e.g. $8.33, 2: amount saved, e.g. $80, 3: monthly price, e.g. $15 */
+								? sprintf( __( '%1$s/month, billed yearly — you save %2$s on 12 × %3$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), '$' . number_format( $saving['per_month'], 2 ), '$' . number_format( $saving['amount'], 0 ), '$' . number_format( (float) ( $monthly['price'] ?? 0 ), 0 ) )
+								: __( 'Billed once a year.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						);
+					} else {
+						echo esc_html(
+							$saving['amount'] > 0
+								/* translators: %s: amount saved per year, e.g. $80 */
+								? sprintf( __( 'Billed monthly. Switch to yearly and save %s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), '$' . number_format( $saving['amount'], 0 ) )
+								: __( 'Billed monthly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						);
+					}
+					?>
+				</p>
+				<?php if ( $trial > 0 ) : ?>
+					<div class="erp7sync-trial-badge">
+						<span class="dashicons dashicons-clock" aria-hidden="true"></span>
+						<?php
+						echo esc_html(
+							sprintf(
+								/* translators: 1: number of free-trial days, 2: price, e.g. $100.00 a year */
+								__( 'Try free for %1$d days, then %2$s. Cancel anytime.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+								$trial,
+								'$' . number_format( $price, 2 ) . ( 'year' === $period ? __( ' a year', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : __( ' a month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) )
+							)
+						);
+						?>
+					</div>
+				<?php endif; ?>
+			</div>
+		<?php endforeach; ?>
+		<?php
+	}
+
+	/**
+	 * Subscribe form(s): one per billing period on offer, each carrying its own
+	 * plan and nonce. The one not chosen is hidden, and hidden forms cannot be
+	 * submitted by the button in view — so whatever the switch shows is exactly
+	 * the plan that is bought.
+	 *
+	 * @param array  $periods 'month' / 'year' => plan slug.
+	 * @param string $label   Button text.
+	 */
+	private function render_subscribe_forms( $periods, $label ) {
+		foreach ( (array) $periods as $period => $slug ) {
+			if ( '' === (string) $slug ) {
+				continue;
+			}
+			$switched = count( $periods ) > 1;
+			?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form"<?php echo $switched ? ' data-erp7sync-period="' . esc_attr( $period ) . '"' : ''; ?><?php echo $switched && 'year' === $period ? ' hidden' : ''; ?>>
+				<input type="hidden" name="action" value="subscribe" />
+				<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $slug ); ?>" />
+				<?php wp_nonce_field( 'odoo_subscribe_' . $slug, 'odoo_subscribe_nonce' ); ?>
+				<button type="submit" class="button button-primary erp7sync-plan-cta"><?php echo esc_html( $label ); ?></button>
+			</form>
+			<?php
+		}
 	}
 
 	/**
@@ -1678,6 +1934,20 @@ class ERP7Sync_Settings {
 					'debug_mode' => isset( $_POST['erp7sync_debug_mode'] ) ? true : false,
 					'log_level' => $log_level,
 				);
+
+				// Where account notifications go. Empty means the WordPress admin
+				// email, so clearing the field restores the default rather than
+				// silencing notifications. An address that is not an address is
+				// refused and said so, instead of being saved and never used.
+				$erp7sync_notify = isset( $_POST['erp7sync_notification_email'] )
+					? trim( sanitize_text_field( wp_unslash( $_POST['erp7sync_notification_email'] ) ) )
+					: '';
+				if ( '' === $erp7sync_notify || is_email( $erp7sync_notify ) ) {
+					$settings['notification_email'] = '' === $erp7sync_notify ? '' : sanitize_email( $erp7sync_notify );
+				} else {
+					$settings['notification_email'] = (string) ( $existing_settings['notification_email'] ?? '' );
+					set_transient( 'erp7sync_notification_email_error', $erp7sync_notify, MINUTE_IN_SECONDS );
+				}
 
 				$this->save_unified_settings( $settings );
 
@@ -2246,6 +2516,37 @@ class ERP7Sync_Settings {
 				</div>
 			</div>
 
+			<div class="erp7sync-toggle-row">
+				<div class="erp7sync-toggle-row__text">
+					<strong><?php esc_html_e( 'Notification email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+					<span>
+						<?php esc_html_e( 'Optional. The welcome email, payment problems and subscription changes go here. Empty sends them to this site\'s admin email.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						<?php $erp7sync_notify_error = get_transient( 'erp7sync_notification_email_error' ); ?>
+						<?php if ( $erp7sync_notify_error ) : ?>
+							<?php delete_transient( 'erp7sync_notification_email_error' ); ?>
+							<em class="erp7sync-field__error">
+								<?php
+								printf(
+									/* translators: %s: the address that was typed. */
+									esc_html__( '“%s” is not an email address, so it was not saved.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+									esc_html( $erp7sync_notify_error )
+								);
+								?>
+							</em>
+						<?php endif; ?>
+					</span>
+				</div>
+				<div class="erp7sync-toggle-row__controls">
+					<label class="screen-reader-text" for="erp7sync_notification_email"><?php esc_html_e( 'Notification email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+					<input type="email"
+						id="erp7sync_notification_email"
+						name="erp7sync_notification_email"
+						class="regular-text"
+						value="<?php echo esc_attr( $unified_settings['notification_email'] ?? '' ); ?>"
+						placeholder="<?php echo esc_attr( sanitize_email( (string) get_option( 'admin_email' ) ) ); ?>" />
+				</div>
+			</div>
+
 				<div class="erp7sync-submit-row">
 					<?php submit_button( __( 'Save changes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>
 				</div>
@@ -2797,7 +3098,9 @@ class ERP7Sync_Settings {
 			),
 			'order_refund_auto_reconcile' => array(
 				'key' => 'erp7sync_order_refund_auto_reconcile',
-				'default' => 'no',
+				// On: a refund that syncs should land, not wait for someone to
+				// pair the credit note with its invoice by hand in Odoo.
+				'default' => 'yes',
 			),
 			'order_status_sync_enabled' => array(
 				'key' => 'erp7sync_order_status_sync_enabled',
@@ -3712,6 +4015,53 @@ class ERP7Sync_Settings {
 	/**
 	 * AJAX: hide the "new version" modal until the version after this one.
 	 */
+	/**
+	 * Recent payments for the Pro plan card, fetched after the page has drawn.
+	 *
+	 * Only for someone who can manage the subscription: the invoice pages show
+	 * the payer's name, email and billing address.
+	 */
+	/**
+	 * The card on file for the Pro plan card, fetched after the page has drawn.
+	 */
+	public function ajax_payment_method() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), 403 );
+		}
+		$status = function_exists( 'erp7sync_get_payment_method' ) ? erp7sync_get_payment_method() : null;
+		wp_send_json_success( array( 'html' => erp7sync_render_payment_method( $status ) ) );
+	}
+
+	public function ajax_billing_history() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), 403 );
+		}
+		$scope = isset( $_POST['scope'] ) ? sanitize_key( wp_unslash( $_POST['scope'] ) ) : 'card';
+		if ( 'all' === $scope ) {
+			$rows = erp7sync_get_billing_history( false, 100 );
+			$html = erp7sync_render_billing_history(
+				$rows,
+				array(
+					'visible' => 100,
+					'fetched' => 100,
+				)
+			);
+		} else {
+			$rows = erp7sync_get_billing_history( false, 12 );
+			$html = erp7sync_render_billing_history(
+				$rows,
+				array(
+					'visible'  => 3,
+					'fetched'  => 12,
+					'more_url' => erp7sync_admin_tab_url( 'features', '', array( 'view' => 'billing' ) ),
+				)
+			);
+		}
+		wp_send_json_success( array( 'html' => $html ) );
+	}
+
 	public function ajax_dismiss_update_modal() {
 		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
 		if ( ! current_user_can( 'update_plugins' ) ) {
@@ -6305,7 +6655,7 @@ class ERP7Sync_Settings {
 
 		$order_refund_sync_enabled = ( $unified_settings['order_refund_sync_enabled'] ?? 'no' ) === 'yes';
 		$order_refund_auto_post = ( $unified_settings['order_refund_auto_post'] ?? 'yes' ) === 'yes';
-		$order_refund_auto_reconcile = ( $unified_settings['order_refund_auto_reconcile'] ?? 'no' ) === 'yes';
+		$order_refund_auto_reconcile = ( $unified_settings['order_refund_auto_reconcile'] ?? 'yes' ) === 'yes';
 		$order_status_sync_enabled = ( $unified_settings['order_status_sync_enabled'] ?? 'no' ) === 'yes';
 		$order_status_sync_fulfillment = ( $unified_settings['order_status_sync_fulfillment'] ?? 'no' ) === 'yes';
 		$order_status_sync_cancel = ( $unified_settings['order_status_sync_cancel'] ?? 'no' ) === 'yes';
@@ -6992,7 +7342,10 @@ class ERP7Sync_Settings {
 								// The payment side already does this properly, through Odoo's
 								// account.payment.register wizard; credit notes need the
 								// equivalent before this control means anything.
-								$erp7sync_show_auto_reconcile = (bool) apply_filters( 'erp7sync_show_refund_auto_reconcile', false );
+								// Shown again now that it does the work: the credit note's
+								// receivable line is reconciled against the invoice's, which
+								// is what Odoo's own "Add credit note" button does.
+								$erp7sync_show_auto_reconcile = (bool) apply_filters( 'erp7sync_show_refund_auto_reconcile', true );
 								?>
 								<?php if ( $erp7sync_show_auto_reconcile ) : ?>
 									<label style="display: block;">

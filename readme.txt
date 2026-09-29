@@ -4,7 +4,7 @@ Tags: odoo, erp, order-sync, inventory-sync, accounting
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.2.9
+Stable tag: 2.2.10
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -155,8 +155,18 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 
 == Changelog ==
 
+= 2.2.10 =
+* Added - Odoo 20 is supported end to end. Order import reads a line's description from `label`, which is where Odoo 20 moved it — on Odoo 20 every imported line previously arrived with an empty description. Invoicing, payment registration and credit notes were re-checked against Odoo 20's own call shapes, and product images are read in the form Odoo 20 returns
+* Added - Credit notes raised in Odoo import into WooCommerce as refunds, matched to the order they belong to, line by line where the note names lines
+* Added - "Export Invoice" now issues the invoice at every point an order reaches Odoo, not only on one path. Stores had 7,958 exported orders and no invoices
+* Added - A notification email address, so welcome, payment and uninstall mail can go somewhere other than the store's admin address
+* Fixed - A sync the plan does not cover now stops and says so. Product import, product export and inventory sync used to retry the service's refusal every couple of hours indefinitely — one store did so for six days with its progress bar frozen at 50% and nothing on screen explaining why
+* Fixed - The free monthly allowance is honoured even when the service cannot be reached. An unanswered usage check was treated as "no limit", and one store queued its entire 20,003-product catalogue on a free plan
+* Fixed - Pressing Import Products no longer leaves the previous run's "an active plan is required" notice on screen after the plan is upgraded
+* Fixed - Product export no longer stalls silently when the service declines to read your Odoo categories. The queued items are failed with the reason instead of being retried for ever
+* Fixed - Two PHP warnings on sites with WP_DEBUG on: an undefined variable in the billing history fetch (which also meant the row limit never reached the service) and an undefined array key on stores with no customer accounts
+
 = 2.2.9 =
-* Changed - The Shopify App Store rating panel has been removed from the Plans screen
 * Fixed - Stop could not end a sync that was still collecting the products it was about to work on. Nothing had been queued yet, so Stop found nothing to cancel and left the run marked as preparing: the widget went on reporting "Sync in progress" and the button could be pressed repeatedly with no effect
 * Fixed - A new sync opened showing the previous run's log lines beneath a progress bar reading 0%, which reads as a run already well under way. The console is now cleared the moment a run starts collecting, and says what it is doing
 * Fixed - Starting an image import on a large catalogue read the Odoo link back one product at a time — twenty thousand extra database queries inside a single admin request, long enough to be cut off before the run had queued anything
@@ -309,6 +319,9 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 * Dashboard, logging, HPOS-compatible order handling
 
 == Upgrade Notice ==
+
+= 2.2.10 =
+Odoo 20 is fully supported — imported order lines arrive with their descriptions, and invoices, payments and credit notes all use Odoo 20's own call shapes. Credit notes raised in Odoo now import as WooCommerce refunds. A sync your plan does not cover stops and says so instead of retrying for days. Recommended for every store, and required for anyone on Odoo 20.
 
 = 2.2.9 =
 Fixes a sync that could not be stopped while it was still collecting products, and a console that showed the previous run's lines on a run that had not started. Recommended for anyone who imports images or syncs a large catalogue.

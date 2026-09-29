@@ -1614,6 +1614,29 @@
     max-width: 860px;
 }
 
+/* Why a run stopped. Same shape as the quota note beside it, in the colour of
+   something that needs attention rather than something merely worth knowing:
+   a bar frozen at 50% with nothing to explain it reads as a broken sync. */
+.erp7sync-blocked-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 12px 0;
+    padding: 10px 14px;
+    background: #fcf0f1;
+    border: 1px solid #f0b8bb;
+    border-radius: 8px;
+    font-size: 13px;
+    color: #50575e;
+    max-width: 860px;
+}
+
+.erp7sync-blocked-note .dashicons {
+    color: #b32d2e;
+    flex-shrink: 0;
+    margin-top: 1px;
+}
+
 .erp7sync-quota-note .dashicons {
     color: #714B67;
     flex-shrink: 0;
@@ -2636,6 +2659,15 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 	display: flex;
 	align-items: center;
 	gap: 14px;
+}
+
+/* An address that was refused, said next to the field that refused it rather
+   than as a notice at the top of the page the admin has to connect back. */
+.wc-odoo-settings .erp7sync-field__error {
+	display: block;
+	margin-top: 3px;
+	font-style: normal;
+	color: #b32d2e;
 }
 
 /* Switch. A checkbox underneath, so it posts and validates like one. */

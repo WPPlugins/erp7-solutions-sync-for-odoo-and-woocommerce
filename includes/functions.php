@@ -396,7 +396,7 @@ function erp7sync_run_api_queue_dispatcher_now() {
  * REST routes schema version. Bump when webhook paths change so sites auto-flush rewrites once.
  */
 if ( ! defined( 'ERP7SYNC_REST_ROUTES_VERSION' ) ) {
-	define( 'ERP7SYNC_REST_ROUTES_VERSION', 3 );
+	define( 'ERP7SYNC_REST_ROUTES_VERSION', 4 );
 }
 
 /**
@@ -439,6 +439,37 @@ function erp7sync_register_rest_routes() {
 	register_rest_route( 'odoo-connector/v1', '/order-sync-callback', $post_route );
 	register_rest_route( 'odoo-connector/v1', '/webhook', $get_route );
 	register_rest_route( 'odoo-connector/v1', '/webhook', $post_route );
+
+	// Support: the connector's admin asks the store for its own logs and
+	// environment, instead of a week of emails asking the merchant for them.
+	// Read-only, authenticated with the same shared secret as the callbacks,
+	// and only ever answered on request — there is no schedule behind it.
+	$erp7sync_diagnostics_file = ERP7SYNC_PLUGIN_DIR . 'includes/functions-diagnostics.php';
+	if ( ! function_exists( 'erp7sync_rest_diagnostics' ) && file_exists( $erp7sync_diagnostics_file ) ) {
+		require_once $erp7sync_diagnostics_file;
+	}
+	if ( function_exists( 'erp7sync_rest_diagnostics' ) ) {
+		$erp7sync_diagnostics_args = array(
+			'limit'   => array( 'type' => 'integer', 'required' => false ),
+			'level'   => array( 'type' => 'string', 'required' => false ),
+			'context' => array( 'type' => 'string', 'required' => false ),
+			'since'   => array( 'type' => 'string', 'required' => false ),
+			'search'  => array( 'type' => 'string', 'required' => false ),
+			// WordPress's own error log: large, and belongs to the whole site
+			// rather than this plugin, so it travels only when asked for.
+			'debug_log' => array( 'type' => 'string', 'required' => false ),
+			// WordPress's own Site Health report — the "system report" a
+			// merchant is otherwise asked to copy out by hand.
+			'site_health' => array( 'type' => 'string', 'required' => false ),
+		);
+		$erp7sync_diagnostics_route = array(
+			'methods'             => array( 'GET', 'POST' ),
+			'permission_callback' => '__return_true',
+			'callback'            => 'erp7sync_rest_diagnostics',
+			'args'                => $erp7sync_diagnostics_args,
+		);
+		register_rest_route( 'odoo-connector/v1', '/diagnostics', $erp7sync_diagnostics_route );
+	}
 }
 
 /**
@@ -578,6 +609,17 @@ function erp7sync_activate() {
 		);
 	}
 
+	// When this store first installed the plugin.
+	//
+	// Written once and never overwritten: deactivating, reactivating or
+	// updating must not reset it, or "installed 3 days ago" would describe the
+	// last update rather than the store's age. Reinstalling after a real
+	// uninstall does start it again — uninstall removes the option with
+	// everything else, and at that point the store genuinely is new.
+	if ( ! get_option( 'erp7sync_installed_at' ) ) {
+		update_option( 'erp7sync_installed_at', gmdate( 'Y-m-d H:i:s' ), false );
+	}
+
 	// Create database tables.
 	erp7sync_create_tables();
 	update_option( 'erp7sync_db_version', ERP7SYNC_DB_VERSION, false );
@@ -688,7 +730,7 @@ function erp7sync_send_goodbye_ping( $reason, $blocking = false ) {
 				array(
 					'reason'      => sanitize_key( $reason ),
 					'domain'      => site_url(),
-					'admin_email' => get_option( 'admin_email' ),
+					'admin_email' => function_exists( 'erp7sync_notification_email' ) ? erp7sync_notification_email() : get_option( 'admin_email' ),
 				)
 			),
 		)
@@ -1199,7 +1241,7 @@ function erp7sync_wc_missing_notice() {
 			printf(
 				/* translators: 1: Plugin name, 2: WooCommerce link opening, 3: WooCommerce link closing */
 				esc_html__( '%1$s requires %2$sWooCommerce%3$s to be installed and active.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-				'<strong>' . esc_html__( 'Odoo Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong>',
+				'<strong>' . esc_html__( 'Odoo Connector', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong>',
 				'<a href="' . esc_url( admin_url( 'plugin-install.php?tab=search&s=WooCommerce' ) ) . '">',
 				'</a>'
 			);
@@ -2080,6 +2122,9 @@ function erp7sync_apply_order_export_bulk_callback( array $rows, $success, $mess
 				$erp7sync_order->delete_meta_data( '_erp7sync_sync_error' );
 				$erp7sync_order->delete_meta_data( '_erp7sync_sync_error_date' );
 				$erp7sync_order->save();
+				// The connector creates the sale order and nothing else; invoicing
+				// is this side's job, on every path an export can finish by.
+				erp7sync_invoice_exported_order( $erp7sync_order );
 				$erp7sync_customer = $erp7sync_order->get_customer_id();
 				if ( $erp7sync_customer && ! empty( $synced[ $order_id ]['odoo_customer_id'] ) ) {
 					erp7sync_update_user_meta( $erp7sync_customer, '_erp7sync_customer_id', absint( $synced[ $order_id ]['odoo_customer_id'] ) );
@@ -3311,6 +3356,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 				$order->delete_meta_data( '_erp7sync_sync_error_date' );
 				$order->delete_meta_data( '_erp7sync_sync_error_date' );
 				$order->save();
+				erp7sync_invoice_exported_order( $order );
 				$customer_id = $order->get_customer_id();
 				if ( $customer_id && ! empty( $data['odoo_customer_id'] ) ) {
 					erp7sync_update_user_meta( $customer_id, '_erp7sync_customer_id', absint( $data['odoo_customer_id'] ) );

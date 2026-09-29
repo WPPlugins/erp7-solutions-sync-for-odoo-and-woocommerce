@@ -3479,25 +3479,135 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// RINV/26-27/0001 and RINV/26-27/0002 against the same invoice.
 		if ( $refund && is_a( $refund, 'WC_Order_Refund' ) ) {
 			$refund->update_meta_data( '_erp7sync_refund_id', (string) $credit_note_id );
+			// The marker anything else checks to know this refund was handled.
+			// It was only written by the caller's success branch, which this path
+			// does not always reach — so a synced refund could read as unsynced.
+			$refund->update_meta_data( '_erp7sync_refund_synced', 'yes' );
 			$refund->update_meta_data( '_erp7sync_refund_synced_date', current_time( 'mysql' ) );
+			$refund->delete_meta_data( '_erp7sync_refund_sync_error' );
 			$refund->save();
 		}
 
-		// Optionally reconcile with original invoice
-		$order_refund_auto_reconcile = ( $unified_settings['order_refund_auto_reconcile'] ?? 'no' ) === 'yes';
+		// Match the credit note against the invoice it credits.
+		//
+		// Without this the books do not balance on their own: Odoo holds a posted
+		// invoice and a posted credit note as two unrelated open documents, and
+		// someone has to pair them by hand on every refund. Default on, because a
+		// store that syncs refunds means for them to land, not to queue up as
+		// manual work nobody knows about.
+		$order_refund_auto_reconcile = ( $unified_settings['order_refund_auto_reconcile'] ?? 'yes' ) === 'yes';
+		$erp7sync_reconciled        = null;
 		if ( $order_refund_auto_reconcile ) {
-			$this->logger->info( sprintf( 'Order %d: Reconciling credit note %d with invoice %d...', $order_id, $credit_note_id, $odoo_invoice_id ), 'api' );
-			// Note: Reconciliation is complex and may require specific Odoo methods
-			// For now, we'll log that it should be done manually or via a separate method
-			$this->logger->info( sprintf( 'Order %d: Auto-reconciliation feature requires additional implementation', $order_id ), 'api' );
+			$erp7sync_reconciled = $this->reconcile_credit_note( $order_id, $credit_note_id, (int) $odoo_invoice_id );
 		}
 
 		return array(
 			'success' => true,
 			'data' => array(
 				'odoo_refund_id' => $credit_note_id,
+				'reconciled'     => $erp7sync_reconciled,
 			),
 		);
+	}
+
+	/**
+	 * Pair a credit note with the invoice it credits.
+	 *
+	 * Odoo reconciles at the line level, not the document level: what has to
+	 * match is the receivable line of each move — the customer's debt from the
+	 * invoice against the credit owed back. Calling reconcile() on those two
+	 * lines is what Odoo's own "Add credit note" button does.
+	 *
+	 * An invoice that is already paid in full has no receivable line left to
+	 * reconcile, and that is not a failure: the credit note correctly stays open
+	 * as money owed BACK to the customer, to be refunded or applied to a future
+	 * invoice. Saying so is more useful than reporting success on nothing.
+	 *
+	 * Never fatal to the refund. The credit note exists and is posted by the
+	 * time this runs; a reconciliation that cannot be done is a note in the log,
+	 * not a reason to report the refund as failed.
+	 *
+	 * @param int $order_id       WooCommerce order id, for the log.
+	 * @param int $credit_note_id Odoo account.move id of the credit note.
+	 * @param int $invoice_id     Odoo account.move id of the original invoice.
+	 * @return array{reconciled:bool,reason:string}
+	 */
+	private function reconcile_credit_note( $order_id, $credit_note_id, $invoice_id ) {
+		if ( $credit_note_id <= 0 || $invoice_id <= 0 ) {
+			return array( 'reconciled' => false, 'reason' => 'missing_ids' );
+		}
+
+		$this->logger->info( sprintf( 'Order %1$d: reconciling credit note %2$d with invoice %3$d…', $order_id, $credit_note_id, $invoice_id ), 'api' );
+
+		// The receivable lines of both moves, unreconciled only. account_type is
+		// how Odoo names the receivable account since 17; asking by type rather
+		// than by account id keeps this working whatever chart is installed.
+		$lines = $this->call_method(
+			'account.move.line',
+			'search_read',
+			array(
+				array(
+					array( 'move_id', 'in', array( (int) $credit_note_id, (int) $invoice_id ) ),
+					array( 'account_type', '=', 'asset_receivable' ),
+					array( 'reconciled', '=', false ),
+				),
+				array( 'fields' => array( 'id', 'move_id', 'balance', 'amount_residual' ) ),
+			)
+		);
+
+		if ( is_wp_error( $lines ) ) {
+			$this->logger->warning( sprintf( 'Order %1$d: could not read the lines to reconcile — %2$s', $order_id, $lines->get_error_message() ), 'api' );
+			return array( 'reconciled' => false, 'reason' => 'lines_unreadable' );
+		}
+
+		$erp7sync_by_move = array();
+		foreach ( (array) $lines as $erp7sync_line ) {
+			$erp7sync_move = isset( $erp7sync_line['move_id'] ) ? $erp7sync_line['move_id'] : null;
+			$erp7sync_move = is_array( $erp7sync_move ) ? (int) $erp7sync_move[0] : (int) $erp7sync_move;
+			$erp7sync_by_move[ $erp7sync_move ][] = (int) $erp7sync_line['id'];
+		}
+
+		// Both sides are needed: one line on its own has nothing to match.
+		if ( empty( $erp7sync_by_move[ (int) $invoice_id ] ) || empty( $erp7sync_by_move[ (int) $credit_note_id ] ) ) {
+			$this->logger->info(
+				sprintf(
+					'Order %1$d: nothing to reconcile — the invoice is already settled, so credit note %2$d stays open as an amount owed to the customer.',
+					$order_id,
+					$credit_note_id
+				),
+				'api'
+			);
+			return array( 'reconciled' => false, 'reason' => 'invoice_already_settled' );
+		}
+
+		$erp7sync_ids = array_values( array_unique( array_merge( $erp7sync_by_move[ (int) $invoice_id ], $erp7sync_by_move[ (int) $credit_note_id ] ) ) );
+		$erp7sync_res = $this->call_method( 'account.move.line', 'reconcile', array( $erp7sync_ids ) );
+		if ( is_wp_error( $erp7sync_res ) ) {
+			$this->logger->warning( sprintf( 'Order %1$d: Odoo refused to reconcile credit note %2$d — %3$s', $order_id, $credit_note_id, $erp7sync_res->get_error_message() ), 'api' );
+			return array( 'reconciled' => false, 'reason' => 'refused' );
+		}
+
+		// Report what Odoo ended up with rather than that the call returned: the
+		// number an accountant looks at is what the invoice still owes.
+		$erp7sync_after = $this->call_method(
+			'account.move',
+			'read',
+			array( array( (int) $invoice_id ), array( 'name', 'payment_state', 'amount_residual' ) )
+		);
+		$erp7sync_state = ( ! is_wp_error( $erp7sync_after ) && ! empty( $erp7sync_after[0] ) ) ? $erp7sync_after[0] : array();
+		$this->logger->success(
+			sprintf(
+				'Order %1$d: credit note %2$d reconciled with %3$s — now %4$s, %5$s outstanding.',
+				$order_id,
+				$credit_note_id,
+				isset( $erp7sync_state['name'] ) ? (string) $erp7sync_state['name'] : (string) $invoice_id,
+				isset( $erp7sync_state['payment_state'] ) ? (string) $erp7sync_state['payment_state'] : '?',
+				isset( $erp7sync_state['amount_residual'] ) ? erp7sync_format_price( (float) $erp7sync_state['amount_residual'] ) : '?'
+			),
+			'order'
+		);
+
+		return array( 'reconciled' => true, 'reason' => '' );
 	}
 
 	/**

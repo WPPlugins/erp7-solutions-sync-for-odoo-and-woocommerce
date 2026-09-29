@@ -46,6 +46,8 @@ class ERP7Sync_Cron {
 
 		add_action( 'erp7sync_sync_orders', array( $this, 'sync_orders' ) );
 		add_action( 'erp7sync_import_orders', array( $this, 'sync_orders_import' ) );
+		// Credit notes raised in Odoo, brought back as WooCommerce refunds.
+		add_action( 'erp7sync_import_refunds', array( $this, 'sync_refunds_import' ) );
 
 		// Queue worker cron
 		add_action( 'erp7sync_process_queue', array( $this, 'process_queue' ) );
@@ -998,6 +1000,7 @@ class ERP7Sync_Cron {
 					$order->update_meta_data( '_erp7sync_order_id', sanitize_text_field( $result['data']['odoo_order_id'] ) );
 				}
 				$order->save();
+				erp7sync_invoice_exported_order( $order );
 				$customer_id = $order->get_customer_id();
 				if ( $customer_id && isset( $result['data']['odoo_customer_id'] ) ) {
 					erp7sync_update_user_meta( $customer_id, '_erp7sync_customer_id', absint( $result['data']['odoo_customer_id'] ) );
@@ -1754,6 +1757,32 @@ class ERP7Sync_Cron {
 			wp_clear_scheduled_hook( 'erp7sync_import_orders' );
 		}
 
+		// Credit notes from Odoo, on the frequency the Import tab saves. Under
+		// the same master switch as the order import: it creates refunds on
+		// orders, so it is the same direction and the same permission.
+		if ( $order_odoo_to_wc_enabled && get_option( 'erp7sync_import_refunds', false ) ) {
+			$erp7sync_refund_freq = (string) get_option( 'erp7sync_import_refunds_interval', 'hourly' );
+			$erp7sync_refund_next = wp_next_scheduled( 'erp7sync_import_refunds' );
+			$erp7sync_refund_now  = false;
+			if ( $erp7sync_refund_next ) {
+				$erp7sync_crons = _get_cron_array();
+				foreach ( (array) $erp7sync_crons as $erp7sync_cron ) {
+					if ( isset( $erp7sync_cron['erp7sync_import_refunds'] ) ) {
+						$erp7sync_hook = reset( $erp7sync_cron['erp7sync_import_refunds'] );
+						$erp7sync_refund_now = isset( $erp7sync_hook['schedule'] ) ? $erp7sync_hook['schedule'] : false;
+						break;
+					}
+				}
+			}
+			if ( ! $erp7sync_refund_next || $erp7sync_refund_now !== $erp7sync_refund_freq ) {
+				wp_clear_scheduled_hook( 'erp7sync_import_refunds' );
+				wp_schedule_event( erp7sync_next_schedule_start( $erp7sync_refund_freq ), $erp7sync_refund_freq, 'erp7sync_import_refunds' );
+				$this->logger->info( sprintf( 'Scheduled refund import cron with frequency: %s', $erp7sync_refund_freq ), 'cron' );
+			}
+		} else {
+			wp_clear_scheduled_hook( 'erp7sync_import_refunds' );
+		}
+
 		// DISABLED: the legacy job worker has no producers left — wp_odoo_wc_jobs,
 		// _batches and _failed_jobs are all empty and every flow it could run
 		// (order_import, product_import) goes through wp_odoo_api_queue now. It was
@@ -2412,9 +2441,48 @@ class ERP7Sync_Cron {
 	}
 
 	/**
+	 * Import credit notes raised in Odoo as WooCommerce refunds.
+	 *
+	 * Runs on its own schedule, set by "Refund Sync Frequency" on the Import
+	 * tab — the setting that existed for a long time with nothing behind it.
+	 *
+	 * @return void
+	 */
+	public function sync_refunds_import() {
+		if ( ! function_exists( 'erp7sync_import_odoo_credit_notes' ) ) {
+			return;
+		}
+
+		// One order flow at a time, as everywhere else: an import that runs
+		// beside an export competes for the same Odoo request budget.
+		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy() ) {
+			$this->logger->info( 'Refund import postponed: another order sync is running.', 'cron' );
+			return;
+		}
+
+		$lock = 'erp7sync_refund_import_running';
+		if ( get_transient( $lock ) ) {
+			return;
+		}
+		set_transient( $lock, true, 10 * MINUTE_IN_SECONDS );
+
+		try {
+			$result = erp7sync_import_odoo_credit_notes( 25 );
+			if ( ! empty( $result['imported'] ) || ! empty( $result['failed'] ) ) {
+				$this->logger->info( 'Refund import: ' . $result['message'], 'cron' );
+			}
+		} catch ( Exception $e ) {
+			$this->logger->error( 'Refund import failed: ' . $e->getMessage(), 'cron' );
+		}
+
+		delete_transient( $lock );
+	}
+
+	/**
 	 * Clean up old API queue records (wp_odoo_api_queue).
 	 *
-	 * Deletes completed/failed rows older than 2 hours.
+	 * Deletes completed/failed rows older than 2 hours, except those of a sync
+	 * that is still running: the progress widget counts a run by its rows.
 	 *
 	 * @return void
 	 */
@@ -2423,7 +2491,8 @@ class ERP7Sync_Cron {
 			return;
 		}
 		$api_queue = new ERP7Sync_Api_Queue();
-		$deleted   = $api_queue->delete_old_processed( 2 );
+		$running   = function_exists( 'erp7sync_running_queue_types' ) ? erp7sync_running_queue_types() : array();
+		$deleted   = $api_queue->delete_old_processed( 2, $running );
 		if ( $deleted > 0 ) {
 			$this->logger->info( sprintf( 'API queue cleanup: deleted %d completed/failed rows older than 2 hours', $deleted ), 'queue' );
 		}

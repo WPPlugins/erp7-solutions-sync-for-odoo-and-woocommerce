@@ -313,7 +313,7 @@ abstract class ERP7Sync_API_Base {
 			'odoo_username'        => $odoo_username,
 			'odoo_password'        => $odoo_password,
 			'settings_updated'     => 1,
-			'admin_email'          => get_option( 'admin_email' ),
+			'admin_email'          => function_exists( 'erp7sync_notification_email' ) ? erp7sync_notification_email() : get_option( 'admin_email' ),
 			'odoo_plugin_version'  => defined( 'ERP7SYNC_VERSION' ) ? ERP7SYNC_VERSION : '',
 			'odoo_server_version'   => $odoo_server_version,
 			'webhook_secret'       => function_exists( 'erp7sync_ensure_order_sync_webhook_secret' ) ? erp7sync_ensure_order_sync_webhook_secret() : '',
@@ -502,7 +502,13 @@ abstract class ERP7Sync_API_Base {
 			return '';
 		}
 
-		return md5( implode( '|', array( $odoo_url, $odoo_database, $odoo_username, $odoo_password, $version ) ) );
+		// The notification email travels with the registration payload, so a
+		// change to it has to reach the connector too — otherwise the welcome
+		// and payment emails keep going to the old address until something else
+		// happens to force a re-register.
+		$notification_email = function_exists( 'erp7sync_notification_email' ) ? erp7sync_notification_email() : '';
+
+		return md5( implode( '|', array( $odoo_url, $odoo_database, $odoo_username, $odoo_password, $version, $notification_email ) ) );
 	}
 
 	/**
@@ -2388,11 +2394,35 @@ abstract class ERP7Sync_API_Base {
 			return array();
 		}
 
-		return array(
+		$payload = array(
+			// Sent with the counts because it answers the same kind of question:
+			// how long this store has been running, not just how much it holds.
+			// The connector otherwise has only its own first-seen date, which is
+			// when the store first connected — often long after installing.
+			'plugin_installed_at' => function_exists( 'erp7sync_installed_at' ) ? erp7sync_installed_at() : (string) get_option( 'erp7sync_installed_at', '' ),
 			'wc_products_synced'  => isset( $counts['products'] ) ? (int) $counts['products'] : 0,
 			'wc_orders_synced'    => isset( $counts['orders'] ) ? (int) $counts['orders'] : 0,
 			'wc_customers_synced' => isset( $counts['customers'] ) ? (int) $counts['customers'] : 0,
 		);
+
+		// Which way the work went. The totals above cannot answer that — a
+		// catalogue pulled from Odoo and one pushed to it look identical — and
+		// the connector cannot work it out either, because its own logs count
+		// API calls and one batched create carries fifty records.
+		if ( function_exists( 'erp7sync_get_directional_record_counts' ) ) {
+			try {
+				$directional = erp7sync_get_directional_record_counts();
+			} catch ( \Exception $e ) {
+				$directional = array();
+			}
+			if ( is_array( $directional ) ) {
+				foreach ( array( 'products_imported', 'products_exported', 'orders_imported', 'orders_exported', 'customers_exported' ) as $key ) {
+					$payload[ 'wc_' . $key ] = isset( $directional[ $key ] ) ? (int) $directional[ $key ] : 0;
+				}
+			}
+		}
+
+		return $payload;
 	}
 }
 

@@ -477,6 +477,28 @@ class ERP7Sync_Pro_Cron {
 			$handled = true;
 
 			if ( is_wp_error( $result ) ) {
+				// A plan refusal is final. Retrying it requeued the same rows every
+				// couple of hours for days on one store, while the progress bar sat
+				// at 50% and said nothing — so fail them with the service's own
+				// words and stop the run rather than looping on a settled answer.
+				if ( function_exists( 'erp7sync_is_plan_refusal' ) && erp7sync_is_plan_refusal( $result ) ) {
+					$erp7sync_reason = $result->get_error_message();
+					foreach ( $chunk as $entry ) {
+						$api_queue->mark_failed( (int) $entry['row']['id'], $erp7sync_reason );
+						erp7sync_decrement_product_import_remaining();
+					}
+					$this->logger->error( sprintf( 'Product import stopped: %s', $erp7sync_reason ), 'product-import' );
+					if ( function_exists( 'erp7sync_set_sync_blocked_reason' ) ) {
+						erp7sync_set_sync_blocked_reason( 'product_import', $erp7sync_reason );
+					}
+					if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+						erp7sync_append_realtime_sync_log( $erp7sync_reason, 'error', 'products' );
+					}
+					// Nothing else in this run can succeed either.
+					$api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
+					erp7sync_maybe_finalize_product_import_run();
+					return true;
+				}
 				foreach ( $chunk as $entry ) {
 					$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ) );
 				}
@@ -592,6 +614,21 @@ class ERP7Sync_Pro_Cron {
 				$handled = true;
 
 				if ( is_wp_error( $result ) ) {
+					if ( function_exists( 'erp7sync_is_plan_refusal' ) && erp7sync_is_plan_refusal( $result ) ) {
+						$erp7sync_reason = $result->get_error_message();
+						foreach ( $chunk as $entry ) {
+							$api_queue->mark_failed( (int) $entry['row']['id'], $erp7sync_reason );
+						}
+						$this->logger->error( sprintf( 'Inventory sync stopped: %s', $erp7sync_reason ), 'inventory-sync' );
+						if ( function_exists( 'erp7sync_set_sync_blocked_reason' ) ) {
+							erp7sync_set_sync_blocked_reason( 'inventory_sync', $erp7sync_reason );
+						}
+						if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+							erp7sync_append_realtime_sync_log( $erp7sync_reason, 'error', 'inventory' );
+						}
+						$api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC );
+						return true;
+					}
 					foreach ( $chunk as $entry ) {
 						$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ) );
 					}
@@ -707,7 +744,10 @@ class ERP7Sync_Pro_Cron {
 		$err_code  = $error->get_error_code();
 		$err_data  = $error->get_error_data();
 		$status    = is_array( $err_data ) && isset( $err_data['status'] ) ? (int) $err_data['status'] : 0;
-		$permanent = ( 'quota_exceeded' === $err_code || 413 === $status );
+		// A plan refusal belongs here too: the token is valid and the permission
+		// is what is missing, so every retry is refused identically.
+		$permanent = ( 'quota_exceeded' === $err_code || 413 === $status
+			|| ( function_exists( 'erp7sync_is_plan_refusal' ) && erp7sync_is_plan_refusal( $error ) ) );
 
 		$this->logger->error(
 			sprintf( 'Product export API queue: batch of %d - %s', count( $chunk_ids ), $err_msg ),
@@ -1183,6 +1223,36 @@ class ERP7Sync_Pro_Cron {
 		delete_transient( $lock );
 
 		if ( is_wp_error( $result ) ) {
+			// A plan refusal here is what a stuck export actually looks like: the
+			// category read is the first call of every export tick, so a settled
+			// 403 made the worker return "work remains" for ever. One store spent
+			// six days requeueing the same rows every couple of hours, logging
+			// "API refused product.category/search_read with 403" and showing the
+			// merchant nothing at all. Stop the run and say why instead.
+			if ( function_exists( 'erp7sync_is_plan_refusal' ) && erp7sync_is_plan_refusal( $result ) ) {
+				$erp7sync_reason = $result->get_error_message();
+				delete_option( 'erp7sync_product_export_category_refresh_pending' );
+				if ( class_exists( 'ERP7Sync_Api_Queue' ) ) {
+					$erp7sync_pe_queue = new ERP7Sync_Api_Queue();
+					if ( method_exists( $erp7sync_pe_queue, 'fail_pending_by_type' ) ) {
+						$erp7sync_pe_queue->fail_pending_by_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT, $erp7sync_reason );
+					}
+				}
+				if ( function_exists( 'erp7sync_set_sync_blocked_reason' ) ) {
+					erp7sync_set_sync_blocked_reason( 'product_export', $erp7sync_reason );
+				}
+				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+					erp7sync_append_realtime_sync_log( $erp7sync_reason, 'error', 'export' );
+				}
+				if ( $this->logger ) {
+					$this->logger->error( sprintf( 'Product export stopped: %s', $erp7sync_reason ), 'product' );
+				}
+				// Only the export run is over; another flow may own the shared flag.
+				if ( 'export' === (string) get_option( 'erp7sync_realtime_sync_type', '' ) ) {
+					update_option( 'erp7sync_realtime_sync_running', false );
+				}
+				return false;
+			}
 			if ( $this->logger ) {
 				$this->logger->warning( 'Category mapping refresh failed: ' . $result->get_error_message(), 'product' );
 			}

@@ -3,7 +3,7 @@
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
- * Version: 2.2.9
+ * Version: 2.2.10
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Requires at least: 5.8
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.2.9' );
+define( 'ERP7SYNC_VERSION', '2.2.10' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -698,16 +698,16 @@ class ERP7Sync_Integration {
 				// already-configured store to "configure your connection" is both
 				// wrong and confusing. Stores with credentials saved are covered by
 				// the connection notice below, which says something specific.
-				if ( empty( $erp7sync_connection_status['has_settings'] ) ) {
-					$notice_type = 'info';
-					$message = __( 'Odoo Sync uses the OdooConnector cloud service. Configure your connection under WooCommerce → Odoo Sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-				}
+				// A fresh install is welcomed once, by the connection notice below.
+				// This block used to add a second notice on the same condition,
+				// so every new store opened the Plugins screen to two messages
+				// saying the same thing, one of them linking to the wrong place.
 			} elseif ( false !== $check_failed || empty( $subscription_status['has_active'] ) ) {
 				if ( ! empty( $subscription_status['has_subscription'] ) ) {
 					if ( 'expired' === $subscription_status['status'] ) {
-						$message = __( 'Your subscription has expired. Please renew to continue using Odoo Sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+						$message = __( 'Your subscription has expired. Please renew to continue using Odoo Connector.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 					} elseif ( 'canceled' === $subscription_status['status'] ) {
-						$message = __( 'Your subscription has been canceled. Please subscribe to continue using Odoo Sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+						$message = __( 'Your subscription has been canceled. Please subscribe to continue using Odoo Connector.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 					} elseif ( 'paused' === $subscription_status['status'] ) {
 						$message = __( 'Your subscription is paused. Please update your payment method to continue.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 					}
@@ -719,7 +719,7 @@ class ERP7Sync_Integration {
 
 			if ( ! empty( $message ) ) {
 				echo '<div class="notice notice-' . esc_attr( $notice_type ) . ' is-dismissible"><p>' .
-					'<strong>' . esc_html__( 'Odoo Sync:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong> ' .
+					'<strong>' . esc_html__( 'Odoo Connector:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong> ' .
 					esc_html( $message ) .
 					' <a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'View Features', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>' .
 					'</p></div>';
@@ -731,14 +731,16 @@ class ERP7Sync_Integration {
 			$connection_status = $erp7sync_connection_status;
 
 			if ( ! $connection_status['has_settings'] ) {
-				echo '<div class="notice notice-warning is-dismissible"><p>' .
-					'<strong>' . esc_html__( 'Odoo Sync:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong> ' .
-					esc_html__( 'API settings are not configured. Please configure the Odoo API settings to enable synchronization.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) .
-					' <a href="' . esc_url( erp7sync_admin_tab_url( 'settings', 'connection' ) ) . '">' . esc_html__( 'Configure Now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>' .
+				// Not a warning: nothing is wrong with a store that has just been
+				// installed. It needs one thing, and the button goes straight to it.
+				echo '<div class="notice notice-info is-dismissible"><p>' .
+					'<strong>' . esc_html__( 'Odoo Connector is installed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong> ' .
+					esc_html__( 'Connect your Odoo account to start syncing orders, products and customers — it takes about 3 minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) .
+					' <a class="button button-primary" style="margin-left:8px;vertical-align:baseline" href="' . esc_url( erp7sync_admin_tab_url( 'settings', 'connection' ) ) . '">' . esc_html__( 'Connect Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>' .
 					'</p></div>';
 			} elseif ( ! $connection_status['is_valid'] ) {
 				echo '<div class="notice notice-error is-dismissible"><p>' .
-					'<strong>' . esc_html__( 'Odoo Sync:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong> ' .
+					'<strong>' . esc_html__( 'Odoo Connector:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</strong> ' .
 					esc_html__( 'Connection to Odoo failed. Automatic synchronization is disabled until connection is restored.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) .
 					' <a href="' . esc_url( erp7sync_admin_tab_url( 'settings', 'connection' ) ) . '">' . esc_html__( 'Check Settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>' .
 					'</p></div>';

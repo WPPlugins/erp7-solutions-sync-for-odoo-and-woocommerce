@@ -25,6 +25,10 @@
             this.initLastSyncTimer();
             this.bindUpgradeModal();
             this.bindUpdateModal();
+            this.loadBillingHistory();
+            this.loadPaymentMethod();
+            this.bindPeriodSwitch();
+            this.loadPlanChange();
             this.bindLimitIntercept();
             this.scrollActiveTabIntoView();
             this.bindHelpMenu();
@@ -1811,6 +1815,140 @@
          * off to the updater settles it, so a store that stops halfway through
          * is not shown the same modal again.
          */
+        /**
+         * "Recent payments" in the Pro plan card. Loaded after the page has
+         * drawn, so the Plans tab never waits on the connector to open.
+         */
+        /**
+         * "Payment method" in the Pro plan card: the card on file, a warning
+         * before it expires, or the failed payment and how to fix it.
+         */
+        /**
+         * Monthly / Yearly on the Plans tab. Every price, trial note and
+         * subscribe form on the page carries data-erp7sync-period; they all flip
+         * together, so the button in view always buys the plan on show —
+         * including the one in the comparison table further down.
+         */
+        /**
+         * Switch to yearly: fetch Stripe's price for the change, then show the
+         * amount and the button. A double click must not charge twice.
+         */
+        loadPlanChange: function() {
+            const $section = $('[data-erp7sync-plan-change]');
+            if (!$section.length || typeof erp7sync_ajax === 'undefined') {
+                return;
+            }
+            const $body = $section.find('.erp7sync-plan-change__body');
+            if ($section.is('[data-erp7sync-unavailable]')) {
+                return; // no yearly plan on offer: nothing to price
+            }
+            $.post(erp7sync_ajax.ajax_url, {
+                action: 'erp7sync_plan_change_preview',
+                nonce: erp7sync_ajax.nonce
+            }).done(function(response) {
+                if (response && response.success && response.data && typeof response.data.html === 'string') {
+                    $body.html(response.data.html);
+                } else {
+                    $body.html('<p class="erp7sync-plan-change__problem" role="alert"></p>')
+                        .find('p').text('We couldn’t price the switch right now. Try again in a few minutes.');
+                }
+            }).fail(function() {
+                $body.html('<p class="erp7sync-plan-change__problem" role="alert"></p>')
+                    .find('p').text('We couldn’t price the switch right now. Try again in a few minutes.');
+            });
+            $section.on('submit', '.erp7sync-plan-change__form', function() {
+                $(this).find('button').prop('disabled', true).attr('aria-busy', 'true');
+            });
+        },
+
+        bindPeriodSwitch: function() {
+            const switches = document.querySelectorAll('.erp7sync-period-switch');
+            if (!switches.length) {
+                return;
+            }
+            const choose = function(period, focus) {
+                document.querySelectorAll('[data-erp7sync-choose-period]').forEach(function(btn) {
+                    const on = btn.getAttribute('data-erp7sync-choose-period') === period;
+                    btn.setAttribute('aria-checked', on ? 'true' : 'false');
+                    btn.tabIndex = on ? 0 : -1;
+                    if (on && focus) {
+                        btn.focus();
+                    }
+                });
+                document.querySelectorAll('[data-erp7sync-period]').forEach(function(el) {
+                    el.hidden = el.getAttribute('data-erp7sync-period') !== period;
+                });
+            };
+            switches.forEach(function(group) {
+                group.addEventListener('click', function(e) {
+                    const btn = e.target.closest('[data-erp7sync-choose-period]');
+                    if (btn) {
+                        choose(btn.getAttribute('data-erp7sync-choose-period'), false);
+                    }
+                });
+                // A radio group moves with the arrow keys.
+                group.addEventListener('keydown', function(e) {
+                    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].indexOf(e.key) === -1) {
+                        return;
+                    }
+                    e.preventDefault();
+                    const current = group.querySelector('[aria-checked="true"]');
+                    const next = current && current.getAttribute('data-erp7sync-choose-period') === 'month' ? 'year' : 'month';
+                    choose(next, true);
+                });
+            });
+            choose('month', false);
+        },
+
+        loadPaymentMethod: function() {
+            const $section = $('[data-erp7sync-payment-method]');
+            if (!$section.length || typeof erp7sync_ajax === 'undefined') {
+                return;
+            }
+            $.post(erp7sync_ajax.ajax_url, {
+                action: 'erp7sync_payment_method',
+                nonce: erp7sync_ajax.nonce
+            }).done(function(response) {
+                if (response && response.success && response.data && typeof response.data.html === 'string') {
+                    $section.find('.erp7sync-card-on-file__body').html(response.data.html);
+                    // A failing payment is the one thing on this card that needs
+                    // doing now; say so on the section itself.
+                    $section.toggleClass('has-failed-payment', $section.find('.erp7sync-card-on-file__alert').length > 0);
+                } else {
+                    $section.remove();
+                }
+            }).fail(function() {
+                $section.remove();
+            });
+            // Stripe's page can take a moment to open; stop a second click
+            // from asking for a second page.
+            $section.on('submit', '.erp7sync-card-on-file__form', function() {
+                $(this).find('button').prop('disabled', true).attr('aria-busy', 'true');
+            });
+        },
+
+        loadBillingHistory: function() {
+            const $section = $('[data-erp7sync-billing-history]');
+            if (!$section.length || typeof erp7sync_ajax === 'undefined') {
+                return;
+            }
+            const $body = $section.find('.erp7sync-billing-history__body');
+            $.post(erp7sync_ajax.ajax_url, {
+                action: 'erp7sync_billing_history',
+                nonce: erp7sync_ajax.nonce,
+                scope: 'all' === $section.data('scope') ? 'all' : 'card'
+            }).done(function(response) {
+                if (response && response.success && response.data && typeof response.data.html === 'string') {
+                    $body.html(response.data.html);
+                } else {
+                    $section.remove();
+                }
+            }).fail(function() {
+                $section.remove();
+            });
+
+        },
+
         bindUpdateModal: function() {
             const $overlay = $('#erp7sync-update-modal-overlay');
             if (!$overlay.length) {
