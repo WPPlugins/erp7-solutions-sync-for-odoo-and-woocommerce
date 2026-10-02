@@ -1980,6 +1980,14 @@ function erp7sync_repair_queue_timestamps() {
 		return;
 	}
 
+	// Runs during activation, before erp7sync_load_files() has loaded the classes.
+	if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		require_once ERP7SYNC_PLUGIN_DIR . 'includes/class-odoo-wc-api-queue.php';
+	}
+	if ( ! class_exists( 'ERP7Sync_Logger' ) && file_exists( ERP7SYNC_PLUGIN_DIR . 'includes/class-odoo-wc-logger.php' ) ) {
+		require_once ERP7SYNC_PLUGIN_DIR . 'includes/class-odoo-wc-logger.php';
+	}
+
 	global $wpdb;
 	$table = $wpdb->prefix . 'odoo_api_queue';
 	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
