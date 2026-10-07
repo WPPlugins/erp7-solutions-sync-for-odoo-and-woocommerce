@@ -868,7 +868,13 @@ class ERP7Sync_Api_Queue {
 			return 0;
 		}
 		$since = trim( (string) $since );
-		if ( '' === $since ) {
+		// created_at is a DATETIME. A Unix timestamp here — which two flows used
+		// to store — makes MySQL reject the whole query with "Incorrect DATETIME
+		// value", so every status came back 0, the run read as having no rows at
+		// all, and the widget silently fell back to the option counters this
+		// method exists to replace. An unusable value means "no filter", not
+		// "no rows".
+		if ( '' === $since || ! preg_match( '/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/', $since ) ) {
 			return $this->count_by_status( $type, $status );
 		}
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching

@@ -488,7 +488,9 @@ class ERP7Sync_Product_Sync {
 			$include_description = erp7sync_get_setting( 'product_import_include_description', 'yes' ) === 'yes';
 			$include_images = erp7sync_get_setting( 'product_import_include_images', 'yes' ) === 'yes';
 			$include_other_data = erp7sync_get_setting( 'product_import_include_other_data', 'yes' ) === 'yes';
-			$exclude_categories = get_option( 'erp7sync_product_import_exclude_categories', array() );
+			// Last line of defence, for products that arrive by callback rather
+			// than through a filtered search. Reads the same place the form saves.
+			$exclude_categories = erp7sync_product_import_excluded_categories();
 
 			// Category from callback payload (preferred), fallback to legacy categ_id field.
 			$odoo_category_details = isset( $odoo_product_data['categ_id_details'] ) && is_array( $odoo_product_data['categ_id_details'] )
@@ -751,18 +753,29 @@ class ERP7Sync_Product_Sync {
 			// Deliberately does not touch which records are fetched from Odoo; this
 			// only avoids the local write.
 			if ( $existing_product_id && (bool) apply_filters( 'erp7sync_import_skip_unchanged', true ) ) {
-				$erp7sync_incoming_written = isset( $odoo_product_data['write_date'] )
-					? trim( (string) $odoo_product_data['write_date'] )
-					: '';
-				if ( '' !== $erp7sync_incoming_written ) {
-					$erp7sync_last_written = (string) get_post_meta( $existing_product_id, '_erp7sync_odoo_write_date', true );
-					if ( '' !== $erp7sync_last_written && $erp7sync_last_written === $erp7sync_incoming_written ) {
+				// Compare what an import would WRITE, not when Odoo last touched
+				// the template.
+				//
+				// write_date belongs to product.template. Editing a variant's SKU
+				// writes product.product and leaves the template's timestamp
+				// alone, so this check skipped the very change the merchant had
+				// just made — a reported bug: the new SKU never arrived. The
+				// reverse was equally wrong: a stock move or pricelist touch bumps
+				// write_date and rewrote the product in full for a change the
+				// store had not asked to import.
+				//
+				// A missing fingerprint (first run after upgrade) counts as
+				// changed, so the store is rewritten once and correct thereafter.
+				$erp7sync_incoming_print = erp7sync_product_import_fingerprint( $odoo_product_data );
+				if ( '' !== $erp7sync_incoming_print ) {
+					$erp7sync_last_print = (string) get_post_meta( $existing_product_id, '_erp7sync_odoo_payload_hash', true );
+					if ( '' !== $erp7sync_last_print && $erp7sync_last_print === $erp7sync_incoming_print ) {
 						// Same reasoning as the update-disabled branch above: the
 						// match is worth keeping even when the product itself
 						// needs no write.
 						$this->remember_odoo_link( $existing_product_id, $odoo_id );
 						$this->logger->info(
-							sprintf( 'Product %d unchanged in Odoo since %s — no WooCommerce update needed', $existing_product_id, $erp7sync_incoming_written ),
+							sprintf( 'Product %d: nothing this import would write has changed in Odoo — no WooCommerce update needed', $existing_product_id ),
 							'product-import'
 						);
 						$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id, $odoo_product_data );
@@ -975,6 +988,15 @@ class ERP7Sync_Product_Sync {
 			// Baseline for the next import. Recorded only here, after the product
 			// has actually been written, so a failure part-way cannot make the
 			// product look up to date and get skipped forever.
+			// The fingerprint the next run compares against. Written after the
+			// import, so a run that failed part way does not claim the product is
+			// up to date.
+			$erp7sync_written_print = erp7sync_product_import_fingerprint( $odoo_product_data );
+			if ( '' !== $erp7sync_written_print ) {
+				update_post_meta( $product_id, '_erp7sync_odoo_payload_hash', $erp7sync_written_print );
+			}
+
+			// Kept for support and for the image-checksum path that reads it.
 			if ( isset( $odoo_product_data['write_date'] ) && '' !== trim( (string) $odoo_product_data['write_date'] ) ) {
 				update_post_meta( $product_id, '_erp7sync_odoo_write_date', trim( (string) $odoo_product_data['write_date'] ) );
 			}

@@ -346,7 +346,7 @@ class ERP7Sync_Pro_Settings {
 					$batch_size = 100; // Default.
 				}
 
-					$product_sync_frequency = sanitize_text_field( wp_unslash( $_POST['erp7sync_product_sync_frequency'] ?? 'hourly' ) );
+					$product_sync_frequency = sanitize_text_field( wp_unslash( $_POST['erp7sync_product_sync_frequency'] ?? 'daily' ) );
 					
 					$unified_settings['product_import_enabled'] = isset( $_POST['erp7sync_product_import_enabled'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_frequency'] = $product_sync_frequency;
@@ -449,7 +449,8 @@ class ERP7Sync_Pro_Settings {
 		$inventory_sync_enabled = ( $unified_settings['inventory_sync_enabled'] ?? 'yes' ) === 'yes';
 
 		$import_enabled = ( $unified_settings['product_import_enabled'] ?? 'no' ) === 'yes';
-		$product_sync_frequency = $unified_settings['product_import_frequency'] ?? 'hourly';
+		// Matches the stored default; see the option map in class-odoo-wc-settings.
+		$product_sync_frequency = $unified_settings['product_import_frequency'] ?? 'daily';
 		$inventory_sync_frequency = $unified_settings['stock_update_frequency'] ?? 'hourly';
 		$batch_size = isset( $unified_settings['product_import_batch_size'] ) ? absint( $unified_settings['product_import_batch_size'] ) : 25;
 		// Ensure batch size is valid.
@@ -2477,7 +2478,12 @@ class ERP7Sync_Pro_Settings {
 		$is_running = get_option( 'erp7sync_customer_export_running', false );
 		$total      = (int) get_option( 'erp7sync_customer_export_count', 0 );
 		$remaining  = (int) get_option( 'erp7sync_customer_export_remaining', 0 );
-		$started_at = (int) get_option( 'erp7sync_customer_export_started_at', 0 );
+		// Stored as a MySQL datetime (the progress counts need it that way);
+		// older installs may still hold a Unix timestamp, so accept both.
+		$erp7sync_started_raw = (string) get_option( 'erp7sync_customer_export_started_at', '' );
+		$started_at           = ctype_digit( $erp7sync_started_raw )
+			? (int) $erp7sync_started_raw
+			: ( '' !== $erp7sync_started_raw ? (int) strtotime( $erp7sync_started_raw ) : 0 );
 
 		$customer_export_failed = 0;
 		$completed              = $total - $remaining;
@@ -3069,7 +3075,7 @@ class ERP7Sync_Pro_Settings {
 			// Update status and schedule cron worker.
 			erp7sync_sync_log_reset( 'customer_export' );
 			update_option( 'erp7sync_customer_export_running', true );
-			update_option( 'erp7sync_customer_export_started_at', time() );
+			update_option( 'erp7sync_customer_export_started_at', current_time( 'mysql' ) );
 			update_option( 'erp7sync_customer_export_count', count( $customer_ids ) );
 			update_option( 'erp7sync_customer_export_remaining', count( $customer_ids ) );
 
@@ -3311,14 +3317,10 @@ class ERP7Sync_Pro_Settings {
 				),
 			);
 
-			$exclude_categories = get_option( 'erp7sync_product_import_exclude_categories', array() );
-			if ( ! empty( $exclude_categories ) ) {
-				$conditions[] = array(
-					'field_key' => 'categ_id',
-					'field_value' => array_map( 'intval', (array) $exclude_categories ),
-					'operator' => 'not in',
-				);
-			}
+			// Reads the unified settings the Product Sync form writes. This used to
+			// read a standalone option that form never writes, so the exclusion was
+			// built from an empty list and excluded nothing.
+			$conditions = array_merge( $conditions, erp7sync_product_import_exclude_conditions() );
 
 			$api_url = erp7sync_get_setting( 'api_url', '' );
 			if ( empty( $api_url ) ) {
@@ -3329,7 +3331,11 @@ class ERP7Sync_Pro_Settings {
 
 			$logger->info( 'Product import: Fetching product template IDs from Odoo API', 'product-import' );
 
-			$product_ids = $api->get_product_template_ids_for_import( $conditions );
+			// Read the option directly: $unified_settings is not in scope here, and
+			// `??` on an undefined variable would quietly settle on the default.
+			$erp7sync_settings = get_option( 'erp7sync_integration_settings', array() );
+			$erp7sync_page     = absint( is_array( $erp7sync_settings ) && isset( $erp7sync_settings['product_import_batch_size'] ) ? $erp7sync_settings['product_import_batch_size'] : 100 );
+			$product_ids       = $api->get_product_template_ids_for_import( $conditions, $erp7sync_page );
 
 			if ( is_wp_error( $product_ids ) ) {
 				$error_msg = $product_ids->get_error_message();
@@ -3375,10 +3381,13 @@ class ERP7Sync_Pro_Settings {
 			if ( ! in_array( $erp7sync_import_batch_size, array( 50, 100, 150, 200, 250 ), true ) ) {
 				$erp7sync_import_batch_size = 100;
 			}
+			// No slice. This path capped the catalogue at the batch size and kept
+			// no cursor, so a store with more products than the batch imported the
+			// same first N on every run and never reached the rest — the same
+			// defect the scheduled run carried, and just as quiet, because those
+			// first N kept succeeding. Batch size is the Odoo read page now; the
+			// queue paces the work.
 			$erp7sync_import_found = count( $product_ids );
-			if ( $erp7sync_import_found > $erp7sync_import_batch_size ) {
-				$product_ids = array_slice( $product_ids, 0, $erp7sync_import_batch_size );
-			}
 
 			$total = count( $product_ids );
 			$logger->info( sprintf( 'Product import: Found %d product template IDs to import (queue mode)', $total ), 'product-import' );
@@ -3720,8 +3729,14 @@ class ERP7Sync_Pro_Settings {
 				array( 'sale_ok', '=', 1 ),
 				array( 'active', '=', 1 ),
 			);
+			// The excluded categories belong here too. Without them this button
+			// queued the entire Odoo catalogue however the merchant had set the
+			// filter, and "Update existing products" then rewrote products they
+			// had deliberately excluded.
+			$conditions = array_merge( $conditions, erp7sync_product_import_exclude_conditions() );
 			$logger->info( 'Fetching product template IDs from Odoo (saleable and active templates only)', 'product' );
-			$product_template_ids = $api->get_product_template_ids_for_import( $conditions );
+			$erp7sync_page        = absint( ( get_option( 'erp7sync_integration_settings', array() )['product_import_batch_size'] ?? 100 ) );
+			$product_template_ids = $api->get_product_template_ids_for_import( $conditions, $erp7sync_page );
 
 			if ( is_wp_error( $product_template_ids ) ) {
 				$logger->error( 'Failed to fetch product templates for real-time sync: ' . $product_template_ids->get_error_message(), 'product' );
@@ -3793,7 +3808,9 @@ class ERP7Sync_Pro_Settings {
 				update_option( 'erp7sync_product_import_running', true );
 				update_option( 'erp7sync_product_import_count', $enqueued );
 				update_option( 'erp7sync_product_import_remaining', $enqueued );
-				update_option( 'erp7sync_product_import_started_at', time() );
+				// A MySQL datetime, because the progress counts compare it against
+				// the queue's created_at column.
+				update_option( 'erp7sync_product_import_started_at', current_time( 'mysql' ) );
 
 				// Real-time sync UI polls erp7sync_get_realtime_sync_progress — set these or the bar hides immediately.
 				$logs = array();
@@ -3904,16 +3921,68 @@ class ERP7Sync_Pro_Settings {
 				$queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS );
 			}
 
+			// Products that still need an image, unless a full sweep is asked for.
+			// A re-read of every image is occasionally right — an image changed in
+			// Odoo on a product that already has one — but it is the exception, and
+			// making it the default meant a 20,000-product catalogue queued 20,000
+			// jobs to discover that almost none of them had anything to fetch.
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce checked at the top of this handler.
+			$erp7sync_all_images = isset( $_POST['all_images'] ) && '1' === sanitize_text_field( wp_unslash( $_POST['all_images'] ) );
 			$payloads = function_exists( 'erp7sync_linked_products_for_image_import' )
-				? erp7sync_linked_products_for_image_import()
+				? erp7sync_linked_products_for_image_import( ! $erp7sync_all_images )
 				: array();
+			if ( empty( $payloads ) && ! $erp7sync_all_images ) {
+				wp_send_json_error( array( 'message' => __( 'Every linked product already has its image. Nothing to import.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			}
 			if ( empty( $payloads ) ) {
 				wp_send_json_error( array( 'message' => __( 'No WooCommerce products linked to Odoo were found. Import products first, then import images.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			}
+
+			// Of those, the ones Odoo has a picture for. Ten products of which
+			// four have images should queue four jobs, not ten: the other six are
+			// settled by the dispatcher without downloading anything, but they
+			// still cost a queue row and a slot apiece on every single run.
+			//
+			// If Odoo cannot answer, queue them all as before. A failed lookup
+			// must not quietly turn "import images" into "import nothing".
+			$erp7sync_skipped_no_image = 0;
+			$erp7sync_api              = function_exists( 'erp7sync_make_api_json2' ) ? erp7sync_make_api_json2() : null;
+			if ( $erp7sync_api && is_callable( array( $erp7sync_api, 'templates_with_images' ) ) ) {
+				$erp7sync_with = $erp7sync_api->templates_with_images( wp_list_pluck( $payloads, 'template_id' ) );
+				if ( is_wp_error( $erp7sync_with ) ) {
+					$logger->warning(
+						'Images-only import: could not ask Odoo which products have images, queueing all linked products — ' . $erp7sync_with->get_error_message(),
+						'product-import'
+					);
+				} else {
+					$erp7sync_have  = array_flip( array_map( 'absint', $erp7sync_with ) );
+					$erp7sync_total = count( $payloads );
+					$payloads       = array_values(
+						array_filter(
+							$payloads,
+							static function ( $erp7sync_payload ) use ( $erp7sync_have ) {
+								return isset( $erp7sync_have[ absint( $erp7sync_payload['template_id'] ) ] );
+							}
+						)
+					);
+					$erp7sync_skipped_no_image = $erp7sync_total - count( $payloads );
+					$logger->info(
+						sprintf( 'Images-only import: %1$d of %2$d linked products have an image in Odoo.', count( $payloads ), $erp7sync_total ),
+						'product-import'
+					);
+				}
+			}
+
+			if ( empty( $payloads ) ) {
+				wp_send_json_error( array( 'message' => __( 'None of the products waiting for an image have one in Odoo. Nothing to import.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 
 			update_option( 'erp7sync_image_import_run', 1, false );
 
 			$erp7sync_run_started_at = current_time( 'mysql' );
+			// Both progress readers: the realtime bar (set below) and the global
+			// sync widget, which counts this flow's own rows since its start.
+			update_option( 'erp7sync_product_import_extras_started_at', $erp7sync_run_started_at, false );
 			$queued                  = $queue->enqueue_many( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS, $payloads );
 			$enqueued                = (int) $queued['inserted'] + (int) $queued['skipped'];
 
@@ -3925,6 +3994,18 @@ class ERP7Sync_Pro_Settings {
 			$logs = array();
 			/* translators: %d: number of products */
 			$this->add_realtime_log( $logs, sprintf( __( 'Started image import for %d products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $enqueued ), 'info' );
+			if ( $erp7sync_skipped_no_image > 0 ) {
+				// Say it, or "4 products" against a catalogue of 10 reads as a bug.
+				$this->add_realtime_log(
+					$logs,
+					sprintf(
+						/* translators: %d: number of products with no image in Odoo */
+						_n( '%d product has no image in Odoo and was skipped', '%d products have no image in Odoo and were skipped', $erp7sync_skipped_no_image, 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$erp7sync_skipped_no_image
+					),
+					'info'
+				);
+			}
 			if ( function_exists( 'erp7sync_reset_realtime_run' ) ) {
 				erp7sync_reset_realtime_run( 'media', $erp7sync_run_started_at );
 			} else {
@@ -3949,9 +4030,17 @@ class ERP7Sync_Pro_Settings {
 
 			wp_send_json_success(
 				array(
-					/* translators: %d: number of products */
-					'message' => sprintf( __( 'Started image import for %d products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $enqueued ),
-					'total'   => $enqueued,
+					'message'          => $erp7sync_skipped_no_image > 0
+						? sprintf(
+							/* translators: 1: products being imported, 2: products with no image in Odoo */
+							__( 'Started image import for %1$d products. %2$d have no image in Odoo and were skipped.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$enqueued,
+							$erp7sync_skipped_no_image
+						)
+						/* translators: %d: number of products */
+						: sprintf( __( 'Started image import for %d products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $enqueued ),
+					'total'            => $enqueued,
+					'skipped_no_image' => $erp7sync_skipped_no_image,
 				)
 			);
 		} catch ( Exception $e ) {

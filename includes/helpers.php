@@ -2315,7 +2315,23 @@ function erp7sync_is_product_exportable( $product_id ) {
  * @return bool
  */
 function erp7sync_has_active_subscription() {
-	if ( ! class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
+	// The service's own verdict wins, as it does on every banner, meter and
+	// sidebar: it is the only party that knows what this store is paying for.
+	// Reading the local row first is what let the header show "Pro plan active"
+	// from a leftover row while the page below offered a free trial.
+	if ( function_exists( 'erp7sync_get_usage_cached' ) ) {
+		$erp7sync_usage = erp7sync_get_usage_cached();
+		if ( is_array( $erp7sync_usage ) && isset( $erp7sync_usage['unlimited'] ) ) {
+			return (bool) $erp7sync_usage['unlimited'];
+		}
+	}
+
+	// No verdict to read: fall back to the local record, loading the validator
+	// on demand — it is included only for admin, cron and REST requests, and a
+	// bare class_exists() made every other context answer "paid" by default.
+	if ( ! function_exists( 'erp7sync_ensure_class' ) || ! erp7sync_ensure_class( 'ERP7Sync_SaaS_Validator' ) ) {
+		// Genuinely unknown. Stay generous rather than metering a paying store
+		// against the free limits because a class could not be loaded.
 		return true;
 	}
 	$status = ERP7Sync_SaaS_Validator::get_instance()->get_subscription_status();
@@ -3926,9 +3942,21 @@ function erp7sync_mark_subscription_recheck( $seconds = 180 ) {
 
 /**
  * Drop the cached usage summary (call after syncs or quota errors).
+ *
+ * @param bool $forget_last Also discard the last good summary. Pass true only
+ *                          when the plan itself is known to have changed — a
+ *                          finished checkout, a subscription sync. The last
+ *                          good answer is what the meters fall back on while a
+ *                          refresh is in flight, and after an upgrade that
+ *                          fallback is the stale "you're on the free plan"
+ *                          banner the merchant sees on the page they land on
+ *                          straight from Stripe.
  */
-function erp7sync_flush_usage_cache() {
+function erp7sync_flush_usage_cache( $forget_last = false ) {
 	delete_transient( 'erp7sync_usage_summary' );
+	if ( $forget_last ) {
+		delete_option( 'erp7sync_usage_summary_last' );
+	}
 }
 
 /**
@@ -5761,8 +5789,33 @@ function erp7sync_image_import_run() {
  *
  * @return array<int, array{product_id:int, template_id:int}>
  */
-function erp7sync_linked_products_for_image_import() {
+function erp7sync_linked_products_for_image_import( $only_missing = true ) {
 	global $wpdb;
+
+	// Only the products that need an image.
+	//
+	// This queued every linked product, so a 20,000-product catalogue produced
+	// 20,000 media jobs on every run — and almost all of them ended in the apply
+	// step deciding the image was already current and doing nothing. The work
+	// was real: a job row, a dispatcher slot and an Odoo read each.
+	//
+	// A product that already has a featured image AND a recorded checksum has
+	// had its image fetched before, so it is left alone. Pass false to sweep the
+	// whole catalogue when an image has changed in Odoo and has to be re-read.
+	$erp7sync_skip_done = '';
+	if ( $only_missing ) {
+		$erp7sync_skip_done = $wpdb->prepare(
+			" AND NOT EXISTS (
+				SELECT 1 FROM {$wpdb->postmeta} thumb
+				WHERE thumb.post_id = pm.post_id AND thumb.meta_key = '_thumbnail_id' AND thumb.meta_value <> ''
+			   )
+			 AND NOT EXISTS (
+				SELECT 1 FROM {$wpdb->postmeta} sum2
+				WHERE sum2.post_id = pm.post_id AND sum2.meta_key = %s AND sum2.meta_value <> ''
+			   )",
+			'_erp7sync_image_checksum'
+		);
+	}
 
 	// One query for both halves of the answer. This used to ask for the ids and
 	// then read _odoo_product_id back one product at a time: on a catalogue of
@@ -5780,7 +5833,7 @@ function erp7sync_linked_products_for_image_import() {
 			   AND p.post_type = 'product'
 			   AND p.post_status IN ( 'publish', 'draft', 'pending', 'private' )",
 			'_odoo_product_id'
-		),
+		) . $erp7sync_skip_done,
 		ARRAY_A
 	);
 
@@ -5946,6 +5999,13 @@ function erp7sync_queue_product_import_extras( $product_id, $template_id, $odoo_
 	);
 
 	if ( $row_id ) {
+		// The first row of a run stamps its start, so the widget's totals count
+		// this run's rows and not every extras row the site has ever queued.
+		// These rows arrive one product at a time from the import, so there is no
+		// single place that opens the run — the flag's own transition is it.
+		if ( ! get_option( 'erp7sync_product_import_extras_running' ) ) {
+			update_option( 'erp7sync_product_import_extras_started_at', current_time( 'mysql' ), false );
+		}
 		// Lights up the global sync widget. Cleared generically by
 		// erp7sync_finalize_completed_syncs() once the queue drains.
 		update_option( 'erp7sync_product_import_extras_running', 1, false );
@@ -6721,6 +6781,80 @@ function erp7sync_import_odoo_credit_notes( $limit = 25, $force = false ) {
  * @param ERP7Sync_Logger|null $logger
  * @return string imported | skipped | failed
  */
+/**
+ * The order a credit note belongs to, found through its lines.
+ *
+ * Last resort, after the invoice link and the document name. A note raised
+ * straight against a sale order — no invoice reversed, no invoice_origin — still
+ * has lines, and an invoice line made from a sale order keeps `sale_line_ids`
+ * pointing back at it. That is a real link rather than a guess: matching on
+ * partner and amount instead would eventually refund the wrong order, which is
+ * far worse than leaving a refund for someone to enter by hand.
+ *
+ * Two extra Odoo reads, made only for a note nothing else could place.
+ *
+ * @param int    $note_id Odoo account.move id.
+ * @param object $logger  Optional logger.
+ * @return WC_Order|null
+ */
+function erp7sync_find_order_from_credit_note_lines( $note_id, $logger = null ) {
+	$note_id = absint( $note_id );
+	if ( ! $note_id || ! class_exists( 'ERP7Sync_API' ) ) {
+		return null;
+	}
+
+	$api = new ERP7Sync_API();
+
+	$lines = $api->call_method(
+		'account.move.line',
+		'search_read',
+		array(
+			array( array( 'move_id', '=', $note_id ), array( 'sale_line_ids', '!=', false ) ),
+			array( 'fields' => array( 'id', 'sale_line_ids' ), 'limit' => 20 ),
+		)
+	);
+	if ( is_wp_error( $lines ) || empty( $lines ) ) {
+		return null;
+	}
+
+	$sale_line_ids = array();
+	foreach ( (array) $lines as $line ) {
+		foreach ( (array) ( $line['sale_line_ids'] ?? array() ) as $sale_line_id ) {
+			$sale_line_ids[] = absint( $sale_line_id );
+		}
+	}
+	$sale_line_ids = array_values( array_filter( array_unique( $sale_line_ids ) ) );
+	if ( empty( $sale_line_ids ) ) {
+		return null;
+	}
+
+	$sale_lines = $api->call_method(
+		'sale.order.line',
+		'read',
+		array( $sale_line_ids, array( 'fields' => array( 'order_id' ) ) )
+	);
+	if ( is_wp_error( $sale_lines ) || empty( $sale_lines ) ) {
+		return null;
+	}
+
+	foreach ( (array) $sale_lines as $sale_line ) {
+		$order_ref = $sale_line['order_id'] ?? null;
+		$odoo_order_id = is_array( $order_ref ) ? absint( $order_ref[0] ) : absint( $order_ref );
+		if ( ! $odoo_order_id ) {
+			continue;
+		}
+		$order = erp7sync_find_order_by_meta( '_erp7sync_order_id', $odoo_order_id );
+		if ( $order ) {
+			if ( $logger ) {
+				$logger->info( sprintf( 'Refund import: credit note %1$d matched order #%2$s through its sale order lines.', $note_id, $order->get_order_number() ), 'order-import' );
+			}
+			return $order;
+		}
+	}
+
+	return null;
+}
+
 function erp7sync_apply_odoo_credit_note( array $note, $logger = null ) {
 	$note_id = absint( $note['id'] ?? 0 );
 	$amount  = round( (float) ( $note['amount_total'] ?? 0 ), 2 );
@@ -6738,6 +6872,18 @@ function erp7sync_apply_odoo_credit_note( array $note, $logger = null ) {
 		// Credit notes raised against a sale order rather than by reversing an
 		// invoice carry the order's name instead.
 		$order = erp7sync_find_order_by_odoo_order_name( (string) $note['invoice_origin'] );
+	}
+	if ( ! $order && ! empty( $note['ref'] ) ) {
+		// Some setups put the source document in `ref` and leave invoice_origin
+		// empty. It is already read, and costs one lookup to try.
+		$order = erp7sync_find_order_by_odoo_order_name( (string) $note['ref'] );
+	}
+	if ( ! $order ) {
+		// Nothing named the document. Its lines may still point back at the sale
+		// order they were invoiced from — the case where a store exports orders
+		// but has invoice creation switched off, so there is no invoice id here
+		// to reverse.
+		$order = erp7sync_find_order_from_credit_note_lines( $note_id, $logger );
 	}
 	if ( ! $order ) {
 		if ( $logger ) {
@@ -8491,4 +8637,326 @@ function erp7sync_without_product_export( callable $callback ) {
  */
 function erp7sync_product_export_suppressed() {
 	return erp7sync_inbound_product_write_depth() > 0;
+}
+
+/**
+ * Raise the execution time limit, where the host allows it.
+ *
+ * set_time_limit() and ini_set() sit in disable_functions on plenty of shared
+ * hosts. To PHP 8 a disabled function is an UNDEFINED one, and `@` suppresses
+ * diagnostics, not Errors — so `@set_time_limit( 300 )` is a fatal on those
+ * hosts rather than the no-op it looks like.
+ *
+ * @param int $seconds Seconds to allow (0 for no limit).
+ * @return void
+ */
+function erp7sync_set_time_limit( $seconds ) {
+	$seconds = (int) $seconds;
+
+	if ( function_exists( 'set_time_limit' ) ) {
+		// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Long-running sync work needs more than the default.
+		@set_time_limit( $seconds );
+	}
+
+	if ( function_exists( 'ini_set' ) ) {
+		// phpcs:ignore WordPress.PHP.IniSet.Risky -- Same reason, and only where the host permits it.
+		@ini_set( 'max_execution_time', (string) $seconds );
+	}
+}
+
+/**
+ * Categories the merchant has excluded from product import.
+ *
+ * The Product Sync form saves this into the unified settings option, and for a
+ * long time three readers went looking for a standalone
+ * `erp7sync_product_import_exclude_categories` option that save_unified_settings()
+ * explicitly never writes ("Save ONLY to unified option key"). The screen showed
+ * the merchant's selection back to them while every import ignored it — so a
+ * store that excluded all but one category still imported its whole catalogue,
+ * and "Update existing products" then rewrote products the merchant had
+ * deliberately kept out.
+ *
+ * The legacy option is still read as a fallback: a store that set its exclusions
+ * before the unified migration has them there and nowhere else.
+ *
+ * @return int[] Odoo category ids, empty when nothing is excluded.
+ */
+function erp7sync_product_import_excluded_categories() {
+	$excluded = erp7sync_get_setting( 'product_import_exclude_categories', array() );
+
+	if ( empty( $excluded ) ) {
+		$excluded = get_option( 'erp7sync_product_import_exclude_categories', array() );
+	}
+
+	if ( ! is_array( $excluded ) ) {
+		return array();
+	}
+
+	// Ints throughout: the per-product guard compares with strict in_array(), and
+	// a list of numeric strings would quietly match nothing there.
+	$excluded = array_values( array_unique( array_map( 'absint', $excluded ) ) );
+
+	return array_filter( $excluded );
+}
+
+/**
+ * The Odoo search condition for those categories, ready to append.
+ *
+ * Returned in the tuple shape; normalize_product_import_conditions() accepts
+ * both shapes and preserves the operator, so `not in` survives to Odoo.
+ *
+ * @return array[] Zero or one condition.
+ */
+function erp7sync_product_import_exclude_conditions() {
+	$excluded = erp7sync_product_import_excluded_categories();
+	if ( empty( $excluded ) ) {
+		return array();
+	}
+
+	return array( array( 'categ_id', 'not in', $excluded ) );
+}
+
+/**
+ * Keys that say nothing about what an import would write.
+ *
+ * @return string[]
+ */
+function erp7sync_import_fingerprint_ignored_keys() {
+	return array(
+		// Odoo's own timestamps. write_date is the reason this fingerprint
+		// exists: a variant edit moves product.product's timestamp and leaves
+		// product.template's alone, so comparing it skipped the very change the
+		// merchant had just made.
+		'write_date',
+		'create_date',
+		'__last_update',
+		// Image payloads are base64 blobs, often megabytes. Hashing them would
+		// cost more than the write it saves, and images already have their own
+		// checksum (_erp7sync_image_checksum) that decides whether to re-fetch.
+		'image_1920',
+		'image_1024',
+		'image_512',
+		'image_256',
+		'image_128',
+		'image',
+		'images',
+	);
+}
+
+/**
+ * A fingerprint of everything an import would actually write for this product.
+ *
+ * The import used to decide "nothing changed" by comparing Odoo's write_date on
+ * the product TEMPLATE. Editing a variant's SKU writes product.product, which
+ * does not move the template's timestamp, so the import skipped and the new SKU
+ * never reached WooCommerce. The reverse was just as wrong: a stock move or a
+ * pricelist touch in Odoo bumps write_date, and the product was rewritten in
+ * full — name, description, attributes, every variation — for a change the
+ * store had not asked to import.
+ *
+ * Hashing the values instead answers the question the skip is actually asking.
+ * Fields the store has switched OFF are left out, so a price change cannot
+ * trigger a rewrite on a store that does not import prices.
+ *
+ * @param array $data Product payload from Odoo.
+ * @return string Fingerprint, or '' when there is nothing to fingerprint.
+ */
+function erp7sync_product_import_fingerprint( $data ) {
+	if ( ! is_array( $data ) || empty( $data ) ) {
+		return '';
+	}
+
+	$ignored = erp7sync_import_fingerprint_ignored_keys();
+
+	// Settings decide what an import writes, so they decide what counts as a
+	// change. Reading them once here keeps the fingerprint honest without the
+	// caller having to think about it.
+	if ( 'yes' !== erp7sync_get_setting( 'product_import_update_price', 'no' ) ) {
+		$ignored = array_merge( $ignored, array( 'list_price', 'lst_price', 'standard_price', 'price_extra', 'pricelist_price' ) );
+	}
+	if ( 'yes' !== erp7sync_get_setting( 'product_import_update_stocks', 'no' ) ) {
+		$ignored = array_merge( $ignored, array( 'qty_available', 'virtual_available', 'free_qty', 'incoming_qty', 'outgoing_qty' ) );
+	}
+	if ( 'yes' !== erp7sync_get_setting( 'product_import_include_description', 'yes' ) ) {
+		$ignored = array_merge( $ignored, array( 'description', 'description_sale', 'description_purchase' ) );
+	}
+
+	$normalized = erp7sync_normalize_for_fingerprint( $data, array_flip( $ignored ) );
+
+	return md5( (string) wp_json_encode( $normalized ) );
+}
+
+/**
+ * Sort and strip a payload so equal content always hashes the same.
+ *
+ * Odoo does not promise key or row order between reads, and an unsorted hash
+ * would report a change every time the order shifted — which is worse than the
+ * bug it replaces, because it rewrites everything forever.
+ *
+ * @param mixed $value   Payload node.
+ * @param array $ignored Keys to drop, as a lookup map.
+ * @param int   $depth   Recursion guard.
+ * @return mixed
+ */
+function erp7sync_normalize_for_fingerprint( $value, $ignored, $depth = 0 ) {
+	if ( $depth > 10 || ! is_array( $value ) ) {
+		// Floats are formatted so 10 and 10.0 do not look like a change.
+		if ( is_float( $value ) ) {
+			return rtrim( rtrim( number_format( $value, 4, '.', '' ), '0' ), '.' );
+		}
+		return is_scalar( $value ) || null === $value ? $value : '';
+	}
+
+	$out = array();
+	foreach ( $value as $key => $item ) {
+		if ( is_string( $key ) && isset( $ignored[ $key ] ) ) {
+			continue;
+		}
+		$out[ $key ] = erp7sync_normalize_for_fingerprint( $item, $ignored, $depth + 1 );
+	}
+
+	if ( erp7sync_is_list_array( $out ) ) {
+		// A list of rows (variants, attribute lines): order is not meaningful, so
+		// sort by encoded content to make it stable.
+		usort(
+			$out,
+			static function ( $a, $b ) {
+				return strcmp( (string) wp_json_encode( $a ), (string) wp_json_encode( $b ) );
+			}
+		);
+		return $out;
+	}
+
+	ksort( $out );
+
+	return $out;
+}
+
+/**
+ * Is this a plain list (0..n) rather than a keyed map?
+ *
+ * @param array $value Array to test.
+ * @return bool
+ */
+function erp7sync_is_list_array( $value ) {
+	if ( ! is_array( $value ) ) {
+		return false;
+	}
+	if ( function_exists( 'array_is_list' ) ) {
+		return array_is_list( $value );
+	}
+	return array_keys( $value ) === range( 0, count( $value ) - 1 );
+}
+
+/**
+ * Valid WooCommerce order statuses an import may set.
+ *
+ * @return string[]
+ */
+function erp7sync_importable_order_statuses() {
+	return array( 'pending', 'processing', 'on-hold', 'completed', 'cancelled', 'refunded', 'failed' );
+}
+
+/**
+ * Turn whatever the import is holding into a WooCommerce status.
+ *
+ * Two import paths arrive with different things: the sale-order payload carries
+ * an Odoo state (`sale`, `done`, `cancel`), the order_for_wc payload carries a
+ * WooCommerce status already. Both end here.
+ *
+ * @param string $value Odoo state or WooCommerce status.
+ * @return string A WooCommerce status, or '' when it maps to nothing we accept.
+ */
+function erp7sync_resolve_import_order_status( $value ) {
+	$value = trim( (string) $value );
+	if ( '' === $value ) {
+		return '';
+	}
+
+	$mapping = erp7sync_get_setting( 'order_status_mapping', array() );
+	if ( is_array( $mapping ) && ! empty( $mapping[ $value ] ) ) {
+		$value = (string) $mapping[ $value ];
+	}
+
+	$value = str_replace( 'wc-', '', $value );
+
+	return in_array( $value, erp7sync_importable_order_statuses(), true ) ? $value : '';
+}
+
+/**
+ * Apply an Odoo status change to an order WooCommerce already has.
+ *
+ * Both importers are create-or-skip: they find the order by its Odoo id and
+ * return, so the status mapping below them only ever ran when the order was
+ * first created. A merchant who shipped an order in Odoo saw nothing change in
+ * WooCommerce, however the "Sync order status from Odoo" toggle was set — the
+ * toggle was read nowhere at all.
+ *
+ * One switch, one mapping table. Which Odoo state becomes which WooCommerce
+ * status is the mapping's job, so there is nothing else to configure here —
+ * three further switches for fulfillment, payment and cancellation only
+ * duplicated the table in a vaguer form.
+ *
+ * Status is the only thing updated. Line items, totals and addresses stay as
+ * WooCommerce has them: an hourly job that silently reverted a merchant's own
+ * edits would be a worse bug than the one it fixes.
+ *
+ * Both routes in reach it: the manual Import Orders button and the scheduled
+ * import enqueue the same order_import jobs, drained by the same dispatcher.
+ *
+ * Runs inside erp7sync_without_order_side_effects(), which holds back stock
+ * movements and WooCommerce's customer emails, matching how the rest of the
+ * import behaves. A store that wants the customer told can return true from
+ * `erp7sync_status_sync_send_emails`.
+ *
+ * @param WC_Order $wc_order   The order to update.
+ * @param string   $odoo_value Odoo state or status from the payload.
+ * @param object   $logger     Optional logger.
+ * @param string   $context    Log context.
+ * @return bool True when the status actually changed.
+ */
+function erp7sync_apply_odoo_order_status( $wc_order, $odoo_value, $logger = null, $context = 'order-import' ) {
+	if ( ! is_object( $wc_order ) || ! method_exists( $wc_order, 'get_status' ) ) {
+		return false;
+	}
+
+	if ( 'yes' !== erp7sync_get_setting( 'order_status_sync_enabled', 'no' ) ) {
+		return false;
+	}
+
+	$target = erp7sync_resolve_import_order_status( $odoo_value );
+	if ( '' === $target ) {
+		return false;
+	}
+
+	$current = str_replace( 'wc-', '', (string) $wc_order->get_status() );
+	if ( $current === $target ) {
+		return false;
+	}
+
+	$note = sprintf(
+		/* translators: %s: Odoo order state */
+		__( 'Status updated from Odoo (%s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		(string) $odoo_value
+	);
+
+	$send_emails = (bool) apply_filters( 'erp7sync_status_sync_send_emails', false, $wc_order, $target );
+
+	$apply = static function () use ( $wc_order, $target, $note ) {
+		$wc_order->update_status( $target, $note );
+	};
+
+	if ( $send_emails ) {
+		$apply();
+	} else {
+		// Also keeps the status write from firing the export hooks that would
+		// send this same order straight back to Odoo.
+		erp7sync_without_order_side_effects( $apply );
+	}
+
+	if ( $logger ) {
+		$logger->info( sprintf( 'Order %d: status %s → %s from Odoo', $wc_order->get_id(), $current, $target ), $context );
+	}
+
+	return true;
 }

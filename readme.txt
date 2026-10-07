@@ -2,9 +2,9 @@
 Contributors: smgom
 Tags: odoo, erp, order-sync, inventory-sync, accounting
 Requires at least: 5.8
-Tested up to: 7.0
+Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.1
+Stable tag: 2.3.2
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -154,6 +154,25 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 7. Plans — every feature is in the plugin; the service plan governs how much you sync, never what works
 
 == Changelog ==
+
+= 2.3.2 =
+* Added - Order status changes in Odoo can now update orders that already exist in WooCommerce, not only orders being imported for the first time. One switch, "Update order", and it is obeyed by both the manual import and the scheduled one
+* Added - Product import schedules are followed as set. A schedule changed to Daily kept running hourly, and "Batch size" now means what it says — how many records are read from Odoo per call — instead of silently capping the whole run
+* Added - A product import whose previous run is still going is skipped rather than queued behind it, so an hourly schedule and a two-hour catalogue no longer pile up
+* Fixed - The Plans tab could show a Pro card with no price and no subscribe button, with no way to pay. A failed price lookup was being cached as "this connector sells nothing" for five minutes; a failure is now a failure, the last known prices keep serving, and when there is genuinely nothing to show the card says so and offers to retry
+* Fixed - "Pro plan active" could appear on a store that had never paid, while the page below it offered a free trial. The badge read a leftover local record; it now reads the same verdict as every other screen
+* Fixed - A subscription that had been cancelled or moved to another store could linger locally forever. The hourly check now acts on "this store has no subscription" instead of ignoring it
+* Fixed - A checkout in progress was not recorded locally at all: the column holding its id was too short for the id, and the write failed without a word
+* Fixed - Importing images only asks Odoo for the products that have one. A catalogue of 20,000 products with few photos queued 20,000 jobs to discover there was nothing to fetch
+* Fixed - Progress bars count the run you are watching. Four flows measured themselves against every row the site had ever queued, or against a start time the database could not read, so a 3,942-order export opened at 3,996 and a scheduled import reported from stale counters
+* Fixed - Excluding a product category now excludes it everywhere — the scheduled import, the manual import and the counts all honour it
+* Fixed - A variant whose SKU changed in Odoo is picked up again. Products were compared by a date that moves on any edit, so a renamed SKU could be skipped
+* Fixed - Credit notes are matched to the WooCommerce order they belong to more reliably, including orders exported to Odoo before the note was raised
+* Fixed - The dashboard's "Products Synced" tile counts the catalogue, not the successes twice: a run of 100 with 4 failures reads 96/100
+* Fixed - A sync started from an external cron manager shows its own progress and its own log, instead of 0% under the previous run's output
+* Fixed - "Subscription already active" no longer blocks a new checkout when nothing is actually active — an abandoned checkout or a lapsed trial is not a subscription
+* Fixed - The payment method can be updated with any method the account offers, not card only
+* Changed - The Orders and Customers tabs under Field mapping say "Coming soon" on the page instead of in a tooltip nobody sees. Their standard fields already sync; only custom-field mapping is still to come
 
 = 2.3.1 =
 * Fixed - Activating the plugin could fail outright on stores west of UTC. A one-off queue repair that runs during activation read a class constant before activation had loaded that class, which is a fatal error rather than a warning — and it only fires on a negative GMT offset, so every store in the Americas met it and no store east of London did
@@ -322,6 +341,9 @@ Yes, this plugin is fully compatible with WooCommerce High-Performance Order Sto
 * Dashboard, logging, HPOS-compatible order handling
 
 == Upgrade Notice ==
+
+= 2.3.2 =
+Fixes the Plans tab showing a Pro card with no price and no way to subscribe, and "Pro plan active" appearing on stores that never paid. Product import now follows the schedule you set, excluded categories are excluded everywhere, order status changes in Odoo can update existing WooCommerce orders, and progress bars count the run you are watching. Recommended for every store.
 
 = 2.3.1 =
 Fixes a fatal error when activating the plugin on stores west of UTC. Install this if activation failed for you on 2.3.0.

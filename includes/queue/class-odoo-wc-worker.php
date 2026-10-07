@@ -120,7 +120,12 @@ class ERP7Sync_Worker {
 					}
 					$this->logger->debug( sprintf( 'Job %d completed successfully', $job_id ), 'queue' );
 					$processed++;
-				} catch ( Exception $e ) {
+				} catch ( Throwable $e ) {
+					// Throwable, not Exception: the failures that actually happen out
+					// here are Errors — a class the context never loaded, a WP_Error
+					// read as an array. Catching only Exception let those kill the
+					// whole worker run with the job still claimed, so the queue
+					// stopped instead of failing one job and moving on.
 					$this->handleJobException( $job, $job_id, $e );
 				}
 			}
@@ -149,8 +154,7 @@ class ERP7Sync_Worker {
 
 		// Set timeout
 		if ( $job->timeout > 0 ) {
-			// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Long-running queue jobs need extended execution time.
-			@set_time_limit( $job->timeout );
+			erp7sync_set_time_limit( $job->timeout );
 		}
 
 		// Execute job

@@ -44,6 +44,14 @@ class ERP7Sync_Import_Single_Order_Job extends ERP7Sync_Job {
 
 		$logger->info( sprintf( 'Queue: Importing order %d from Odoo (batch_id: %s)', $this->odoo_order_id, $this->batch_id ? $this->batch_id : 'none' ), 'queue' );
 
+		// ERP7Sync_Settings is loaded for admin, cron and REST only. A job running
+		// anywhere else (WP-CLI, most plainly) found no class and died with an
+		// Error the worker could not catch. Load it, and if it genuinely cannot be
+		// loaded, fail THIS job rather than the whole run.
+		if ( ! erp7sync_ensure_class( 'ERP7Sync_Settings' ) ) {
+			throw new Exception( esc_html__( 'Order import is unavailable: the settings class could not be loaded.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
 		// Use the extracted static method for idempotent import
 		$result = ERP7Sync_Settings::import_single_order_from_odoo( $this->odoo_order_id );
 

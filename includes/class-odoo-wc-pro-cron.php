@@ -39,7 +39,12 @@ class ERP7Sync_Pro_Cron {
 
 		// Hook into Lite unified dispatcher to process Pro queues.
 		add_filter( 'erp7sync_process_api_queue_all_pro', array( $this, 'process_pro_queues_in_dispatcher' ), 10, 1 );
-		add_action( 'erp7sync_schedule_pro_cron_events', array( $this, 'schedule_events' ) );
+		// 2 accepted args, or WordPress passes only the first and schedule_events()
+		// never receives the settings it schedules from. Without this the Products
+		// and Inventory frequency dropdowns did nothing: every value fell back to
+		// its default, so a store that chose "daily" kept running hourly, and a
+		// product sync switched off stayed scheduled.
+		add_action( 'erp7sync_schedule_pro_cron_events', array( $this, 'schedule_events' ), 10, 2 );
 	}
 
 	/**
@@ -107,7 +112,10 @@ class ERP7Sync_Pro_Cron {
 	}
 
 	public function schedule_events( $interval = 'hourly', $unified_settings = array() ) {
-		if ( ! is_array( $unified_settings ) ) {
+		// Empty counts as missing. A store always has settings, so an empty array
+		// means they were not passed — and reading schedules out of it silently
+		// yields every default instead of what the merchant chose.
+		if ( ! is_array( $unified_settings ) || empty( $unified_settings ) ) {
 			$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		}
 		if ( empty( $interval ) ) {
@@ -122,7 +130,9 @@ class ERP7Sync_Pro_Cron {
 		// store that has never touched it.
 		$erp7sync_product_interval = (string) ( $unified_settings['product_import_frequency'] ?? '' );
 		if ( '' === $erp7sync_product_interval ) {
-			$erp7sync_product_interval = $interval;
+			// Daily rather than the legacy global sync_interval: a full-catalogue
+			// read every hour is the wrong default for any store but a small one.
+			$erp7sync_product_interval = 'daily';
 		}
 
 		$product_sync_enabled = ( $unified_settings['product_sync_enabled'] ?? 'yes' ) === 'yes';
@@ -222,6 +232,25 @@ class ERP7Sync_Pro_Cron {
 	 * @return void
 	 */
 	private function defer_run( $hook, $busy ) {
+		// Skip, unless a store asks for the catch-up.
+		//
+		// A blocked run is skipped either way — the question is only when it tries
+		// again. Skipping waits for the next scheduled slot, which is the plainer
+		// behaviour: a run happens on its schedule or not at all, and nothing
+		// starts at a time nobody chose.
+		//
+		// Deferring exists because that costs a whole interval. For an hourly
+		// flow that is an hour; for the daily product import it is a day, so a
+		// store that is busy at its daily slot imports nothing until tomorrow.
+		// Stores that would rather have the catch-up can switch it back on.
+		if ( ! (bool) apply_filters( 'erp7sync_defer_blocked_runs', false, $hook, $busy ) ) {
+			$this->logger->info(
+				sprintf( '%1$s skipped: %2$s is still running. It will run again at its next scheduled time.', $hook, $busy ),
+				'cron'
+			);
+			return;
+		}
+
 		$erp7sync_deferred = get_option( 'erp7sync_deferred_runs', array() );
 		if ( ! is_array( $erp7sync_deferred ) ) {
 			$erp7sync_deferred = array();
@@ -1213,7 +1242,7 @@ class ERP7Sync_Pro_Cron {
 
 		try {
 			$result = $api->refresh_product_category_mappings();
-		} catch ( Exception $e ) {
+		} catch ( Throwable $e ) {
 			delete_transient( $lock );
 			if ( $this->logger ) {
 				$this->logger->warning( 'Category mapping refresh exception: ' . $e->getMessage(), 'product' );
@@ -2157,7 +2186,9 @@ class ERP7Sync_Pro_Cron {
 
 			try {
 				$customer = new WC_Customer( $customer_id );
-			} catch ( Exception $e ) {
+			} catch ( Throwable $e ) {
+				// Per-customer: one bad row fails itself and the loop carries on,
+				// instead of an Error ending the run with this row still claimed.
 				$this->logger->error( sprintf( 'Customer export API queue: customer %d - %s', $customer_id, $e->getMessage() ), 'customer-export' );
 				$api_queue->mark_failed( $row['id'], $e->getMessage() );
 				$this->decrement_customer_export_remaining();
@@ -2357,9 +2388,14 @@ class ERP7Sync_Pro_Cron {
 			array( 'sale_ok', '=', 1 ),
 			array( 'active', '=', 1 ),
 		);
+		// Same exclusion the manual import applies: a scheduled run that ignored
+		// it would undo, every hour, exactly what the merchant excluded.
+		$conditions = array_merge( $conditions, erp7sync_product_import_exclude_conditions() );
 		
 		$this->logger->info( 'Fetching product template IDs from Odoo (saleable and active templates only)', 'cron' );
-		$product_template_ids = $api->get_product_template_ids_for_import( $conditions );
+		// Batch size is the Odoo read page, not a cap on what may be queued: the
+		// catalogue arrives a page at a time so memory stays flat on a large one.
+		$product_template_ids = $api->get_product_template_ids_for_import( $conditions, $batch_size );
 
 		if ( is_wp_error( $product_template_ids ) ) {
 			$this->logger->error( 'Failed to fetch product templates from Odoo for import: ' . $product_template_ids->get_error_message(), 'cron' );
@@ -2378,23 +2414,37 @@ class ERP7Sync_Pro_Cron {
 
 		// Apply batch size limit to template IDs — and on the free plan, also
 		// the remaining monthly product allowance (fail open when unknown).
-		$erp7sync_sched_cap = $batch_size;
 		$erp7sync_quota_rem = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'products' ) : null;
 		if ( null !== $erp7sync_quota_rem ) {
 			if ( 0 === $erp7sync_quota_rem ) {
 				$this->logger->warning( 'Scheduled product import skipped: monthly free product sync limit reached.', 'cron' );
 				return;
 			}
-			if ( $erp7sync_quota_rem < $erp7sync_sched_cap ) {
-				$erp7sync_sched_cap = $erp7sync_quota_rem;
-				$this->logger->warning( sprintf( 'Scheduled product import capped at %d (free plan limit).', $erp7sync_sched_cap ), 'cron' );
+			if ( $erp7sync_quota_rem < count( $product_template_ids ) ) {
+				$this->logger->warning( sprintf( 'Scheduled product import capped at %d (free plan limit).', $erp7sync_quota_rem ), 'cron' );
 			}
 		}
 		$erp7sync_found_total = count( $product_template_ids );
-		$product_template_ids = array_slice( $product_template_ids, 0, $erp7sync_sched_cap );
+
+		// The whole catalogue goes in, exactly as the Import Products button does.
+		//
+		// It used to be sliced to the batch size, with a notice promising "the
+		// next scheduled run continues with the rest". There was no cursor: the
+		// next run read the same ordered ids from Odoo and sliced the same first
+		// N, so on any catalogue larger than the batch size the remainder was
+		// never imported at all — quietly, because the first N kept succeeding.
+		//
+		// Slicing here bought nothing anyway: the queue is what paces the work,
+		// a few jobs per dispatcher tick. The batch size still governs how much
+		// is read from Odoo per API call; it is not a cap on what may be queued.
+		//
+		// The free-plan quota cap below is a real limit and still applies.
+		if ( null !== $erp7sync_quota_rem && $erp7sync_quota_rem < $erp7sync_found_total ) {
+			$product_template_ids = array_slice( $product_template_ids, 0, $erp7sync_quota_rem );
+		}
 
 		$this->logger->info(
-			sprintf( 'After applying batch size limit (%d): %d product template IDs to queue', $batch_size, count( $product_template_ids ) ),
+			sprintf( 'Read in pages of %1$d: %2$d product template ID(s) to queue', $batch_size, count( $product_template_ids ) ),
 			'cron'
 		);
 
@@ -2412,11 +2462,10 @@ class ERP7Sync_Pro_Cron {
 			if ( $erp7sync_found_total > count( $product_template_ids ) ) {
 				erp7sync_append_realtime_sync_log(
 					sprintf(
-						/* translators: 1: products queued now, 2: products found in Odoo, 3: batch size setting */
-						__( 'Scheduled import — queuing %1$d of %2$d products (batch size %3$d). The next scheduled run continues with the rest; products already imported are skipped.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						/* translators: 1: products queued now, 2: products found in Odoo */
+						__( 'Scheduled import — queuing %1$d of %2$d products. The rest are beyond this month\'s free plan allowance and arrive after it resets, or on a paid plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 						count( $product_template_ids ),
-						$erp7sync_found_total,
-						$batch_size
+						$erp7sync_found_total
 					),
 					'info',
 					'products'
@@ -2446,16 +2495,24 @@ class ERP7Sync_Pro_Cron {
 				$this->logger->info( sprintf( 'Scheduled product import: removed %d completed/failed queue row(s) before new batch.', (int) $cleared ), 'cron' );
 			}
 		}
-		$enqueued  = 0;
+		$enqueued          = 0;
+		$erp7sync_payloads = array();
 		foreach ( $product_template_ids as $template_id ) {
 			$template_id = absint( $template_id );
 			if ( $template_id <= 0 ) {
 				continue;
 			}
-			// enqueue() de-dupes pending rows with same type+payload.
-			if ( false !== $api_queue->enqueue( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, array( 'template_id' => $template_id ) ) ) {
-				$enqueued++;
-			}
+			$erp7sync_payloads[] = array( 'template_id' => $template_id );
+		}
+
+		// One batched insert, as the Import Products button does — a row at a
+		// time meant 10,000 separate INSERTs on a large catalogue. enqueue_many()
+		// de-dupes against pending rows the same way enqueue() did; `skipped`
+		// counts payloads an earlier run already queued, which still belong in
+		// the total the progress bar shows.
+		if ( ! empty( $erp7sync_payloads ) ) {
+			$erp7sync_queued = $api_queue->enqueue_many( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, $erp7sync_payloads );
+			$enqueued        = (int) $erp7sync_queued['inserted'] + (int) $erp7sync_queued['skipped'];
 		}
 
 		if ( $enqueued > 0 ) {
@@ -2466,6 +2523,24 @@ class ERP7Sync_Pro_Cron {
 			// widget would announce stale numbers the moment it starts.
 			delete_option( 'erp7sync_product_import_successful' );
 			delete_option( 'erp7sync_product_import_failed' );
+
+			// Mark the run the way the Import Products button does.
+			//
+			// The progress screen counts queue rows created since
+			// erp7sync_realtime_sync_started_at and takes its totals from the
+			// realtime options. A scheduled run set none of them, so the screen
+			// went on showing whatever the last manual run had left behind — its
+			// log lines, its counts, its "sync in progress" — while this run
+			// proceeded invisibly beside it. Starting the job from a cron manager
+			// makes that plain, because there is no recent manual run for it to be
+			// mistaken for.
+			if ( function_exists( 'erp7sync_reset_realtime_run' ) ) {
+				erp7sync_reset_realtime_run( 'products' );
+			}
+			update_option( 'erp7sync_realtime_sync_running', true );
+			update_option( 'erp7sync_realtime_sync_count', $enqueued );
+			update_option( 'erp7sync_realtime_sync_remaining', $enqueued );
+
 			update_option( 'erp7sync_product_import_running', true );
 			set_transient( 'erp7sync_import_in_progress', true, 3600 );
 			update_option( 'erp7sync_product_import_count', $enqueued );

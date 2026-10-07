@@ -37,18 +37,36 @@ class ERP7Sync_Subscription_Sync {
 	public function sync_all_subscriptions() {
 		$domain = site_url();
 		$response = $this->middleware_api->get_subscription_status( $domain );
-		if ( is_wp_error( $response ) ) {
+
+		// "This store has no subscription" is an answer, not a failure, and it is
+		// the one this job most needs to act on. It arrives two ways: a 200 that
+		// normalizes to nothing, and a not-found error. Ignoring it left a local
+		// row claiming a plan the service had never heard of — a leftover from a
+		// different connector, or from a subscription moved to another store — so
+		// the header said "Pro plan active" while the page below offered a free
+		// trial, and free-plan usage went uncounted because the metering asks the
+		// same question. The purge keeps recent 'pending' rows, so a checkout
+		// still waiting on its webhook is not swept away.
+		$not_found = is_wp_error( $response ) && $this->subscription_manager->is_subscription_not_found_error( $response );
+		if ( is_wp_error( $response ) && ! $not_found ) {
 			$this->logger->warning( 'Subscription sync failed: ' . $response->get_error_message(), 'billing' );
 			return;
 		}
-		$data = $this->subscription_manager->normalize_subscription_data( $response );
-		if ( ! empty( $data ) ) {
+
+		$data = $not_found ? array() : $this->subscription_manager->normalize_subscription_data( $response );
+		if ( empty( $data ) ) {
+			$this->subscription_manager->purge_local_subscription_state( $domain, get_current_user_id() );
+			$this->logger->info( 'Connector reports no subscription for this store; cleared local subscription state.', 'billing' );
+		} else {
 			$this->update_local_subscription( $data );
-			// The banners and meters read a cached usage summary; without this
-			// the DB is updated but the UI keeps showing the old plan.
-			if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
-				erp7sync_flush_usage_cache();
-			}
+		}
+
+		// The banners and meters read a cached usage summary; without this the
+		// DB is updated but the UI keeps showing the old plan.
+		if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
+			// This job runs because the plan may have changed, so the remembered
+			// summary cannot be trusted to describe it either.
+			erp7sync_flush_usage_cache( true );
 		}
 	}
 

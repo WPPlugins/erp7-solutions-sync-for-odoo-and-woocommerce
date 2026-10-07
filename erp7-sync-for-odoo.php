@@ -3,13 +3,13 @@
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
- * Version: 2.3.1
+ * Version: 2.3.2
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Requires at least: 5.8
- * Tested up to: 7.0
+ * Tested up to: 7.1
  * WC requires at least: 7.0
- * WC tested up to: 10.0.4
+ * WC tested up to: 10.9.1
  * Requires PHP: 7.4
  * License: GNU General Public License v3.0
  * License URI: http://www.gnu.org/licenses/gpl-3.0.html
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.3.1' );
+define( 'ERP7SYNC_VERSION', '2.3.2' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -126,6 +126,20 @@ add_action( 'plugins_loaded', 'erp7sync_builtin_catalog_bootstrap', 10 );
  * Load and wire the built-in catalog modules.
  */
 function erp7sync_builtin_catalog_bootstrap() {
+	// WooCommerce deactivated or deleted while this plugin stayed active?
+	// Everything below needs it — erp7sync_load_files() pulls in the
+	// background-process classes, and those extend WooCommerce's
+	// WP_Background_Process. Without this the `extends` is a fatal on every
+	// single request, wp-admin included, so the admin cannot even get to the
+	// screen that would switch us off.
+	//
+	// erp7sync_init (plugins_loaded, priority 20) has always had this check and
+	// shows the "WooCommerce is required" notice. This bootstrap runs at 10 and
+	// went straight past it.
+	if ( ! class_exists( 'WooCommerce' ) ) {
+		return;
+	}
+
 	// Old Pro add-on active? Its main file defined this constant at load time.
 	// Defer to it completely and ask the admin to retire the add-on.
 	if ( defined( 'ERP7SYNC_PRO_PLUGIN_DIR' ) ) {

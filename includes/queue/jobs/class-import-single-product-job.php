@@ -86,6 +86,12 @@ class ERP7Sync_Import_Single_Product_Job extends ERP7Sync_Job {
 			throw new Exception( esc_html( sprintf( 'Invalid product data from Odoo: %s', $reason ) ) );
 		}
 
+		// Same gate as the order job: outside admin/cron/REST this class is not
+		// loaded, and `new` on a missing class is an Error, not an Exception.
+		if ( ! erp7sync_ensure_class( 'ERP7Sync_Product_Sync' ) ) {
+			throw new Exception( esc_html__( 'Product import is unavailable: the product sync class could not be loaded.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
 		// Import the product to WooCommerce
 		$product_sync = new ERP7Sync_Product_Sync();
 		$wc_product_id = $product_sync->import_from_odoo( $product_response['data'] );

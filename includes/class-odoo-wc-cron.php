@@ -1238,6 +1238,26 @@ class ERP7Sync_Cron {
 
 			// Fallback: apply order data to WooCommerce synchronously (if middleware didn't queue).
 			$sync_result = $middleware_api->import_order( $odoo_order_id );
+
+			// import_order() returns array|WP_Error, and reading a WP_Error with
+			// array syntax is an Error ("Cannot use object of type WP_Error as
+			// array") — not an Exception, so the catch around this loop never saw
+			// it. One deleted order in Odoo took down the whole import run and left
+			// the row claimed, so the queue stopped moving.
+			if ( is_wp_error( $sync_result ) ) {
+				$api_queue->mark_failed( $row['id'], $sync_result->get_error_message() );
+				$this->logger->error(
+					sprintf(
+						'Order import API queue: order %1$d - %2$s',
+						$odoo_order_id,
+						$sync_result->get_error_message()
+					),
+					'order-import'
+				);
+				$this->decrement_order_import_remaining();
+				continue;
+			}
+
 			if ( isset( $sync_result['success'] ) && $sync_result['success'] && ! empty( $sync_result['data'] ) && is_array( $sync_result['data'] ) ) {
 				$apply_error = $this->apply_order_import_data( $odoo_order_id, $sync_result['data'] );
 				if ( is_wp_error( $apply_error ) ) {
@@ -1281,7 +1301,10 @@ class ERP7Sync_Cron {
 	 * @return true|WP_Error True on success, WP_Error on failure.
 	 */
 	private function apply_order_import_data( $odoo_order_id, array $data ) {
-		if ( ! class_exists( 'ERP7Sync_Settings' ) ) {
+		// This is the apply half of the order-import queue, so it runs wherever the
+		// dispatcher runs — including WP-CLI, where the settings class is not in the
+		// loaded set. It used to give up here and fail the row; now it loads it.
+		if ( ! erp7sync_ensure_class( 'ERP7Sync_Settings' ) ) {
 			return new WP_Error( 'settings_missing', __( 'Settings class not loaded', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 		$settings = new ERP7Sync_Settings();
@@ -2079,7 +2102,6 @@ class ERP7Sync_Cron {
 			}
 
 			$api = new ERP7Sync_API();
-			$settings = new ERP7Sync_Settings();
 
 			// Get last sync date (stored as timestamp or datetime string)
 			$last_sync_date = get_option( 'erp7sync_order_import_last_sync_date', '' );
@@ -2259,7 +2281,10 @@ class ERP7Sync_Cron {
 
 			$this->logger->info( sprintf( 'Order import cron: Enqueued %d orders into API queue. Dispatcher will process them.', $enqueued ), 'cron' );
 
-		} catch ( Exception $e ) {
+		} catch ( Throwable $e ) {
+			// Throwable: an Error here (a class the context never loaded, a
+			// WP_Error read as an array) used to leave the run with no log line at
+			// all, which is the one thing that makes these reports unanswerable.
 			$this->logger->error( sprintf( 'Order import cron: Exception - %s (File: %s, Line: %d)', $e->getMessage(), $e->getFile(), $e->getLine() ), 'cron' );
 		} finally {
 			// Always remove lock
@@ -2471,7 +2496,9 @@ class ERP7Sync_Cron {
 			if ( ! empty( $result['imported'] ) || ! empty( $result['failed'] ) ) {
 				$this->logger->info( 'Refund import: ' . $result['message'], 'cron' );
 			}
-		} catch ( Exception $e ) {
+		} catch ( Throwable $e ) {
+			// Also releases the lock below: an Error escaping here skipped the
+			// delete_transient() and wedged refund import until it expired.
 			$this->logger->error( 'Refund import failed: ' . $e->getMessage(), 'cron' );
 		}
 

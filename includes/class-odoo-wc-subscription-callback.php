@@ -38,7 +38,9 @@ class ERP7Sync_Subscription_Callback {
 	 */
 	private function clear_subscription_state_caches( $domain, $user_id = 0 ) {
 		if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
-			erp7sync_flush_usage_cache();
+			// Back from Stripe: the remembered summary is from before the
+			// purchase, so drop it too rather than show it one more time.
+			erp7sync_flush_usage_cache( true );
 		}
 		// Payment is done on Stripe's side; the service may take a few seconds
 		// more. Keep re-asking until it reports the upgrade instead of caching

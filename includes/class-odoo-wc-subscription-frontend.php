@@ -302,7 +302,22 @@ class ERP7Sync_Subscription_Frontend {
 			$existing_status = $existing_subscription['status'] ?? '';
 			$existing_contract_id = $existing_subscription['contract_id'] ?? '';
 			$existing_plan = $existing_subscription['plan_name'] ?? '';
-			if ( in_array( $existing_status, array( 'active', 'pending', 'paused' ), true ) && $existing_plan === $plan_name ) {
+			// Only a subscription that actually exists at Stripe blocks a new one.
+			//
+			// `pending` covers two different things: a card that is failing on a
+			// real subscription, and a checkout that was started and never
+			// finished — the latter keyed by a session id (cs_…) rather than a
+			// subscription id. The second grants no access at all, so a merchant
+			// whose trial checkout fell through was told "Subscription already
+			// active" by the one button that could have fixed it, with no trial to
+			// show for it. `paused` is a lapsed trial with no payment method, which
+			// is likewise not something to protect from a fresh checkout.
+			//
+			// A genuinely active subscription still blocks, so nobody buys twice,
+			// and the connector cancels any existing row before creating the new
+			// one either way.
+			$erp7sync_is_real_sub = 0 === strpos( (string) $existing_contract_id, 'sub_' );
+			if ( 'active' === $existing_status && $erp7sync_is_real_sub && $existing_plan === $plan_name ) {
 				wp_safe_redirect( esc_url_raw( add_query_arg( array( 'notice' => 'subscription_exists', 'contract_id' => $existing_contract_id ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
 				exit;
 			}

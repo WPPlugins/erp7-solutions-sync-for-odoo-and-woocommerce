@@ -531,7 +531,7 @@ class ERP7Sync_Subscription_Manager {
 	 * @param WP_Error $error Error object.
 	 * @return bool
 	 */
-	private function is_subscription_not_found_error( $error ) {
+	public function is_subscription_not_found_error( $error ) {
 		if ( ! is_wp_error( $error ) ) {
 			return false;
 		}
@@ -630,6 +630,21 @@ class ERP7Sync_Subscription_Manager {
 		);
 		$formats = array( '%s', '%d', '%s', '%s', '%f', '%s', '%d', '%s', '%s', '%s', '%s', '%s' );
 		$result = $wpdb->replace( $table, $data, $formats );
+		if ( false === $result ) {
+			// This used to fail in silence. A contract id too long for the column
+			// (a checkout session id against the old varchar(64)) was dropped
+			// here, leaving the store with no record of its own subscription and
+			// no clue why — so say it, with the length that would not fit.
+			$this->logger->error(
+				sprintf(
+					'Could not save subscription record for contract %1$s (%2$d chars): %3$s',
+					$data['contract_id'],
+					strlen( (string) $data['contract_id'] ),
+					$wpdb->last_error ? $wpdb->last_error : 'unknown database error'
+				),
+				'billing'
+			);
+		}
 		if ( ! empty( $data['user_id'] ) && $data['user_id'] > 0 ) {
 			update_user_meta( $data['user_id'], 'erp7sync_contract_id', $data['contract_id'] );
 			if ( class_exists( 'ERP7Sync_SaaS_Validator' ) ) {

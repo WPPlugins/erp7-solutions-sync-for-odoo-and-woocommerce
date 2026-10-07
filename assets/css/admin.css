@@ -2523,6 +2523,28 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 	background: transparent;
 	color: #a7aaad;
 	cursor: default;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+/* A quiet marker on the tab; the sentence under the bar carries the detail. */
+.wc-odoo-settings nav.erp7sync-subnav .erp7sync-soon-badge {
+	border-radius: 7px;
+	background: #f0f0f1;
+	color: #8c8f94;
+	font-size: 9px;
+	font-weight: 600;
+	letter-spacing: .03em;
+	line-height: 1.5;
+	padding: 0 5px;
+	text-transform: uppercase;
+	white-space: nowrap;
+}
+.wc-odoo-settings .erp7sync-subnav-note {
+	margin: 8px 0 0;
+	color: #646970;
+	font-size: 12px;
+	line-height: 1.5;
 }
 .wc-odoo-settings .erp7sync-card__action {
 	margin-left: auto;

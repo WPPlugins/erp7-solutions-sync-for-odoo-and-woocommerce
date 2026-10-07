@@ -2195,7 +2195,7 @@ abstract class ERP7Sync_API_Base {
 	 * @param array $conditions Search conditions.
 	 * @return array|WP_Error Array of IDs or WP_Error on failure.
 	 */
-	public function get_product_template_ids_for_import( $conditions = array() ) {
+	public function get_product_template_ids_for_import( $conditions = array(), $page_size = 0 ) {
 		$this->logger->info(
 			sprintf( 'get_product_template_ids_for_import called with %d initial conditions', count( $conditions ) ),
 			'api'
@@ -2236,7 +2236,38 @@ abstract class ERP7Sync_API_Base {
 			$this->set_intent_header( 'X-ERP7-Import-List' );
 		}
 		try {
-			$ids = $this->search_records( 'product.template', $conditions );
+			$page_size = max( 0, absint( $page_size ) );
+			if ( $page_size > 0 ) {
+				// Read the catalogue a page at a time.
+				//
+				// One unbounded search returned every id in a single response and
+				// held the lot in memory before anything was queued — which is how
+				// a large catalogue exhausts the PHP memory limit mid-import, with
+				// nothing imported and nothing to show for the run. Paging keeps
+				// the peak flat whatever the catalogue size.
+				$ids    = array();
+				$offset = 0;
+				do {
+					$page = $this->search_records( 'product.template', $conditions, $page_size, $offset );
+					if ( is_wp_error( $page ) ) {
+						// A failed page with earlier pages in hand is still progress:
+						// return what was read rather than losing all of it.
+						if ( empty( $ids ) ) {
+							return $page;
+						}
+						$this->logger->warning(
+							sprintf( 'Product id page at offset %1$d failed (%2$s); continuing with the %3$d id(s) already read', $offset, $page->get_error_message(), count( $ids ) ),
+							'api'
+						);
+						break;
+					}
+					$page    = (array) $page;
+					$ids     = array_merge( $ids, $page );
+					$offset += $page_size;
+				} while ( count( $page ) >= $page_size );
+			} else {
+				$ids = $this->search_records( 'product.template', $conditions );
+			}
 		} finally {
 			if ( method_exists( $this, 'clear_intent_header' ) ) {
 				$this->clear_intent_header( 'X-ERP7-Import-List' );

@@ -82,6 +82,8 @@ class ERP7Sync_Pro_Dashboard {
 			AND p.post_type = 'product' AND p.post_status = 'publish'
 			AND p.ID NOT IN ( {$excluded_sql} )"
 		);
+		// Never more than the tile's own numerator, or the sub-line contradicts
+		// the figure above it — "96 imported" under "92 / 96".
 		$products_imported = min( $products_imported, $products_linked );
 
 		// Count exports as WORK DONE, not as leftover origin.
@@ -156,8 +158,36 @@ class ERP7Sync_Pro_Dashboard {
 		// Whichever is lower wins. A store mid-import shows what is actually
 		// linked (500 / 1015 stays 500, not 1015 minus nothing), and a finished
 		// one has its failures subtracted instead of reporting a clean sweep.
-		if ( $products_failed > 0 ) {
-			$products_synced = min( $products_linked, max( 0, $products_total - $products_failed ) );
+		// When a run has reported its own outcome, show the run.
+		//
+		// The tile used to subtract queue failures from the catalogue coverage —
+		// "92 / 96" beside "96 imported", three numbers from three sources that
+		// looked like they should add up and did not. What a merchant wants after
+		// a run is what the run did: 100 records fetched, 4 failed, 96 synced.
+		//
+		// These two options are written when a run finishes, while its queue rows
+		// still exist, so they survive the next run deleting them.
+		$erp7sync_run_ok     = get_option( 'erp7sync_product_import_successful', null );
+		$erp7sync_run_failed = get_option( 'erp7sync_product_import_failed', null );
+		if ( null !== $erp7sync_run_ok && null !== $erp7sync_run_failed ) {
+			$erp7sync_run_ok     = max( 0, (int) $erp7sync_run_ok );
+			$erp7sync_run_failed = max( 0, (int) $erp7sync_run_failed );
+			$erp7sync_run_total  = $erp7sync_run_ok + $erp7sync_run_failed;
+			if ( $erp7sync_run_total > 0 ) {
+				$products_synced = $erp7sync_run_ok;
+				$products_total  = $erp7sync_run_total;
+				$products_failed = $erp7sync_run_failed;
+				// The sub-line is capped earlier against the catalogue figure, so
+				// bring it back under whatever the tile now reports: "96 imported"
+				// beneath "5 / 5" is the same contradiction in the other
+				// direction.
+				$products_imported = min( $products_imported, $products_synced );
+			}
+		} elseif ( $products_failed > 0 ) {
+			// No run on record: fall back to catalogue coverage, and leave the
+			// failures as the note beside it rather than subtracting them from a
+			// count they were never part of.
+			$products_synced = min( $products_synced, $products_total );
 		}
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$customers_synced = (int) $wpdb->get_var(

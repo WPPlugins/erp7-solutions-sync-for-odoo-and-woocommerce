@@ -9958,6 +9958,62 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * Which of these templates actually have a main image in Odoo.
+	 *
+	 * Asked before an images-only run queues anything, so a catalogue where most
+	 * products have no photo does not queue a job for every one of them. The
+	 * dispatcher would settle those jobs without downloading anything — the
+	 * checksum check already sees to that — but each one still costs a queue row,
+	 * a dispatcher slot and a share of two batched Odoo reads, every run, for an
+	 * answer Odoo gave us the first time.
+	 *
+	 * Read in chunks: `res_id in (...)` with twenty thousand ids is a request
+	 * Odoo should not be asked to parse.
+	 *
+	 * @param int[] $template_ids Odoo product.template IDs.
+	 * @return int[]|WP_Error The subset that has an image, or the error that
+	 *                        stopped us finding out.
+	 */
+	public function templates_with_images( array $template_ids ) {
+		$ids = array_values( array_unique( array_filter( array_map( 'absint', $template_ids ) ) ) );
+		if ( empty( $ids ) ) {
+			return array();
+		}
+
+		$chunk_size = max( 1, (int) apply_filters( 'erp7sync_image_presence_chunk', 500 ) );
+		$with       = array();
+
+		foreach ( array_chunk( $ids, $chunk_size ) as $chunk ) {
+			$rows = $this->call_method(
+				'ir.attachment',
+				'search_read',
+				array(
+					array(
+						array( 'res_model', '=', 'product.template' ),
+						array( 'res_field', '=', 'image_1920' ),
+						array( 'res_id', 'in', $chunk ),
+					),
+					array( 'fields' => array( 'res_id', 'file_size' ) ),
+				)
+			);
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
+			if ( ! is_array( $rows ) ) {
+				return new WP_Error( 'erp7sync_image_presence', __( 'Odoo returned an unexpected reply when asked which products have images.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+			foreach ( $rows as $row ) {
+				$tid = isset( $row['res_id'] ) ? absint( $row['res_id'] ) : 0;
+				if ( $tid ) {
+					$with[ $tid ] = true;
+				}
+			}
+		}
+
+		return array_values( array_map( 'absint', array_keys( $with ) ) );
+	}
+
+	/**
 	 * Whether a product's main image has to be downloaded, judged by checksum.
 	 *
 	 * The rules of deferred_image_needed(), with the checksum of Odoo's image in

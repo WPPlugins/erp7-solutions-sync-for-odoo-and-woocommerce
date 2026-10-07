@@ -143,7 +143,7 @@ function erp7sync_get_announcement( $force_refresh = false ) {
 		return is_array( $cached ) ? $cached : null;
 	}
 
-	if ( ! class_exists( 'ERP7Sync_Middleware_API' ) ) {
+	if ( ! erp7sync_ensure_class( 'ERP7Sync_Middleware_API' ) ) {
 		return null;
 	}
 
@@ -184,22 +184,50 @@ function erp7sync_flush_announcement_cache() {
 	delete_transient( 'erp7sync_connector_announcement' );
 }
 
-function erp7sync_get_connector_pricing_plans() {
+/**
+ * The plans the connector sells, for the pricing cards and checkout.
+ *
+ * A failed fetch is never stored as an answer. An empty list reads as "this
+ * connector sells nothing", which blanks the Pro card — no price, no subscribe
+ * button — and used to stick for five minutes on every store whose plans call
+ * happened to fail once. On failure we keep serving the last plans the
+ * connector did give us (in an option, so a transient flush cannot lose them)
+ * and retry a minute later.
+ *
+ * @param bool $force Skip the cache and refetch now.
+ * @return array
+ */
+function erp7sync_get_connector_pricing_plans( $force = false ) {
+	if ( $force ) {
+		delete_transient( 'erp7sync_connector_pricing_plans' );
+		delete_transient( 'erp7sync_connector_pricing_plans_retry' );
+	}
+
 	$cached = get_transient( 'erp7sync_connector_pricing_plans' );
 	if ( is_array( $cached ) ) {
 		return $cached;
 	}
 
-	$plans = array();
-	if ( ! class_exists( 'ERP7Sync_Middleware_API' ) ) {
-		return $plans;
+	// A fetch failed moments ago: serve the last good list instead of calling a
+	// connector that is down on every single admin page load.
+	if ( get_transient( 'erp7sync_connector_pricing_plans_retry' ) ) {
+		return erp7sync_last_known_pricing_plans();
 	}
 
+	// Load the class on demand. The settings/API files are included only for
+	// admin, cron and REST requests, so a bare class_exists() made the plans
+	// come back empty on every other context — a front-end page view, a queue
+	// job, WP-CLI — and empty reads as "this connector sells nothing".
+	if ( ! erp7sync_ensure_class( 'ERP7Sync_Middleware_API' ) ) {
+		return erp7sync_last_known_pricing_plans();
+	}
+
+	$plans  = array();
 	$api    = new ERP7Sync_Middleware_API();
 	$result = $api->get_pricing_plans();
 	if ( is_wp_error( $result ) ) {
-		set_transient( 'erp7sync_connector_pricing_plans', array(), 5 * MINUTE_IN_SECONDS );
-		return array();
+		set_transient( 'erp7sync_connector_pricing_plans_retry', 1, MINUTE_IN_SECONDS );
+		return erp7sync_last_known_pricing_plans();
 	}
 
 	$items = array();
@@ -231,8 +259,42 @@ function erp7sync_get_connector_pricing_plans() {
 		);
 	}
 
+	delete_transient( 'erp7sync_connector_pricing_plans_retry' );
 	set_transient( 'erp7sync_connector_pricing_plans', $plans, 5 * MINUTE_IN_SECONDS );
+	if ( ! empty( $plans ) ) {
+		update_option( 'erp7sync_connector_pricing_plans_last', $plans, false );
+	} else {
+		// The connector answered, and it really has nothing to sell this store —
+		// don't keep resurrecting plans it has withdrawn.
+		delete_option( 'erp7sync_connector_pricing_plans_last' );
+	}
 	return $plans;
+}
+
+/**
+ * The last plans the connector gave this store, used while a fetch is failing.
+ *
+ * @return array
+ */
+function erp7sync_last_known_pricing_plans() {
+	$last = get_option( 'erp7sync_connector_pricing_plans_last', array() );
+	return is_array( $last ) ? $last : array();
+}
+
+/**
+ * Whether the pricing cards have nothing to show because the connector could
+ * not be reached — as opposed to the connector saying it sells nothing.
+ *
+ * Lets the Plans tab say "pricing is temporarily unavailable, try again"
+ * instead of drawing an empty Pro card with no price and no button.
+ *
+ * @return bool
+ */
+function erp7sync_pricing_plans_unavailable() {
+	if ( ! get_transient( 'erp7sync_connector_pricing_plans_retry' ) ) {
+		return false;
+	}
+	return empty( erp7sync_last_known_pricing_plans() );
 }
 
 /**
@@ -493,7 +555,9 @@ if ( ! defined( 'ERP7SYNC_DB_VERSION' ) ) {
 	// type_status_id index and a one-shot repair of already-skewed rows.
 	// 3: one-shot repair of _odoo_variation_id rows that stored the WooCommerce
 	// variation id instead of the Odoo variant id (see erp7sync_repair_variation_odoo_ids).
-	define( 'ERP7SYNC_DB_VERSION', 3 );
+	// 4: subscriptions.contract_id widened from 64 to 191, so a Stripe checkout
+	// session id fits (see erp7sync_migrate_subscriptions_table).
+	define( 'ERP7SYNC_DB_VERSION', 4 );
 }
 
 /**
@@ -765,11 +829,14 @@ function erp7sync_create_tables() {
 	// Migrate existing tables - add log_context column if missing.
 	erp7sync_migrate_logs_table();
 
-	// Subscription table for SaaS billing.
+	// Subscription table for SaaS billing. contract_id is 191, not 64: a Stripe
+	// checkout session id (cs_test_…, cs_live_…) is 66 characters or more and did
+	// not fit, so every pending-checkout row was rejected and silently lost. 191
+	// is the widest a utf8mb4 unique key allows.
 	$subscription_table = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
 	$subscription_sql = "CREATE TABLE IF NOT EXISTS `{$subscription_table}` (
 		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-		contract_id varchar(64) NOT NULL,
+		contract_id varchar(191) NOT NULL,
 		user_id bigint(20) unsigned NOT NULL,
 		plan_id varchar(100) DEFAULT '' NOT NULL,
 		plan_name varchar(191) DEFAULT '' NOT NULL,
@@ -788,10 +855,51 @@ function erp7sync_create_tables() {
 	) {$charset_collate};";
 	dbDelta( $subscription_sql );
 
+	// Widen contract_id on tables created before 191 (dbDelta only creates here).
+	erp7sync_migrate_subscriptions_table();
+
 	// Create queue tables
 	erp7sync_create_queue_tables();
 
 	// phpcs:enable
+}
+
+/**
+ * Widen the subscriptions table's contract_id column.
+ *
+ * It was varchar(64). A Stripe subscription id fits; a checkout session id
+ * (cs_test_…, cs_live_…) is 66 characters or more and does not, so $wpdb->replace()
+ * returned false and the row was dropped without a word. The store then had no
+ * local record of a checkout in progress, and whatever older row happened to be
+ * newest — a leftover from another connector, say — went on being treated as
+ * this store's subscription.
+ */
+function erp7sync_migrate_subscriptions_table() {
+	if ( '1' === (string) get_option( 'erp7sync_subscriptions_contract_id_191', '' ) ) {
+		return;
+	}
+
+	global $wpdb;
+	$table = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Migration for a custom table.
+	$exists = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) );
+	if ( ! $exists ) {
+		return;
+	}
+
+	$column = $wpdb->get_row( "SHOW COLUMNS FROM `{$table}` LIKE 'contract_id'", ARRAY_A );
+	if ( is_array( $column ) && false === strpos( strtolower( (string) $column['Type'] ), 'varchar(64)' ) ) {
+		update_option( 'erp7sync_subscriptions_contract_id_191', '1', false );
+		return;
+	}
+
+	$wpdb->query( "ALTER TABLE `{$table}` MODIFY contract_id varchar(191) NOT NULL" );
+	// phpcs:enable
+
+	if ( '' === (string) $wpdb->last_error ) {
+		update_option( 'erp7sync_subscriptions_contract_id_191', '1', false );
+	}
 }
 
 /**
@@ -1200,6 +1308,10 @@ function erp7sync_ensure_class( $class_name ) {
 		'ERP7Sync_Product_Import' => 'background-process/class-odoo-wc-product-import.php',
 		'ERP7Sync_Realtime_Sync'  => 'background-process/class-odoo-wc-realtime-sync.php',
 		'ERP7Sync_Middleware_API' => 'class-odoo-wc-middleware-api.php',
+		// Queue jobs call ERP7Sync_Settings::import_single_order_from_odoo(), and
+		// the settings class is loaded only for admin, cron and REST — so a job
+		// run from WP-CLI had nothing to call.
+		'ERP7Sync_Settings'       => 'class-odoo-wc-settings.php',
 	);
 
 	if ( ! isset( $erp7sync_lazy_files[ $class_name ] ) ) {
@@ -2790,7 +2902,12 @@ function erp7sync_handle_inventory_bulk_callback( $rows, $success, $data, $messa
 	// before the loop. Left to itself the apply does four queries per template
 	// and four more per variation, all of them inside the one request that is
 	// holding a PHP worker.
-	erp7sync_prime_inventory_id_maps( $rows, $index );
+	// Lives in functions-pro-webhooks.php, which the bootstrap skips entirely
+	// while the retired Pro add-on is active. The priming is an optimisation, so
+	// its absence costs queries, not correctness.
+	if ( function_exists( 'erp7sync_prime_inventory_id_maps' ) ) {
+		erp7sync_prime_inventory_id_maps( $rows, $index );
+	}
 
 	foreach ( $rows as $row ) {
 		$row_id = isset( $row['id'] ) ? (int) $row['id'] : 0;

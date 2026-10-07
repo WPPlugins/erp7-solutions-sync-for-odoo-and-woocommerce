@@ -68,11 +68,37 @@ class ERP7Sync_Order_Import {
 			$existing = wc_get_orders( $args );
 			if ( ! empty( $existing ) ) {
 				$existing_id = absint( $existing[0] );
-				$logger->info( sprintf( 'Order import (order_for_wc): Odoo order %d already exists as WC order %d, skipping', $odoo_order_id, $existing_id ), 'order-import' );
+
+				// Skipping kept callbacks from creating the same order twice, and
+				// that still holds — but it also meant a status change made in
+				// Odoo never reached an order WooCommerce already had. Status is
+				// applied here; the rest of the payload is still ignored, so a
+				// repeated callback cannot rewrite line items or addresses.
+				$status_updated = false;
+				$existing_order = wc_get_order( $existing_id );
+				if ( $existing_order && function_exists( 'erp7sync_apply_odoo_order_status' ) ) {
+					$status_updated = erp7sync_apply_odoo_order_status(
+						$existing_order,
+						isset( $order['status'] ) ? $order['status'] : ( isset( $order['state'] ) ? $order['state'] : '' ),
+						$logger,
+						'order-import'
+					);
+				}
+
+				$logger->info(
+					sprintf(
+						'Order import (order_for_wc): Odoo order %1$d already exists as WC order %2$d, %3$s',
+						$odoo_order_id,
+						$existing_id,
+						$status_updated ? 'status updated from Odoo' : 'nothing to update'
+					),
+					'order-import'
+				);
 				return array(
-					'skipped'     => true,
-					'wc_order_id' => $existing_id,
-					'reason'      => 'already_exists',
+					'skipped'        => true,
+					'status_updated' => $status_updated,
+					'wc_order_id'    => $existing_id,
+					'reason'         => $status_updated ? 'status_updated' : 'already_exists',
 				);
 			}
 

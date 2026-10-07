@@ -1134,6 +1134,15 @@ class ERP7Sync_Settings {
 			$saas_validator->clear_domain_cache( site_url() );
 			delete_transient( 'erp7sync_subscription_check_failed' );
 		}
+		// "Try again" from the pricing-unavailable notice: refetch now instead of
+		// waiting out the retry window.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified on the next line.
+		if ( isset( $_GET['erp7sync_reload_plans'] ) && current_user_can( 'manage_options' )
+			&& function_exists( 'erp7sync_get_connector_pricing_plans' )
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- This IS the verification.
+			&& wp_verify_nonce( isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '', 'erp7sync_reload_plans' ) ) {
+			erp7sync_get_connector_pricing_plans( true );
+		}
 		$plans = $subscription_frontend->get_default_plans();
 		?>
 		<div class="wrap erp7sync-pricing-wrap">
@@ -1341,6 +1350,19 @@ class ERP7Sync_Settings {
 		// Key spelling differs by source: local DB rows use created_at, fresh
 		// connector API responses use createdAt (Sequelize) — accept both.
 		$has_subscription = is_array( $subscription ) && ! empty( $subscription );
+		// Nothing to sell: say so, rather than drawing a Pro card with no price
+		// and no button. 'unreachable' = the connector could not be called;
+		// 'none' = it answered, and has no plan for this store.
+		$erp7sync_no_plan = '';
+		if ( ! $has_active_subscription && ! is_array( $plan ) ) {
+			$erp7sync_no_plan = ( function_exists( 'erp7sync_pricing_plans_unavailable' ) && erp7sync_pricing_plans_unavailable() )
+				? 'unreachable'
+				: 'none';
+		}
+		$erp7sync_retry_plans_url = wp_nonce_url(
+			erp7sync_admin_tab_url( 'features', '', array( 'erp7sync_reload_plans' => 1 ) ),
+			'erp7sync_reload_plans'
+		);
 		// Only when the store is choosing a subscription: a live one shows its own
 		// plan, and moving an existing subscriber to yearly is a separate flow.
 		$erp7sync_show_switch = ! $has_active_subscription && is_array( $plan ) && is_array( $erp7sync_yearly );
@@ -1650,6 +1672,25 @@ class ERP7Sync_Settings {
 				<?php elseif ( is_array( $plan ) && '' !== $plan_slug ) : ?>
 					<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label ); ?>
 					<?php $this->render_trust_signals(); ?>
+				<?php elseif ( '' !== $erp7sync_no_plan ) : ?>
+					<div class="erp7sync-pricing-alert erp7sync-pricing-alert--warning">
+						<strong><?php esc_html_e( 'Pricing is unavailable right now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+						<p>
+							<?php if ( 'unreachable' === $erp7sync_no_plan ) : ?>
+								<?php esc_html_e( 'We could not reach the OdooConnector service to load the plans. Your sync settings are unaffected — try again in a moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php else : ?>
+								<?php esc_html_e( 'The OdooConnector service has no plan available for this store yet. This usually means the store address changed; our team can re-issue your plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							<?php endif; ?>
+						</p>
+					</div>
+					<?php if ( current_user_can( 'manage_options' ) ) : ?>
+						<p class="erp7sync-pricing-card__hint">
+							<a class="button" href="<?php echo esc_url( $erp7sync_retry_plans_url ); ?>"><?php esc_html_e( 'Try again', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+							<?php if ( function_exists( 'erp7sync_support_email_url' ) ) : ?>
+								<a href="<?php echo esc_url( erp7sync_support_email_url() ); ?>"><?php esc_html_e( 'Contact support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+							<?php endif; ?>
+						</p>
+					<?php endif; ?>
 				<?php endif; ?>
 				<?php if ( function_exists( 'erp7sync_render_social_proof' ) ) { erp7sync_render_social_proof(); } ?>
 			</footer>
@@ -2951,9 +2992,14 @@ class ERP7Sync_Settings {
 				'key' => 'erp7sync_product_import_enabled',
 				'default' => 'no',
 			),
+			// Daily, not hourly. The product import has no "changed since" filter:
+			// every run reads the whole Odoo catalogue and queues a job per
+			// product, so hourly costs 24x the Odoo traffic for the same writes —
+			// the fingerprint already stops unchanged products being rewritten.
+			// Stock and price keep their own, faster schedule.
 			'product_import_frequency' => array(
 				'key' => 'erp7sync_product_import_frequency',
-				'default' => 'hourly',
+				'default' => 'daily',
 			),
 			'product_import_batch_size' => array(
 				'key' => 'erp7sync_product_import_batch_size',
@@ -3652,9 +3698,33 @@ class ERP7Sync_Settings {
 				</div>
 				<nav class="nav-tab-wrapper erp7sync-subnav" aria-label="<?php esc_attr_e( 'Field mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
 					<span class="nav-tab nav-tab-active" aria-current="page"><?php esc_html_e( 'Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-					<span class="nav-tab nav-tab-disabled" title="<?php echo esc_attr( $erp7sync_fm_soon ); ?>"><?php esc_html_e( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-					<span class="nav-tab nav-tab-disabled" title="<?php echo esc_attr( $erp7sync_fm_soon ); ?>"><?php esc_html_e( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					<?php
+					// Greyed out on its own just reads as broken — the only thing
+					// saying why was a title attribute, which nobody hovers and no
+					// screen reader announces here. A small marker on the tab, and
+					// the sentence under the bar, say it in the open without
+					// turning two dead tabs into the loudest thing on the screen.
+					$erp7sync_fm_pending = array(
+						__( 'Orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						__( 'Customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					);
+					foreach ( $erp7sync_fm_pending as $erp7sync_fm_label ) :
+						?>
+						<span class="nav-tab nav-tab-disabled" aria-disabled="true">
+							<?php echo esc_html( $erp7sync_fm_label ); ?>
+							<span class="erp7sync-soon-badge"><?php esc_html_e( 'Soon', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+						</span>
+					<?php endforeach; ?>
 				</nav>
+				<p class="erp7sync-subnav-note">
+					<?php
+					printf(
+						/* translators: %s: the record types mapping is coming for, e.g. "Orders and Customers" */
+						esc_html__( 'Coming soon: field mapping for %s. Their standard fields already sync without any setup.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( implode( __( ' and ', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_fm_pending ) )
+					);
+					?>
+				</p>
 			</div>
 
 			<div id="erp7sync-fm-app">
@@ -7821,70 +7891,35 @@ class ERP7Sync_Settings {
 					// card's descendant tr/td rules for good.
 					?>
 					<?php
-					// Hidden until the feature behind them exists.
+					// Visible again, because the feature behind them now exists.
 					//
-					// These four switches save and are read by nothing. No cron pass and
-					// no webhook handler updates the status of an order already in
-					// WooCommerce when its Odoo state changes, yet the panel told the
-					// admin "the system will check Odoo order status and update
-					// WooCommerce accordingly". A control that promises that and does
-					// nothing is worse than no control.
+					// These four switches were hidden while they were read by nothing:
+					// no pass updated the status of an order already in WooCommerce
+					// when its Odoo state changed, yet the panel told the admin "the
+					// system will check Odoo order status and update WooCommerce
+					// accordingly". A control that promises that and does nothing is
+					// worse than no control, so they were hidden rather than left
+					// lying, with saved values carried through hidden inputs.
 					//
-					// The mapping table below is NOT hidden: it is genuinely used, at
-					// the moment an order is imported, and its own description already
-					// says so.
-					//
-					// Saved values are carried through hidden inputs, so a store that
-					// had these switched on keeps its choice for whenever the sync is
-					// actually built, and the save handler needs no change. Flip the
-					// filter to bring the controls back once it is.
-					$erp7sync_show_status_sync = (bool) apply_filters( 'erp7sync_show_order_status_sync_controls', false );
+					// The import now applies the mapping to an order it already has
+					// (erp7sync_apply_odoo_order_status), so the promise is kept and
+					// a store that had these switched on gets the choice it made.
+					// The filter remains, inverted, for anyone who wants them hidden.
+					$erp7sync_show_status_sync = (bool) apply_filters( 'erp7sync_show_order_status_sync_controls', true );
 					?>
 					<?php if ( $erp7sync_show_status_sync ) : ?>
 					<div class="erp7sync-setting-row">
 						<div class="erp7sync-setting-row__text">
 							<span class="erp7sync-setting-row__label"><?php esc_html_e( 'Sync order status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-							<span class="erp7sync-setting-row__desc"><?php esc_html_e( 'Fulfillment, payment and cancellation — hourly cron, or real time via webhooks', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							<span class="erp7sync-setting-row__desc"><?php esc_html_e( 'Update the WooCommerce order when its status changes in Odoo — on the scheduled import and the Import Orders button', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 						</div>
 						<div class="erp7sync-setting-row__control">
-							<label class="erp7sync-row-switch" title="<?php esc_attr_e( 'Update WooCommerce order status from Odoo actions', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+							<label class="erp7sync-row-switch" title="<?php esc_attr_e( 'Update the WooCommerce order status when it changes in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
 								<input type="checkbox" id="erp7sync_order_status_sync_enabled" name="erp7sync_order_status_sync_enabled" value="1" <?php checked( $order_status_sync_enabled ); ?>>
 								<span class="screen-reader-text"><?php esc_html_e( 'Sync order status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</div>
 					</div>
-								<div id="erp7sync_order_status_sync_options" class="erp7sync-subpanel" style="<?php echo $order_status_sync_enabled ? '' : 'display: none;'; ?>">
-									<fieldset>
-										<legend><strong><?php esc_html_e( 'Sync Specific Statuses', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong></legend>
-										<p class="description">
-											<?php esc_html_e( 'Select which order status types should be synced from Odoo to WooCommerce. When enabled, the system will check Odoo order status and update WooCommerce accordingly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-										</p>
-										<label class="erp7sync-choice-tile">
-											<input type="checkbox" name="erp7sync_order_status_sync_fulfillment" value="1" <?php checked( $order_status_sync_fulfillment ); ?>>
-											<span>
-												<strong><?php esc_html_e( 'Sync Order Fulfillment Status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-												<br>
-												<span class="erp7sync-muted"><?php esc_html_e( 'Update WooCommerce order status when order is delivered/fulfilled in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-											</span>
-										</label>
-										<label class="erp7sync-choice-tile">
-											<input type="checkbox" name="erp7sync_order_status_sync_cancel" value="1" <?php checked( $order_status_sync_cancel ); ?>>
-											<span>
-												<strong><?php esc_html_e( 'Sync Order Cancel Status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-												<br>
-												<span class="erp7sync-muted"><?php esc_html_e( 'Update WooCommerce order status when order is cancelled in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-											</span>
-										</label>
-										<label class="erp7sync-choice-tile">
-											<input type="checkbox" name="erp7sync_order_status_sync_payment" value="1" <?php checked( $order_status_sync_payment ); ?>>
-											<span>
-												<strong><?php esc_html_e( 'Sync Order Payment Status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-												<br>
-												<span class="erp7sync-muted"><?php esc_html_e( 'Update WooCommerce order status based on payment status in Odoo invoices', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
-											</span>
-										</label>
-									</fieldset>
-								</div>
 					<?php else : ?>
 						<?php foreach ( array(
 							'erp7sync_order_status_sync_enabled'     => $order_status_sync_enabled,
@@ -7928,7 +7963,16 @@ class ERP7Sync_Settings {
 									<span class="erp7sync-map-grid__head"><?php esc_html_e( 'Odoo state', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 									<span class="erp7sync-map-grid__head"><?php esc_html_e( 'WooCommerce status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 									<?php foreach ( $odoo_states as $odoo_state => $odoo_label ) : ?>
-										<?php $mapped_status = isset( $order_status_mapping[ $odoo_state ] ) ? $order_status_mapping[ $odoo_state ] : ''; ?>
+										<?php
+										// wc_get_order_statuses() keys carry the wc- prefix; the mapping
+										// is saved without it. Comparing the two as they stand matched
+										// nothing, so every row rendered as "Use Default (Pending)" even
+										// with a mapping saved — and saving the screen in that state
+										// posted empties and wiped it.
+										$mapped_status = isset( $order_status_mapping[ $odoo_state ] )
+											? str_replace( 'wc-', '', (string) $order_status_mapping[ $odoo_state ] )
+											: '';
+										?>
 										<span class="erp7sync-map-grid__state">
 											<?php echo esc_html( $odoo_label ); ?>
 											<code class="erp7sync-map-grid__code"><?php echo esc_html( $odoo_state ); ?></code>
@@ -7946,7 +7990,8 @@ class ERP7Sync_Settings {
 											<select id="erp7sync_order_status_mapping_<?php echo esc_attr( $odoo_state ); ?>" name="erp7sync_order_status_mapping[<?php echo esc_attr( $odoo_state ); ?>]">
 												<option value=""><?php esc_html_e( '-- Use Default (Pending) --', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
 												<?php foreach ( $wc_order_statuses as $status_key => $status_label ) : ?>
-													<option value="<?php echo esc_attr( $status_key ); ?>" <?php selected( $mapped_status, $status_key ); ?>>
+													<?php $erp7sync_status_value = str_replace( 'wc-', '', (string) $status_key ); ?>
+													<option value="<?php echo esc_attr( $erp7sync_status_value ); ?>" <?php selected( $mapped_status, $erp7sync_status_value ); ?>>
 														<?php echo esc_html( $status_label ); ?>
 													</option>
 												<?php endforeach; ?>
@@ -8063,10 +8108,8 @@ class ERP7Sync_Settings {
 	 * Handled by start_order_import_process().
 	 */
 	public function ajax_import_all_orders() {
-		// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Bulk order import may exceed default PHP time limit.
-		@set_time_limit( 300 );
-		// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Bulk order import may exceed default PHP time limit.
-		@ini_set( 'max_execution_time', 300 );
+		// Bulk order import may exceed the default PHP time limit.
+		erp7sync_set_time_limit( 300 );
 
 		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
 		if ( ! current_user_can( 'manage_options' ) ) {
@@ -8659,9 +8702,36 @@ class ERP7Sync_Settings {
 
 			if ( ! empty( $existing_orders ) ) {
 				$existing_order_id = absint( $existing_orders[0] );
-				$logger->info( sprintf( 'Bulk import: Order %d already exists as WC order %d, skipping', $odoo_order_id, $existing_order_id ), 'order-import' );
+
+				// Already here — but "already here" is not the same as "unchanged".
+				// A team that ships or cancels an order in Odoo expects WooCommerce
+				// to follow, and this early return is why it never did: the status
+				// mapping further down only runs when the order is created.
+				// Status alone is applied; everything else stays as WooCommerce
+				// has it, so a merchant's own edits are not reverted hourly.
+				$status_updated = false;
+				$existing_order = wc_get_order( $existing_order_id );
+				if ( $existing_order && function_exists( 'erp7sync_apply_odoo_order_status' ) ) {
+					$status_updated = erp7sync_apply_odoo_order_status(
+						$existing_order,
+						isset( $odoo_order['state'] ) ? $odoo_order['state'] : '',
+						$logger,
+						'order-import'
+					);
+				}
+
+				$logger->info(
+					sprintf(
+						'Bulk import: Order %1$d already exists as WC order %2$d, %3$s',
+						$odoo_order_id,
+						$existing_order_id,
+						$status_updated ? 'status updated from Odoo' : 'nothing to update'
+					),
+					'order-import'
+				);
 				return array(
 					'skipped' => true,
+					'status_updated' => $status_updated,
 					'wc_order_id' => $existing_order_id,
 					'reason' => 'already_exists',
 				);
@@ -9185,6 +9255,11 @@ class ERP7Sync_Settings {
 					);
 				}
 			}
+			// Stamp the run before its first row exists: progress counts rows from
+			// here on, so an interrupted earlier run's leftovers cannot join this
+			// one's totals. Order export has done this since the 3,942-order
+			// export that opened at 3,996.
+			update_option( 'erp7sync_order_import_started_at', current_time( 'mysql' ), false );
 			$enqueued  = 0;
 			foreach ( $all_order_ids as $odoo_order_id ) {
 				$odoo_order_id = absint( $odoo_order_id );

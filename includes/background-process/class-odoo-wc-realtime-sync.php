@@ -11,13 +11,35 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Ensure WP_Background_Process is available.
+//
+// The library ships with WooCommerce, which has historically loaded it for us as
+// a side effect of WC_Background_Emailer — deprecated in WC 10.8.0, so load it
+// explicitly rather than rely on that. wp-background-process.php declares
+// `extends WP_Async_Request`, so its parent has to be required FIRST or the
+// require is itself the fatal it was meant to prevent.
+//
+// The old first branch required WooCommerce's own abstract instead, which could
+// never run: WC_Background_Process extends WP_Background_Process, so whenever
+// that class existed the outer check above was already false.
 if ( ! class_exists( 'WP_Background_Process' ) ) {
 	$erp7sync_wc_abspath = defined( 'WC_ABSPATH' ) ? WC_ABSPATH : ( defined( 'WC_PLUGIN_FILE' ) ? dirname( WC_PLUGIN_FILE ) . '/' : '' );
-	if ( class_exists( 'WC_Background_Process' ) && $erp7sync_wc_abspath ) {
-		require_once $erp7sync_wc_abspath . 'includes/abstracts/class-wc-background-process.php';
-	} elseif ( $erp7sync_wc_abspath && file_exists( $erp7sync_wc_abspath . 'includes/libraries/wp-background-process.php' ) ) {
-		require_once $erp7sync_wc_abspath . 'includes/libraries/wp-background-process.php';
+	if ( $erp7sync_wc_abspath ) {
+		if ( ! class_exists( 'WP_Async_Request' ) && file_exists( $erp7sync_wc_abspath . 'includes/libraries/wp-async-request.php' ) ) {
+			require_once $erp7sync_wc_abspath . 'includes/libraries/wp-async-request.php';
+		}
+		if ( class_exists( 'WP_Async_Request' ) && file_exists( $erp7sync_wc_abspath . 'includes/libraries/wp-background-process.php' ) ) {
+			require_once $erp7sync_wc_abspath . 'includes/libraries/wp-background-process.php';
+		}
 	}
+}
+
+// Still nothing to extend: WooCommerce is not here, or no longer ships the
+// library. Declaring the class anyway is a fatal on EVERY request, wp-admin
+// included — the admin cannot even reach the screen that would deactivate us.
+// Standing down instead leaves the feature unavailable, which every caller
+// already tests for with class_exists().
+if ( ! class_exists( 'WP_Background_Process' ) ) {
+	return;
 }
 
 /**
