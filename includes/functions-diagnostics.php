@@ -276,6 +276,18 @@ function erp7sync_diagnostics_runs() {
  * @return array
  */
 function erp7sync_diagnostics_settings() {
+	// The same answer the store pushes to the connector on login, so a live read
+	// and the stored snapshot cannot disagree about what this store is set to.
+	// Two definitions of "the settings" is one too many for a support tool: the
+	// support view would show one and the log read the other, and whichever an
+	// operator happened to open would be the one they believed.
+	//
+	// Without the layout: the connector already has that from the push, and it
+	// has no place on a routine log read.
+	if ( function_exists( 'erp7sync_settings_for_support' ) ) {
+		return erp7sync_settings_for_support( false );
+	}
+
 	$out = array();
 	foreach ( array( 'erp7sync_integration_settings' ) as $option ) {
 		$values = get_option( $option, array() );
@@ -589,6 +601,18 @@ function erp7sync_diagnostics_payload( $args = array() ) {
 		$payload['site_health'] = erp7sync_diagnostics_site_health();
 	}
 
+	// Asked for explicitly: the connector wants this only when it is refreshing
+	// its stored copy of the settings, not on a log read.
+	if ( ! empty( $args['settings_layout'] ) && function_exists( 'erp7sync_settings_layout' ) ) {
+		$payload['settings']['_layout'] = erp7sync_settings_layout();
+	} elseif ( ! empty( $args['settings_layout'] ) ) {
+		$erp7sync_layout_file = defined( 'ERP7SYNC_PLUGIN_DIR' ) ? ERP7SYNC_PLUGIN_DIR . 'includes/settings-layout.php' : __DIR__ . '/settings-layout.php';
+		if ( file_exists( $erp7sync_layout_file ) ) {
+			require_once $erp7sync_layout_file;
+			$payload['settings']['_layout'] = erp7sync_settings_layout();
+		}
+	}
+
 	// Asked for explicitly, because it is large and belongs to the whole site
 	// rather than to this plugin.
 	if ( ! empty( $args['debug_log'] ) ) {
@@ -648,6 +672,7 @@ function erp7sync_rest_diagnostics( $request ) {
 			'search'    => $request->get_param( 'search' ),
 			'debug_log'   => in_array( (string) $erp7sync_debug_log_raw, array( '1', 'true', 'yes' ), true ),
 			'site_health' => in_array( (string) $erp7sync_site_health_raw, array( '1', 'true', 'yes' ), true ),
+			'settings_layout' => in_array( (string) $request->get_param( 'settings_layout' ), array( '1', 'true', 'yes' ), true ),
 		)
 	);
 

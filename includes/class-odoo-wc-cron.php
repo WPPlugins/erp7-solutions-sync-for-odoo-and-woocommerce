@@ -1780,30 +1780,13 @@ class ERP7Sync_Cron {
 			wp_clear_scheduled_hook( 'erp7sync_import_orders' );
 		}
 
-		// Credit notes from Odoo, on the frequency the Import tab saves. Under
-		// the same master switch as the order import: it creates refunds on
-		// orders, so it is the same direction and the same permission.
-		if ( $order_odoo_to_wc_enabled && get_option( 'erp7sync_import_refunds', false ) ) {
-			$erp7sync_refund_freq = (string) get_option( 'erp7sync_import_refunds_interval', 'hourly' );
-			$erp7sync_refund_next = wp_next_scheduled( 'erp7sync_import_refunds' );
-			$erp7sync_refund_now  = false;
-			if ( $erp7sync_refund_next ) {
-				$erp7sync_crons = _get_cron_array();
-				foreach ( (array) $erp7sync_crons as $erp7sync_cron ) {
-					if ( isset( $erp7sync_cron['erp7sync_import_refunds'] ) ) {
-						$erp7sync_hook = reset( $erp7sync_cron['erp7sync_import_refunds'] );
-						$erp7sync_refund_now = isset( $erp7sync_hook['schedule'] ) ? $erp7sync_hook['schedule'] : false;
-						break;
-					}
-				}
-			}
-			if ( ! $erp7sync_refund_next || $erp7sync_refund_now !== $erp7sync_refund_freq ) {
-				wp_clear_scheduled_hook( 'erp7sync_import_refunds' );
-				wp_schedule_event( erp7sync_next_schedule_start( $erp7sync_refund_freq ), $erp7sync_refund_freq, 'erp7sync_import_refunds' );
-				$this->logger->info( sprintf( 'Scheduled refund import cron with frequency: %s', $erp7sync_refund_freq ), 'cron' );
-			}
-		} else {
+		// Credit notes ride with the order import rather than on a clock of
+		// their own — see sync_orders_import(), which calls the refund pass
+		// directly. Any event left over from when this had its own schedule is
+		// cleared here, so a site that upgrades stops running it twice.
+		if ( wp_next_scheduled( 'erp7sync_import_refunds' ) ) {
 			wp_clear_scheduled_hook( 'erp7sync_import_refunds' );
+			$this->logger->info( 'Refund import now runs with the order import; its separate schedule has been removed.', 'cron' );
 		}
 
 		// DISABLED: the legacy job worker has no producers left — wp_odoo_wc_jobs,
@@ -2046,6 +2029,11 @@ class ERP7Sync_Cron {
 		erp7sync_set_order_export_running( true );
 		update_option( 'erp7sync_order_export_count', count( $order_ids ) );
 		update_option( 'erp7sync_order_export_remaining', count( $order_ids ) );
+		// These orders are counted; one queued again live must not be counted twice.
+		update_option( 'erp7sync_order_export_counted_ids', array_map( 'intval', array_values( $order_ids ) ), false );
+		// Its own count from 0, as the manual export starts: otherwise every
+		// order the connector queue exported since the last run is counted in.
+		update_option( 'erp7sync_order_export_successful', 0 );
 		update_option( 'erp7sync_order_export_batch_total', $batch_total );
 		update_option( 'erp7sync_order_export_quota_skipped', $quota_skipped );
 
@@ -2085,6 +2073,21 @@ class ERP7Sync_Cron {
 		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT ) ) {
 			$this->logger->info( 'Order import postponed: an order export is still running; it will start when that finishes.', 'cron' );
 			return;
+		}
+
+		// Credit notes come back with the orders, on this schedule rather than
+		// one of their own. A refund is a change to an order, so "import orders
+		// from Odoo" is the thing a merchant turns on when they want it, and a
+		// second clock for it was a second thing to configure and a second thing
+		// to be silently not running.
+		//
+		// Before the enqueue below, not after: that enqueue makes
+		// erp7sync_order_flow_busy() report order-import work, and the refund
+		// pass would then stand down on every tick that had anything to do. The
+		// credit notes it finds attach to orders already in WooCommerce; orders
+		// arriving on this tick get theirs on the next one.
+		if ( get_option( 'erp7sync_import_refunds', false ) ) {
+			$this->sync_refunds_import( true );
 		}
 
 		// Set lock (expires in 30 minutes to prevent stuck locks)
@@ -2473,14 +2476,34 @@ class ERP7Sync_Cron {
 	 *
 	 * @return void
 	 */
-	public function sync_refunds_import() {
+	/**
+	 * Import Odoo credit notes as WooCommerce refunds.
+	 *
+	 * Runs as part of the scheduled order import rather than on a clock of its
+	 * own — see sync_orders_import(). Still a separate method because the button
+	 * on the Orders tab calls the same work, and because the two have different
+	 * ideas of what counts as "busy".
+	 *
+	 * @param bool $within_order_import True when called from the order import
+	 *                                  tick, which tolerates its own queue rows.
+	 * @return void
+	 */
+	public function sync_refunds_import( $within_order_import = false ) {
 		if ( ! function_exists( 'erp7sync_import_odoo_credit_notes' ) ) {
 			return;
 		}
 
 		// One order flow at a time, as everywhere else: an import that runs
 		// beside an export competes for the same Odoo request budget.
-		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy() ) {
+		//
+		// Called from the order import tick, order-import rows are this run's
+		// own work and not a reason to stand down — without the exemption the
+		// refund pass would postpone on every tick that enqueued anything,
+		// which is every tick that had something to do.
+		$erp7sync_except = $within_order_import && class_exists( 'ERP7Sync_Api_Queue' )
+			? ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT
+			: '';
+		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy( $erp7sync_except ) ) {
 			$this->logger->info( 'Refund import postponed: another order sync is running.', 'cron' );
 			return;
 		}
@@ -2493,6 +2516,10 @@ class ERP7Sync_Cron {
 
 		try {
 			$result = erp7sync_import_odoo_credit_notes( 25 );
+			// Recorded for both paths, or the "last run" shown beside the button
+			// would only ever reflect manual runs and read as "never ran" on a
+			// site where the cron is working perfectly well.
+			update_option( 'erp7sync_import_refunds_last_run', time(), false );
 			if ( ! empty( $result['imported'] ) || ! empty( $result['failed'] ) ) {
 				$this->logger->info( 'Refund import: ' . $result['message'], 'cron' );
 			}

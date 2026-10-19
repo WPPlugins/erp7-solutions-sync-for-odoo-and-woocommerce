@@ -85,20 +85,38 @@ class ERP7Sync_Order_Import {
 					);
 				}
 
+				// Mapped fields reach an existing order too, under the same
+				// switch as the status above. The payload is still otherwise
+				// ignored — a repeated callback must not rewrite lines or
+				// addresses — but a mapping writes only the keys its own rules
+				// name, and a rule may not target a field WooCommerce computes.
+				// Without this an import mapping worked exactly once, on the
+				// run that created the order, and never again.
+				$mapped = 0;
+				if ( $existing_order && function_exists( 'erp7sync_fm_apply_import' ) && is_array( $order )
+					&& 'yes' === erp7sync_get_setting( 'order_status_sync_enabled', 'no' ) ) {
+					$mapped = erp7sync_fm_apply_import( $existing_order, $order, 'sale.order', 'order' );
+					if ( $mapped > 0 ) {
+						$existing_order->save();
+					}
+				}
+
 				$logger->info(
 					sprintf(
-						'Order import (order_for_wc): Odoo order %1$d already exists as WC order %2$d, %3$s',
+						'Order import (order_for_wc): Odoo order %1$d already exists as WC order %2$d, %3$s%4$s',
 						$odoo_order_id,
 						$existing_id,
-						$status_updated ? 'status updated from Odoo' : 'nothing to update'
+						$status_updated ? 'status updated from Odoo' : 'nothing to update',
+						$mapped > 0 ? sprintf( ', %d mapped field(s) applied', $mapped ) : ''
 					),
 					'order-import'
 				);
 				return array(
 					'skipped'        => true,
 					'status_updated' => $status_updated,
+					'mapped_fields'  => $mapped,
 					'wc_order_id'    => $existing_id,
-					'reason'         => $status_updated ? 'status_updated' : 'already_exists',
+					'reason'         => ( $status_updated || $mapped > 0 ) ? 'status_updated' : 'already_exists',
 				);
 			}
 
@@ -172,6 +190,7 @@ class ERP7Sync_Order_Import {
 			// Flow: WC order exists first; each line looks up/creates product, then adds to order.
 			$line_items  = isset( $order['line_items'] ) && is_array( $order['line_items'] ) ? $order['line_items'] : array();
 			$items_added = 0;
+			$erp7sync_rate_totals = array();
 			foreach ( $line_items as $line ) {
 				if ( ! is_array( $line ) ) {
 					continue;
@@ -199,8 +218,30 @@ class ERP7Sync_Order_Import {
 					if ( $item ) {
 						$item->set_subtotal( $price * $quantity );
 						$item->set_total( $price * $quantity );
-						$item->set_subtotal_tax( 0 );
-						$item->set_total_tax( 0 );
+						// The line's own tax, from Odoo's totals without and with
+						// tax. It was 0 on every line, with the tax only on the
+						// order, so per-line tax in WooCommerce reads 0 (QA retest #2).
+						$erp7sync_line_tax = 0.0;
+						if ( isset( $line['total'], $line['subtotal'] ) && is_numeric( $line['total'] ) && is_numeric( $line['subtotal'] ) ) {
+							$erp7sync_line_tax = max( 0.0, round( (float) $line['total'] - (float) $line['subtotal'], wc_get_price_decimals() ) );
+						}
+						// WooCommerce derives a line's tax from its per-rate
+						// breakdown whenever the order is read, so a bare amount
+						// read back as 0. Booked against the WooCommerce rate with
+						// Odoo's percentage, when the shop has one.
+						$erp7sync_rate_id = 0;
+						if ( $erp7sync_line_tax > 0 && $price * $quantity > 0 ) {
+							$erp7sync_rate_id = $this->wc_tax_rate_for_percent( $erp7sync_line_tax / ( $price * $quantity ) * 100 );
+						}
+						$item->set_taxes(
+							array(
+								'total'    => $erp7sync_line_tax > 0 ? array( $erp7sync_rate_id => $erp7sync_line_tax ) : array(),
+								'subtotal' => $erp7sync_line_tax > 0 ? array( $erp7sync_rate_id => $erp7sync_line_tax ) : array(),
+							)
+						);
+						if ( $erp7sync_line_tax > 0 ) {
+							$erp7sync_rate_totals[ $erp7sync_rate_id ] = ( $erp7sync_rate_totals[ $erp7sync_rate_id ] ?? 0 ) + $erp7sync_line_tax;
+						}
 						$this->apply_odoo_meta_to_order_line_item( $item, $line, $odoo_order_id );
 						$item->save();
 						$items_added++;
@@ -250,6 +291,17 @@ class ERP7Sync_Order_Import {
 				$amount_total = $line_sum + max( 0, $amount_tax );
 			}
 
+			// One tax line per rate, so the order's tax shows per rate as a
+			// shop sale's does — only for rates the shop actually has.
+			foreach ( $erp7sync_rate_totals as $erp7sync_rid => $erp7sync_amount ) {
+				if ( $erp7sync_rid > 0 ) {
+					$erp7sync_tax_item = new WC_Order_Item_Tax();
+					$erp7sync_tax_item->set_rate( $erp7sync_rid );
+					$erp7sync_tax_item->set_tax_total( $erp7sync_amount );
+					$erp7sync_tax_item->set_shipping_tax_total( 0 );
+					$wc_order->add_item( $erp7sync_tax_item );
+				}
+			}
 			$wc_order->set_cart_tax( $amount_tax );
 			$wc_order->set_shipping_total( 0 );
 			$wc_order->set_shipping_tax( 0 );
@@ -260,11 +312,17 @@ class ERP7Sync_Order_Import {
 			// Avoid calculate_totals() here — it can overwrite Odoo line prices with stale catalog prices.
 			if ( function_exists( 'erp7sync_update_order_meta' ) ) {
 				erp7sync_update_order_meta( $wc_order, '_erp7sync_order_id', $odoo_order_id );
+				if ( ! empty( $order['number'] ) ) {
+					erp7sync_update_order_meta( $wc_order, '_erp7sync_order_name', sanitize_text_field( (string) $order['number'] ) );
+				}
 				erp7sync_update_order_meta( $wc_order, '_erp7sync_synced', 'yes' );
 				erp7sync_update_order_meta( $wc_order, '_erp7sync_synced_date', current_time( 'mysql' ) );
 				erp7sync_update_order_meta( $wc_order, '_erp7sync_imported', 'yes' );
 			} else {
 				$wc_order->update_meta_data( '_erp7sync_order_id', $odoo_order_id );
+				if ( ! empty( $order['number'] ) ) {
+					$wc_order->update_meta_data( '_erp7sync_order_name', sanitize_text_field( (string) $order['number'] ) );
+				}
 				$wc_order->update_meta_data( '_erp7sync_synced', 'yes' );
 				$wc_order->update_meta_data( '_erp7sync_synced_date', current_time( 'mysql' ) );
 				$wc_order->update_meta_data( '_erp7sync_imported', 'yes' );
@@ -292,11 +350,40 @@ class ERP7Sync_Order_Import {
 				}
 			}
 
+			// Field mapping rules, the same engine products use. Written before
+			// the status change below for the same reason as the rows above, and
+			// saved once rather than per field.
+			if ( function_exists( 'erp7sync_fm_apply_import' ) && is_array( $order ) ) {
+				$erp7sync_fm_applied = erp7sync_fm_apply_import( $wc_order, $order, 'sale.order', 'order' );
+				if ( $erp7sync_fm_applied > 0 ) {
+					$wc_order->save();
+					if ( $logger ) {
+						$logger->info(
+							sprintf( 'Order %d: applied %d mapped field(s) from Odoo', $wc_order->get_id(), $erp7sync_fm_applied ),
+							'order-import'
+						);
+					}
+				}
+			}
+
 			$status = isset( $order['status'] ) ? sanitize_text_field( $order['status'] ) : '';
 			if ( $status ) {
 				$status = str_replace( 'wc-', '', $status );
 				if ( in_array( $status, array( 'pending', 'processing', 'on-hold', 'completed', 'cancelled', 'refunded', 'failed' ), true ) ) {
-					$wc_order->update_status( $status, __( 'Order status from Odoo import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+					$erp7sync_from = $wc_order->get_status();
+					if ( erp7sync_order_status_may_change( $erp7sync_from, $status ) ) {
+						$wc_order->update_status( $status, __( 'Order status from Odoo import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+					} elseif ( $logger && $erp7sync_from !== $status ) {
+						$logger->info(
+							sprintf(
+								'Order %1$d: left as %2$s; Odoo reports %3$s, which would move it backwards.',
+								$wc_order->get_id(),
+								$erp7sync_from,
+								$status
+							),
+							'order-import'
+						);
+					}
 				}
 			}
 
@@ -394,6 +481,30 @@ class ERP7Sync_Order_Import {
 		}
 
 		return false;
+	}
+
+	/**
+	 * The WooCommerce tax rate with this percentage, or 0 when the shop has none.
+	 *
+	 * @param float $percent Rate, e.g. 10 for 10%.
+	 * @return int Tax rate id.
+	 */
+	private function wc_tax_rate_for_percent( $percent ) {
+		global $wpdb;
+		static $cache = array();
+		$key = number_format( (float) $percent, 2, '.', '' );
+		if ( isset( $cache[ $key ] ) ) {
+			return $cache[ $key ];
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- one small lookup per rate, cached above.
+		$id = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT tax_rate_id FROM {$wpdb->prefix}woocommerce_tax_rates WHERE ABS( tax_rate - %f ) < 0.01 ORDER BY tax_rate_order, tax_rate_id LIMIT 1",
+				(float) $percent
+			)
+		);
+		$cache[ $key ] = $id;
+		return $id;
 	}
 
 	/**
@@ -764,6 +875,10 @@ class ERP7Sync_Order_Import {
 		}
 		// Use first line as product title (name can contain newlines/description).
 		$title = preg_replace( '/\s*[\r\n].*$/s', '', $name );
+		// Odoo writes a sale line as "[internal reference] name", and that
+		// reference became part of the shop's product name ("[QA-ODOO-W] QA
+		// Odoo-only Widget"). The reference is the SKU, kept separately.
+		$title = preg_replace( '/^\[[^\]]*\]\s*/', '', (string) $title );
 		$title = sanitize_text_field( substr( $title, 0, 255 ) );
 		if ( $title === '' ) {
 			$title = __( 'Imported product', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
@@ -844,6 +959,11 @@ class ERP7Sync_Order_Import {
 		$product->set_catalog_visibility( 'visible' );
 		$product->set_regular_price( (string) $price );
 		$product->set_price( (string) $price );
+		// Marked before the first save, not after: that save fires the product
+		// export hooks, and an unmarked placeholder went to Odoo as a new
+		// template (QA BUG-05).
+		$product->update_meta_data( '_erp7sync_imported', 'yes' );
+		$product->update_meta_data( '_erp7sync_import_source', 'order_import' );
 
 		// WooCommerce checks SKU uniqueness against wc_product_meta_lookup, which
 		// can hold rows for products that no longer exist. An order arriving for

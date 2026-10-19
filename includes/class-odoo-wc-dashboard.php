@@ -352,6 +352,18 @@ class ERP7Sync_Dashboard {
 										$erp7sync_row_order = wc_get_order( (int) $erp7sync_row->order_id );
 										$erp7sync_is_failed = 'failed' === $erp7sync_row->status;
 										$erp7sync_odoo_id   = absint( $erp7sync_row->odoo_id );
+										// Odoo's own reference — S00042, or WC-40244 when the
+										// store sends its WooCommerce number. The row id is a
+										// database key that appears nowhere in Odoo's interface,
+										// so it was a number nobody could look up. Older orders
+										// were exported before the reference was recorded and
+										// still fall back to it.
+										$erp7sync_odoo_name = $erp7sync_row_order
+											? (string) erp7sync_get_order_meta( $erp7sync_row_order, '_erp7sync_order_name', true )
+											: '';
+										$erp7sync_odoo_label = '' !== $erp7sync_odoo_name
+											? $erp7sync_odoo_name
+											: ( $erp7sync_odoo_id ? '#' . $erp7sync_odoo_id : '' );
 										$erp7sync_odoo_url  = $erp7sync_odoo_id ? erp7sync_get_odoo_record_url( $erp7sync_odoo_id ) : '';
 										$erp7sync_row_date  = $erp7sync_is_failed ? (string) $erp7sync_row->error_date : (string) $erp7sync_row->synced_date;
 										$erp7sync_number    = $erp7sync_row_order ? $erp7sync_row_order->get_order_number() : (string) $erp7sync_row->order_id;
@@ -367,9 +379,9 @@ class ERP7Sync_Dashboard {
 											</td>
 											<td>
 												<?php if ( '' !== $erp7sync_odoo_url ) : ?>
-													<a class="erp7sync-dash__odoo" href="<?php echo esc_url( $erp7sync_odoo_url ); ?>" target="_blank" rel="noopener noreferrer">#<?php echo esc_html( $erp7sync_odoo_id ); ?></a>
+													<a class="erp7sync-dash__odoo" href="<?php echo esc_url( $erp7sync_odoo_url ); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html( $erp7sync_odoo_label ); ?></a>
 												<?php elseif ( $erp7sync_odoo_id ) : ?>
-													<span class="erp7sync-dash__odoo">#<?php echo esc_html( $erp7sync_odoo_id ); ?></span>
+													<span class="erp7sync-dash__odoo"><?php echo esc_html( $erp7sync_odoo_label ); ?></span>
 												<?php else : ?>
 													<span class="erp7sync-dash__odoo">&mdash;</span>
 												<?php endif; ?>
@@ -499,6 +511,11 @@ class ERP7Sync_Dashboard {
 			'erp7sync_sync_stock'     => __( 'Stock sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'erp7sync_sync_customers' => __( 'Customer sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'erp7sync_sync_price'     => __( 'Price sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			// Imports run on schedules of their own. Without them a store whose
+			// only schedule was an import read "Not scheduled", and saving the
+			// settings changed nothing (QA BUG-19).
+			'erp7sync_import_orders'    => __( 'Order import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'erp7sync_import_customers' => __( 'Customer import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		);
 
 		$soonest = 0;

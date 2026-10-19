@@ -667,7 +667,7 @@ function erp7sync_activate() {
 	}
 	if ( ! in_array( 'woocommerce/woocommerce.php', $erp7sync_active_plugins, true ) ) {
 		wp_die(
-			esc_html__( 'WooCommerce plugin is required. ERP7 Sync requires WooCommerce to be installed and active.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			esc_html__( 'WooCommerce plugin is required. Odoo Integration requires WooCommerce to be installed and active.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			esc_html__( 'Plugin Activation Error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			array( 'back_link' => true )
 		);
@@ -1486,6 +1486,7 @@ function erp7sync_get_settings() {
 			'version' => $unified_settings['version'] ?? '',
 			'debug_mode' => $unified_settings['debug_mode'] ?? false,
 			'company' => $unified_settings['company'] ?? '',
+			'company_mode' => $unified_settings['company_mode'] ?? '',
 			'invoice_journal' => $unified_settings['invoice_journal'] ?? '',
 			'fiscal_position' => $unified_settings['fiscal_position'] ?? '',
 			'sku_mapping' => $unified_settings['sku_mapping'] ?? 'default_code',
@@ -1512,6 +1513,7 @@ function erp7sync_get_settings() {
 		'version' => get_option( 'erp7sync_version', '' ),
 		'debug_mode' => get_option( 'erp7sync_debug_mode', false ),
 		'company' => get_option( 'erp7sync_company', '' ),
+		'company_mode' => get_option( 'erp7sync_company_mode', '' ),
 		'invoice_journal' => get_option( 'erp7sync_invoice_journal', '' ),
 		'fiscal_position' => get_option( 'erp7sync_fiscal_position', '' ),
 		'sku_mapping' => get_option( 'erp7sync_sku_mapping', 'default_code' ),
@@ -1523,6 +1525,28 @@ function erp7sync_get_settings() {
 		'auto_sync_customers' => get_option( 'erp7sync_auto_sync_customers', 'yes' ),
 		'sync_interval' => get_option( 'erp7sync_sync_interval', 'hourly' ),
 	);
+}
+
+/**
+ * Whether the inventory and price sync will run its price pass.
+ *
+ * The one place that answers it, because two places need the same answer:
+ * the cron that schedules the price run, and the import that holds a new,
+ * unpriced product as a draft for that run to publish. When they disagreed —
+ * the import asked only about "Update prices" while the cron also needed the
+ * inventory sync switch on — every product imported on such a store stayed a
+ * draft for good.
+ *
+ * @param array|null $erp7sync_settings Settings being scheduled from; the saved ones when null.
+ * @return bool
+ */
+function erp7sync_price_sync_will_run( $erp7sync_settings = null ) {
+	if ( ! is_array( $erp7sync_settings ) || empty( $erp7sync_settings ) ) {
+		$erp7sync_settings = get_option( 'erp7sync_integration_settings', array() );
+	}
+	$erp7sync_settings = is_array( $erp7sync_settings ) ? $erp7sync_settings : array();
+	return ( $erp7sync_settings['inventory_sync_enabled'] ?? 'yes' ) === 'yes'
+		&& 'yes' === erp7sync_get_setting( 'product_import_update_price', 'no' );
 }
 
 /**
@@ -2238,6 +2262,10 @@ function erp7sync_apply_order_export_bulk_callback( array $rows, $success, $mess
 				$erp7sync_order->update_meta_data( '_erp7sync_synced_date', current_time( 'mysql' ) );
 				if ( ! empty( $synced[ $order_id ]['odoo_order_id'] ) ) {
 					$erp7sync_order->update_meta_data( '_erp7sync_order_id', sanitize_text_field( (string) $synced[ $order_id ]['odoo_order_id'] ) );
+				}
+				// S00015, which is what people look for (QA BUG-21).
+				if ( ! empty( $synced[ $order_id ]['odoo_order_name'] ) ) {
+					$erp7sync_order->update_meta_data( '_erp7sync_order_name', sanitize_text_field( (string) $synced[ $order_id ]['odoo_order_name'] ) );
 				}
 				$erp7sync_order->delete_meta_data( '_erp7sync_sync_error' );
 				$erp7sync_order->delete_meta_data( '_erp7sync_sync_error_date' );

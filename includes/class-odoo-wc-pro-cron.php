@@ -189,7 +189,7 @@ class ERP7Sync_Pro_Cron {
 			$this->schedule_or_reschedule( 'erp7sync_sync_stock', $stock_frequency );
 		}
 
-		if ( $inventory_master && 'yes' === erp7sync_get_setting( 'product_import_update_price', 'no' ) ) {
+		if ( erp7sync_price_sync_will_run( $unified_settings ) ) {
 			$this->schedule_or_reschedule( 'erp7sync_sync_price', $price_frequency );
 		}
 	}
@@ -962,6 +962,14 @@ class ERP7Sync_Pro_Cron {
 		$batch_size = min( $batch_size, $max_in_flight - $in_flight );
 
 		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT, $batch_size );
+		// Rows taken means a run is under way, so it owes a closing line. Armed
+		// only by the outstanding-work check below, a run of unchanged products
+		// never owed one: each row completes in the pass that takes it, so no
+		// pass ever saw work outstanding, and the run ended in silence (QA
+		// retest #5).
+		if ( ! empty( $rows ) && ! get_option( 'erp7sync_product_export_summary_armed', false ) ) {
+			update_option( 'erp7sync_product_export_summary_armed', 1, false );
+		}
 		if ( empty( $rows ) ) {
 			// Rows whose callback never arrived must not hold the run open forever.
 			if ( ! $did_work ) {
@@ -1000,8 +1008,25 @@ class ERP7Sync_Pro_Cron {
 				$erp7sync_pe_done   = (int) $api_queue->count_by_status_since( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT, ERP7Sync_Api_Queue::STATUS_COMPLETED, $erp7sync_run_since );
 				$erp7sync_pe_failed = (int) $api_queue->count_by_status_since( ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT, ERP7Sync_Api_Queue::STATUS_FAILED, $erp7sync_run_since );
 				$erp7sync_pe_skipped = (int) get_option( 'erp7sync_realtime_sync_skipped', 0 );
+				$erp7sync_pe_left    = get_option( 'erp7sync_realtime_sync_left_out', array() );
+				$erp7sync_pe_left    = is_array( $erp7sync_pe_left ) ? $erp7sync_pe_left : array();
 				if ( function_exists( 'erp7sync_sync_summary_message' ) && ( $erp7sync_pe_done > 0 || $erp7sync_pe_failed > 0 ) ) {
-					$erp7sync_pe_msg = erp7sync_sync_summary_message( __( 'Product export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_pe_done, $erp7sync_pe_failed, $erp7sync_pe_skipped );
+					// Left-out rows complete without being sent: counted with the
+					// unchanged ones for "synced", then named on their own.
+					$erp7sync_pe_msg = erp7sync_sync_summary_message( __( 'Product export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_pe_done - count( $erp7sync_pe_left ), $erp7sync_pe_failed, $erp7sync_pe_skipped );
+					if ( $erp7sync_pe_left ) {
+						$erp7sync_pe_msg .= ' · ' . sprintf(
+							/* translators: 1: number left out, 2: product names */
+							_n( '%1$d left out (order-import placeholder: %2$s)', '%1$d left out (order-import placeholders: %2$s)', count( $erp7sync_pe_left ), 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							count( $erp7sync_pe_left ),
+							implode( ', ', $erp7sync_pe_left )
+						);
+					}
+					// Each run owes its own closing line, even when the last one
+					// said the same words a moment ago.
+					if ( method_exists( $this->logger, 'allow_repeat' ) ) {
+						$this->logger->allow_repeat( $erp7sync_pe_failed > 0 ? 'warning' : 'success', 'product', $erp7sync_pe_msg );
+					}
 					if ( $erp7sync_pe_failed > 0 ) {
 						$this->logger->warning( $erp7sync_pe_msg, 'product' );
 					} elseif ( method_exists( $this->logger, 'success' ) ) {
@@ -1080,8 +1105,11 @@ class ERP7Sync_Pro_Cron {
 			// safe to send back.
 			if ( function_exists( 'erp7sync_is_partial_order_import_product' )
 				&& erp7sync_is_partial_order_import_product( $product_id ) ) {
-				$erp7sync_skip_msg = __( 'Skipped: created by order import and not yet completed by a product import', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-				$api_queue->mark_failed( $row['id'], $erp7sync_skip_msg );
+				// Done, not failed: leaving it out is the right outcome.
+				$api_queue->mark_completed( $row['id'] );
+				if ( function_exists( 'erp7sync_note_export_left_out' ) ) {
+					erp7sync_note_export_left_out( $product_id, $product->get_name() );
+				}
 				$logs[] = array(
 					'time'    => current_time( 'mysql' ),
 					/* translators: 1: product id, 2: product name */
@@ -1093,7 +1121,7 @@ class ERP7Sync_Pro_Cron {
 						'product',
 						/* translators: 1: product name, 2: product id */
 						sprintf( __( 'Product export SKIPPED: %1$s (#%2$d) — created by order import; run a product import for it first', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $product->get_name(), $product_id ),
-						'failed'
+						'skipped'
 					);
 				}
 				$this->increment_realtime_processed_and_decrement_remaining();
@@ -1135,6 +1163,18 @@ class ERP7Sync_Pro_Cron {
 					update_option( 'erp7sync_realtime_sync_skipped', 1 + (int) get_option( 'erp7sync_realtime_sync_skipped', 0 ), false );
 					$this->increment_realtime_processed_and_decrement_remaining();
 					$did_work = true;
+				}
+			}
+
+			foreach ( ( isset( $prepared['left_out'] ) ? $prepared['left_out'] : array() ) as $left_out_id => $left_out_name ) {
+				foreach ( $this->export_rows_for_product( $row_by_product, $left_out_id ) as $left_out_row ) {
+					$api_queue->mark_completed( $left_out_row['id'] );
+					if ( function_exists( 'erp7sync_note_export_left_out' ) ) {
+						erp7sync_note_export_left_out( $left_out_id, $left_out_name );
+					}
+					/* translators: 1: product id, 2: product name */
+					$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( __( '⚠ Product %1$d (%2$s) left out — a placeholder from order import, already in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $left_out_id, $left_out_name ), 'type' => 'warning' );
+					$this->increment_realtime_processed_and_decrement_remaining();
 				}
 			}
 
@@ -1554,6 +1594,12 @@ class ERP7Sync_Pro_Cron {
 		if ( 0 === $pending ) {
 			if ( function_exists( 'erp7sync_set_import_extras_activity' ) ) {
 				erp7sync_set_import_extras_activity( '' );
+			}
+			// Only when a run was actually in progress: the Media tab shows this
+			// as "Last image import completed at", and stamping it every time
+			// the queue is found empty would date a run that never happened.
+			if ( get_option( 'erp7sync_image_import_run' ) ) {
+				update_option( 'erp7sync_media_import_completed_at', current_time( 'mysql' ), false );
 			}
 			delete_option( 'erp7sync_image_import_run' );
 		}
@@ -1978,6 +2024,50 @@ class ERP7Sync_Pro_Cron {
 		// they time out en masse on jobs the service then completes successfully.
 		// Keep only a bounded number in flight and the run paces itself to
 		// whatever throughput the service is actually achieving.
+		// Rows whose callback never arrived must not hold their in-flight slots
+		// forever. Product import and product export both time these out; this
+		// flow did not, and the omission is what turns one undeliverable
+		// callback into a stalled run.
+		//
+		// Seen on a 12,000-product catalogue: the service completed the Odoo
+		// work and then could not deliver the result (the shop had two PHP
+		// workers and answered a trivial request in 65s, so every callback hit
+		// its 60s timeout). Each dead job held 25 of the 100 in-flight slots.
+		// Once four had accumulated the dispatcher reserved nothing at all, and
+		// the run sat at 74% with no error and no way forward.
+		//
+		// Timed out rows are marked failed, which frees the slot; the run
+		// finishes and reports what did not land, instead of hanging.
+		if ( method_exists( $api_queue, 'fail_stale_awaiting_webhook' ) ) {
+			// Must exceed the longest the service may legitimately hold a job:
+			// when Odoo rate limits, it defers that host for up to 5 minutes
+			// before the first attempt, so a shorter window would fail work
+			// that is still alive.
+			$erp7sync_inv_stale = (int) apply_filters( 'erp7sync_inventory_sync_webhook_timeout_minutes', 15 );
+			$erp7sync_inv_dead  = (int) $api_queue->fail_stale_awaiting_webhook( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC, $erp7sync_inv_stale );
+			if ( $erp7sync_inv_dead > 0 ) {
+				$this->logger->warning(
+					sprintf(
+						'Inventory sync: %d row(s) got no callback within %d minutes; marked failed so the run can continue.',
+						$erp7sync_inv_dead,
+						$erp7sync_inv_stale
+					),
+					'inventory-sync'
+				);
+				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+					erp7sync_append_realtime_sync_log(
+						sprintf(
+							/* translators: %d: number of timed-out rows */
+							__( '%d product(s) timed out waiting for the middleware callback — marked failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							$erp7sync_inv_dead
+						),
+						'warning',
+						'inventory'
+					);
+				}
+			}
+		}
+
 		$in_flight = (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK )
 			+ (int) $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
 		$max_in_flight = max( 1, (int) apply_filters( 'erp7sync_inventory_sync_max_in_flight', 100 ) );
@@ -2184,6 +2274,23 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 
+			// A customer whose role the store stopped exporting after this run
+			// was queued is not part of the run: the row is removed and the
+			// run's totals shrink with it, so it is counted neither as done nor
+			// as failed.
+			if ( function_exists( 'erp7sync_customer_role_allowed' ) && ! erp7sync_customer_role_allowed( $customer_id ) ) {
+				$api_queue->delete_row( $row['id'] );
+				foreach ( array( 'erp7sync_customer_export_count', 'erp7sync_customer_export_batch_total' ) as $erp7sync_total_key ) {
+					$erp7sync_total = (int) get_option( $erp7sync_total_key, 0 );
+					if ( $erp7sync_total > 0 ) {
+						update_option( $erp7sync_total_key, $erp7sync_total - 1 );
+					}
+				}
+				$this->decrement_customer_export_remaining();
+				$this->logger->debug( sprintf( 'Customer export queue: customer %d left out, their role is not selected for export', $customer_id ), 'customer-export' );
+				continue;
+			}
+
 			try {
 				$customer = new WC_Customer( $customer_id );
 			} catch ( Throwable $e ) {
@@ -2386,7 +2493,11 @@ class ERP7Sync_Pro_Cron {
 		// Conditions will be normalized in get_product_template_ids_for_import to ensure sale_ok and active filters
 		$conditions = array(
 			array( 'sale_ok', '=', 1 ),
-			array( 'active', '=', 1 ),
+			// Live products only, unless the store syncs archived ones too.
+			// Passed here rather than left to the normaliser: a condition
+			// supplied by the caller is never overridden, so hardcoding it
+			// would make the setting do nothing.
+			erp7sync_product_import_active_condition(),
 		);
 		// Same exclusion the manual import applies: a scheduled run that ignored
 		// it would undo, every hour, exactly what the merchant excluded.
@@ -2971,6 +3082,80 @@ class ERP7Sync_Pro_Cron {
 
 		$api = erp7sync_make_api_json2();
 
+		// Read the whole tick's contacts in one call, and their address
+		// children in one more.
+		//
+		// Odoo's read takes a list of ids and always did; this reserved ten rows
+		// and then asked for them one at a time, so a thousand customers cost
+		// two thousand calls — around eight minutes at the four a second Odoo
+		// Online settles at. Two calls per tick instead of twenty makes the same
+		// import a minute's work.
+		$erp7sync_want_addresses = 'no' !== erp7sync_get_setting( 'customer_import_addresses', 'yes' );
+		$erp7sync_wanted         = array();
+		foreach ( $rows as $row ) {
+			$erp7sync_pid = isset( $row['payload']['partner_id'] ) ? absint( $row['payload']['partner_id'] ) : 0;
+			if ( $erp7sync_pid ) {
+				$erp7sync_wanted[] = $erp7sync_pid;
+			}
+		}
+
+		$erp7sync_partners = array();
+		if ( $erp7sync_wanted ) {
+			$erp7sync_read = $api->call_method(
+				'res.partner',
+				'read',
+				array(
+					array_values( array_unique( $erp7sync_wanted ) ),
+					// child_ids carries Odoo's separate delivery/invoice addresses,
+					// which is where a shipping address lives when it differs from
+					// the contact's own.
+					// is_company, not company_type: Odoo 20 removed company_type, and
+					// is_company carries the same answer on every version.
+					array( 'id', 'name', 'email', 'phone', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'vat', 'is_company', 'child_ids' ),
+				)
+			);
+			if ( ! is_wp_error( $erp7sync_read ) && is_array( $erp7sync_read ) ) {
+				foreach ( $erp7sync_read as $erp7sync_rec ) {
+					if ( ! empty( $erp7sync_rec['id'] ) ) {
+						$erp7sync_partners[ (int) $erp7sync_rec['id'] ] = $erp7sync_rec;
+					}
+				}
+			}
+		}
+
+		// Every child of every contact in this tick, indexed by parent. One call
+		// whatever the batch size, rather than one per contact.
+		$erp7sync_children = array();
+		if ( $erp7sync_want_addresses && $erp7sync_partners ) {
+			$erp7sync_child_ids = array();
+			foreach ( $erp7sync_partners as $erp7sync_rec ) {
+				foreach ( (array) ( $erp7sync_rec['child_ids'] ?? array() ) as $erp7sync_cid ) {
+					$erp7sync_child_ids[] = absint( $erp7sync_cid );
+				}
+			}
+			$erp7sync_child_ids = array_values( array_filter( array_unique( $erp7sync_child_ids ) ) );
+			if ( $erp7sync_child_ids ) {
+				$erp7sync_child_read = $api->call_method(
+					'res.partner',
+					'read',
+					array(
+						$erp7sync_child_ids,
+						array( 'id', 'name', 'type', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'phone', 'parent_id' ),
+					)
+				);
+				if ( ! is_wp_error( $erp7sync_child_read ) && is_array( $erp7sync_child_read ) ) {
+					foreach ( $erp7sync_child_read as $erp7sync_child ) {
+						$erp7sync_parent = isset( $erp7sync_child['parent_id'] ) && is_array( $erp7sync_child['parent_id'] )
+							? (int) $erp7sync_child['parent_id'][0]
+							: 0;
+						if ( $erp7sync_parent ) {
+							$erp7sync_children[ $erp7sync_parent ][] = $erp7sync_child;
+						}
+					}
+				}
+			}
+		}
+
 		foreach ( $rows as $row ) {
 			$row_id     = (int) $row['id'];
 			$partner_id = isset( $row['payload']['partner_id'] ) ? absint( $row['payload']['partner_id'] ) : 0;
@@ -2980,23 +3165,20 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 
-			$partner = $api->call_method(
-				'res.partner',
-				'read',
-				array(
-					array( $partner_id ),
-					// child_ids carries Odoo's separate delivery/invoice addresses,
-					// which is where a shipping address lives when it differs from
-					// the contact's own.
-					// is_company, not company_type: Odoo 20 removed company_type, and
-					// is_company carries the same answer on every version.
-					array( 'id', 'name', 'email', 'phone', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'vat', 'is_company', 'child_ids' ),
-				)
-			);
+			// A contact missing from the batch read was deleted in Odoo between
+			// being queued and being read, which is a per-row failure and not a
+			// reason to abandon the other nine.
+			$partner = isset( $erp7sync_partners[ $partner_id ] )
+				? array( $erp7sync_partners[ $partner_id ] )
+				: new WP_Error( 'not_found', __( 'Partner not found in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 
 			if ( is_wp_error( $partner ) || empty( $partner[0] ) ) {
 				$erp7sync_reason = is_wp_error( $partner ) ? $partner->get_error_message() : __( 'Partner not found in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				$api_queue->mark_failed( $row_id, $erp7sync_reason );
+				if ( function_exists( 'erp7sync_sync_log_append' ) ) {
+					/* translators: 1: Odoo partner id, 2: reason */
+					erp7sync_sync_log_append( 'customer_import', sprintf( __( 'Partner %1$d failed: %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $partner_id, $erp7sync_reason ), 'error' );
+				}
 				if ( function_exists( 'erp7sync_log_item' ) ) {
 					erp7sync_log_item(
 						'customer-import',
@@ -3008,28 +3190,19 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 
-			// Read the delivery/invoice contacts in one more call, so the
-			// importer can fill WooCommerce's separate shipping address rather
-			// than mirroring billing into it.
-			$children = array();
-			if ( ! empty( $partner[0]['child_ids'] ) && is_array( $partner[0]['child_ids'] ) ) {
-				$child_read = $api->call_method(
-					'res.partner',
-					'read',
-					array(
-						array_map( 'absint', $partner[0]['child_ids'] ),
-						array( 'id', 'name', 'type', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'phone' ),
-					)
-				);
-				if ( ! is_wp_error( $child_read ) && is_array( $child_read ) ) {
-					$children = $child_read;
-				}
-			}
+			// The delivery and invoice contacts, from the one read done for the
+			// whole tick above. Empty when the store is not importing addresses,
+			// in which case they were never fetched.
+			$children = isset( $erp7sync_children[ $partner_id ] ) ? $erp7sync_children[ $partner_id ] : array();
 
 			$result = erp7sync_apply_customer_import_data( $partner_id, $partner[0], $children );
 
 			if ( is_wp_error( $result ) ) {
 				$api_queue->mark_failed( $row_id, $result->get_error_message() );
+				if ( function_exists( 'erp7sync_sync_log_append' ) ) {
+					/* translators: 1: Odoo partner id, 2: reason */
+					erp7sync_sync_log_append( 'customer_import', sprintf( __( 'Partner %1$d skipped: %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $partner_id, $result->get_error_message() ), 'warning' );
+				}
 				if ( function_exists( 'erp7sync_log_item' ) ) {
 					erp7sync_log_item(
 						'customer-import',
@@ -3042,13 +3215,20 @@ class ERP7Sync_Pro_Cron {
 			}
 
 			$api_queue->mark_completed( $row_id );
+			$erp7sync_who = $partner[0]['name'] ?? ( '#' . $partner_id );
 			if ( function_exists( 'erp7sync_log_item' ) ) {
 				erp7sync_log_item(
 					'customer-import',
 					/* translators: 1: customer name, 2: WordPress user id */
-					sprintf( __( 'Customer imported from Odoo: %1$s (WordPress user #%2$d)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $partner[0]['name'] ?? ( '#' . $partner_id ), (int) $result ),
+					sprintf( __( 'Customer imported from Odoo: %1$s (WordPress user #%2$d)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_who, (int) $result ),
 					'success'
 				);
+			}
+			// The live console on the Customers tab, so a run shows names as it
+			// goes rather than a bar with no detail behind it.
+			if ( function_exists( 'erp7sync_sync_log_append' ) ) {
+				/* translators: %s: customer name */
+				erp7sync_sync_log_append( 'customer_import', sprintf( __( 'Imported %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_who ), 'success' );
 			}
 		}
 
@@ -3075,34 +3255,133 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		$api = erp7sync_make_api_json2();
-		// Contacts a customer would recognise: partners flagged as customers.
-		// company_type is left open so both individuals and companies come over.
-		$partners = $api->search_read(
-			'res.partner',
-			array( array( 'customer_rank', '>', 0 ), array( 'email', '!=', false ) ),
-			array( 'id' ),
-			(int) apply_filters( 'erp7sync_customer_import_limit', 500 )
-		);
 
-		if ( is_wp_error( $partners ) ) {
-			$this->logger->error( 'Customer import: could not read partners from Odoo — ' . $partners->get_error_message(), 'customer-import' );
-			return;
-		}
-		if ( empty( $partners ) ) {
-			$this->logger->info( 'Customer import: Odoo returned no customers to import', 'customer-import' );
-			return;
-		}
+		// A run queues EVERY Odoo customer it can see, not a first instalment.
+		//
+		// Queueing is cheap — one search per page and a row each — so capping it
+		// only ever meant a merchant pressing the button again. The expensive
+		// part, reading each contact and building the WooCommerce customer, is
+		// already spread across ticks by the queue worker.
+		//
+		// The walk is still by id, past a cursor, because that is what makes it
+		// resumable: on a database large enough to exhaust the time budget
+		// below, the next run carries on instead of starting again.
+		$erp7sync_page    = max( 1, (int) apply_filters( 'erp7sync_customer_import_limit', 500 ) );
+		$erp7sync_ceiling = max( $erp7sync_page, (int) apply_filters( 'erp7sync_customer_import_max', 50000 ) );
+		// Leaves room under a 30s PHP limit for the queueing itself and the
+		// response. Hit only by very large catalogues, which then continue on
+		// the next run rather than timing out halfway and losing their place.
+		$erp7sync_budget  = max( 5, (int) apply_filters( 'erp7sync_customer_import_seconds', 20 ) );
+		$erp7sync_started = microtime( true );
+		$erp7sync_cursor  = (int) get_option( 'erp7sync_customer_import_cursor', 0 );
 
-		$api_queue = new ERP7Sync_Api_Queue();
-		$queued    = 0;
-		foreach ( $partners as $p ) {
-			if ( $api_queue->enqueue( ERP7Sync_Api_Queue::TYPE_CUSTOMER_IMPORT, array( 'partner_id' => absint( $p['id'] ) ) ) ) {
-				$queued++;
+		$api_queue        = new ERP7Sync_Api_Queue();
+		$queued           = 0;
+		$erp7sync_read    = 0;
+		$erp7sync_highest = $erp7sync_cursor;
+		$erp7sync_more    = false;
+		$erp7sync_failed_read = false;
+
+		while ( true ) {
+			// Contacts a customer would recognise: partners flagged as customers.
+			// company_type is left open so both individuals and companies come over.
+			$erp7sync_domain = array(
+				array( 'customer_rank', '>', 0 ),
+				array( 'email', '!=', false ),
+			);
+			if ( $erp7sync_highest > 0 ) {
+				$erp7sync_domain[] = array( 'id', '>', $erp7sync_highest );
+			}
+
+			$partners = $api->search_read( 'res.partner', $erp7sync_domain, array( 'id' ), $erp7sync_page, 0, 'id asc' );
+
+			if ( is_wp_error( $partners ) ) {
+				// Everything queued so far stands, and the cursor has moved with
+				// it, so a failure part-way is a pause rather than a loss.
+				$this->logger->error( 'Customer import: could not read partners from Odoo — ' . $partners->get_error_message(), 'customer-import' );
+				$erp7sync_failed_read = true;
+				$erp7sync_more        = true;
+				break;
+			}
+			if ( empty( $partners ) ) {
+				break;
+			}
+
+			foreach ( $partners as $p ) {
+				$erp7sync_pid = absint( $p['id'] );
+				if ( $api_queue->enqueue( ERP7Sync_Api_Queue::TYPE_CUSTOMER_IMPORT, array( 'partner_id' => $erp7sync_pid ) ) ) {
+					$queued++;
+				}
+				// Moved for every partner read, queued or not: one that could not
+				// be queued is not a reason to read it again on the next run and
+				// stall there forever.
+				$erp7sync_highest = max( $erp7sync_highest, $erp7sync_pid );
+				$erp7sync_read++;
+			}
+			update_option( 'erp7sync_customer_import_cursor', $erp7sync_highest, false );
+
+			// A short page means Odoo has nothing else past the cursor.
+			if ( count( $partners ) < $erp7sync_page ) {
+				break;
+			}
+			if ( $erp7sync_read >= $erp7sync_ceiling ) {
+				$erp7sync_more = true;
+				$this->logger->info( sprintf( 'Customer import: stopped at %d contacts this run; more remain.', $erp7sync_read ), 'customer-import' );
+				break;
+			}
+			if ( ( microtime( true ) - $erp7sync_started ) > $erp7sync_budget ) {
+				$erp7sync_more = true;
+				$this->logger->info( sprintf( 'Customer import: queued %d contacts before running out of time this run; more remain.', $erp7sync_read ), 'customer-import' );
+				break;
 			}
 		}
 
+		update_option( 'erp7sync_customer_import_more', $erp7sync_more ? 1 : 0, false );
+
+		if ( 0 === $queued ) {
+			if ( ! $erp7sync_failed_read ) {
+				// Nothing past the cursor. Said plainly, because "no customers to
+				// import" on a database full of them reads as a broken connection.
+				$this->logger->info(
+					$erp7sync_cursor > 0
+						? sprintf( 'Customer import: every Odoo customer up to partner %d has been imported; nothing new.', $erp7sync_cursor )
+						: 'Customer import: Odoo returned no customers to import',
+					'customer-import'
+				);
+			}
+			return;
+		}
+
 		update_option( 'erp7sync_customer_import_running', true );
+		update_option( 'erp7sync_customer_import_count', $queued, false );
 		update_option( 'erp7sync_customer_import_remaining', $queued );
+		// Scopes the progress counts to THIS run. Without it an earlier run's
+		// completed and failed rows join the totals, which is how a 3,942-order
+		// export once opened at 3,996 — see erp7sync_get_active_syncs().
+		update_option( 'erp7sync_customer_import_started_at', current_time( 'mysql' ), false );
+		// Shown on the Customers tab as "Last run N ago". Recorded here so the
+		// scheduled run counts, not only the button — otherwise a site whose
+		// cron works perfectly would read as never having run.
+		update_option( 'erp7sync_customer_import_last_run', time(), false );
+
+		if ( function_exists( 'erp7sync_sync_log_reset' ) ) {
+			erp7sync_sync_log_reset( 'customer_import' );
+		}
+		// Open the watch window before the first append. The channel is gated —
+		// it only accepts writes while an admin tab is reading it — and a short
+		// run finishes before the first poll, so every line of it was dropped
+		// and the console sat empty on exactly the runs that end quickest.
+		if ( function_exists( 'erp7sync_sync_log_touch_watch' ) ) {
+			erp7sync_sync_log_touch_watch( 'customer_import' );
+		}
+		if ( function_exists( 'erp7sync_sync_log_append' ) ) {
+			erp7sync_sync_log_append(
+				'customer_import',
+				/* translators: %d: number of Odoo contacts queued */
+				sprintf( _n( '%d contact queued from Odoo.', '%d contacts queued from Odoo.', $queued, 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $queued ),
+				'info'
+			);
+		}
 		$this->logger->info( sprintf( 'Customer import: queued %d customer(s) from Odoo', $queued ), 'customer-import' );
 	}
 

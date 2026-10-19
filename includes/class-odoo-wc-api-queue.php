@@ -1040,6 +1040,22 @@ class ERP7Sync_Api_Queue {
 	}
 
 	/**
+	 * Remove one row that turned out not to belong in its run.
+	 *
+	 * For a record the run should never have counted — a customer whose role
+	 * the store stopped exporting after the run was queued. Failing it would
+	 * report a failure nobody can act on; completing it would claim an export
+	 * that did not happen.
+	 *
+	 * @param int $id Row id.
+	 * @return int|false Rows deleted, or false on query failure.
+	 */
+	public function delete_row( $id ) {
+		global $wpdb;
+		return $wpdb->delete( $this->table, array( 'id' => absint( $id ) ), array( '%d' ) );
+	}
+
+	/**
 	 * Delete pending and processing rows for a type (e.g. on "Stop Export").
 	 *
 	 * @param string $type Request type.

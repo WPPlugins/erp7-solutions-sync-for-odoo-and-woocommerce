@@ -51,6 +51,39 @@
 				}
 			}
 
+			// The Import Refunds button follows its switch. Flipping the switch
+			// shows it straight away, but the ajax handler reads the SAVED
+			// option — so until the page is saved the button would refuse with
+			// "that is switched off". It is offered disabled instead, saying
+			// what to do, rather than looking ready and then declining.
+			var erp7syncRefundsSavedOn = $('#wc-odoo-import-refunds-btn-wrap').length
+				&& $('#wc-odoo-import-refunds-btn-wrap').css('display') !== 'none';
+
+			function toggleRefundImportButton() {
+				var $wrap = $('#wc-odoo-import-refunds-btn-wrap');
+				if (!$wrap.length) {
+					return;
+				}
+				var on = $('#erp7sync_import_refunds_toggle').is(':checked');
+				var $btn = $('#wc-odoo-import-refunds-btn');
+				var $note = $('#wc-odoo-import-refunds-message');
+
+				if (!on) {
+					$wrap.slideUp();
+					return;
+				}
+				$wrap.slideDown();
+				if (erp7syncRefundsSavedOn) {
+					$btn.prop('disabled', false).attr('title', '');
+					$note.removeClass('erp7sync-msg--warn').text('');
+				} else {
+					$btn.prop('disabled', true);
+					$note.addClass('erp7sync-msg--warn').text(
+						erp7syncOrdersI18n.save_to_enable_refunds || 'Save settings to run this.'
+					);
+				}
+			}
+
 			function toggleOrderExportCronFields() {
 				if ($('#erp7sync_order_export_cron_enabled').is(':checked')) {
 					$('.wc-odoo-order-export-setting-row').slideDown();
@@ -156,6 +189,8 @@
 			$('#erp7sync_order_refund_sync_enabled').on('change', toggleRefundOptions);
 			$('#erp7sync_order_status_sync_enabled').on('change', toggleStatusSyncFields);
 			$('#erp7sync_order_import_enabled').on('change', toggleOrderImportFields);
+			toggleRefundImportButton();
+			$('#erp7sync_import_refunds_toggle').on('change', toggleRefundImportButton);
 			$('#erp7sync_order_export_cron_enabled').on('change', toggleOrderExportCronFields);
 
 			// Order Import Button
@@ -251,6 +286,50 @@
 						$btn.prop('disabled', false).html(originalText);
 						console.error('Clear all queues AJAX error:', {xhr: xhr, status: status, error: error});
 					}
+				});
+			});
+
+			// Import refunds: credit notes posted in Odoo become WooCommerce
+			// refunds. Its own button rather than a step inside the order import,
+			// because a merchant chasing one refund should not have to re-run a
+			// catalogue of orders to get it.
+			$('#wc-odoo-import-refunds-btn').on('click', function() {
+				var $btn = $(this);
+				var original = $btn.html();
+				var $message = $('#wc-odoo-import-refunds-message');
+
+				$btn.prop('disabled', true).html(
+					'<span class="dashicons dashicons-update" aria-hidden="true"></span> ' +
+					(erp7syncOrdersI18n.checking_odoo || 'Checking Odoo…')
+				);
+				$message.removeClass('erp7sync-msg--ok erp7sync-msg--warn erp7sync-msg--error').text('');
+
+				$.post(erp7sync_ajax.ajax_url, {
+					action: 'erp7sync_import_refunds_now',
+					nonce: erp7sync_ajax.nonce
+				}).done(function(response) {
+					var msg = (response && response.data && response.data.message) ? response.data.message : '';
+					if (response && response.success) {
+						var counts = (response.data && response.data.counts) ? response.data.counts : {};
+						// Importing nothing is a real answer, not a failure — and
+						// not a success either. Saying "done" to a merchant who
+						// came here because a refund is missing is the one reply
+						// that helps nobody.
+						$message
+							.addClass(counts.imported > 0 ? 'erp7sync-msg--ok' : 'erp7sync-msg--warn')
+							.text(msg);
+					} else {
+						$message
+							.addClass('erp7sync-msg--error')
+							.text(msg || (erp7syncOrdersI18n.could_not_import_refunds || 'Could not import refunds.'));
+					}
+				}).fail(function(xhr) {
+					var msg = (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message)
+						? xhr.responseJSON.data.message
+						: (erp7syncOrdersI18n.could_not_reach_site || 'Could not reach the site to import refunds.');
+					$message.addClass('erp7sync-msg--error').text(msg);
+				}).always(function() {
+					$btn.prop('disabled', false).html(original);
 				});
 			});
 

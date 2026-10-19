@@ -97,6 +97,18 @@ class ERP7Sync_Customer_Export extends WP_Background_Process {
 				update_option( 'erp7sync_customer_export_last_sync', current_time( 'mysql' ) );
 			}
 
+			// A role the store no longer exports (changed after this run was
+			// queued) is skipped, and said so — never reported as a failure.
+			if ( function_exists( 'erp7sync_customer_role_allowed' ) && ! erp7sync_customer_role_allowed( $customer_id ) ) {
+				erp7sync_log_item(
+					'customer-export',
+					/* translators: %d: customer id */
+					sprintf( __( 'Customer export SKIPPED: #%d — their role is not selected for export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $customer_id ),
+					'skipped'
+				);
+				return false; // Remove from queue.
+			}
+
 			// Export customer to Odoo.
 			$customer_sync = new ERP7Sync_Customer_Sync();
 			$result = $customer_sync->sync_customer( $customer_id );

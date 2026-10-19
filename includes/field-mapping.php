@@ -29,6 +29,81 @@ function erp7sync_fm_option_name() {
 }
 
 /**
+ * The record types a mapping rule can be written for.
+ *
+ * Each entity names the WooCommerce levels it has and the Odoo model each level
+ * maps onto. Everything entity-shaped reads this one table — the tabs, the rule
+ * validator, the field vocabularies, the apply hooks — so the difference
+ * between a product rule and an order rule is data, not a branch in six places.
+ *
+ * Orders and customers were built into the sync paths and then parked behind
+ * the older cards; this is where they come back.
+ *
+ * @return array<string,array{label:string,levels:array<string,string>}>
+ */
+function erp7sync_fm_entities() {
+	$td = 'erp7-solutions-sync-for-odoo-and-woocommerce';
+	return array(
+		'product'  => array(
+			'label'  => __( 'Products', $td ),
+			'levels' => array(
+				'product'   => 'product.template',
+				'variation' => 'product.product',
+			),
+		),
+		'order'    => array(
+			'label'  => __( 'Orders', $td ),
+			'levels' => array( 'order' => 'sale.order' ),
+		),
+		'customer' => array(
+			'label'  => __( 'Customers', $td ),
+			'levels' => array( 'customer' => 'res.partner' ),
+		),
+	);
+}
+
+/**
+ * Normalise an entity name, falling back to products.
+ *
+ * @param string $entity Candidate.
+ * @return string
+ */
+function erp7sync_fm_entity( $entity ) {
+	$entity = sanitize_key( (string) $entity );
+	return isset( erp7sync_fm_entities()[ $entity ] ) ? $entity : 'product';
+}
+
+/**
+ * Which entity a WooCommerce level belongs to.
+ *
+ * @param string $level 'product', 'variation', 'order' or 'customer'.
+ * @return string
+ */
+function erp7sync_fm_entity_for_level( $level ) {
+	foreach ( erp7sync_fm_entities() as $erp7sync_entity => $erp7sync_config ) {
+		if ( isset( $erp7sync_config['levels'][ $level ] ) ) {
+			return $erp7sync_entity;
+		}
+	}
+	return 'product';
+}
+
+/**
+ * The Odoo model a level maps onto, or '' when the level is unknown.
+ *
+ * @param string $level WooCommerce level.
+ * @return string
+ */
+function erp7sync_fm_model_for_level( $level ) {
+	foreach ( erp7sync_fm_entities() as $erp7sync_config ) {
+		if ( isset( $erp7sync_config['levels'][ $level ] ) ) {
+			return $erp7sync_config['levels'][ $level ];
+		}
+	}
+	return '';
+}
+
+/**
  * WooCommerce standard fields a rule can read or write, per level.
  *
  * Stock is deliberately absent: the inventory sync owns quantities, and a
@@ -56,6 +131,13 @@ function erp7sync_fm_standard_fields( $level = 'product' ) {
 		'backorders'       => array( 'label' => __( 'Backorders (no, notify or yes)', $td ), 'type' => 'selection' ),
 	);
 
+	if ( 'order' === $level ) {
+		return erp7sync_fm_order_standard_fields();
+	}
+	if ( 'customer' === $level ) {
+		return erp7sync_fm_customer_standard_fields();
+	}
+
 	if ( 'variation' === $level ) {
 		$common['status'] = array( 'label' => __( 'Enabled (publish or private)', $td ), 'type' => 'selection' );
 		return $common;
@@ -82,6 +164,105 @@ function erp7sync_fm_standard_fields( $level = 'product' ) {
 }
 
 /**
+ * Order fields a rule can read or write.
+ *
+ * `read_only` marks the ones a mapping may send to Odoo but must never write
+ * back: totals and tax are computed from the line items, and a rule that set
+ * them would leave an order whose header disagrees with its own lines. Dates
+ * and the order number are the store's own record of what happened.
+ *
+ * @return array<string,array{label:string,type:string,read_only?:bool}>
+ */
+function erp7sync_fm_order_standard_fields() {
+	$td = 'erp7-solutions-sync-for-odoo-and-woocommerce';
+	return array(
+		'number'               => array( 'label' => __( 'Order number', $td ), 'type' => 'char', 'read_only' => true ),
+		'status'               => array( 'label' => __( 'Status (processing, completed, …)', $td ), 'type' => 'selection' ),
+		'currency'             => array( 'label' => __( 'Currency', $td ), 'type' => 'char', 'read_only' => true ),
+		'total'                => array( 'label' => __( 'Order total', $td ), 'type' => 'float', 'read_only' => true ),
+		'total_tax'            => array( 'label' => __( 'Tax total', $td ), 'type' => 'float', 'read_only' => true ),
+		'discount_total'       => array( 'label' => __( 'Discount total', $td ), 'type' => 'float', 'read_only' => true ),
+		'shipping_total'       => array( 'label' => __( 'Shipping total', $td ), 'type' => 'float', 'read_only' => true ),
+		'customer_note'        => array( 'label' => __( 'Customer note', $td ), 'type' => 'text' ),
+		'payment_method'       => array( 'label' => __( 'Payment method (slug)', $td ), 'type' => 'char' ),
+		'payment_method_title' => array( 'label' => __( 'Payment method title', $td ), 'type' => 'char' ),
+		'transaction_id'       => array( 'label' => __( 'Transaction ID', $td ), 'type' => 'char' ),
+		'date_created'         => array( 'label' => __( 'Date created', $td ), 'type' => 'datetime', 'read_only' => true ),
+		'date_paid'            => array( 'label' => __( 'Date paid', $td ), 'type' => 'datetime' ),
+		'date_completed'       => array( 'label' => __( 'Date completed', $td ), 'type' => 'datetime' ),
+		'billing_first_name'   => array( 'label' => __( 'Billing first name', $td ), 'type' => 'char' ),
+		'billing_last_name'    => array( 'label' => __( 'Billing last name', $td ), 'type' => 'char' ),
+		'billing_company'      => array( 'label' => __( 'Billing company', $td ), 'type' => 'char' ),
+		'billing_address_1'    => array( 'label' => __( 'Billing address line 1', $td ), 'type' => 'char' ),
+		'billing_address_2'    => array( 'label' => __( 'Billing address line 2', $td ), 'type' => 'char' ),
+		'billing_city'         => array( 'label' => __( 'Billing city', $td ), 'type' => 'char' ),
+		'billing_state'        => array( 'label' => __( 'Billing state', $td ), 'type' => 'char' ),
+		'billing_postcode'     => array( 'label' => __( 'Billing postcode', $td ), 'type' => 'char' ),
+		'billing_country'      => array( 'label' => __( 'Billing country', $td ), 'type' => 'char' ),
+		'billing_email'        => array( 'label' => __( 'Billing email', $td ), 'type' => 'char' ),
+		'billing_phone'        => array( 'label' => __( 'Billing phone', $td ), 'type' => 'char' ),
+		'shipping_first_name'  => array( 'label' => __( 'Shipping first name', $td ), 'type' => 'char' ),
+		'shipping_last_name'   => array( 'label' => __( 'Shipping last name', $td ), 'type' => 'char' ),
+		'shipping_company'     => array( 'label' => __( 'Shipping company', $td ), 'type' => 'char' ),
+		'shipping_address_1'   => array( 'label' => __( 'Shipping address line 1', $td ), 'type' => 'char' ),
+		'shipping_address_2'   => array( 'label' => __( 'Shipping address line 2', $td ), 'type' => 'char' ),
+		'shipping_city'        => array( 'label' => __( 'Shipping city', $td ), 'type' => 'char' ),
+		'shipping_state'       => array( 'label' => __( 'Shipping state', $td ), 'type' => 'char' ),
+		'shipping_postcode'    => array( 'label' => __( 'Shipping postcode', $td ), 'type' => 'char' ),
+		'shipping_country'     => array( 'label' => __( 'Shipping country', $td ), 'type' => 'char' ),
+		'shipping_phone'       => array( 'label' => __( 'Shipping phone', $td ), 'type' => 'char' ),
+	);
+}
+
+/**
+ * Customer fields a rule can read or write.
+ *
+ * The login name is read-only: WordPress treats it as an identifier, and a
+ * mapping that rewrote it would lock the customer out of their own account.
+ *
+ * @return array<string,array{label:string,type:string,read_only?:bool}>
+ */
+function erp7sync_fm_customer_standard_fields() {
+	$td  = 'erp7-solutions-sync-for-odoo-and-woocommerce';
+	$out = array(
+		'username'     => array( 'label' => __( 'Username', $td ), 'type' => 'char', 'read_only' => true ),
+		'email'        => array( 'label' => __( 'Email', $td ), 'type' => 'char' ),
+		'first_name'   => array( 'label' => __( 'First name', $td ), 'type' => 'char' ),
+		'last_name'    => array( 'label' => __( 'Last name', $td ), 'type' => 'char' ),
+		'display_name' => array( 'label' => __( 'Display name', $td ), 'type' => 'char' ),
+		'role'         => array( 'label' => __( 'Role', $td ), 'type' => 'char', 'read_only' => true ),
+	);
+	foreach ( array(
+		'first_name' => __( 'first name', $td ),
+		'last_name'  => __( 'last name', $td ),
+		'company'    => __( 'company', $td ),
+		'address_1'  => __( 'address line 1', $td ),
+		'address_2'  => __( 'address line 2', $td ),
+		'city'       => __( 'city', $td ),
+		'state'      => __( 'state', $td ),
+		'postcode'   => __( 'postcode', $td ),
+		'country'    => __( 'country', $td ),
+		'phone'      => __( 'phone', $td ),
+		'email'      => __( 'email', $td ),
+	) as $erp7sync_part => $erp7sync_name ) {
+		$out[ 'billing_' . $erp7sync_part ] = array(
+			/* translators: %s: the part of the address, e.g. "city" */
+			'label' => sprintf( __( 'Billing %s', $td ), $erp7sync_name ),
+			'type'  => 'char',
+		);
+		if ( 'email' === $erp7sync_part ) {
+			continue;
+		}
+		$out[ 'shipping_' . $erp7sync_part ] = array(
+			/* translators: %s: the part of the address, e.g. "city" */
+			'label' => sprintf( __( 'Shipping %s', $td ), $erp7sync_name ),
+			'type'  => 'char',
+		);
+	}
+	return $out;
+}
+
+/**
  * Where a product media rule puts, or takes, its image.
  *
  * @param string $level 'product' or 'variation'.
@@ -89,6 +270,10 @@ function erp7sync_fm_standard_fields( $level = 'product' ) {
  */
 function erp7sync_fm_media_targets( $level = 'product' ) {
 	$td = 'erp7-solutions-sync-for-odoo-and-woocommerce';
+	// Orders and customers have nowhere to put an image.
+	if ( 'product' !== erp7sync_fm_entity_for_level( $level ) ) {
+		return array();
+	}
 	if ( 'variation' === $level ) {
 		return array( 'variation_image' => __( 'Variation image', $td ) );
 	}
@@ -127,7 +312,12 @@ function erp7sync_fm_normalize_rule( $raw ) {
 	}
 
 	$direction = in_array( $raw['direction'] ?? '', array( 'import', 'export' ), true ) ? $raw['direction'] : 'import';
-	$level     = 'variation' === ( $raw['wc_level'] ?? '' ) ? 'variation' : 'product';
+	// The level decides the entity, the Odoo model and the vocabulary, so an
+	// unknown one falls back to the product level rather than being invented.
+	$level = sanitize_key( (string) ( $raw['wc_level'] ?? '' ) );
+	if ( '' === erp7sync_fm_model_for_level( $level ) ) {
+		$level = 'product';
+	}
 	$wc_kind   = in_array( $raw['wc_kind'] ?? '', array( 'standard', 'meta', 'acf', 'media', 'fixed' ), true ) ? $raw['wc_kind'] : 'meta';
 	// Meta keys legitimately start with an underscore: sanitize_text_field, not sanitize_key.
 	$wc_key     = trim( sanitize_text_field( (string) ( $raw['wc_key'] ?? '' ) ) );
@@ -136,15 +326,27 @@ function erp7sync_fm_normalize_rule( $raw ) {
 	if ( '' === $wc_key || '' === $odoo_field ) {
 		return null;
 	}
-	if ( 'standard' === $wc_kind && ! isset( erp7sync_fm_standard_fields( $level )[ $wc_key ] ) ) {
+	$erp7sync_standard = erp7sync_fm_standard_fields( $level );
+	if ( 'standard' === $wc_kind && ! isset( $erp7sync_standard[ $wc_key ] ) ) {
+		return null;
+	}
+	// A field WooCommerce computes, or treats as an identifier, may be sent to
+	// Odoo but never written back: an order total that disagrees with its own
+	// lines, or a renamed login, is worse than no mapping at all.
+	if ( 'standard' === $wc_kind && 'import' === $direction && ! empty( $erp7sync_standard[ $wc_key ]['read_only'] ) ) {
 		return null;
 	}
 	if ( 'media' === $wc_kind && ! isset( erp7sync_fm_media_targets( $level )[ $wc_key ] ) ) {
 		return null;
 	}
 
-	// A variation is a product.product in Odoo; a template has no single variant to read.
-	$odoo_model = ( 'variation' === $level || 'product.product' === ( $raw['odoo_model'] ?? '' ) ) ? 'product.product' : 'product.template';
+	// The model follows the level: a variation is a product.product, an order a
+	// sale.order, a customer a res.partner. A product-level rule may still name
+	// product.product explicitly, to read a field off the first variant.
+	$odoo_model = erp7sync_fm_model_for_level( $level );
+	if ( 'product' === $level && 'product.product' === ( $raw['odoo_model'] ?? '' ) ) {
+		$odoo_model = 'product.product';
+	}
 
 	// A fixed value is a constant sent to Odoo: nothing on the WooCommerce side receives it.
 	if ( 'fixed' === $wc_kind ) {
@@ -160,6 +362,7 @@ function erp7sync_fm_normalize_rule( $raw ) {
 		'id'         => $id,
 		'enabled'    => ! empty( $raw['enabled'] ),
 		'direction'  => $direction,
+		'entity'     => erp7sync_fm_entity_for_level( $level ),
 		'wc_level'   => $level,
 		'wc_kind'    => $wc_kind,
 		'wc_key'     => $wc_key,
@@ -246,12 +449,20 @@ function erp7sync_fm_get_rules( $entity = 'product' ) {
  * @return array[] The rules as saved.
  */
 function erp7sync_fm_save_rules( $entity, array $rules ) {
-	$entity = 'product';
+	// Was hardcoded to 'product' while orders and customers had no editor: a
+	// rule saved for either would have landed in the product bucket.
+	$entity = erp7sync_fm_entity( $entity );
 	$clean  = array();
 	$seen   = array();
 	foreach ( array_values( $rules ) as $i => $raw ) {
 		$rule = erp7sync_fm_normalize_rule( $raw );
 		if ( ! $rule ) {
+			continue;
+		}
+		// A rule belongs to the bucket its own level names. Without this an
+		// order rule posted to the product tab would be stored as a product
+		// rule and then applied to products.
+		if ( $rule['entity'] !== $entity ) {
 			continue;
 		}
 		if ( isset( $seen[ $rule['id'] ] ) ) {
@@ -276,27 +487,39 @@ function erp7sync_fm_save_rules( $entity, array $rules ) {
  * @return array All rules, keyed by record type.
  */
 function erp7sync_fm_migrate_legacy() {
-	$legacy = function_exists( 'erp7sync_get_field_map' ) ? erp7sync_get_field_map( 'product' ) : array();
-	$on     = function_exists( 'erp7sync_field_map_enabled' ) && erp7sync_field_map_enabled( 'product' );
-	$rules  = array();
-	foreach ( $legacy as $i => $row ) {
-		$source = $row['source'] ?? 'meta';
-		$dir    = $row['direction'] ?? 'both';
-		$dirs   = ( 'fixed' === $source ) ? array( 'export' ) : ( 'both' === $dir ? array( 'import', 'export' ) : array( $dir ) );
-		foreach ( $dirs as $d ) {
-			$rules[] = array(
-				'id'         => 'legacy' . (int) $i . $d,
-				'enabled'    => $on,
-				'direction'  => $d,
-				'wc_level'   => 'product',
-				'wc_kind'    => in_array( $source, array( 'acf', 'fixed' ), true ) ? $source : 'meta',
-				'wc_key'     => $row['wc'] ?? '',
-				'odoo_model' => 'product.template',
-				'odoo_field' => $row['odoo'] ?? '',
-			);
+	$all = array();
+
+	// All three record types, not products alone. Orders and customers had a
+	// working mapping on the older cards before those cards were parked; a
+	// merchant who set one up should find it here rather than rebuild it.
+	foreach ( erp7sync_fm_entities() as $entity => $config ) {
+		$legacy = function_exists( 'erp7sync_get_field_map' ) ? erp7sync_get_field_map( $entity ) : array();
+		$on     = function_exists( 'erp7sync_field_map_enabled' ) && erp7sync_field_map_enabled( $entity );
+		$level  = (string) array_key_first( $config['levels'] );
+		$model  = $config['levels'][ $level ];
+		$rules  = array();
+
+		foreach ( $legacy as $i => $row ) {
+			$source = $row['source'] ?? 'meta';
+			$dir    = $row['direction'] ?? 'both';
+			$dirs   = ( 'fixed' === $source ) ? array( 'export' ) : ( 'both' === $dir ? array( 'import', 'export' ) : array( $dir ) );
+			foreach ( $dirs as $d ) {
+				$rules[] = array(
+					'id'         => 'legacy' . $entity . (int) $i . $d,
+					'enabled'    => $on,
+					'direction'  => $d,
+					'wc_level'   => $level,
+					'wc_kind'    => in_array( $source, array( 'acf', 'fixed' ), true ) ? $source : 'meta',
+					'wc_key'     => $row['wc'] ?? '',
+					'odoo_model' => $model,
+					'odoo_field' => $row['odoo'] ?? '',
+				);
+			}
 		}
+
+		$all[ $entity ] = array_values( array_filter( array_map( 'erp7sync_fm_normalize_rule', $rules ) ) );
 	}
-	$all = array( 'product' => array_values( array_filter( array_map( 'erp7sync_fm_normalize_rule', $rules ) ) ) );
+
 	update_option( erp7sync_fm_option_name(), $all, false );
 	return $all;
 }
@@ -316,8 +539,20 @@ function erp7sync_fm_active_rules( $direction, $wc_level = null, $odoo_model = n
 	if ( ! function_exists( 'erp7sync_field_mapping_available' ) || ! erp7sync_field_mapping_available() ) {
 		return array();
 	}
+	// The level names the entity, so the bucket to read follows from it. Asked
+	// for everything, every bucket is searched — the model and level filters
+	// below still keep a product rule away from an order.
+	$entities = ( null === $wc_level )
+		? array_keys( erp7sync_fm_entities() )
+		: array( erp7sync_fm_entity_for_level( $wc_level ) );
+
+	$rules = array();
+	foreach ( $entities as $erp7sync_entity ) {
+		$rules = array_merge( $rules, erp7sync_fm_get_rules( $erp7sync_entity ) );
+	}
+
 	$out = array();
-	foreach ( erp7sync_fm_get_rules( 'product' ) as $rule ) {
+	foreach ( $rules as $rule ) {
 		if ( ! $rule['enabled'] || $rule['direction'] !== $direction ) {
 			continue;
 		}
@@ -522,6 +757,10 @@ function erp7sync_fm_cast_for_odoo( $value, $ttype ) {
  * @return array
  */
 function erp7sync_fm_wc_record( $product, $with_parent = true ) {
+	$erp7sync_entity = erp7sync_fm_object_entity( $product );
+	if ( 'order' === $erp7sync_entity || 'customer' === $erp7sync_entity ) {
+		return erp7sync_fm_wc_record_generic( $product, $erp7sync_entity );
+	}
 	if ( ! $product instanceof WC_Product ) {
 		return array();
 	}
@@ -584,6 +823,118 @@ function erp7sync_fm_wc_record( $product, $with_parent = true ) {
 }
 
 /**
+ * The record a condition reads when the rule is about an order or a customer.
+ *
+ * Every standard field of that entity, plus its meta, under the same shape the
+ * product record uses — so "billing_country eq DE" is written the same way
+ * whichever tab the rule was made on.
+ *
+ * @param WC_Order|WC_Customer $object Order or customer.
+ * @param string               $entity Its entity.
+ * @return array
+ */
+function erp7sync_fm_wc_record_generic( $object, $entity ) {
+	$record = array( 'id' => (int) $object->get_id(), 'meta' => array() );
+
+	foreach ( erp7sync_fm_standard_fields( $entity ) as $key => $field ) {
+		$value = erp7sync_fm_read_standard_generic( $object, $key );
+		if ( null !== $value ) {
+			$record[ $key ] = $value;
+		}
+	}
+
+	if ( method_exists( $object, 'get_meta_data' ) ) {
+		foreach ( $object->get_meta_data() as $meta ) {
+			$data = $meta->get_data();
+			if ( isset( $data['key'] ) ) {
+				$record['meta'][ $data['key'] ] = $data['value'];
+			}
+		}
+	}
+
+	// The lines an order is made of, for conditions like "any line's SKU is X".
+	if ( 'order' === $entity && $object instanceof WC_Order ) {
+		$record['items'] = array();
+		foreach ( $object->get_items() as $item ) {
+			$erp7sync_product = method_exists( $item, 'get_product' ) ? $item->get_product() : null;
+			$record['items'][] = array(
+				'name'     => $item->get_name(),
+				'quantity' => method_exists( $item, 'get_quantity' ) ? $item->get_quantity() : null,
+				'sku'      => $erp7sync_product ? $erp7sync_product->get_sku() : '',
+			);
+		}
+	}
+
+	return $record;
+}
+
+/**
+ * Every Odoo model an entity maps onto.
+ *
+ * @return string[]
+ */
+function erp7sync_fm_models() {
+	$models = array();
+	foreach ( erp7sync_fm_entities() as $erp7sync_config ) {
+		foreach ( $erp7sync_config['levels'] as $erp7sync_model ) {
+			$models[ $erp7sync_model ] = true;
+		}
+	}
+	return array_keys( $models );
+}
+
+/**
+ * Narrow a model name to one this plugin maps, defaulting to product.template.
+ *
+ * The picker and the catalog cache both take a model from a request, so the
+ * name is checked against the entity table rather than trusted.
+ *
+ * @param string $model Candidate model.
+ * @return string
+ */
+function erp7sync_fm_known_model( $model ) {
+	$model = (string) $model;
+	return in_array( $model, erp7sync_fm_models(), true ) ? $model : 'product.template';
+}
+
+/**
+ * Which entity a WooCommerce object belongs to.
+ *
+ * WC_Order and WC_Customer are both WC_Data, like WC_Product, so meta, ids and
+ * the CRUD getters work the same on all three. Only the handful of genuinely
+ * product-shaped fields — categories, the gallery — need to know the difference.
+ *
+ * @param mixed $object WooCommerce object.
+ * @return string 'product', 'order', 'customer', or '' when it is none of them.
+ */
+function erp7sync_fm_object_entity( $object ) {
+	if ( $object instanceof WC_Order ) {
+		return 'order';
+	}
+	if ( $object instanceof WC_Customer ) {
+		return 'customer';
+	}
+	if ( $object instanceof WC_Product ) {
+		return 'product';
+	}
+	return '';
+}
+
+/**
+ * The id ACF wants for this object: a user needs the "user_123" form.
+ *
+ * @param mixed $object WooCommerce object.
+ * @return int|string|null
+ */
+function erp7sync_fm_acf_target( $object ) {
+	$id = method_exists( $object, 'get_id' ) ? (int) $object->get_id() : 0;
+	if ( ! $id ) {
+		return null;
+	}
+	return 'customer' === erp7sync_fm_object_entity( $object ) ? 'user_' . $id : $id;
+}
+
+/**
  * Read the WooCommerce value a rule exports.
  *
  * @param array      $rule    Normalized rule.
@@ -603,7 +954,8 @@ function erp7sync_fm_read_wc_value( array $rule, $product ) {
 			if ( ! function_exists( 'erp7sync_acf_active' ) || ! erp7sync_acf_active() ) {
 				return null;
 			}
-			return $empty( get_field( $rule['wc_key'], $product->get_id() ) );
+			$erp7sync_target = erp7sync_fm_acf_target( $product );
+			return null === $erp7sync_target ? null : $empty( get_field( $rule['wc_key'], $erp7sync_target ) );
 		case 'standard':
 			return erp7sync_fm_read_standard( $product, $rule['wc_key'] );
 		case 'media':
@@ -620,6 +972,9 @@ function erp7sync_fm_read_wc_value( array $rule, $product ) {
  * @return mixed|null
  */
 function erp7sync_fm_read_standard( $product, $key ) {
+	if ( 'product' !== erp7sync_fm_object_entity( $product ) ) {
+		return erp7sync_fm_read_standard_generic( $product, $key );
+	}
 	switch ( $key ) {
 		case 'categories':
 		case 'tags':
@@ -639,6 +994,38 @@ function erp7sync_fm_read_standard( $product, $key ) {
 	}
 	$value = $product->{$getter}( 'edit' );
 	return ( null === $value || '' === $value ) ? null : $value;
+}
+
+/**
+ * Read a standard field off an order or a customer.
+ *
+ * Both are WC_Data, so the CRUD getter is the whole mechanism; the only thing
+ * that needs saying is what an empty value is. A date is sent as Odoo expects
+ * to read it rather than as a WC_DateTime nobody downstream can serialise.
+ *
+ * @param WC_Order|WC_Customer $object Order or customer.
+ * @param string               $key    Field key.
+ * @return mixed|null
+ */
+function erp7sync_fm_read_standard_generic( $object, $key ) {
+	if ( 'role' === $key ) {
+		$user = $object instanceof WC_Customer ? get_userdata( (int) $object->get_id() ) : null;
+		return ( $user && ! empty( $user->roles ) ) ? (string) reset( $user->roles ) : null;
+	}
+
+	$getter = 'get_' . $key;
+	if ( ! is_callable( array( $object, $getter ) ) ) {
+		return null;
+	}
+	$value = $object->{$getter}( 'edit' );
+
+	if ( $value instanceof WC_DateTime ) {
+		return $value->date( 'Y-m-d H:i:s' );
+	}
+	if ( is_bool( $value ) ) {
+		return $value;
+	}
+	return ( null === $value || '' === $value || array() === $value ) ? null : $value;
 }
 
 /**
@@ -685,7 +1072,7 @@ function erp7sync_fm_read_media_base64( $product, $target ) {
  * @return array<string,mixed> Odoo field => value.
  */
 function erp7sync_fm_export_fields( $product, $odoo_model, $wc_level ) {
-	if ( ! $product instanceof WC_Product ) {
+	if ( '' === erp7sync_fm_object_entity( $product ) ) {
 		return array();
 	}
 	$rules = erp7sync_fm_active_rules( 'export', $wc_level, $odoo_model );
@@ -755,7 +1142,7 @@ function erp7sync_fm_import_fields( $odoo_model, $media = false ) {
  * @return int Rules applied.
  */
 function erp7sync_fm_apply_import( $product, array $odoo_record, $odoo_model, $wc_level ) {
-	if ( ! $product instanceof WC_Product ) {
+	if ( '' === erp7sync_fm_object_entity( $product ) ) {
 		return 0;
 	}
 	$rules = erp7sync_fm_active_rules( 'import', $wc_level, $odoo_model, false );
@@ -824,10 +1211,14 @@ function erp7sync_fm_write_wc_value( array $rule, $product, $raw ) {
 			$product->update_meta_data( $rule['wc_key'], $value );
 			return true;
 		case 'acf':
-			if ( ! function_exists( 'erp7sync_acf_active' ) || ! erp7sync_acf_active() || ! $product->get_id() ) {
+			if ( ! function_exists( 'erp7sync_acf_active' ) || ! erp7sync_acf_active() ) {
 				return false;
 			}
-			update_field( $rule['wc_key'], $value, $product->get_id() );
+			$erp7sync_target = erp7sync_fm_acf_target( $product );
+			if ( null === $erp7sync_target ) {
+				return false;
+			}
+			update_field( $rule['wc_key'], $value, $erp7sync_target );
 			return true;
 		case 'standard':
 			return erp7sync_fm_write_standard( $product, $rule['wc_key'], $value );
@@ -845,6 +1236,9 @@ function erp7sync_fm_write_wc_value( array $rule, $product, $raw ) {
  * @return bool
  */
 function erp7sync_fm_write_standard( $product, $key, $value ) {
+	if ( 'product' !== erp7sync_fm_object_entity( $product ) ) {
+		return erp7sync_fm_write_standard_generic( $product, $key, $value );
+	}
 	try {
 		switch ( $key ) {
 			case 'categories':
@@ -911,6 +1305,60 @@ function erp7sync_fm_write_standard( $product, $key, $value ) {
 		return true;
 	} catch ( WC_Data_Exception $e ) {
 		// A duplicate SKU, an invalid status: skip this field, keep the rest of the import.
+		return false;
+	}
+}
+
+/**
+ * Write a standard field onto an order or a customer.
+ *
+ * Narrower than the product writer on purpose. An order status is the one field
+ * with real consequences — it fires WooCommerce's own transition hooks, which
+ * send customer email — so it is checked against the statuses this store
+ * actually has, and `wc-` is accepted either way because Odoo holds it both
+ * ways depending on who wrote the mapping.
+ *
+ * Nothing here saves. The caller saves once, after applying every rule, so one
+ * import writes one row rather than one per mapped field.
+ *
+ * @param WC_Order|WC_Customer $object Order or customer.
+ * @param string               $key    Field key.
+ * @param mixed                $value  Value from Odoo.
+ * @return bool
+ */
+function erp7sync_fm_write_standard_generic( $object, $key, $value ) {
+	$fields = erp7sync_fm_standard_fields( erp7sync_fm_object_entity( $object ) );
+	if ( ! isset( $fields[ $key ] ) || ! empty( $fields[ $key ]['read_only'] ) ) {
+		return false;
+	}
+
+	try {
+		if ( 'status' === $key && $object instanceof WC_Order ) {
+			$status = erp7sync_fm_lower( trim( (string) $value ) );
+			$status = 0 === strpos( $status, 'wc-' ) ? substr( $status, 3 ) : $status;
+			if ( '' === $status || ! array_key_exists( 'wc-' . $status, wc_get_order_statuses() ) ) {
+				return false;
+			}
+			$object->set_status( $status );
+			return true;
+		}
+
+		$setter = 'set_' . $key;
+		if ( ! is_callable( array( $object, $setter ) ) ) {
+			return false;
+		}
+
+		if ( in_array( $key, array( 'date_paid', 'date_completed' ), true ) ) {
+			$stamp = is_numeric( $value ) ? (int) $value : strtotime( (string) $value );
+			$object->{$setter}( $stamp ? $stamp : null );
+			return true;
+		}
+
+		$object->{$setter}( is_scalar( $value ) ? (string) $value : '' );
+		return true;
+	} catch ( WC_Data_Exception $e ) {
+		// An address WooCommerce refuses, a status it does not have: skip the
+		// field and let the rest of the import stand.
 		return false;
 	}
 }
@@ -1112,7 +1560,9 @@ function erp7sync_fm_import_media( $product, $template_id, callable $read ) {
  * @return array|null {fields: list, binary: list, typesKnown: bool}, or null when unavailable.
  */
 function erp7sync_fm_odoo_field_catalog( $model, $mode = 'cache' ) {
-	$model = 'product.product' === $model ? 'product.product' : 'product.template';
+	// Any model an entity maps onto, not products alone — the picker on the
+	// Orders tab reads sale.order, and Customers reads res.partner.
+	$model = erp7sync_fm_known_model( $model );
 	if ( 'cache' !== $mode && function_exists( 'erp7sync_get_odoo_fields' ) ) {
 		erp7sync_get_odoo_fields( $model, 'refresh' === $mode );
 	}
@@ -1165,6 +1615,15 @@ function erp7sync_fm_odoo_field_catalog( $model, $mode = 'cache' ) {
  * @return string[]
  */
 function erp7sync_fm_wc_meta_keys( $level = 'product' ) {
+	// Orders and customers keep their meta somewhere else entirely: an order in
+	// its own table under HPOS, a customer in usermeta. Each has its own reader.
+	if ( 'order' === $level ) {
+		return erp7sync_fm_order_meta_keys();
+	}
+	if ( 'customer' === $level ) {
+		return erp7sync_fm_user_meta_keys();
+	}
+
 	$post_type = 'variation' === $level ? 'product_variation' : 'product';
 	$cache_key = 'erp7sync_fm_meta_keys_' . $post_type;
 	$cached    = get_transient( $cache_key );
@@ -1208,15 +1667,106 @@ function erp7sync_fm_wc_meta_keys( $level = 'product' ) {
 }
 
 /**
+ * Custom field keys already on this store's orders.
+ *
+ * Reads the HPOS meta table when the store is on HPOS and postmeta when it is
+ * not, so the suggestions match where the orders actually live. The plugin's
+ * own bookkeeping keys are left out: they are not for a merchant to map.
+ *
+ * @return string[]
+ */
+function erp7sync_fm_order_meta_keys() {
+	$cached = get_transient( 'erp7sync_fm_meta_keys_order' );
+	if ( is_array( $cached ) ) {
+		return $cached;
+	}
+
+	global $wpdb;
+	$hpos  = $wpdb->prefix . 'wc_orders_meta';
+	$table = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $hpos ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+
+	if ( $table ) {
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from $wpdb->prefix, checked above.
+		$keys = $wpdb->get_col( "SELECT DISTINCT meta_key FROM `{$hpos}` ORDER BY meta_key LIMIT 600" );
+	} else {
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$keys = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT DISTINCT pm.meta_key FROM {$wpdb->postmeta} pm
+				 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+				 WHERE p.post_type = %s
+				 ORDER BY pm.meta_key
+				 LIMIT 600",
+				'shop_order'
+			)
+		);
+	}
+
+	$out = erp7sync_fm_filter_meta_keys( $keys, array( '_billing_', '_shipping_', '_order_', '_customer_', '_payment_', '_recorded_', '_cart_', '_download_', '_new_order_email_sent', '_edit_lock', '_edit_last' ) );
+	set_transient( 'erp7sync_fm_meta_keys_order', $out, 10 * MINUTE_IN_SECONDS );
+	return $out;
+}
+
+/**
+ * Custom field keys already on this store's customers.
+ *
+ * @return string[]
+ */
+function erp7sync_fm_user_meta_keys() {
+	$cached = get_transient( 'erp7sync_fm_meta_keys_user' );
+	if ( is_array( $cached ) ) {
+		return $cached;
+	}
+
+	global $wpdb;
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$keys = $wpdb->get_col( "SELECT DISTINCT meta_key FROM {$wpdb->usermeta} ORDER BY meta_key LIMIT 600" );
+
+	$out = erp7sync_fm_filter_meta_keys(
+		$keys,
+		array( 'billing_', 'shipping_', 'wp_', $wpdb->prefix, 'session_tokens', 'nickname', 'rich_editing', 'syntax_highlighting', 'comment_shortcuts', 'admin_color', 'use_ssl', 'show_admin_bar_front', 'locale', 'dismissed_wp_pointers', 'last_update', 'wc_last_active', 'closedpostboxes_', 'metaboxhidden_', 'meta-box-order_', 'screen_layout_', 'manageedit-' )
+	);
+	set_transient( 'erp7sync_fm_meta_keys_user', $out, 10 * MINUTE_IN_SECONDS );
+	return $out;
+}
+
+/**
+ * Drop the keys a merchant has no business mapping, and cap the list.
+ *
+ * @param array    $keys     Raw meta keys.
+ * @param string[] $prefixes Prefixes, or exact keys, to leave out.
+ * @return string[]
+ */
+function erp7sync_fm_filter_meta_keys( $keys, array $prefixes ) {
+	$out = array();
+	foreach ( (array) $keys as $key ) {
+		$key = (string) $key;
+		if ( '' === $key || 0 === strpos( $key, '_erp7sync_' ) || 0 === strpos( $key, '_odoo_' ) || 0 === strpos( $key, '_transient' ) ) {
+			continue;
+		}
+		foreach ( $prefixes as $prefix ) {
+			if ( $key === $prefix || 0 === strpos( $key, $prefix ) ) {
+				continue 2;
+			}
+		}
+		$out[] = $key;
+	}
+	return array_slice( $out, 0, 300 );
+}
+
+/**
  * Everything the Field mapping editor needs, printed once as JSON.
  *
  * @return array
  */
-function erp7sync_fm_ui_config() {
+function erp7sync_fm_ui_config( $entity = 'product' ) {
 	$td         = 'erp7-solutions-sync-for-odoo-and-woocommerce';
+	$entity     = erp7sync_fm_entity( $entity );
+	$entities   = erp7sync_fm_entities();
+	$levels     = array_keys( $entities[ $entity ]['levels'] );
 	$acf_active = function_exists( 'erp7sync_acf_active' ) && erp7sync_acf_active();
 	$catalogs   = array();
-	foreach ( array( 'product.template', 'product.product' ) as $model ) {
+	foreach ( array_values( $entities[ $entity ]['levels'] ) as $model ) {
 		$catalog = erp7sync_fm_odoo_field_catalog( $model, 'cache' );
 		if ( null !== $catalog && ! empty( $catalog['typesKnown'] ) ) {
 			$catalog['status']  = 'ready';
@@ -1225,22 +1775,16 @@ function erp7sync_fm_ui_config() {
 	}
 
 	return array(
-		'rules'          => erp7sync_fm_get_rules( 'product' ),
-		'standardFields' => array(
-			'product'   => erp7sync_fm_standard_fields( 'product' ),
-			'variation' => erp7sync_fm_standard_fields( 'variation' ),
-		),
-		'mediaTargets'   => array(
-			'product'   => erp7sync_fm_media_targets( 'product' ),
-			'variation' => erp7sync_fm_media_targets( 'variation' ),
-		),
+		'entity'         => $entity,
+		'levels'         => $levels,
+		'models'         => $entities[ $entity ]['levels'],
+		'rules'          => erp7sync_fm_get_rules( $entity ),
+		'standardFields' => array_combine( $levels, array_map( 'erp7sync_fm_standard_fields', $levels ) ),
+		'mediaTargets'   => array_combine( $levels, array_map( 'erp7sync_fm_media_targets', $levels ) ),
 		'operators'      => erp7sync_fm_operators(),
 		'acfActive'      => $acf_active,
-		'acfFields'      => ( $acf_active && function_exists( 'erp7sync_get_acf_product_fields' ) ) ? (object) erp7sync_get_acf_product_fields() : (object) array(),
-		'metaKeys'       => array(
-			'product'   => erp7sync_fm_wc_meta_keys( 'product' ),
-			'variation' => erp7sync_fm_wc_meta_keys( 'variation' ),
-		),
+		'acfFields'      => ( $acf_active && 'product' === $entity && function_exists( 'erp7sync_get_acf_product_fields' ) ) ? (object) erp7sync_get_acf_product_fields() : (object) array(),
+		'metaKeys'       => array_combine( $levels, array_map( 'erp7sync_fm_wc_meta_keys', $levels ) ),
 		'odooCatalogs'   => (object) $catalogs,
 		'strings'        => array(
 			'loadFailed'           => __( 'The field mapping editor could not start. Reload the page.', $td ),
@@ -1268,11 +1812,26 @@ function erp7sync_fm_ui_config() {
 			'wcLevel'              => __( 'WooCommerce level', $td ),
 			'levelProduct'         => __( 'Product', $td ),
 			'levelVariation'       => __( 'Product variation', $td ),
+			// Keyed by level and by model, so the editor can label whichever
+			// entity it was opened for without a branch per record type.
+			'levelLabels'          => array(
+				'product'   => __( 'Product', $td ),
+				'variation' => __( 'Product variation', $td ),
+				'order'     => __( 'Order', $td ),
+				'customer'  => __( 'Customer', $td ),
+			),
+			'modelLabels'          => array(
+				'product.template' => __( 'Template (product.template)', $td ),
+				'product.product'  => __( 'Variant (product.product)', $td ),
+				'sale.order'       => __( 'Sale order (sale.order)', $td ),
+				'res.partner'      => __( 'Contact (res.partner)', $td ),
+			),
 			'wcFieldType'          => __( 'WooCommerce field type', $td ),
 			'kindStandard'         => __( 'Standard fields', $td ),
 			'kindMeta'             => __( 'Custom fields (meta)', $td ),
 			'kindAcf'              => __( 'ACF fields', $td ),
 			'kindMedia'            => __( 'Product media', $td ),
+			'hasMedia'             => ! empty( array_filter( array_combine( $levels, array_map( 'erp7sync_fm_media_targets', $levels ) ) ) ),
 			'kindFixed'            => __( 'Fixed value (export only)', $td ),
 			'wcField'              => __( 'WooCommerce field', $td ),
 			'mediaTarget'          => __( 'WooCommerce media target', $td ),

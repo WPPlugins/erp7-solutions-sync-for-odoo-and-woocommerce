@@ -119,11 +119,29 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 
+		// Say which version Odoo ITSELF reports. get_effective_odoo_version()
+		// falls back to the version picked in the settings dropdown, so a store
+		// running 19.3 with 19.0 selected was told "connected to Odoo 19.0"
+		// while the badge beside it read 19.3 — two numbers for one database,
+		// and the wrong one was the reassuring sentence.
+		$erp7sync_detected = (string) get_option( 'erp7sync_version', (string) get_option( 'erp7sync_odoo_version', '' ) );
+		$erp7sync_detected_norm = '' !== $erp7sync_detected ? $this->normalize_version( $erp7sync_detected ) : array();
+		if ( ! empty( $erp7sync_detected_norm['normalized'] ) ) {
+			return array(
+				'success' => true,
+				'message' => sprintf(
+					/* translators: %s: Odoo version reported by the server */
+					__( 'Successfully connected to Odoo %s via JSON-2.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$erp7sync_detected_norm['normalized']
+				),
+			);
+		}
+
 		return array(
 			'success' => true,
 			'message' => sprintf(
-				/* translators: %s: Odoo version */
-				__( 'Successfully connected to Odoo %s via JSON-2.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: %s: Odoo version selected in settings */
+				__( 'Successfully connected via JSON-2. Odoo did not report its version, so the selected version (%s) is being used.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 				$version
 			),
 		);
@@ -484,7 +502,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'method'  => 'POST',
 			'headers' => $headers,
 			'timeout' => 60,
-			'body'    => wp_json_encode( $body_data ),
+			'body'    => erp7sync_json_encode( $body_data ),
 		);
 
 		if ( 'order_import' === $request_context ) {
@@ -835,6 +853,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$chunks    = array();
 		$skipped   = array();
 		$unchanged = array();
+		$left_out  = array();
 
 		// Re-exporting a product whose payload is byte-identical to the one Odoo
 		// already accepted costs ~10 Odoo requests and changes nothing. Most syncs
@@ -843,7 +862,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$skip_unchanged = (bool) apply_filters( 'erp7sync_product_export_skip_unchanged', true );
 
 		if ( empty( $products ) || ! is_array( $products ) ) {
-			return array( 'chunks' => $chunks, 'skipped' => $skipped, 'unchanged' => $unchanged );
+			return array( 'chunks' => $chunks, 'skipped' => $skipped, 'unchanged' => $unchanged, 'left_out' => $left_out );
 		}
 
 		$max_items = max( 1, (int) $max_items );
@@ -866,6 +885,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 
 			$product_id = $product->get_id();
+
+			// Never send a placeholder the order import made back to Odoo as a
+			// new product: it stands for one Odoo already has (QA BUG-05).
+			if ( function_exists( 'erp7sync_is_partial_order_import_product' ) && erp7sync_is_partial_order_import_product( $product_id ) ) {
+				// Left out on purpose, not failed.
+				$left_out[ $product_id ] = $product->get_name();
+				continue;
+			}
 
 			try {
 				$prepared = $this->prepare_product_data( $product );
@@ -918,7 +945,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$chunks[] = $current;
 		}
 
-		return array( 'chunks' => $chunks, 'skipped' => $skipped, 'unchanged' => $unchanged );
+		return array( 'chunks' => $chunks, 'skipped' => $skipped, 'unchanged' => $unchanged, 'left_out' => $left_out );
 	}
 
 	/**
@@ -956,7 +983,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( ! apply_filters( 'erp7sync_log_product_export_payload', true, $label, $payload ) ) {
 			return;
 		}
-		$json = wp_json_encode( $payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+		$json = erp7sync_json_encode( $payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 		if ( ! is_string( $json ) ) {
 			$this->logger->warning( 'Pre-export log: could not JSON-encode payload — ' . $label, 'product' );
 			return;
@@ -1053,6 +1080,31 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					update_post_meta( $product->get_id(), '_odoo_product_id', absint( $result['template_id'] ) );
 					update_post_meta( $product->get_id(), '_odoo_synced', 'yes' );
 					update_post_meta( $product->get_id(), '_odoo_synced_date', current_time( 'mysql' ) );
+
+					// Odoo has confirmed this push, so record it the same way the
+					// queued path does once its webhook lands.
+					//
+					// Only the queued path ever wrote this, and the dashboard
+					// counts exports by it — so a store exporting synchronously
+					// showed "0 exported" however many products it had sent, and
+					// the unchanged-payload check had no baseline to compare
+					// against either.
+					if ( function_exists( 'erp7sync_export_payload_hash' ) ) {
+						$erp7sync_sync_hash = erp7sync_export_payload_hash( $product_data );
+						if ( '' !== $erp7sync_sync_hash ) {
+							update_post_meta( $product->get_id(), '_erp7sync_export_hash', $erp7sync_sync_hash );
+							delete_post_meta( $product->get_id(), '_erp7sync_export_hash_pending' );
+						}
+					}
+					// Same reasoning for the per-field baselines the export uses
+					// to decide whether price and stock are worth sending again.
+					if ( function_exists( 'erp7sync_remember_exported_values' ) ) {
+						$erp7sync_sent = get_post_meta( $product->get_id(), '_erp7sync_export_sent_values', true );
+						if ( is_array( $erp7sync_sent ) && $erp7sync_sent ) {
+							erp7sync_remember_exported_values( $product->get_id(), $erp7sync_sent );
+							delete_post_meta( $product->get_id(), '_erp7sync_export_sent_values' );
+						}
+					}
 					
 					// Clean up any incorrect _odoo_variation_id on parent products (should only be on variations)
 					if ( $product->is_type( 'variable' ) ) {
@@ -1365,6 +1417,199 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * The customer's own address book: one invoice and one delivery contact,
+	 * kept current.
+	 *
+	 * Deliberately not ensure_order_address_contact(). That one matches on the
+	 * whole address and creates a contact whenever nothing matches, which is
+	 * right for an order — a sale order already placed has to keep pointing at
+	 * the address it was shipped to. Pointed at a customer save it produced the
+	 * behaviour that was reported: every edit of a billing address matched
+	 * nothing and added another contact, so one customer reached six of them
+	 * and the oldest — the one Odoo showed — held the address they had moved
+	 * away from.
+	 *
+	 * A contact is only rewritten in place while nothing points at it. Once a
+	 * sale order or an invoice uses it, it belongs to that document: rewriting
+	 * it moved an order's invoice to the customer's new address, the very thing
+	 * the order matcher keeps separate contacts to avoid. So a used contact is
+	 * left as it is and the new address gets a contact of its own, and a
+	 * contact that already holds the new address is reused without a write.
+	 *
+	 * @param int    $parent_id Odoo res.partner ID of the customer.
+	 * @param string $type      'invoice' or 'delivery'.
+	 * @param array  $address   name, street, street2, city, state, zip, country, phone.
+	 * @return int|WP_Error Contact ID.
+	 */
+	private function ensure_customer_address_contact( $parent_id, $type, $address ) {
+		if ( empty( $parent_id ) || ! in_array( $type, array( 'invoice', 'delivery' ), true ) ) {
+			return new WP_Error( 'invalid_args', __( 'Parent ID and type (invoice/delivery) are required.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$name         = isset( $address['name'] ) ? trim( $address['name'] ) : '';
+		$street       = isset( $address['street'] ) ? trim( $address['street'] ) : '';
+		$street2      = isset( $address['street2'] ) ? trim( $address['street2'] ) : '';
+		$city         = isset( $address['city'] ) ? trim( $address['city'] ) : '';
+		$zip          = isset( $address['zip'] ) ? trim( $address['zip'] ) : '';
+		$country_code = isset( $address['country'] ) ? trim( $address['country'] ) : '';
+
+		$display_name = '' !== $name
+			? $name
+			: ( 'invoice' === $type
+				? __( 'Invoice Address', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+				: __( 'Delivery Address', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+
+		$vals = array(
+			'type'    => $type,
+			'name'    => $display_name,
+			'street'  => $street,
+			'street2' => $street2,
+			'city'    => $city,
+			'zip'     => $zip,
+		);
+		if ( ! empty( $address['phone'] ) ) {
+			$vals['phone'] = trim( $address['phone'] );
+		}
+
+		$country_id = '' !== $country_code ? $this->get_country_id_by_code( $country_code ) : null;
+		if ( $country_id ) {
+			$vals['country_id'] = (int) $country_id;
+		}
+		// Clear a stale state when the new address has none, rather than leaving
+		// the previous one attached to a different country.
+		$state_id = ( $country_id && ! empty( $address['state'] ) )
+			? $this->get_state_id_by_code( trim( $address['state'] ), $country_id, $country_code )
+			: null;
+		$vals['state_id'] = $state_id ? (int) $state_id : false;
+
+		$erp7sync_existing = $this->search_read(
+			'res.partner',
+			array(
+				array( 'parent_id', '=', (int) $parent_id ),
+				array( 'type', '=', $type ),
+			),
+			array( 'id', 'name', 'street', 'street2', 'city', 'zip', 'country_id', 'state_id' ),
+			50,
+			0,
+			'id desc'
+		);
+		$erp7sync_existing = is_wp_error( $erp7sync_existing ) ? array() : (array) $erp7sync_existing;
+
+		if ( ! empty( $erp7sync_existing ) ) {
+			// Already there: nothing to write, and nothing to create.
+			foreach ( $erp7sync_existing as $erp7sync_row ) {
+				if ( $this->address_contact_matches( $erp7sync_row, $vals ) ) {
+					return absint( $erp7sync_row['id'] );
+				}
+			}
+
+			$erp7sync_ids  = array_values( array_filter( array_map( 'absint', wp_list_pluck( $erp7sync_existing, 'id' ) ) ) );
+			$erp7sync_used = $this->address_contacts_in_use( $erp7sync_ids, $type );
+
+			// Newest first, so the contact kept current is the latest one the
+			// customer's own saves produced, not an old order's.
+			foreach ( $erp7sync_existing as $erp7sync_row ) {
+				$erp7sync_id = absint( $erp7sync_row['id'] );
+				if ( ! $erp7sync_id || isset( $erp7sync_used[ $erp7sync_id ] ) ) {
+					continue;
+				}
+				$erp7sync_done = $this->update_record( 'res.partner', $erp7sync_id, $vals );
+				if ( is_wp_error( $erp7sync_done ) ) {
+					return $erp7sync_done;
+				}
+				$this->logger->info(
+					sprintf( 'Customer address: updated the %1$s contact %2$d for parent %3$d in place (no order or invoice uses it)', $type, $erp7sync_id, $parent_id ),
+					'api'
+				);
+				return $erp7sync_id;
+			}
+
+			$this->logger->info(
+				sprintf( 'Customer address: every %1$s contact of parent %2$d is used by an order or invoice, so the new address gets a contact of its own', $type, $parent_id ),
+				'api'
+			);
+		}
+
+		$vals['parent_id'] = (int) $parent_id;
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$multi_company = get_option( '_erp7sync_is_multi_company' );
+			if ( 1 == $multi_company ) {
+				$company_id = ERP7Sync_Company_Helper::get_current_company_id();
+				if ( ! empty( $company_id ) ) {
+					$vals['company_id'] = (int) $company_id;
+				}
+			}
+		}
+
+		$erp7sync_new = $this->create_record( 'res.partner', $vals );
+		if ( is_wp_error( $erp7sync_new ) ) {
+			return $erp7sync_new;
+		}
+		$this->logger->info( sprintf( 'Customer address: created the %1$s contact %2$d for parent %3$d', $type, $erp7sync_new, $parent_id ), 'api' );
+		return absint( $erp7sync_new );
+	}
+
+	/**
+	 * Whether an Odoo contact already holds this address.
+	 *
+	 * @param array $row  res.partner row from search_read.
+	 * @param array $vals The address about to be written.
+	 * @return bool
+	 */
+	private function address_contact_matches( $row, $vals ) {
+		$text = static function ( $value ) {
+			return strtolower( trim( is_string( $value ) ? $value : '' ) );
+		};
+		$m2o = static function ( $value ) {
+			return is_array( $value ) ? absint( $value[0] ?? 0 ) : absint( $value );
+		};
+		foreach ( array( 'name', 'street', 'street2', 'city', 'zip' ) as $field ) {
+			if ( $text( $row[ $field ] ?? '' ) !== $text( $vals[ $field ] ?? '' ) ) {
+				return false;
+			}
+		}
+		return $m2o( $row['country_id'] ?? 0 ) === absint( $vals['country_id'] ?? 0 )
+			&& $m2o( $row['state_id'] ?? 0 ) === absint( $vals['state_id'] ?? 0 );
+	}
+
+	/**
+	 * Which of these contacts a sale order or an invoice already points at.
+	 *
+	 * An invoice contact is checked against orders and invoices, a delivery
+	 * contact against orders. When Odoo cannot be asked, every contact counts
+	 * as used: a contact too many is harmless, an order's address rewritten
+	 * is not.
+	 *
+	 * @param int[]  $ids  res.partner ids.
+	 * @param string $type 'invoice' or 'delivery'.
+	 * @return array Used ids as keys.
+	 */
+	private function address_contacts_in_use( array $ids, $type ) {
+		$used = array();
+		if ( empty( $ids ) ) {
+			return $used;
+		}
+		$checks = 'invoice' === $type
+			? array( array( 'sale.order', 'partner_invoice_id' ), array( 'account.move', 'partner_id' ) )
+			: array( array( 'sale.order', 'partner_shipping_id' ) );
+		foreach ( $checks as $check ) {
+			list( $model, $field ) = $check;
+			$rows = $this->search_read( $model, array( array( $field, 'in', $ids ) ), array( $field ), 0 );
+			if ( is_wp_error( $rows ) ) {
+				return array_fill_keys( $ids, true );
+			}
+			foreach ( (array) $rows as $row ) {
+				$ref = $row[ $field ] ?? 0;
+				$ref = is_array( $ref ) ? absint( $ref[0] ?? 0 ) : absint( $ref );
+				if ( $ref ) {
+					$used[ $ref ] = true;
+				}
+			}
+		}
+		return $used;
+	}
+
+	/**
 	 * JSON-2: Create or update a single customer.
 	 *
 	 * @param array $customer_data Prepared data.
@@ -1576,7 +1821,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 			$has_billing = ( $billing_address['street'] !== '' || $billing_address['city'] !== '' || $billing_address['zip'] !== '' );
 			if ( $has_billing ) {
-				$invoice_id = $this->ensure_order_address_contact( $partner_id, 'invoice', $billing_address );
+				$invoice_id = $this->ensure_customer_address_contact( $partner_id, 'invoice', $billing_address );
 				if ( ! is_wp_error( $invoice_id ) ) {
 					$out['odoo_invoice_address_id'] = (int) $invoice_id;
 				}
@@ -1596,7 +1841,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					'country' => $ship['country'] ?? '',
 					'phone'   => '',
 				);
-				$delivery_id = $this->ensure_order_address_contact( $partner_id, 'delivery', $shipping_address );
+				$delivery_id = $this->ensure_customer_address_contact( $partner_id, 'delivery', $shipping_address );
 				if ( ! is_wp_error( $delivery_id ) ) {
 					$out['odoo_delivery_address_id'] = (int) $delivery_id;
 				}
@@ -1870,6 +2115,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// discount was simply lost; it now falls back to a service product created
 		// on demand, exactly as shipping and fees do.
 		$order_map_discount_to_product_line = ( $unified_settings['order_map_discount_to_product_line'] ?? 'no' ) === 'yes';
+		// A named discount product wins, as the Orders tab says and the queued
+		// export already does: the coupon goes to Odoo as its own line. This
+		// path kept discounting the product lines whenever the switch was still
+		// on underneath, so the store got neither what the screen promised nor
+		// a discount line (QA 19 Oct, A8).
+		if ( '' !== trim( (string) $order_default_discount_product ) ) {
+			$order_map_discount_to_product_line = false;
+		}
 		$erp7sync_discount_as_line = ! $order_map_discount_to_product_line;
 		$order_default_shipping_product = $unified_settings['order_default_shipping_product'] ?? '';
 		$default_tax_id = $unified_settings['default_tax'] ?? '';
@@ -1882,6 +2135,38 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$this->logger->info( sprintf( 'Order %d: "Map Discount to Product Line Item" is DISABLED - discounts will be added as separate line items', $order->get_id() ), 'api' );
 		}
 		
+		// A tax that has been deleted in Odoo stops the whole export, and Odoo's
+		// own words for it are "Record does not exist or has been deleted.
+		// (Record: account.tax(284,), User: 2)" — which tells a merchant nothing
+		// about which of their settings is at fault. Checked once here, up
+		// front, so the failure names the field they need to open.
+		if ( ! empty( $default_tax_id ) || ! empty( $shipping_tax_id ) ) {
+			$erp7sync_tax_ids = array_values( array_unique( array_filter( array_map( 'absint', array( $default_tax_id, $shipping_tax_id ) ) ) ) );
+			if ( $erp7sync_tax_ids ) {
+				$erp7sync_found = $this->search_records( 'account.tax', array( array( 'id', 'in', $erp7sync_tax_ids ) ), count( $erp7sync_tax_ids ) );
+				$erp7sync_found = is_wp_error( $erp7sync_found ) ? array() : array_map( 'absint', (array) $erp7sync_found );
+				$erp7sync_gone  = array_diff( $erp7sync_tax_ids, $erp7sync_found );
+				if ( $erp7sync_gone && ! is_wp_error( $erp7sync_found ) ) {
+					$erp7sync_which = array();
+					if ( $default_tax_id && in_array( absint( $default_tax_id ), $erp7sync_gone, true ) ) {
+						$erp7sync_which[] = __( 'Order tax', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
+					if ( $shipping_tax_id && in_array( absint( $shipping_tax_id ), $erp7sync_gone, true ) ) {
+						$erp7sync_which[] = __( 'Shipping tax', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
+					$erp7sync_msg = sprintf(
+						/* translators: 1: WooCommerce order id, 2: setting name(s), 3: Odoo tax id(s) */
+						__( 'Order %1$d not exported: the tax chosen under %2$s no longer exists in Odoo (id %3$s). Pick one again on Settings → Configuration.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$order->get_id(),
+						implode( __( ' and ', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_which ),
+						implode( ', ', $erp7sync_gone )
+					);
+					$this->logger->error( $erp7sync_msg, 'api' );
+					return new WP_Error( 'odoo_tax_missing', $erp7sync_msg );
+				}
+			}
+		}
+
 		// Log tax settings for debugging
 		if ( ! empty( $default_tax_id ) ) {
 			$this->logger->info( sprintf( 'Order %d: Using configured default tax ID: %s', $order->get_id(), $default_tax_id ), 'api' );
@@ -1934,6 +2219,22 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'client_order_ref'   => $order_number, // What the connector path stamps; see find_existing_odoo_order_by_origin().
 			'state'              => $odoo_state, // Set state based on setting
 		);
+		// The customer's note from checkout, then the coupons used, so whoever
+		// reads the order in Odoo sees both. Neither ever reached Odoo from this
+		// path (QA 19 Oct).
+		$erp7sync_note_lines = array();
+		$erp7sync_customer_note = trim( sanitize_textarea_field( (string) $order->get_customer_note() ) );
+		if ( '' !== $erp7sync_customer_note ) {
+			$erp7sync_note_lines[] = $erp7sync_customer_note;
+		}
+		$erp7sync_coupons = array_values( array_filter( array_map( 'sanitize_text_field', (array) $order->get_coupon_codes() ) ) );
+		if ( $erp7sync_coupons ) {
+			/* translators: %s: comma-separated coupon codes */
+			$erp7sync_note_lines[] = sprintf( __( 'Coupons used: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), implode( ', ', $erp7sync_coupons ) );
+		}
+		if ( $erp7sync_note_lines ) {
+			$order_vals['note'] = implode( "\n", $erp7sync_note_lines );
+		}
 
 		// Set order name (number) if using WooCommerce order number
 		if ( $order_use_wc_order_number && ! empty( $order_number ) ) {
@@ -1987,6 +2288,24 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$order_vals = array_merge( $order_vals, $erp7sync_custom );
 				$this->logger->info(
 					sprintf( 'Order %d: applying %d custom mapped field(s)', $order->get_id(), count( $erp7sync_custom ) ),
+					'api'
+				);
+			}
+		}
+
+		// Field mapping rules, the same engine products use. Applied after the
+		// older card's rows and under the same protection: a rule may annotate
+		// the sale, never replace a key this method derived from the order.
+		if ( function_exists( 'erp7sync_fm_export_fields' ) ) {
+			$erp7sync_fm_reserved = array_keys( $order_vals );
+			$erp7sync_fm_custom   = array_diff_key(
+				erp7sync_fm_export_fields( $order, 'sale.order', 'order' ),
+				array_flip( $erp7sync_fm_reserved )
+			);
+			if ( ! empty( $erp7sync_fm_custom ) ) {
+				$order_vals = array_merge( $order_vals, $erp7sync_fm_custom );
+				$this->logger->info(
+					sprintf( 'Order %d: applying %d mapped field(s)', $order->get_id(), count( $erp7sync_fm_custom ) ),
 					'api'
 				);
 			}
@@ -2254,7 +2573,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$item_name, 
 							$tax_id_int,
 							$tax_name,
-							$tax_amount * 100,
+							// Odoo's account.tax.amount for a percent tax IS the
+							// percentage: 10 means 10%. Scaling it logged the
+							// store's 10% tax as "1000.00%", which reads like a
+							// misconfiguration to whoever is chasing a tax total.
+							$tax_amount,
 							$tax_active ? 'yes' : 'no'
 						), 'api' );
 					}
@@ -2274,6 +2597,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 			}
 			
+			// "VAT from WooCommerce on each line": the rate WooCommerce charged wins
+			// over the default tax, so a 5.5% book and a 20% gift card each get
+			// theirs, and an untaxed line stays untaxed. A rate Odoo has no tax
+			// for keeps what was chosen above.
+			$erp7sync_line_untaxed = false;
+			$erp7sync_rates        = function_exists( 'erp7sync_order_item_tax_rates' ) ? erp7sync_order_item_tax_rates( $item ) : null;
+			if ( null !== $erp7sync_rates ) {
+				if ( array() === $erp7sync_rates ) {
+					$tax_ids               = array();
+					$erp7sync_line_untaxed = true;
+				} else {
+					$erp7sync_from_wc = $this->get_odoo_tax_ids_for_item( $item, $order_id );
+					if ( count( $erp7sync_from_wc ) === count( $erp7sync_rates ) ) {
+						$tax_ids = $erp7sync_from_wc;
+					} else {
+						$this->logger->warning( sprintf( 'Order %1$d: Item "%2$s" — no Odoo sales tax matches WooCommerce\'s %3$s%%; keeping the tax chosen without it.', $order_id, $item_name, implode( ' + ', $erp7sync_rates ) ), 'api' );
+					}
+				}
+			}
+
 			// Build line data - ensure price_unit is explicitly set to original price when discount mapping is enabled
 			$line_data = array(
 				'product_id'     => $product_id,
@@ -2321,6 +2664,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$this->logger->warning( sprintf( 'Order %d: Item "%s" - Could not determine tax field name, using tax_ids (Odoo 19+) as fallback', $order_id, $item_name ), 'api' );
 					$line_data['tax_ids'] = array( array( 6, 0, $tax_ids ) );
 				}
+			} elseif ( $erp7sync_line_untaxed ) {
+				// WooCommerce charged no tax on this line, so Odoo must not either.
+				$tax_field_name = $this->get_tax_field_name_for_sale_order_line();
+				$line_data[ $tax_field_name ? $tax_field_name : 'tax_ids' ] = array( array( 6, 0, array() ) );
 			} else {
 				// If no taxes configured or found, let Odoo use product's default taxes automatically
 				$this->logger->warning( sprintf( 'Order %d: Item "%s" - No taxes configured or found! Check settings for "Select Tax Type". Odoo will use product default taxes if available.', $order_id, $item_name ), 'api' );
@@ -2365,7 +2712,44 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 			}
 			
-			if ( $discount_product_id ) {
+			// One discount line per VAT rate, each with that rate's Odoo tax, so
+			// the coupon takes the tax down as it does in WooCommerce. A single
+			// untaxed line left Odoo taxing the full price (QA 19 Oct, A8: 56.47
+			// against 55.80). Falls back to the one line below when the store has
+			// no tax, or a rate has no Odoo tax to match.
+			$erp7sync_discount_lines = array();
+			$erp7sync_discount_split = $discount_product_id && function_exists( 'erp7sync_order_discount_by_rate' ) ? erp7sync_order_discount_by_rate( $order ) : null;
+			if ( $erp7sync_discount_split ) {
+				$tax_field_name = $this->get_tax_field_name_for_sale_order_line();
+				foreach ( $erp7sync_discount_split as $erp7sync_group ) {
+					$erp7sync_group_taxes = array();
+					foreach ( $erp7sync_group['rates'] as $erp7sync_rate ) {
+						$erp7sync_tax = $this->find_odoo_tax_by_rate( $erp7sync_rate, $order_id );
+						if ( ! $erp7sync_tax ) {
+							$erp7sync_discount_lines = array();
+							$this->logger->warning( sprintf( 'Order %1$d: no Odoo sales tax matches %2$s%% for the discount; sending it as one line instead.', $order_id, $erp7sync_rate ), 'api' );
+							break 2;
+						}
+						$erp7sync_group_taxes[] = $erp7sync_tax;
+					}
+					$erp7sync_discount_lines[] = array(
+						'product_id'      => $discount_product_id,
+						'product_uom_qty' => 1,
+						'price_unit'      => (float) erp7sync_format_price( -$erp7sync_group['amount'] ),
+						'name'            => count( $erp7sync_discount_split ) > 1 && $erp7sync_group['rates']
+							/* translators: %s: VAT rate(s), e.g. 20% */
+							? sprintf( __( 'Discount (%s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), implode( ' + ', array_map( static function ( $r ) { return rtrim( rtrim( number_format( $r, 4, '.', '' ), '0' ), '.' ) . '%'; }, $erp7sync_group['rates'] ) ) )
+							: __( 'Discount', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						( $tax_field_name ? $tax_field_name : 'tax_ids' ) => array( array( 6, 0, array_values( array_unique( $erp7sync_group_taxes ) ) ) ),
+					);
+				}
+			}
+			if ( $erp7sync_discount_lines ) {
+				foreach ( $erp7sync_discount_lines as $erp7sync_discount_line ) {
+					$order_line_values[] = array( 0, 0, $erp7sync_discount_line );
+				}
+				$this->logger->info( sprintf( 'Order %1$d: discount sent as %2$d line(s), one per VAT rate.', $order_id, count( $erp7sync_discount_lines ) ), 'api' );
+			} elseif ( $discount_product_id ) {
 				$this->logger->info( sprintf( 'Order %d: Adding discount line using product SKU "%s" (Odoo ID: %d)', $order_id, $order_default_discount_product, $discount_product_id ), 'api' );
 				
 				$discount_line_data = array(
@@ -2469,7 +2853,24 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					'price_unit'     => (float) erp7sync_format_price( $shipping_total ),
 					'name'           => $shipping_method_name,
 				);
-				if ( ! empty( $shipping_tax_id ) ) {
+				$erp7sync_ship_rates = function_exists( 'erp7sync_order_shipping_tax_rates' ) ? erp7sync_order_shipping_tax_rates( $order ) : null;
+				$erp7sync_ship_taxes = null;
+				if ( null !== $erp7sync_ship_rates ) {
+					$erp7sync_ship_taxes = array();
+					foreach ( $erp7sync_ship_rates as $erp7sync_ship_rate ) {
+						$erp7sync_ship_tax = $this->find_odoo_tax_by_rate( $erp7sync_ship_rate, $order_id );
+						if ( ! $erp7sync_ship_tax ) {
+							$erp7sync_ship_taxes = null; // no match: fall back to the shipping tax setting
+							break;
+						}
+						$erp7sync_ship_taxes[] = $erp7sync_ship_tax;
+					}
+				}
+				if ( null !== $erp7sync_ship_taxes ) {
+					// The rate WooCommerce charged on shipping, as with product lines.
+					$tax_field_name = $this->get_tax_field_name_for_sale_order_line();
+					$shipping_line_data[ $tax_field_name ? $tax_field_name : 'tax_ids' ] = array( array( 6, 0, array_values( array_unique( $erp7sync_ship_taxes ) ) ) );
+				} elseif ( ! empty( $shipping_tax_id ) ) {
 					$tax_field_name = $this->get_tax_field_name_for_sale_order_line();
 					if ( $tax_field_name ) {
 						$shipping_line_data[ $tax_field_name ] = array( array( 6, 0, array( absint( $shipping_tax_id ) ) ) );
@@ -2593,6 +2994,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( is_wp_error( $created_order_id ) ) {
 					return $created_order_id;
 				}
+				$erp7sync_created_here = true;
 			}
 		}
 
@@ -2628,16 +3030,49 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// 3. Order is saved after line changes
 		// Since we're creating via API, we need to ensure tax calculation is triggered
 		// The most reliable way is to confirm the order, which triggers all computed fields including taxes
-		$order_state_check = $this->call_method( 'sale.order', 'read', array( array( $created_order_id ), array( 'state', 'amount_tax', 'amount_total' ) ) );
+		// `name` rides along on a read this method already makes, so the order's
+		// Odoo reference costs nothing extra. Without it the only thing stored
+		// was the internal row id, and every screen that wanted to name the
+		// order could say "#1141" — a number that appears nowhere in Odoo's own
+		// interface and means nothing to the person being asked about it.
+		$order_state_check = $this->call_method( 'sale.order', 'read', array( array( $created_order_id ), array( 'state', 'amount_tax', 'amount_total', 'name' ) ) );
+
+		// Odoo's total against WooCommerce's, on the read just made: a few cents
+		// of rounding (a Disc.% kept to two decimals, a unit price to the cent)
+		// get a line of their own; a real difference is logged, not covered.
+		if ( ! empty( $erp7sync_created_here ) && ! is_wp_error( $order_state_check ) && isset( $order_state_check[0]['amount_total'] ) ) {
+			$this->match_order_total_to_woocommerce( $order, absint( $created_order_id ), (float) $order_state_check[0]['amount_total'] );
+		}
 		$needs_confirmation = false;
 		$original_state = 'draft';
+		if ( ! is_wp_error( $order_state_check ) && ! empty( $order_state_check ) && ! empty( $order_state_check[0]['name'] ) ) {
+			erp7sync_update_order_meta( $order, '_erp7sync_order_name', sanitize_text_field( (string) $order_state_check[0]['name'] ) );
+		}
 		if ( ! is_wp_error( $order_state_check ) && ! empty( $order_state_check ) && isset( $order_state_check[0]['state'] ) ) {
 			$original_state = $order_state_check[0]['state'];
 			$current_tax = isset( $order_state_check[0]['amount_tax'] ) ? (float) $order_state_check[0]['amount_tax'] : 0;
 			$this->logger->info( sprintf( 'Order %d: Order state: %s, Current tax amount: %s', $order_id, $original_state, erp7sync_format_price( $current_tax ) ), 'api' );
 			
-			// Confirm order if it's in draft/sent state to trigger tax calculation
-			if ( 'draft' === $original_state || 'sent' === $original_state ) {
+			// Confirm order if it's in draft/sent state to trigger tax calculation.
+			//
+			// Only when the store asked for a confirmed order, or when it asked
+			// for an invoice — Odoo cannot invoice a quotation, so that request
+			// genuinely requires confirmation and the conflict is logged rather
+			// than resolved silently.
+			//
+			// This block used to run unconditionally "to trigger tax
+			// calculation", which quietly confirmed every quotation and made
+			// "Odoo Order Creation State: Quotation" a setting that did nothing.
+			// Odoo computes amount_tax on a draft order from the lines' own
+			// taxes, so the confirmation was never what produced the figure.
+			$erp7sync_may_confirm = ( 'sale' === $order_creation_state ) || $should_create_invoice;
+			if ( ! $erp7sync_may_confirm && ( 'draft' === $original_state || 'sent' === $original_state ) ) {
+				$this->logger->info( sprintf( 'Order %d: Left as a quotation in Odoo, as configured. Taxes are computed on the draft from the order lines.', $order_id ), 'api' );
+			}
+			if ( $erp7sync_may_confirm && 'sale' !== $order_creation_state && $should_create_invoice ) {
+				$this->logger->info( sprintf( 'Order %d: "Quotation" is set, but an invoice was requested for this status and Odoo cannot invoice a quotation — confirming the order.', $order_id ), 'api' );
+			}
+			if ( $erp7sync_may_confirm && ( 'draft' === $original_state || 'sent' === $original_state ) ) {
 				$needs_confirmation = true;
 				$this->logger->info( sprintf( 'Order %d: Order is in "%s" state, confirming to trigger tax calculation', $order_id, $original_state ), 'api' );
 				$confirm_result = $this->call_method( 'sale.order', 'action_confirm', array( array( $created_order_id ) ) );
@@ -2703,7 +3138,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$update_vals['tax_id'] = array( array( 6, 0, array( $line['tax_id'] ) ) );
 					$this->logger->info( sprintf( 'Order %d: Line %d - Writing tax_id: %s', $order_id, $line_id, $line['tax_id'] ), 'api' );
 				} else {
-					$this->logger->warning( sprintf( 'Order %d: Line %d has NO tax_ids set! This is why tax is not calculating.', $order_id, $line_id ), 'api' );
+					// Often deliberate — a line WooCommerce did not tax, a 0% product —
+					// so it is noted, not raised as a fault. The totals check above
+					// warns when the order's tax actually differs from WooCommerce's.
+					$this->logger->info( sprintf( 'Order %d: Line %d has no tax in Odoo (expected when WooCommerce charged none on it).', $order_id, $line_id ), 'api' );
 				}
 				
 				// Write back price_unit to trigger tax recalculation
@@ -2798,6 +3236,50 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// provide both shapes so their success handling gets the real ID.
 			'data'          => array( 'odoo_order_id' => $created_order_id ),
 		);
+	}
+
+	/**
+	 * Register the payment of the invoice an Odoo sale order already has.
+	 *
+	 * create_invoice_for_order() returns as soon as the order has an invoice,
+	 * so it never pays one. The connector answers an invoice request for an
+	 * invoiced order with that invoice, and pays it when asked.
+	 *
+	 * @param WC_Order $order         Order.
+	 * @param int      $odoo_order_id Odoo sale.order id.
+	 * @return array|WP_Error Invoice data from the connector, or the error.
+	 */
+	public function pay_existing_invoice( $order, $odoo_order_id ) {
+		$odoo_order_id = absint( $odoo_order_id );
+		if ( ! $odoo_order_id ) {
+			return new WP_Error( 'invalid_odoo_order_id', __( 'Invalid Odoo order ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		$response = $this->middleware_request(
+			'POST',
+			'/orders/' . $odoo_order_id . '/invoice',
+			array(
+				'post'             => true,
+				'register_payment' => true,
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+		if ( empty( $response['success'] ) ) {
+			$message = isset( $response['message'] ) ? (string) $response['message'] : __( 'The connector did not register the payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			return new WP_Error( 'payment_failed', $message );
+		}
+		$data = isset( $response['data'] ) && is_array( $response['data'] ) ? $response['data'] : array();
+		$this->logger->info(
+			sprintf(
+				'Order %1$d: payment registered on existing invoice %2$s; Odoo reports payment_state "%3$s"',
+				$order ? $order->get_id() : 0,
+				isset( $data['name'] ) ? (string) $data['name'] : '?',
+				isset( $data['payment_state'] ) ? (string) $data['payment_state'] : '?'
+			),
+			'api'
+		);
+		return $data;
 	}
 
 	/**
@@ -3074,54 +3556,6 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		return 1;
 	}
 
-	/**
-	 * Get payment method ID for a journal.
-	 *
-	 * @param int   $journal_id Journal ID.
-	 * @param array $invoice Invoice data from Odoo.
-	 * @return int|WP_Error Payment method ID or WP_Error on failure.
-	 */
-	private function get_payment_method_for_journal( $journal_id, $invoice ) {
-		$company_id = is_array( $invoice['company_id'] ) ? $invoice['company_id'][0] : $invoice['company_id'];
-		
-		// Read journal to get available payment methods
-		$journal_read = $this->call_method( 'account.journal', 'read', array( 
-			array( $journal_id ), 
-			array( 'inbound_payment_method_line_ids', 'outbound_payment_method_line_ids' ) 
-		) );
-		
-		if ( is_wp_error( $journal_read ) || empty( $journal_read[0] ) ) {
-			return new WP_Error( 'journal_read_failed', __( 'Failed to read journal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-		
-		$journal = $journal_read[0];
-		
-		// For customer invoices (out_invoice), use inbound payment methods
-		$payment_method_line_ids = $journal['inbound_payment_method_line_ids'] ?? array();
-		
-		if ( empty( $payment_method_line_ids ) ) {
-			// Try outbound as fallback
-			$payment_method_line_ids = $journal['outbound_payment_method_line_ids'] ?? array();
-		}
-		
-		if ( ! empty( $payment_method_line_ids ) ) {
-			// Get first payment method line
-			$method_line_id = is_array( $payment_method_line_ids[0] ) ? $payment_method_line_ids[0][0] : $payment_method_line_ids[0];
-			
-			// Read payment method line to get payment method ID
-			$method_line_read = $this->call_method( 'account.payment.method.line', 'read', array( 
-				array( $method_line_id ), 
-				array( 'payment_method_id' ) 
-			) );
-			
-			if ( ! is_wp_error( $method_line_read ) && ! empty( $method_line_read[0]['payment_method_id'] ) ) {
-				$payment_method_id = is_array( $method_line_read[0]['payment_method_id'] ) ? $method_line_read[0]['payment_method_id'][0] : $method_line_read[0]['payment_method_id'];
-				return $payment_method_id;
-			}
-		}
-		
-		return new WP_Error( 'no_payment_method', __( 'No payment method found for journal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-	}
 
 	/**
 	 * Sync order refund to Odoo by creating a credit note (out_refund).
@@ -3185,430 +3619,107 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
-		// Read original invoice to get details
-		$invoice_read = $this->call_method( 'account.move', 'read', array( 
-			array( $odoo_invoice_id ), 
-			array( 'partner_id', 'invoice_line_ids', 'company_id', 'currency_id', 'journal_id', 'name', 'invoice_date', 'date' ) 
-		) );
-
-		if ( is_wp_error( $invoice_read ) || empty( $invoice_read[0] ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to read invoice %d: %s', $order_id, $odoo_invoice_id, is_wp_error( $invoice_read ) ? $invoice_read->get_error_message() : 'Unknown error' ), 'api' );
-			return new WP_Error( 'invoice_read_failed', __( 'Failed to read invoice from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-
-		$original_invoice = $invoice_read[0];
-		$partner_id = is_array( $original_invoice['partner_id'] ) ? $original_invoice['partner_id'][0] : $original_invoice['partner_id'];
-		$company_id = is_array( $original_invoice['company_id'] ) ? $original_invoice['company_id'][0] : $original_invoice['company_id'];
-		$currency_id = is_array( $original_invoice['currency_id'] ) ? $original_invoice['currency_id'][0] : $original_invoice['currency_id'];
-		$journal_id = is_array( $original_invoice['journal_id'] ) ? $original_invoice['journal_id'][0] : $original_invoice['journal_id'];
-		$invoice_name = $original_invoice['name'] ?? '';
-		$invoice_date = $original_invoice['invoice_date'] ?? $original_invoice['date'] ?? gmdate( 'Y-m-d' );
-
-		// Read sale order name for linking credit note to order
-		$order_name = '';
-		$order_read = $this->call_method( 'sale.order', 'read', array(
-			array( $odoo_order_id ),
-			array( 'name' )
-		) );
-		if ( ! is_wp_error( $order_read ) && ! empty( $order_read[0]['name'] ) ) {
-			$order_name = $order_read[0]['name'];
-		}
-
-		// Get refund line items and create credit note lines
-		$credit_note_lines = array();
-		$refund_line_items = isset( $refund_data['line_items'] ) ? $refund_data['line_items'] : array();
-
-		// If we have specific refund line items, use them; otherwise create full refund
-		if ( ! empty( $refund_line_items ) ) {
-			// Partial refund - create lines for refunded items
-			foreach ( $refund_line_items as $refund_item ) {
-				$product_id = $this->get_odoo_product_id( $refund_item['product_id'], $refund_item['variation_id'] ?? 0 );
-
-				if ( ! $product_id ) {
-					// No Odoo mapping on the WC product (e.g. it was resolved
-					// server-side during order sync). Do NOT drop the refund —
-					// build a product-less credit note line; Odoo accepts
-					// account.move.line with just name/quantity/price.
-					$this->logger->warning( sprintf( 'Order %d: Product %d has no Odoo mapping; creating credit note line without product link', $order_id, $refund_item['product_id'] ), 'api' );
-					$fallback_qty   = abs( floatval( $refund_item['quantity'] ?? 1 ) );
-					$fallback_total = abs( floatval( $refund_item['total'] ?? $refund_item['subtotal'] ?? 0 ) );
-					$credit_note_lines[] = array(
-						0,
-						0,
-						array(
-							'name'       => sprintf( 'Refund: %s', $refund_item['name'] ?? __( 'Item', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
-							'quantity'   => max( $fallback_qty, 1 ),
-							'price_unit' => $fallback_total / max( $fallback_qty, 1 ),
-						),
-					);
-					continue;
-				}
-
-				// Get product details
-				$product_read = $this->call_method( 'product.product', 'read', array( 
-					array( $product_id ), 
-					array( 'name', 'uom_id', 'categ_id' ) 
-				) );
-
-				$product_name = $refund_item['name'] ?? '';
-				$product_uom_id = 1; // Default UOM
-				$tax_ids = array();
-
-				if ( ! is_wp_error( $product_read ) && ! empty( $product_read[0] ) ) {
-					$product = $product_read[0];
-					if ( empty( $product_name ) ) {
-						$product_name = is_array( $product['name'] ) ? $product['name'][0] : $product['name'];
-					}
-					$product_uom_id = is_array( $product['uom_id'] ) ? $product['uom_id'][0] : ( $product['uom_id'] ?? 1 );
-				}
-
-				// Get tax IDs from original invoice lines if available
-				// For now, we'll let Odoo handle taxes automatically
-
-				$quantity = abs( floatval( $refund_item['quantity'] ?? 1 ) );
-				$price_unit = abs( floatval( $refund_item['total'] ?? $refund_item['subtotal'] ?? 0 ) ) / max( $quantity, 1 );
-
-				// Credit the tax too. This used to send no tax_ids at all — the
-				// comment above said Odoo would "handle taxes automatically", but
-				// with no taxes on the line Odoo charges none: a refund of 1,554.30
-				// (1,413 + 141.30 tax) posted a credit note for 1,413 and left the
-				// customer 141.30 short against an invoice that had charged it.
-				//
-				// The configured sale tax is the same one the invoice lines carry,
-				// so the credit reverses exactly what was billed.
-				if ( empty( $tax_ids ) && ! empty( $default_tax_id ) ) {
-					$tax_ids = array( absint( $default_tax_id ) );
-				}
-
-				$line_data = array(
-					'product_id' => $product_id,
-					'name' => sprintf( 'Refund: %s', $product_name ),
-					'quantity' => $quantity,
-					'price_unit' => $price_unit,
-					'product_uom_id' => $product_uom_id,
-				);
-
-				if ( ! empty( $tax_ids ) ) {
-					$line_data['tax_ids'] = array( array( 6, 0, array_map( 'absint', $tax_ids ) ) );
-				}
-
-				// Try to link refunded line back to sale order line (best-effort)
-				$sale_line_ids = $this->search_records(
-					'sale.order.line',
-					array(
-						array( 'order_id', '=', $odoo_order_id ),
-						array( 'product_id', '=', $product_id ),
-					),
-					1
-				);
-				if ( ! is_wp_error( $sale_line_ids ) && ! empty( $sale_line_ids ) ) {
-					$line_data['sale_line_ids'] = array( array( 6, 0, array( absint( $sale_line_ids[0] ) ) ) );
-				}
-
-				$credit_note_lines[] = array( 0, 0, $line_data );
+		// Everything Odoo-side now happens on the connector.
+		//
+		// This used to build the whole credit note here — which document type
+		// to raise, which ledger and currency to reuse, how to carry the
+		// original invoice's taxes, how to link it back and how to settle it
+		// against what was owed. That sequence IS this integration's accounting
+		// knowledge, and a GPL plugin published it to anyone who downloaded the
+		// zip. It is deliberately not restated here either: a comment naming
+		// those fields would republish exactly what moving the code removed.
+		//
+		// What goes out now describes the shop — an order, a refund, the lines
+		// and amounts — and names no Odoo field at all. The connector decides
+		// what Odoo sees.
+		$erp7sync_refund_lines = array();
+		foreach ( $refund->get_items() as $erp7sync_item ) {
+			$erp7sync_qty = abs( (float) $erp7sync_item->get_quantity() );
+			$erp7sync_total = abs( (float) $erp7sync_item->get_total() );
+			if ( $erp7sync_qty <= 0 && $erp7sync_total <= 0 ) {
+				continue;
 			}
-		} else {
-			// Full refund - read original invoice lines and reverse them
-			$invoice_line_ids = $original_invoice['invoice_line_ids'] ?? array();
-			
-			if ( ! empty( $invoice_line_ids ) ) {
-				// Read invoice lines
-				$line_ids = array();
-				foreach ( $invoice_line_ids as $line_item ) {
-					if ( is_array( $line_item ) && isset( $line_item['id'] ) ) {
-						$line_ids[] = absint( $line_item['id'] );
-					} elseif ( is_array( $line_item ) && isset( $line_item[0] ) ) {
-						$line_ids[] = absint( $line_item[0] );
-					} elseif ( is_numeric( $line_item ) ) {
-						$line_ids[] = absint( $line_item );
-					}
-				}
-
-				if ( ! empty( $line_ids ) ) {
-					$invoice_lines = $this->call_method( 'account.move.line', 'read', array( 
-						$line_ids, 
-						array( 'product_id', 'name', 'quantity', 'price_unit', 'tax_ids', 'product_uom_id', 'sale_line_ids' ) 
-					) );
-
-					if ( ! is_wp_error( $invoice_lines ) && ! empty( $invoice_lines ) ) {
-						foreach ( $invoice_lines as $line ) {
-							$product_id = is_array( $line['product_id'] ) ? $line['product_id'][0] : ( $line['product_id'] ?? false );
-							$product_uom_id = is_array( $line['product_uom_id'] ) ? $line['product_uom_id'][0] : ( $line['product_uom_id'] ?? 1 );
-							
-							// Handle taxes
-							$tax_ids = array();
-							if ( ! empty( $line['tax_ids'] ) ) {
-								foreach ( $line['tax_ids'] as $tax ) {
-									$tax_ids[] = is_array( $tax ) ? $tax[0] : $tax;
-								}
-							}
-
-							$line_data = array(
-								'name' => sprintf( 'Refund: %s', $line['name'] ?? '' ),
-								'quantity' => abs( floatval( $line['quantity'] ?? 1 ) ),
-								'price_unit' => abs( floatval( $line['price_unit'] ?? 0 ) ),
-								'product_uom_id' => $product_uom_id,
-							);
-
-							if ( $product_id ) {
-								$line_data['product_id'] = $product_id;
-							}
-
-							if ( ! empty( $tax_ids ) ) {
-								$line_data['tax_ids'] = array( array( 6, 0, $tax_ids ) );
-							}
-
-							// Preserve sale order link if available
-							if ( ! empty( $line['sale_line_ids'] ) && is_array( $line['sale_line_ids'] ) ) {
-								$sale_line_ids = array();
-								foreach ( $line['sale_line_ids'] as $sale_line_id ) {
-									$sale_line_ids[] = is_array( $sale_line_id ) ? $sale_line_id[0] : $sale_line_id;
-								}
-								if ( ! empty( $sale_line_ids ) ) {
-									$line_data['sale_line_ids'] = array( array( 6, 0, $sale_line_ids ) );
-								}
-							}
-
-							$credit_note_lines[] = array( 0, 0, $line_data );
-						}
-					}
-				}
-			}
+			$erp7sync_refund_lines[] = array(
+				'odoo_product_id' => $this->get_odoo_product_id(
+					$erp7sync_item->get_product_id(),
+					$erp7sync_item->get_variation_id()
+				),
+				'name'            => $erp7sync_item->get_name(),
+				'quantity'        => $erp7sync_qty > 0 ? $erp7sync_qty : 1,
+				'unit_amount'     => $erp7sync_qty > 0 ? ( $erp7sync_total / $erp7sync_qty ) : $erp7sync_total,
+			);
 		}
 
-		// Last-resort safety net: an amount-only refund (no line items and no
-		// readable invoice lines) still becomes a single-line credit note for
-		// the refunded amount, rather than failing outright.
-		if ( empty( $credit_note_lines ) ) {
-			$refund_amount = abs( floatval( $refund_data['amount'] ?? 0 ) );
-			if ( $refund_amount > 0 ) {
-				$this->logger->warning( sprintf( 'Order %d: No line details for refund %d; creating a single-line credit note for the refund amount', $order_id, $refund_id ), 'api' );
-				$credit_note_lines[] = array(
-					0,
-					0,
-					array_merge(
-						array(
-							/* translators: %d: WooCommerce order ID */
-							'name'       => sprintf( __( 'Refund for order #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ),
-							'quantity'   => 1,
-							'price_unit' => $refund_amount,
-						),
-						// An amount-only refund is a gross figure that already
-						// includes tax, so this line must not be taxed again.
-						array()
-					),
-				);
-			}
-		}
-
-		if ( empty( $credit_note_lines ) ) {
-			$this->logger->error( sprintf( 'Order %d: No valid credit note lines to create', $order_id ), 'api' );
-			return new WP_Error( 'no_valid_lines', __( 'No valid credit note lines found', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-
-		// Format refund date
-		$refund_date = gmdate( 'Y-m-d' );
-		if ( isset( $refund_data['date_created'] ) && ! empty( $refund_data['date_created'] ) ) {
-			$refund_date = substr( $refund_data['date_created'], 0, 10 );
+		$erp7sync_refund_date = gmdate( 'Y-m-d' );
+		if ( ! empty( $refund_data['date_created'] ) ) {
+			$erp7sync_refund_date = substr( (string) $refund_data['date_created'], 0, 10 );
 		} elseif ( is_callable( array( $refund, 'get_date_created' ) ) ) {
-			$refund_date_obj = $refund->get_date_created();
-			if ( $refund_date_obj && is_a( $refund_date_obj, 'WC_DateTime' ) ) {
-				$refund_date = $refund_date_obj->date( 'Y-m-d' );
+			$erp7sync_created = $refund->get_date_created();
+			if ( $erp7sync_created && is_a( $erp7sync_created, 'WC_DateTime' ) ) {
+				$erp7sync_refund_date = $erp7sync_created->date( 'Y-m-d' );
 			}
 		}
 
-		// Prepare credit note data
-		$credit_note_data = array(
-			'move_type' => 'out_refund', // Customer credit note
-			'partner_id' => $partner_id,
-			// Link credit note to sale order + original invoice
-			'invoice_origin' => ! empty( $order_name ) ? $order_name : $invoice_name,
-			'reversed_entry_id' => absint( $odoo_invoice_id ),
-			'ref' => sprintf( 'Refund for WooCommerce Order #%d (Refund #%d)', $order_id, $refund_id ),
-			'invoice_date' => $refund_date,
-			'date' => $refund_date, // Required field
-			'journal_id' => $journal_id, // Use same journal as original invoice
-			'currency_id' => $currency_id, // Required field
-			'invoice_line_ids' => $credit_note_lines,
-			'state' => 'draft',
+		$erp7sync_auto_reconcile = 'no' !== ( $unified_settings['order_refund_auto_reconcile'] ?? 'yes' );
+
+		$erp7sync_payload = array(
+			'woo_order_id'    => $order_id,
+			'woo_refund_id'   => $refund_id,
+			'odoo_order_id'   => $odoo_order_id,
+			'odoo_invoice_id' => absint( $odoo_invoice_id ),
+			'refund_date'     => $erp7sync_refund_date,
+			'reason'          => (string) $refund->get_reason(),
+			'amount'          => abs( (float) $refund->get_amount() ),
+			'currency'        => $order->get_currency(),
+			'lines'           => $erp7sync_refund_lines,
+			'reconcile'       => $erp7sync_auto_reconcile,
 		);
 
-		if ( $company_id ) {
-			$credit_note_data['company_id'] = $company_id;
-		}
-
-		// Create credit note
-		$this->logger->info( sprintf( 'Order %d: Creating credit note with %d lines...', $order_id, count( $credit_note_lines ) ), 'api' );
-		$credit_note_result = $this->call_method( 'account.move', 'create', array( $credit_note_data ) );
-
-		if ( is_wp_error( $credit_note_result ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to create credit note: %s', $order_id, $credit_note_result->get_error_message() ), 'api' );
-			return $credit_note_result;
-		}
-
-		// Extract credit note ID
-		$credit_note_id = is_array( $credit_note_result ) ? ( isset( $credit_note_result[0] ) ? $credit_note_result[0] : $credit_note_result ) : $credit_note_result;
-
-		if ( empty( $credit_note_id ) || ! is_numeric( $credit_note_id ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to extract credit note ID from result: %s', $order_id, wp_json_encode( $credit_note_result ) ), 'api' );
-			return new WP_Error( 'no_credit_note_id', __( 'Failed to extract credit note ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		}
-
-		$this->logger->info( sprintf( 'Order %d: ✓ Credit note created successfully (Credit Note ID: %d)', $order_id, $credit_note_id ), 'api' );
-
-		// Get unified settings to check if we should auto-post
-		$unified_settings = $this->get_unified_settings();
-		$order_refund_auto_post = ( $unified_settings['order_refund_auto_post'] ?? 'yes' ) === 'yes';
-
-		if ( $order_refund_auto_post ) {
-			// Post the credit note
-			$this->logger->info( sprintf( 'Order %d: Posting credit note %d...', $order_id, $credit_note_id ), 'api' );
-			$post_result = $this->call_method( 'account.move', 'action_post', array( array( $credit_note_id ) ) );
-			if ( is_wp_error( $post_result ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Failed to post credit note: %s', $order_id, $post_result->get_error_message() ), 'api' );
-			} else {
-				$this->logger->info( sprintf( 'Order %d: ✓ Credit note posted successfully', $order_id ), 'api' );
-			}
-		}
-
-		// Remember which credit note this refund became.
-		//
-		// The guard at the top of this method checks _erp7sync_refund_id and
-		// returns early if it is set — but nothing ever wrote it, so every
-		// re-run created another credit note. One WooCommerce refund produced
-		// RINV/26-27/0001 and RINV/26-27/0002 against the same invoice.
-		if ( $refund && is_a( $refund, 'WC_Order_Refund' ) ) {
-			$refund->update_meta_data( '_erp7sync_refund_id', (string) $credit_note_id );
-			// The marker anything else checks to know this refund was handled.
-			// It was only written by the caller's success branch, which this path
-			// does not always reach — so a synced refund could read as unsynced.
-			$refund->update_meta_data( '_erp7sync_refund_synced', 'yes' );
-			$refund->update_meta_data( '_erp7sync_refund_synced_date', current_time( 'mysql' ) );
-			$refund->delete_meta_data( '_erp7sync_refund_sync_error' );
-			$refund->save();
-		}
-
-		// Match the credit note against the invoice it credits.
-		//
-		// Without this the books do not balance on their own: Odoo holds a posted
-		// invoice and a posted credit note as two unrelated open documents, and
-		// someone has to pair them by hand on every refund. Default on, because a
-		// store that syncs refunds means for them to land, not to queue up as
-		// manual work nobody knows about.
-		$order_refund_auto_reconcile = ( $unified_settings['order_refund_auto_reconcile'] ?? 'yes' ) === 'yes';
-		$erp7sync_reconciled        = null;
-		if ( $order_refund_auto_reconcile ) {
-			$erp7sync_reconciled = $this->reconcile_credit_note( $order_id, $credit_note_id, (int) $odoo_invoice_id );
-		}
-
-		return array(
-			'success' => true,
-			'data' => array(
-				'odoo_refund_id' => $credit_note_id,
-				'reconciled'     => $erp7sync_reconciled,
-			),
-		);
-	}
-
-	/**
-	 * Pair a credit note with the invoice it credits.
-	 *
-	 * Odoo reconciles at the line level, not the document level: what has to
-	 * match is the receivable line of each move — the customer's debt from the
-	 * invoice against the credit owed back. Calling reconcile() on those two
-	 * lines is what Odoo's own "Add credit note" button does.
-	 *
-	 * An invoice that is already paid in full has no receivable line left to
-	 * reconcile, and that is not a failure: the credit note correctly stays open
-	 * as money owed BACK to the customer, to be refunded or applied to a future
-	 * invoice. Saying so is more useful than reporting success on nothing.
-	 *
-	 * Never fatal to the refund. The credit note exists and is posted by the
-	 * time this runs; a reconciliation that cannot be done is a note in the log,
-	 * not a reason to report the refund as failed.
-	 *
-	 * @param int $order_id       WooCommerce order id, for the log.
-	 * @param int $credit_note_id Odoo account.move id of the credit note.
-	 * @param int $invoice_id     Odoo account.move id of the original invoice.
-	 * @return array{reconciled:bool,reason:string}
-	 */
-	private function reconcile_credit_note( $order_id, $credit_note_id, $invoice_id ) {
-		if ( $credit_note_id <= 0 || $invoice_id <= 0 ) {
-			return array( 'reconciled' => false, 'reason' => 'missing_ids' );
-		}
-
-		$this->logger->info( sprintf( 'Order %1$d: reconciling credit note %2$d with invoice %3$d…', $order_id, $credit_note_id, $invoice_id ), 'api' );
-
-		// The receivable lines of both moves, unreconciled only. account_type is
-		// how Odoo names the receivable account since 17; asking by type rather
-		// than by account id keeps this working whatever chart is installed.
-		$lines = $this->call_method(
-			'account.move.line',
-			'search_read',
-			array(
-				array(
-					array( 'move_id', 'in', array( (int) $credit_note_id, (int) $invoice_id ) ),
-					array( 'account_type', '=', 'asset_receivable' ),
-					array( 'reconciled', '=', false ),
-				),
-				array( 'fields' => array( 'id', 'move_id', 'balance', 'amount_residual' ) ),
-			)
-		);
-
-		if ( is_wp_error( $lines ) ) {
-			$this->logger->warning( sprintf( 'Order %1$d: could not read the lines to reconcile — %2$s', $order_id, $lines->get_error_message() ), 'api' );
-			return array( 'reconciled' => false, 'reason' => 'lines_unreadable' );
-		}
-
-		$erp7sync_by_move = array();
-		foreach ( (array) $lines as $erp7sync_line ) {
-			$erp7sync_move = isset( $erp7sync_line['move_id'] ) ? $erp7sync_line['move_id'] : null;
-			$erp7sync_move = is_array( $erp7sync_move ) ? (int) $erp7sync_move[0] : (int) $erp7sync_move;
-			$erp7sync_by_move[ $erp7sync_move ][] = (int) $erp7sync_line['id'];
-		}
-
-		// Both sides are needed: one line on its own has nothing to match.
-		if ( empty( $erp7sync_by_move[ (int) $invoice_id ] ) || empty( $erp7sync_by_move[ (int) $credit_note_id ] ) ) {
-			$this->logger->info(
-				sprintf(
-					'Order %1$d: nothing to reconcile — the invoice is already settled, so credit note %2$d stays open as an amount owed to the customer.',
-					$order_id,
-					$credit_note_id
-				),
+		$erp7sync_response = $this->middleware_request( 'POST', '/orders/' . $order_id . '/refund', $erp7sync_payload );
+		if ( is_wp_error( $erp7sync_response ) ) {
+			$this->logger->error(
+				sprintf( 'Order %1$d: credit note for refund %2$d failed — %3$s', $order_id, $refund_id, $erp7sync_response->get_error_message() ),
 				'api'
 			);
-			return array( 'reconciled' => false, 'reason' => 'invoice_already_settled' );
+			return $erp7sync_response;
 		}
 
-		$erp7sync_ids = array_values( array_unique( array_merge( $erp7sync_by_move[ (int) $invoice_id ], $erp7sync_by_move[ (int) $credit_note_id ] ) ) );
-		$erp7sync_res = $this->call_method( 'account.move.line', 'reconcile', array( $erp7sync_ids ) );
-		if ( is_wp_error( $erp7sync_res ) ) {
-			$this->logger->warning( sprintf( 'Order %1$d: Odoo refused to reconcile credit note %2$d — %3$s', $order_id, $credit_note_id, $erp7sync_res->get_error_message() ), 'api' );
-			return array( 'reconciled' => false, 'reason' => 'refused' );
+		$erp7sync_result = isset( $erp7sync_response['data'] ) && is_array( $erp7sync_response['data'] )
+			? $erp7sync_response['data']
+			: ( is_array( $erp7sync_response ) ? $erp7sync_response : array() );
+
+		$credit_note_id = isset( $erp7sync_result['credit_note_id'] ) ? absint( $erp7sync_result['credit_note_id'] ) : 0;
+		if ( $credit_note_id <= 0 ) {
+			$this->logger->error(
+				sprintf( 'Order %1$d: the connector returned no credit note id for refund %2$d', $order_id, $refund_id ),
+				'api'
+			);
+			return new WP_Error( 'no_credit_note_id', __( 'Failed to create the credit note in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		// Report what Odoo ended up with rather than that the call returned: the
-		// number an accountant looks at is what the invoice still owes.
-		$erp7sync_after = $this->call_method(
-			'account.move',
-			'read',
-			array( array( (int) $invoice_id ), array( 'name', 'payment_state', 'amount_residual' ) )
-		);
-		$erp7sync_state = ( ! is_wp_error( $erp7sync_after ) && ! empty( $erp7sync_after[0] ) ) ? $erp7sync_after[0] : array();
+		erp7sync_update_order_meta( $refund, '_erp7sync_refund_id', $credit_note_id );
+		erp7sync_update_order_meta( $refund, '_erp7sync_refund_synced', 'yes' );
+
 		$this->logger->success(
 			sprintf(
-				'Order %1$d: credit note %2$d reconciled with %3$s — now %4$s, %5$s outstanding.',
+				'Order %1$d: credit note %2$d created for refund %3$d%4$s.',
 				$order_id,
 				$credit_note_id,
-				isset( $erp7sync_state['name'] ) ? (string) $erp7sync_state['name'] : (string) $invoice_id,
-				isset( $erp7sync_state['payment_state'] ) ? (string) $erp7sync_state['payment_state'] : '?',
-				isset( $erp7sync_state['amount_residual'] ) ? erp7sync_format_price( (float) $erp7sync_state['amount_residual'] ) : '?'
+				$refund_id,
+				! empty( $erp7sync_result['reconciled'] ) ? ' and reconciled' : ''
 			),
 			'order'
 		);
 
-		return array( 'reconciled' => true, 'reason' => '' );
+		return array(
+			'success' => true,
+			'data'    => array(
+				'odoo_refund_id' => $credit_note_id,
+				'reconciled'     => ! empty( $erp7sync_result['reconciled'] ),
+			),
+		);
 	}
+
 
 	/**
 	 * Get Odoo country ID from country code.
@@ -4197,7 +4308,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param string $sku SKU for the discount product (e.g., "DISC-001").
 	 * @return int|WP_Error Odoo product ID or error.
 	 */
-	protected function create_or_get_discount_product( $sku ) {
+	protected function create_or_get_discount_product( $sku, $name = '' ) {
 		if ( empty( $sku ) ) {
 			return new WP_Error( 'empty_sku', __( 'Discount product SKU is required.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
@@ -4219,7 +4330,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		
 		// Prepare product template data for discount product
 		/* translators: %s: product SKU */
-		$product_name = sprintf( __( 'Discount Product (%s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $sku );
+		$product_name = '' !== (string) $name ? (string) $name : sprintf( __( 'Discount Product (%s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $sku );
 		
 		$vals = array(
 			'name'         => $product_name,
@@ -4622,6 +4733,59 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 	
 	/**
+	 * Bring a new Odoo order's total to WooCommerce's when only rounding differs.
+	 *
+	 * Discounts on product lines go to Odoo as a Disc.% kept to two decimals,
+	 * and unit prices to the cent, so a few cents can drift from what
+	 * WooCommerce charged. One untaxed line on a service product covers the
+	 * gap, so the total moves by exactly that. A wider gap is a real
+	 * difference — a missing line, a wrong tax — and is logged, not covered.
+	 *
+	 * @param WC_Order $order       The WooCommerce order.
+	 * @param int      $odoo_id     The sale order just created.
+	 * @param float    $odoo_total  Its amount_total.
+	 * @return float The gap covered (0 when none was).
+	 */
+	protected function match_order_total_to_woocommerce( $order, $odoo_id, $odoo_total ) {
+		$expected = (float) $order->get_total();
+		$gap      = round( $expected - (float) $odoo_total, 2 );
+		if ( ! $odoo_id || abs( $gap ) < 0.005 ) {
+			return 0.0;
+		}
+		$units = 0;
+		foreach ( $order->get_items() as $erp7sync_item ) {
+			$units += max( 1, absint( $erp7sync_item->get_quantity() ) );
+		}
+		$tolerance = min( 1.0, max( 0.02, round( 0.01 + $units * 0.005, 2 ) ) );
+		if ( abs( $gap ) > $tolerance + 1e-9 ) {
+			$this->logger->warning( sprintf( 'Order %1$d: Odoo total %2$s differs from WooCommerce %3$s by %4$s — more than rounding, so it is left as it is.', $order->get_id(), erp7sync_format_price( $odoo_total ), erp7sync_format_price( $expected ), erp7sync_format_price( $gap ) ), 'order' );
+			return 0.0;
+		}
+		$product_id = $this->create_or_get_discount_product( 'wc-rounding', __( 'Rounding (WooCommerce total)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		if ( is_wp_error( $product_id ) || ! $product_id ) {
+			return 0.0;
+		}
+		$tax_field = $this->get_tax_field_name_for_sale_order_line();
+		$created   = $this->create_record(
+			'sale.order.line',
+			array(
+				'order_id'        => absint( $odoo_id ),
+				'product_id'      => absint( $product_id ),
+				'product_uom_qty' => 1,
+				'price_unit'      => $gap,
+				'name'            => __( 'Rounding (WooCommerce total)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				( $tax_field ? $tax_field : 'tax_ids' ) => array( array( 6, 0, array() ) ),
+			)
+		);
+		if ( is_wp_error( $created ) ) {
+			$this->logger->warning( sprintf( 'Order %1$d: could not add the rounding line (%2$s); the totals differ by %3$s.', $order->get_id(), $created->get_error_message(), erp7sync_format_price( $gap ) ), 'order' );
+			return 0.0;
+		}
+		$this->logger->info( sprintf( 'Order %1$d: covered a rounding gap of %2$s so the Odoo total matches WooCommerce.', $order->get_id(), erp7sync_format_price( $gap ) ), 'order' );
+		return $gap;
+	}
+
+	/**
 	 * Find Odoo tax by rate percentage.
 	 *
 	 * @param float $rate Tax rate percentage (e.g., 18.0 for 18%).
@@ -4656,15 +4820,27 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$max_rate = $rate + $tolerance;
 		
 		// Search for taxes
-		$tax_records = $this->search_read( 
-			'account.tax', 
-			$conditions, 
-			array( 'id', 'name', 'amount', 'amount_type' ), 
-			100 
-		);
-		
+		// Read once per request: this ran a search for every rate on every line.
+		$erp7sync_key = md5( (string) wp_json_encode( $conditions ) );
+		if ( ! isset( $this->erp7sync_sale_tax_rows[ $erp7sync_key ] ) ) {
+			$this->erp7sync_sale_tax_rows[ $erp7sync_key ] = $this->search_read(
+				'account.tax',
+				$conditions,
+				array( 'id', 'name', 'amount', 'amount_type', 'price_include' ),
+				100
+			);
+		}
+		$tax_records = $this->erp7sync_sale_tax_rows[ $erp7sync_key ];
+
 		if ( is_wp_error( $tax_records ) || empty( $tax_records ) ) {
 			return null;
+		}
+		// Lines are sent without tax, so a tax "included in price" would tax them
+		// from the inside. Prefer the excluded one; an included one is used only
+		// when it is all Odoo has, as before.
+		$erp7sync_excluded = array_values( array_filter( $tax_records, static function ( $r ) { return empty( $r['price_include'] ); } ) );
+		if ( $erp7sync_excluded ) {
+			$tax_records = $erp7sync_excluded;
 		}
 		
 		// Find the closest matching tax by rate
@@ -5418,7 +5594,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return array
 	 */
 	public function get_product_import_template_fields() {
-		return array(
+		$fields = array(
 			'id',
 			'name',
 			'default_code',
@@ -5434,6 +5610,20 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'product_variant_ids',
 			'attribute_line_ids',
 		);
+
+		// Only when tags are needed — to import them, or to refuse a product for
+		// carrying one. The per-product guard reads them from this payload, so
+		// without the field a callback would have nothing to judge. Reading a
+		// field this Odoo does not have fails the whole read, and product.tag
+		// arrived in Odoo 17.
+		$erp7sync_wants_tags = function_exists( 'erp7sync_product_tag_sync_enabled' )
+			&& ( erp7sync_product_tag_sync_enabled( 'import' ) || ! empty( erp7sync_product_excluded_tags( 'import' ) ) );
+		if ( $erp7sync_wants_tags
+			&& function_exists( 'erp7sync_odoo_supports_product_tags' ) && erp7sync_odoo_supports_product_tags() ) {
+			$fields[] = erp7sync_odoo_product_tag_field();
+		}
+
+		return $fields;
 	}
 
 	/**
@@ -5491,6 +5681,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 	/** @var array<int,int> Template ID => size of its main image in bytes, from the checksum lookup. */
 	protected $erp7sync_image_sizes = array();
+
+	/** @var array<string,int>|null Lowercase Odoo product.tag name => id, read once per request. */
+	protected $erp7sync_tag_map = null;
+
+	/**
+	 * Odoo sales taxes read for find_odoo_tax_by_rate(), once per request.
+	 *
+	 * @var array<string, array|WP_Error>
+	 */
+	protected $erp7sync_sale_tax_rows = array();
 
 	/** @var array<int,string> Template ID => Odoo attachment checksum of the original image. */
 	protected $erp7sync_odoo_image_checksums = array();
@@ -5932,7 +6132,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'timeout' => 60,
 		);
 		if ( ! empty( $data ) && is_array( $data ) ) {
-			$args['body'] = wp_json_encode( $data );
+			$args['body'] = erp7sync_json_encode( $data );
 		}
 
 		$response = wp_remote_request( $url, $args );
@@ -7602,6 +7802,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				'team_id',
 			),
 		);
+		// Fields the order field mapping rules import. Without this the rules
+		// would have nothing to read: Odoo returns only what it was asked for,
+		// and a mapped field absent from the reply is skipped rather than
+		// blanking what WooCommerce holds.
+		$read_options['fields'] = array_values( array_unique( array_merge( $read_options['fields'], $this->mapped_import_fields( 'sale.order' ) ) ) );
 
 		// Pass company context via options parameter for JSON-2.
 		$call_options = array();
@@ -8970,6 +9175,22 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// In Odoo 19, use 'consu' type with is_storable=true for storable products
 		$manage_stock = isset( $product_data['manage_stock'] ) ? $product_data['manage_stock'] : false;
+		// A variable product tracks stock when the parent does or any variation
+		// does. Stock is usually managed per variation, and asking the parent
+		// alone created the template without inventory tracking — so every
+		// variant quantity was refused by Odoo and read 0 (QA BUG-26).
+		if ( ! $manage_stock && $product->is_type( 'variable' ) ) {
+			$manage_stock = (bool) $product->get_manage_stock();
+			if ( ! $manage_stock ) {
+				foreach ( $product->get_children() as $erp7sync_child_id ) {
+					$erp7sync_child = wc_get_product( $erp7sync_child_id );
+					if ( $erp7sync_child && true === $erp7sync_child->get_manage_stock() ) {
+						$manage_stock = true;
+						break;
+					}
+				}
+			}
+		}
 		$product_type = $product->is_virtual() ? 'service' : 'consu';
 
 		// Get SKU mapping field (default_code or barcode)
@@ -8978,9 +9199,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$vals = array(
 			'name'         => $name,
 			$sku_field    => $sku,
-			'list_price'   => isset( $product_data['price'] ) ? (float) $product_data['price'] : 0,
+			// The price a customer actually pays: the sale price when one is
+			// set, otherwise the regular price.
+			//
+			// This read 'price' alone, so a product on sale in WooCommerce at
+			// 150 with a regular price of 200 reached Odoo as 200 — while the
+			// help text said both prices are sent. The variation path has
+			// always used the sale price when there is one, so simple products
+			// were the odd ones out.
+			//
+			// When the sale ends WooCommerce clears sale_price and the next
+			// export sends the regular price again.
 			'type'         => $product_type,
 		);
+
+		// Only when the export is actually sending a price. Price export can be
+		// switched off, and an unchanged price is withheld on purpose; either
+		// way the key is absent and this used to write 0 over Odoo's figure.
+		if ( isset( $product_data['price'] ) || isset( $product_data['sale_price'] ) ) {
+			$vals['list_price'] = erp7sync_effective_export_price( $product_data );
+		}
 
 		// Add company_id if multi-company enabled (OPMC pattern)
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
@@ -9067,6 +9305,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( isset( $vals['attribute_line_ids'] ) ) {
 				unset( $vals['attribute_line_ids'] );
 				$this->logger->info( sprintf( 'Template %d: skipping attribute_line_ids on update to avoid duplicate variants', $template_id ), 'api' );
+			}
+			// The price of a product Odoo already has is only changed when the
+			// shop has asked for that. Creation is unaffected: a product being
+			// created has no price to protect.
+			if ( isset( $vals['list_price'] )
+				&& function_exists( 'erp7sync_export_updates_existing_price' )
+				&& ! erp7sync_export_updates_existing_price() ) {
+				unset( $vals['list_price'] );
+				$this->logger->info( sprintf( 'Template %d: price left as Odoo has it — "Update price on existing products" is off', $template_id ), 'api' );
 			}
 			$write = $this->update_record( 'product.template', $template_id, $vals );
 			if ( is_wp_error( $write ) ) {
@@ -9161,9 +9408,25 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
 					$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
 					$variant_price = ( $sale > 0 ) ? $sale : $regular;
+					// A variation carries a price only when the store exports prices.
+					// Absent means leave Odoo's price alone — the 0 that $regular falls
+					// back to would wipe it, which is the bug already fixed once for
+					// simple products a few lines below.
+					$erp7sync_variation_has_price = isset( $variation_data['price'] ) || isset( $variation_data['sale_price'] );
+					// And only when the shop lets an export change a price Odoo
+					// already holds. A template just created is exempt: its
+					// variants are new too, so there is nothing to preserve.
+					if ( $erp7sync_variation_has_price && ! $template_was_created
+						&& function_exists( 'erp7sync_export_updates_existing_price' )
+						&& ! erp7sync_export_updates_existing_price() ) {
+						$erp7sync_variation_has_price = false;
+					}
 					$variant_update_data = array(
 						'lst_price' => $variant_price,
 					);
+					if ( ! $erp7sync_variation_has_price ) {
+						unset( $variant_update_data['lst_price'] );
+					}
 					
 					// Add company_id if multi-company enabled (OPMC pattern)
 					if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
@@ -9188,7 +9451,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$this->logger->warning( sprintf( '[Variant] Failed to update variant %d: %s', $variation_id, $update_result->get_error_message() ), 'api' );
 					} else {
 						$this->logger->info( sprintf( '[Variant] Updated variant %d with SKU (woo_id: %d, field: %s)', $variation_id, $woo_variation_id, $sku_field ), 'api' );
-						if ( $variant_price > 0 ) {
+						// The pricelist price is the one Odoo charges, so it is held back
+						// whenever lst_price is: "Update price on existing products" off.
+						if ( $erp7sync_variation_has_price && $variant_price > 0 ) {
 							$this->update_variant_pricelist_item( $variation_id, $variant_price );
 						}
 					}
@@ -9230,10 +9495,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
 					$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
 					$variant_price = ( $sale > 0 ) ? $sale : $regular;
+					// A variation carries a price only when the store exports prices.
+					// Absent means leave Odoo's price alone — the 0 that $regular falls
+					// back to would wipe it, which is the bug already fixed once for
+					// simple products a few lines below.
+					$erp7sync_variation_has_price = isset( $variation_data['price'] ) || isset( $variation_data['sale_price'] );
+					// And only when the shop lets an export change a price Odoo
+					// already holds. A template just created is exempt: its
+					// variants are new too, so there is nothing to preserve.
+					if ( $erp7sync_variation_has_price && ! $template_was_created
+						&& function_exists( 'erp7sync_export_updates_existing_price' )
+						&& ! erp7sync_export_updates_existing_price() ) {
+						$erp7sync_variation_has_price = false;
+					}
 					$variant_update_data = array(
 						'lst_price' => $variant_price,
 						$sku_field => $variation_sku,
 					);
+					if ( ! $erp7sync_variation_has_price ) {
+						unset( $variant_update_data['lst_price'] );
+					}
 					if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 						$multi_company = get_option( '_erp7sync_is_multi_company' );
 						if ( 1 == $multi_company ) {
@@ -9247,7 +9528,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					if ( ! is_wp_error( $update_result ) ) {
 						$this->logger->info( sprintf( '[Variant] Retry: updated variant %d with SKU "%s" and lst_price %.2f', $variation_id, $variation_sku, $variant_price ), 'api' );
-						if ( $variant_price > 0 ) {
+						// The pricelist price is the one Odoo charges, so it is held back
+						// whenever lst_price is: "Update price on existing products" off.
+						if ( $erp7sync_variation_has_price && $variant_price > 0 ) {
 							$this->update_variant_pricelist_item( $variation_id, $variant_price );
 						}
 						$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => absint( $variation_id ) );
@@ -9303,10 +9586,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
 							$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
 							$variation_price = ( $sale > 0 ) ? $sale : $regular;
+							// A variation carries a price only when the store exports prices.
+							// Absent means leave Odoo's price alone — the 0 that $regular falls
+							// back to would wipe it, which is the bug already fixed once for
+							// simple products a few lines below.
+							$erp7sync_variation_has_price = isset( $variation_data['price'] ) || isset( $variation_data['sale_price'] );
+							// And only when the shop lets an export change a price Odoo
+							// already holds. A template just created is exempt: its
+							// variants are new too, so there is nothing to preserve.
+							if ( $erp7sync_variation_has_price && ! $template_was_created
+								&& function_exists( 'erp7sync_export_updates_existing_price' )
+								&& ! erp7sync_export_updates_existing_price() ) {
+								$erp7sync_variation_has_price = false;
+							}
 							$variant_update_data = array(
 								'lst_price' => $variation_price,
 								$sku_field  => $variation_sku ? $variation_sku : '',
 							);
+							if ( ! $erp7sync_variation_has_price ) {
+								unset( $variant_update_data['lst_price'] );
+							}
 							if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 								$multi_company = get_option( '_erp7sync_is_multi_company' );
 								if ( 1 == $multi_company ) {
@@ -9320,7 +9619,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
 								$this->logger->info( sprintf( '[Variant] By-index: variant %d → SKU "%s", lst_price %s (woo_id %d)', $odoo_variant_id, $variation_sku, $variation_price, $woo_variation_id ), 'api' );
-								if ( $variation_price > 0 ) {
+								// The pricelist price is the one Odoo charges, so it is held back
+								// whenever lst_price is: "Update price on existing products" off.
+								if ( $erp7sync_variation_has_price && $variation_price > 0 ) {
 									$this->update_variant_pricelist_item( $odoo_variant_id, $variation_price );
 								}
 								$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => $odoo_variant_id );
@@ -9340,11 +9641,27 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
 							$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
 							$variation_price = ( $sale > 0 ) ? $sale : $regular;
+							// A variation carries a price only when the store exports prices.
+							// Absent means leave Odoo's price alone — the 0 that $regular falls
+							// back to would wipe it, which is the bug already fixed once for
+							// simple products a few lines below.
+							$erp7sync_variation_has_price = isset( $variation_data['price'] ) || isset( $variation_data['sale_price'] );
+							// And only when the shop lets an export change a price Odoo
+							// already holds. A template just created is exempt: its
+							// variants are new too, so there is nothing to preserve.
+							if ( $erp7sync_variation_has_price && ! $template_was_created
+								&& function_exists( 'erp7sync_export_updates_existing_price' )
+								&& ! erp7sync_export_updates_existing_price() ) {
+								$erp7sync_variation_has_price = false;
+							}
 							$woo_variation_id = isset( $variation_data['woo_id'] ) ? absint( $variation_data['woo_id'] ) : 0;
 							$variant_update_data = array(
 								'lst_price' => $variation_price,
 								$sku_field  => $variation_sku ? $variation_sku : '',
 							);
+							if ( ! $erp7sync_variation_has_price ) {
+								unset( $variant_update_data['lst_price'] );
+							}
 							if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 								$multi_company = get_option( '_erp7sync_is_multi_company' );
 								if ( 1 == $multi_company ) {
@@ -9358,7 +9675,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
 								$this->logger->info( sprintf( '[Variant] By-index: variant %d → SKU "%s", lst_price %.2f', $odoo_variant_id, $variation_sku, $variation_price ), 'api' );
-								if ( $variation_price > 0 ) {
+								// The pricelist price is the one Odoo charges, so it is held back
+								// whenever lst_price is: "Update price on existing products" off.
+								if ( $erp7sync_variation_has_price && $variation_price > 0 ) {
 									$this->update_variant_pricelist_item( $odoo_variant_id, $variation_price );
 								}
 								$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => $odoo_variant_id );
@@ -9411,11 +9730,35 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			
 			if ( $variant_id ) {
 				// Update simple product variant with SKU using mapping field; for variant set lst_price only.
-				$simple_price = isset( $product_data['price'] ) ? (float) $product_data['price'] : 0;
+				//
+				// Two things this read wrong, both found by exporting a real
+				// product and reading Odoo back.
+				//
+				// It took $product_data['price'] — the REGULAR price — so a
+				// product on sale at 150 with a regular price of 200 left the
+				// template at 150 and then had this line put it back to 200.
+				// lst_price on product.product is related to the template's
+				// list_price, so this write is the one that lands.
+				//
+				// And when the price has not changed since the last export,
+				// prepare_product_data() withholds it on purpose: this turned a
+				// missing key into (float) 0 and wrote a price of zero over
+				// whatever Odoo held. The field is omitted now, which is what
+				// "leave this to Odoo" has to mean.
+				$erp7sync_has_price = isset( $product_data['price'] ) || isset( $product_data['sale_price'] );
+				if ( $erp7sync_has_price && ! $template_was_created
+					&& function_exists( 'erp7sync_export_updates_existing_price' )
+					&& ! erp7sync_export_updates_existing_price() ) {
+					$erp7sync_has_price = false;
+					$this->logger->info( sprintf( 'Product %d: price left as Odoo has it — "Update price on existing products" is off', $product->get_id() ), 'api' );
+				}
+				$simple_price       = $erp7sync_has_price ? erp7sync_effective_export_price( $product_data ) : 0;
 				$variant_update_data = array(
-					'lst_price' => $simple_price,
-					'name'      => $name,
+					'name' => $name,
 				);
+				if ( $erp7sync_has_price ) {
+					$variant_update_data['lst_price'] = $simple_price;
+				}
 				$variant_update_data[ $sku_field ] = $sku;
 				
 				$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $product_data['variant_custom_fields'] ?? null, $product->get_id() );
@@ -9458,7 +9801,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$var_stock = isset( $var_data['stock_quantity'] ) ? absint( $var_data['stock_quantity'] ) : null;
 						$var_manage = isset( $var_data['manage_stock'] ) ? $var_data['manage_stock'] : false;
 						if ( $var_manage && $var_stock !== null ) {
-							$this->update_product_stock( $variation_result['variant_id'], $var_stock, $template_id );
+							$erp7sync_stock_result = $this->update_product_stock( $variation_result['variant_id'], $var_stock, $template_id );
+							// Said when it did not land, rather than reported as synced.
+							if ( is_wp_error( $erp7sync_stock_result ) ) {
+								$this->logger->warning( sprintf( '[Stock] Variation %1$d: stock %2$d was not written to Odoo — %3$s', (int) $var_data['woo_id'], $var_stock, $erp7sync_stock_result->get_error_message() ), 'product' );
+							}
 						} else {
 							// Sync 0 when variation manages stock but qty not set, so Odoo reflects WC
 							if ( $var_manage ) {
@@ -9582,6 +9929,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'quantity'    => $qty,
 		);
 		$created_id = $this->create_record( 'stock.quant', $create_payload );
+		// Odoo keeps no stock for a product without inventory tracking, and says
+		// so ("Quants cannot be created for consumables or services"). A
+		// template made before this was decided per variation is in that state,
+		// so it is switched to tracked once and the quant tried again (QA BUG-26).
+		if ( is_wp_error( $created_id ) && false !== stripos( $created_id->get_error_message(), 'consumable' ) ) {
+			$erp7sync_storable = $this->update_record( 'product.product', absint( $product_variant_id ), array( 'is_storable' => true ) );
+			if ( ! is_wp_error( $erp7sync_storable ) ) {
+				$this->logger->info( sprintf( '[Stock] Variant %d was not tracked in Odoo; inventory tracking switched on', $product_variant_id ), 'product' );
+				$created_id = $this->create_record( 'stock.quant', $create_payload );
+			}
+		}
 		if ( ! is_wp_error( $created_id ) ) {
 			$created_id = absint( $created_id );
 			$this->logger->info( sprintf( '[Stock] Success: created quant %d (quantity) for variant %d, qty %d', $created_id, $product_variant_id, $qty ), 'product' );
@@ -9955,6 +10313,130 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 		return $checksums;
+	}
+
+	/**
+	 * Odoo product.tag ids for these tag names, creating the ones that are new.
+	 *
+	 * Matched case-insensitively on the name, because "Gift Idea" in WooCommerce
+	 * and "gift idea" in Odoo are the same tag to everyone except a database.
+	 * One search for the whole set, then one create per genuinely new name.
+	 *
+	 * @param string[] $names Tag names from WooCommerce.
+	 * @return int[]|WP_Error Odoo product.tag ids.
+	 */
+	public function resolve_product_tag_ids( array $names ) {
+		$names = array_values( array_filter( array_map( 'trim', array_map( 'strval', $names ) ), 'strlen' ) );
+		if ( empty( $names ) ) {
+			return array();
+		}
+
+		$known = $this->product_tag_map();
+		if ( is_wp_error( $known ) ) {
+			return $known;
+		}
+
+		$ids = array();
+		foreach ( $names as $name ) {
+			$key = erp7sync_fm_lower( $name );
+			if ( isset( $known[ $key ] ) ) {
+				$ids[] = $known[ $key ];
+				continue;
+			}
+			$created = $this->create_record( 'product.tag', array( 'name' => $name ) );
+			if ( is_wp_error( $created ) ) {
+				// One tag that will not create must not fail the product: the
+				// rest of the export is still correct without it.
+				$this->logger->warning(
+					sprintf( 'Could not create Odoo product tag "%1$s": %2$s', $name, $created->get_error_message() ),
+					'product'
+				);
+				continue;
+			}
+			$known[ $key ] = (int) $created;
+			$ids[]         = (int) $created;
+			// Keep the cache in step so a later product in this same run reuses
+			// the tag instead of trying to create it again.
+			$this->erp7sync_tag_map = $known;
+		}
+
+		return array_values( array_unique( $ids ) );
+	}
+
+	/**
+	 * Odoo's whole product.tag table as lowercase name => id, once per request.
+	 *
+	 * Every tag, matched locally. Odoo's `in` operator is case-sensitive, so
+	 * asking for "summer" when Odoo holds "Summer" found nothing and the caller
+	 * dutifully created a second tag differing only in case. The tag table is
+	 * small; one read is cheaper than being wrong.
+	 *
+	 * Cached for the request because a dispatcher tick exports ten products in
+	 * one go and the answer cannot change between them: re-reading it per
+	 * product spent 1.4 Odoo calls per product — 8% of an export's entire call
+	 * budget — to be told the same thing ten times. Not cached longer than the
+	 * request, because another store sharing this Odoo may add a tag and a
+	 * stale map would create a duplicate, which is the bug this read exists to
+	 * prevent.
+	 *
+	 * @return array<string,int>|WP_Error
+	 */
+	private function product_tag_map() {
+		if ( null !== $this->erp7sync_tag_map ) {
+			return $this->erp7sync_tag_map;
+		}
+
+		$rows = $this->call_method(
+			'product.tag',
+			'search_read',
+			array(
+				array(),
+				array( 'fields' => array( 'id', 'name' ), 'limit' => 2000 ),
+			)
+		);
+		if ( is_wp_error( $rows ) ) {
+			// Not cached: a failed read must not become a permanent empty map
+			// for the rest of the request.
+			return $rows;
+		}
+
+		$known = array();
+		foreach ( (array) $rows as $row ) {
+			if ( isset( $row['id'], $row['name'] ) ) {
+				$known[ erp7sync_fm_lower( (string) $row['name'] ) ] = (int) $row['id'];
+			}
+		}
+
+		$this->erp7sync_tag_map = $known;
+
+		return $known;
+	}
+
+	/**
+	 * Tag names for these Odoo product.tag ids.
+	 *
+	 * @param int[] $ids Odoo product.tag ids.
+	 * @return string[]|WP_Error Names, in the order Odoo returned them.
+	 */
+	public function read_product_tag_names( array $ids ) {
+		$ids = array_values( array_unique( array_filter( array_map( 'absint', $ids ) ) ) );
+		if ( empty( $ids ) ) {
+			return array();
+		}
+
+		$rows = $this->call_method( 'product.tag', 'read', array( $ids, array( 'id', 'name' ) ) );
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		$names = array();
+		foreach ( (array) $rows as $row ) {
+			if ( ! empty( $row['name'] ) ) {
+				$names[] = (string) $row['name'];
+			}
+		}
+
+		return $names;
 	}
 
 	/**
@@ -10338,11 +10820,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$hash = md5( $image_b64 );
 			$prev = (string) get_post_meta( $product_id, '_odoo_image_hash', true );
 			if ( ! ( $prev && hash_equals( $prev, $hash ) && has_post_thumbnail( $product_id ) ) ) {
+				// Noted before the replacement: afterwards the product points at
+				// the new file and the old id is unrecoverable.
+				$erp7sync_prev_image = absint( get_post_thumbnail_id( $product_id ) );
 				$attach_id = erp7sync_sideload_base64_image( $image_b64, 'odoo-product-' . $template_id . '.jpg', $product_id, 'Odoo Product ' . $template_id );
 				if ( is_wp_error( $attach_id ) ) {
 					return $attach_id;
 				}
 				set_post_thumbnail( $product_id, $attach_id );
+				if ( function_exists( 'erp7sync_delete_replaced_product_image' ) ) {
+					erp7sync_delete_replaced_product_image( $product_id, $erp7sync_prev_image, (int) $attach_id );
+				}
 				update_post_meta( $product_id, '_odoo_image_hash', $hash );
 				$this->logger->activity(
 					sprintf( 'Product image imported: %1$s (WooCommerce #%2$d, Odoo template %3$d)', get_the_title( $product_id ), $product_id, $template_id ),
@@ -10975,7 +11463,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				continue;
 			}
 
-			$expected = absint( $this->expected_odoo_parent_for_woo_term( $term ) );
+			// Not absint(): that turns the "parent not mapped" answer of -1 into
+			// category 1. Unreachable here, because an unmapped term in the
+			// chain has already returned true above — but only by that
+			// invariant, so it is checked rather than relied on.
+			$expected = (int) $this->expected_odoo_parent_for_woo_term( $term );
+			if ( $expected < 0 ) {
+				return true;
+			}
 			$recorded = absint( get_term_meta( $tid, '_odoo_category_parent_id', true ) );
 			if ( $expected !== $recorded ) {
 				return true;
@@ -11096,7 +11591,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	protected function expected_odoo_parent_for_woo_term( $term ) {
 		$woo_parent = isset( $term->parent ) ? absint( $term->parent ) : 0;
 		if ( $woo_parent > 0 ) {
-			return $this->get_mapped_odoo_category_id( $woo_parent );
+			// -1, not 0, when the Woo parent has no Odoo category yet.
+			//
+			// Returning 0 said "top level", and the lookup key is name plus
+			// parent — so every unmapped child collapsed onto the same key as
+			// any other child of the same name under a different parent. A store
+			// with "Mujer / Camisetas" and "Hombre / Camisetas" had both of them
+			// resolve to one Odoo category and both stamped with its id, which
+			// is what let the import place products in the wrong one.
+			$erp7sync_parent = $this->get_mapped_odoo_category_id( $woo_parent );
+			return $erp7sync_parent > 0 ? $erp7sync_parent : -1;
 		}
 		return 0;
 	}
@@ -11114,6 +11618,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return 0;
 		}
 
+		// A negative expected parent means the Woo parent has no Odoo category
+		// yet, so where this one belongs is not known. Guessing "top level"
+		// collided it with same-named children of other parents; absint() would
+		// turn it into category 1, which is worse. Leave it for the next run,
+		// by which time the parent is mapped.
+		if ( (int) $expected_parent < 0 ) {
+			$this->logger->info(
+				sprintf(
+					'[Category] Skipped Woo category "%1$s" (%2$d): its parent has no Odoo category yet, so where it belongs is not known.',
+					isset( $term->name ) ? $term->name : '',
+					$term_id
+				),
+				'api'
+			);
+			return 0;
+		}
+
 		$expected_parent = absint( $expected_parent );
 		$stored          = $this->get_mapped_odoo_category_id( $term_id );
 		if ( $stored && isset( $this->erp7sync_odoo_categories_by_id[ $stored ] ) ) {
@@ -11122,6 +11643,20 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$stored_name   = isset( $row['name'] ) ? (string) $row['name'] : (string) $term->name;
 
 			if ( $actual_parent === $expected_parent ) {
+				// A category an older build created escaped ("Home &amp; Kitchen")
+				// is corrected when it is next used, not only when first matched:
+				// already-mapped categories were the ones still escaped in Odoo
+				// after the fix (QA retest #1).
+				$erp7sync_plain = html_entity_decode( (string) $term->name, ENT_QUOTES, 'UTF-8' );
+				if ( $stored_name !== $erp7sync_plain
+					&& html_entity_decode( $stored_name, ENT_QUOTES, 'UTF-8' ) === $erp7sync_plain ) {
+					$erp7sync_renamed = $this->update_record( 'product.category', $stored, array( 'name' => $erp7sync_plain ) );
+					if ( ! is_wp_error( $erp7sync_renamed ) ) {
+						$this->logger->info( sprintf( '[Category] Renamed Odoo category %1$d "%2$s" to "%3$s".', $stored, $stored_name, $erp7sync_plain ), 'api' );
+						$stored_name = $erp7sync_plain;
+						$this->erp7sync_odoo_categories_by_id[ $stored ]['name'] = $erp7sync_plain;
+					}
+				}
 				$this->persist_category_term_mapping( $term_id, $stored, $stored_name, $actual_parent );
 				return $stored;
 			}
@@ -11173,21 +11708,39 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
-		$key = $this->odoo_category_index_key( (string) $term->name, $expected_parent );
+		// WordPress stores a term name HTML-escaped ("Home &amp; Kitchen"), and
+		// that is how it reached Odoo (QA BUG-11). The name a person reads is the
+		// decoded one, and it is the one Odoo gets.
+		$erp7sync_term_name = html_entity_decode( (string) $term->name, ENT_QUOTES, 'UTF-8' );
+
+		$key = $this->odoo_category_index_key( $erp7sync_term_name, $expected_parent );
 		if ( isset( $this->erp7sync_odoo_categories_by_key[ $key ] ) ) {
 			$found = (int) $this->erp7sync_odoo_categories_by_key[ $key ];
 			$row   = isset( $this->erp7sync_odoo_categories_by_id[ $found ] ) ? $this->erp7sync_odoo_categories_by_id[ $found ] : array();
+			$erp7sync_found_name = isset( $row['name'] ) ? (string) $row['name'] : $erp7sync_term_name;
+			// One this plugin created escaped is put right while it is matched.
+			if ( $erp7sync_found_name !== $erp7sync_term_name
+				&& html_entity_decode( $erp7sync_found_name, ENT_QUOTES, 'UTF-8' ) === $erp7sync_term_name ) {
+				$erp7sync_renamed = $this->update_record( 'product.category', $found, array( 'name' => $erp7sync_term_name ) );
+				if ( ! is_wp_error( $erp7sync_renamed ) ) {
+					$this->logger->info( sprintf( '[Category] Renamed Odoo category %1$d "%2$s" to "%3$s".', $found, $erp7sync_found_name, $erp7sync_term_name ), 'api' );
+					$erp7sync_found_name = $erp7sync_term_name;
+					if ( isset( $this->erp7sync_odoo_categories_by_id[ $found ] ) ) {
+						$this->erp7sync_odoo_categories_by_id[ $found ]['name'] = $erp7sync_term_name;
+					}
+				}
+			}
 			$this->persist_category_term_mapping(
 				$term_id,
 				$found,
-				isset( $row['name'] ) ? (string) $row['name'] : (string) $term->name,
+				$erp7sync_found_name,
 				$expected_parent
 			);
 			return $found;
 		}
 
 		$vals = array(
-			'name' => sanitize_text_field( (string) $term->name ),
+			'name' => sanitize_text_field( $erp7sync_term_name ),
 		);
 		if ( $expected_parent > 0 ) {
 			$vals['parent_id'] = $expected_parent;
@@ -11209,11 +11762,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$this->erp7sync_odoo_categories_by_id[ $created ] = array(
 			'id'        => $created,
-			'name'      => (string) $term->name,
+			'name'      => $erp7sync_term_name,
 			'parent_id' => $expected_parent ? array( $expected_parent, '' ) : false,
 		);
 		$this->erp7sync_odoo_categories_by_key[ $key ] = $created;
-		$this->persist_category_term_mapping( $term_id, $created, (string) $term->name, $expected_parent );
+		$this->persist_category_term_mapping( $term_id, $created, $erp7sync_term_name, $expected_parent );
 		$this->logger->info( sprintf( '[Category] Created Odoo category %d "%s" (parent %d) for Woo term %d.', $created, $term->name, $expected_parent, $term_id ), 'api' );
 
 		return $created;
@@ -11234,6 +11787,38 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$odoo_parent_id = absint( $odoo_parent_id );
 		if ( ! $term_id || ! $odoo_id ) {
 			return;
+		}
+
+		// One Odoo category, one Woo term. Nothing used to enforce that, and the
+		// import reads this mapping to decide which term a product belongs in —
+		// so two terms holding the same id meant it could pick the wrong one.
+		// Reported by a store on 2.3.2: products in "Mujer / Chalecos" came back
+		// from every sync with "Calzado" attached as well, because both terms
+		// carried the same Odoo id and the older row won.
+		global $wpdb;
+		$erp7sync_others = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT term_id FROM {$wpdb->termmeta} WHERE meta_key = '_odoo_category_id' AND meta_value = %s AND term_id != %d",
+				$odoo_id,
+				$term_id
+			)
+		);
+		$erp7sync_others = array_values( array_filter( array_map( 'absint', (array) $erp7sync_others ) ) );
+		if ( ! empty( $erp7sync_others ) ) {
+			foreach ( $erp7sync_others as $erp7sync_other ) {
+				delete_term_meta( $erp7sync_other, '_odoo_category_id' );
+				unset( $this->erp7sync_term_odoo_cache[ $erp7sync_other ] );
+			}
+			$this->logger->warning(
+				sprintf(
+					'[Category] Odoo category %1$d was also recorded against Woo categor%2$s %3$s. Kept the mapping on %4$d and cleared the rest; a product import reads this to place products, and more than one owner let it choose wrongly.',
+					$odoo_id,
+					count( $erp7sync_others ) > 1 ? 'ies' : 'y',
+					implode( ', ', $erp7sync_others ),
+					$term_id
+				),
+				'api'
+			);
 		}
 
 		update_term_meta( $term_id, '_odoo_category_id', $odoo_id );
@@ -11298,7 +11883,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return string
 	 */
 	protected function odoo_category_index_key( $name, $parent ) {
-		return strtolower( trim( (string) $name ) ) . '|' . absint( $parent );
+		// Decoded, so "Home & Kitchen" in WooCommerce and an Odoo category saved
+		// earlier as "Home &amp; Kitchen" are the same category, not two.
+		return strtolower( trim( html_entity_decode( (string) $name, ENT_QUOTES, 'UTF-8' ) ) ) . '|' . absint( $parent );
 	}
 
 	/**

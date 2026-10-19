@@ -2502,6 +2502,12 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 	padding: 6px 16px;
 	transition: background-color .15s ease, color .15s ease;
 }
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab,
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab:hover,
+.wc-odoo-settings nav.erp7sync-subnav .nav-tab:focus {
+	/* These became real links when Orders and Customers got their own tabs. */
+	text-decoration: none;
+}
 .wc-odoo-settings nav.erp7sync-subnav .nav-tab:focus {
 	box-shadow: none;
 	outline: 2px solid #714B67;
@@ -3322,6 +3328,34 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
     flex: 1 1 220px;
     min-width: 0;
 }
+
+/* The result of a manual action, said next to the button that ran it.
+   "Imported nothing" is a real answer and gets its own colour: a merchant who
+   came here because a refund is missing should not read it as success. */
+.wc-odoo-settings .erp7sync-msg--ok,
+.wc-odoo-settings .erp7sync-msg--warn,
+.wc-odoo-settings .erp7sync-msg--error {
+    display: inline-block;
+    margin-left: 8px;
+    font-size: 13px;
+    line-height: 1.5;
+    /* A refusal can be a sentence, not a word. Without this it is one long line
+       inside a flex row that does not shrink, so the half that says what to do
+       next runs off the right of the card. */
+    flex: 1 1 260px;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+/* The row holding it has to be allowed to grow, or the message wraps inside a
+   column that is still only as wide as the button. */
+.wc-odoo-settings .erp7sync-manual-row__actions:has(.erp7sync-msg--error),
+.wc-odoo-settings .erp7sync-manual-row__actions:has(.erp7sync-msg--warn) {
+    flex: 1 1 320px;
+}
+.wc-odoo-settings .erp7sync-msg--ok { color: #1a7f37; }
+.wc-odoo-settings .erp7sync-msg--warn { color: #8a6100; }
+.wc-odoo-settings .erp7sync-msg--error { color: #b32d2e; }
 .wc-odoo-settings .erp7sync-manual-row__actions {
     display: inline-flex;
     align-items: center;

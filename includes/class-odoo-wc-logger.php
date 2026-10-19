@@ -616,6 +616,31 @@ class ERP7Sync_Logger {
 	const DEDUPE_OPTION = 'erp7sync_log_dedupe';
 
 	/**
+	 * Let this exact message be written again, even within the minute.
+	 *
+	 * For lines that close a run: two runs a few seconds apart end with the
+	 * same words, and the second one's verdict was dropped as a repeat, so the
+	 * log showed no end to it at all (QA 19 Oct).
+	 *
+	 * @param string $type    Log type.
+	 * @param string $context Log context.
+	 * @param string $message Message.
+	 * @return void
+	 */
+	public function allow_repeat( $type, $context, $message ) {
+		$key = md5( $type . '|' . $context . '|' . $message );
+		if ( wp_using_ext_object_cache() ) {
+			wp_cache_delete( $key, self::DEDUPE_GROUP );
+			return;
+		}
+		$marks = get_option( self::DEDUPE_OPTION, array() );
+		if ( is_array( $marks ) && isset( $marks[ $key ] ) ) {
+			unset( $marks[ $key ] );
+			update_option( self::DEDUPE_OPTION, $marks, false );
+		}
+	}
+
+	/**
 	 * Has this exact message been written in the last minute?
 	 *
 	 * Uses the object cache when one is persistent, so flood control costs no

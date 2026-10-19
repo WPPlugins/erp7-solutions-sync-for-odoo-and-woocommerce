@@ -295,10 +295,30 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 		return new WP_Error( 'product_not_found', __( 'WooCommerce product not found for template_id', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 	}
 
+	// A product the merchant excluded from Odoo sync is excluded here too.
+	//
+	// Reported from testing: "Exclude from Odoo sync" stopped the export but
+	// not the inventory/price import, so an excluded product's price was
+	// rewritten from 1499 to 1399 anyway. The checkbox reads as "leave this
+	// product alone", and a merchant who ticks it to protect a local price does
+	// not expect the other direction to overwrite it an hour later.
+	if ( function_exists( 'erp7sync_product_excluded_from_sync' ) && erp7sync_product_excluded_from_sync( $product ) ) {
+		return new WP_Error(
+			'product_excluded',
+			sprintf(
+				/* translators: %d: WooCommerce product id */
+				__( 'Product %d is excluded from Odoo sync; its stock and price were left alone.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$product->get_id()
+			)
+		);
+	}
+
 	// Backorder/manage stock settings.
 	$unified_settings    = get_option( 'erp7sync_integration_settings', array() );
 	$backorder_status    = $unified_settings['inventory_backorder_status'] ?? 'no';
 	$override_manage     = ( $unified_settings['stock_override_manage_stock'] ?? 'no' ) === 'yes';
+	// Read once: the two are mutually exclusive, and the helper enforces that.
+	$erp7sync_untracked  = function_exists( 'erp7sync_stock_untracked_mode' ) && erp7sync_stock_untracked_mode();
 	$skip_zero_qty       = ( $unified_settings['inventory_sync_skip_zero_qty'] ?? 'no' ) === 'yes';
 	$qty_available_value = isset( $odoo_data['qty_available'] ) ? floatval( $odoo_data['qty_available'] ) : null;
 
@@ -341,10 +361,18 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 				// never received a price at all.
 				$variant_qty = isset( $variant_data['qty_available'] ) ? floatval( $variant_data['qty_available'] ) : null;
 				if ( $update_stock && null !== $variant_qty && ! ( $skip_zero_qty && $variant_qty <= 0 ) ) {
-					$variation->set_manage_stock( true );
-					$variation->set_stock_quantity( $variant_qty );
-					if ( erp7sync_may_update_stock_status() ) {
+					if ( $erp7sync_untracked ) {
+						// No number, but availability still comes from Odoo —
+						// without this a variation that sold out there would
+						// stay purchasable here for ever.
+						$variation->set_manage_stock( false );
 						$variation->set_stock_status( $variant_qty > 0 ? 'instock' : 'outofstock' );
+					} else {
+						$variation->set_manage_stock( true );
+						$variation->set_stock_quantity( $variant_qty );
+						if ( erp7sync_may_update_stock_status() ) {
+							$variation->set_stock_status( $variant_qty > 0 ? 'instock' : 'outofstock' );
+						}
 					}
 				}
 
@@ -385,22 +413,80 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 	$erp7sync_skip_qty = ( $skip_zero_qty && null !== $qty_available_value && $qty_available_value <= 0 );
 	if ( $update_stock && null !== $qty_available_value && ! $erp7sync_skip_qty ) {
 		$qty = $qty_available_value;
-		if ( $override_manage ) {
-			$product->set_manage_stock( true );
-		}
-		$product->set_stock_quantity( $qty );
-		if ( erp7sync_may_update_stock_status() ) {
+		if ( $erp7sync_untracked ) {
+			// Availability only. The quantity is deliberately not written: the
+			// shop is not counting, so a number here would be a figure nothing
+			// maintains between syncs.
+			$product->set_manage_stock( false );
 			$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+		} else {
+			if ( $override_manage ) {
+				$product->set_manage_stock( true );
+			}
+			$product->set_stock_quantity( $qty );
+			if ( erp7sync_may_update_stock_status() ) {
+				$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+			}
 		}
 		if ( in_array( $backorder_status, array( 'no', 'notify', 'yes' ), true ) ) {
 			$product->set_backorders( $backorder_status );
 		}
 	}
 
-	if ( $update_price && isset( $odoo_data['list_price'] ) ) {
+	// A price of 0.00 from Odoo is never written, as for variations above. Odoo
+	// answers 0.00 for a product nobody priced, and for one a bad export zeroed:
+	// copying it set the shop's price to 0, so one manual "Import
+	// Inventories/Prices" could put a whole catalogue on sale for nothing. The
+	// WooCommerce price is left as it is and the skip is logged.
+	if ( $update_price && isset( $odoo_data['list_price'] ) && (float) $odoo_data['list_price'] <= 0 ) {
+		$erp7sync_had = (string) $product->get_regular_price( 'edit' );
+		if ( '' !== $erp7sync_had && (float) $erp7sync_had > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
+			$erp7sync_zero_log = new ERP7Sync_Logger();
+			$erp7sync_zero_log->warning(
+				sprintf(
+					'Product %1$d: Odoo has a price of 0.00, so the WooCommerce price %2$s was kept. Set the price in Odoo, or export it from WooCommerce.',
+					$product->get_id(),
+					$erp7sync_had
+				),
+				'inventory'
+			);
+		}
+	} elseif ( $update_price && isset( $odoo_data['list_price'] ) ) {
 		$product->set_regular_price( floatval( $odoo_data['list_price'] ) );
 		if ( isset( $odoo_data['sale_price'] ) && $odoo_data['sale_price'] > 0 ) {
 			$product->set_sale_price( floatval( $odoo_data['sale_price'] ) );
+		}
+
+		// Publish a product the import held back for want of a price.
+		//
+		// The import creates a new product as a draft when it has no price,
+		// because price arrives here rather than there. This is where it
+		// arrives, so this is where the product goes live. Only products
+		// carrying that marker: a draft the shop made itself is left alone.
+		if ( 'draft' === $product->get_status() && 'yes' === (string) $product->get_meta( '_erp7sync_awaiting_price' ) ) {
+			// The regular price, not get_price(): WooCommerce only derives the
+			// active price when the product is saved, so immediately after
+			// set_regular_price() get_price() still answers ''. Reading it here
+			// left the product a draft for ever.
+			// Above zero, not merely set: Odoo answers 0.00 for a product nobody
+			// has priced, and publishing on that put a free product on sale.
+			// It stays a draft until a real price arrives.
+			$erp7sync_now = $product->get_regular_price( 'edit' );
+			if ( '' !== $erp7sync_now && null !== $erp7sync_now && (float) $erp7sync_now > 0 ) {
+				$product->set_status( 'publish' );
+				$product->delete_meta_data( '_erp7sync_awaiting_price' );
+				if ( class_exists( 'ERP7Sync_Logger' ) ) {
+					$erp7sync_log = new ERP7Sync_Logger();
+					$erp7sync_log->info(
+						sprintf(
+							'Product %1$d published: it now has a price (%2$s) from Odoo.',
+							$product->get_id(),
+							$erp7sync_now
+						),
+						'inventory'
+					);
+				}
+			}
 		}
 	}
 
@@ -707,29 +793,46 @@ function erp7sync_process_product_import_queue_row( $row, $job_id = '' ) {
 	if ( $imported_id && function_exists( 'get_the_title' ) ) {
 		$erp7sync_item_name = (string) get_the_title( (int) $imported_id );
 	}
+	// What actually happened, when the import said. It returns a product id
+	// whether the product was created, updated or skipped, so "imported" was
+	// written for products nothing had been done to — including every product
+	// on a run with Update turned off.
+	$erp7sync_outcome = function_exists( 'erp7sync_last_import_outcome' )
+		? erp7sync_last_import_outcome( (int) $imported_id )
+		: '';
+	$erp7sync_verb = 'created' === $erp7sync_outcome
+		? __( 'created', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+		: ( 'updated' === $erp7sync_outcome
+			? __( 'updated', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			: ( 'skipped' === $erp7sync_outcome
+				? __( 'unchanged', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+				: __( 'imported', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+
 	erp7sync_log_item(
 		'product-import',
 		'' !== $erp7sync_item_name
-			/* translators: 1: product name, 2: WooCommerce product id */
-			? sprintf( __( 'Product import SUCCESS: %1$s (WooCommerce #%2$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_item_name, (string) $imported_id )
-			/* translators: %s: WooCommerce product id */
-			: sprintf( __( 'Product import SUCCESS: WooCommerce #%s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), (string) $imported_id ),
+			/* translators: 1: what happened (created/updated/unchanged), 2: product name, 3: WooCommerce product id */
+			? sprintf( __( 'Product import %1$s: %2$s (WooCommerce #%3$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_verb, $erp7sync_item_name, (string) $imported_id )
+			/* translators: 1: what happened, 2: WooCommerce product id */
+			: sprintf( __( 'Product import %1$s: WooCommerce #%2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_verb, (string) $imported_id ),
 		'success'
 	);
 	if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 		erp7sync_append_realtime_sync_log(
 			'' !== (string) $job_id
 				? sprintf(
-					/* translators: 1: template id, 2: wc product id, 3: job id */
-					__( 'Template %1$d: imported → WooCommerce #%2$s (job %3$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					/* translators: 1: template id, 2: what happened, 3: wc product id, 4: job id */
+					__( 'Template %1$d: %2$s → WooCommerce #%3$s (job %4$s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					$template_id,
+					$erp7sync_verb,
 					(string) $imported_id,
 					(string) $job_id
 				)
 				: sprintf(
-					/* translators: 1: template id, 2: wc product id */
-					__( 'Template %1$d: imported → WooCommerce #%2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					/* translators: 1: template id, 2: what happened, 3: wc product id */
+					__( 'Template %1$d: %2$s → WooCommerce #%3$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					$template_id,
+					$erp7sync_verb,
 					(string) $imported_id
 				),
 			'info'
@@ -916,10 +1019,27 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 
 			if ( $odoo_template_id ) {
 				update_post_meta( $product_id, '_odoo_product_id', (string) $odoo_template_id );
-			} elseif ( $odoo_product_id ) {
-				// Older service build: no template id available, keep the previous
-				// behaviour rather than storing nothing.
+			} elseif ( $odoo_product_id && ! array_key_exists( 'odoo_template_id', $data ) ) {
+				// Older service build: it does not send the key at all, so a
+				// product id is the only answer available and the previous
+				// behaviour is better than storing nothing.
+				//
+				// A CURRENT build that sends the key as null is saying something
+				// different — "the template lookup failed" — and taking its
+				// product id then is what filed 35 variant ids under the template
+				// key during a rate-limit storm. Leave the meta alone instead: a
+				// previously correct id survives, and a product that has none
+				// simply does not queue its extras.
 				update_post_meta( $product_id, '_odoo_product_id', (string) $odoo_product_id );
+			} elseif ( ! $odoo_template_id ) {
+				$erp7sync_logger = new ERP7Sync_Logger();
+				$erp7sync_logger->warning(
+					sprintf(
+						'Product export: no Odoo template id returned for WooCommerce #%d; leaving its mapping unchanged.',
+						$product_id
+					),
+					'product'
+				);
 			}
 
 			if ( $odoo_variant_id ) {
@@ -939,6 +1059,19 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			if ( '' !== $erp7sync_pending_hash ) {
 				update_post_meta( $product_id, '_erp7sync_export_hash', $erp7sync_pending_hash );
 				delete_post_meta( $product_id, '_erp7sync_export_hash_pending' );
+			}
+
+			// Same reasoning, per field: what Odoo has now accepted becomes the
+			// baseline that decides whether price and stock are worth sending
+			// again. Recorded here and not at dispatch — a failed export that
+			// marked a value "already sent" would withhold it next time and
+			// leave Odoo permanently behind.
+			if ( function_exists( 'erp7sync_remember_exported_values' ) ) {
+				$erp7sync_sent = get_post_meta( $product_id, '_erp7sync_export_sent_values', true );
+				if ( is_array( $erp7sync_sent ) && $erp7sync_sent ) {
+					erp7sync_remember_exported_values( $product_id, $erp7sync_sent );
+					delete_post_meta( $product_id, '_erp7sync_export_sent_values' );
+				}
 			}
 			if ( function_exists( 'erp7sync_queue_product_export_extras' ) ) {
 				$erp7sync_extras_tpl = absint( get_post_meta( $product_id, '_odoo_product_id', true ) );
@@ -1336,6 +1469,28 @@ function erp7sync_apply_customer_import_data( $partner_id, array $partner, array
 		if ( '' === $login || username_exists( $login ) ) {
 			$login = $login . '-' . $partner_id;
 		}
+		/**
+		 * The WordPress role an imported Odoo contact is created with.
+		 *
+		 * 'customer' is right for almost every store — it is what WooCommerce
+		 * gives a shopper who registers at checkout, and what its reports and
+		 * the Customers screen look for. A store with its own wholesale or B2B
+		 * role can change it here.
+		 *
+		 * Worth knowing before you do: customer EXPORT filters on role. A role
+		 * that is not ticked under "Customer roles to export" is one that never
+		 * travels back to Odoo, so changing this without changing that makes
+		 * the sync one-way.
+		 *
+		 * @param string $role       Role slug.
+		 * @param int    $partner_id Odoo partner id.
+		 * @param array  $partner    The partner record read from Odoo.
+		 */
+		$erp7sync_role = (string) apply_filters( 'erp7sync_import_customer_role', 'customer', $partner_id, $partner );
+		if ( '' === $erp7sync_role || ! wp_roles()->is_role( $erp7sync_role ) ) {
+			$erp7sync_role = 'customer';
+		}
+
 		$user_id = wp_insert_user(
 			array(
 				'user_login' => $login,
@@ -1343,7 +1498,7 @@ function erp7sync_apply_customer_import_data( $partner_id, array $partner, array
 				'user_pass'  => wp_generate_password( 20 ),
 				'first_name' => $first_name,
 				'last_name'  => $last_name,
-				'role'       => 'customer',
+				'role'       => $erp7sync_role,
 			)
 		);
 		if ( is_wp_error( $user_id ) ) {
@@ -1361,29 +1516,92 @@ function erp7sync_apply_customer_import_data( $partner_id, array $partner, array
 
 	$user_id = (int) $user_id;
 
-	// Pick the source for each WooCommerce address. Odoo's `type` on a child
-	// contact says what it is for: 'invoice' -> billing, 'delivery' -> shipping.
-	$invoice_src  = $partner;
-	$delivery_src = $partner;
-	foreach ( $children as $child ) {
-		if ( ! is_array( $child ) ) {
-			continue;
+	// Addresses are optional. A store whose customers enter their own at
+	// checkout does not want Odoo's copy written over them, and skipping this
+	// also skips a second Odoo call per contact — see the queue worker.
+	//
+	// The name and the billing email are not part of that choice: WooCommerce
+	// identifies a customer by email, and a customer with no name is not a
+	// usable record.
+	if ( 'no' !== erp7sync_get_setting( 'customer_import_addresses', 'yes' ) ) {
+		// Pick the source for each WooCommerce address. Odoo's `type` on a child
+		// contact says what it is for: 'invoice' -> billing, 'delivery' -> shipping.
+		//
+		// A partner can have several children of the same type — Odoo does not
+		// stop you, and anything that writes contacts back can add more. This
+		// used to keep whichever came last in the read, which is an arbitrary
+		// choice that on real data picked a stub over a full address: 993 of
+		// one store's 2,994 address children carry no country, and the import
+		// was selecting those and dropping the country for every customer.
+		//
+		// The fullest record wins instead, and the newest breaks a tie, because
+		// a later edit is more likely to be the one someone meant.
+		$invoice_src  = $partner;
+		$delivery_src = $partner;
+		$best         = array( 'invoice' => -1, 'delivery' => -1 );
+		$best_id      = array( 'invoice' => 0, 'delivery' => 0 );
+		foreach ( $children as $child ) {
+			if ( ! is_array( $child ) ) {
+				continue;
+			}
+			$type = isset( $child['type'] ) ? (string) $child['type'] : '';
+			if ( 'invoice' !== $type && 'delivery' !== $type ) {
+				continue;
+			}
+
+			$score = 0;
+			foreach ( array( 'street', 'street2', 'city', 'zip', 'phone', 'country_id', 'state_id' ) as $field ) {
+				if ( ! empty( $child[ $field ] ) ) {
+					$score++;
+				}
+			}
+			$child_id = isset( $child['id'] ) ? (int) $child['id'] : 0;
+
+			if ( $score > $best[ $type ] || ( $score === $best[ $type ] && $child_id > $best_id[ $type ] ) ) {
+				$best[ $type ]    = $score;
+				$best_id[ $type ] = $child_id;
+				if ( 'invoice' === $type ) {
+					$invoice_src = $child;
+				} else {
+					$delivery_src = $child;
+				}
+			}
 		}
-		$type = isset( $child['type'] ) ? (string) $child['type'] : '';
-		if ( 'invoice' === $type ) {
-			$invoice_src = $child;
-		} elseif ( 'delivery' === $type ) {
-			$delivery_src = $child;
+
+		erp7sync_write_customer_address( $user_id, 'billing', $invoice_src, $first_name, $last_name, $email );
+		erp7sync_write_customer_address( $user_id, 'shipping', $delivery_src, $first_name, $last_name, '' );
+	} else {
+		// Still the minimum WooCommerce needs to recognise the customer.
+		update_user_meta( $user_id, 'billing_email', $email );
+		update_user_meta( $user_id, 'billing_first_name', $first_name );
+		update_user_meta( $user_id, 'billing_last_name', $last_name );
+		$erp7sync_phone = isset( $partner['phone'] ) && $partner['phone'] ? sanitize_text_field( (string) $partner['phone'] ) : '';
+		if ( '' !== $erp7sync_phone ) {
+			update_user_meta( $user_id, 'billing_phone', $erp7sync_phone );
 		}
 	}
-
-	erp7sync_write_customer_address( $user_id, 'billing', $invoice_src, $first_name, $last_name, $email );
-	erp7sync_write_customer_address( $user_id, 'shipping', $delivery_src, $first_name, $last_name, '' );
 
 	update_user_meta( $user_id, '_erp7sync_partner_id', (string) $partner_id );
 	update_user_meta( $user_id, '_odoo_customer_id', (string) $partner_id );
 	update_user_meta( $user_id, '_erp7sync_imported', 'yes' );
 	update_user_meta( $user_id, '_erp7sync_synced_date', current_time( 'mysql' ) );
+
+	// Field mapping rules, Odoo -> WooCommerce. The one sync path that never
+	// applied a mapping: orders had it in both directions and customers only
+	// outbound, so a partner field mapped onto a customer went one way and
+	// never came back. Applied after the addresses above, so a rule can correct
+	// what the structured import wrote, and saved once.
+	if ( function_exists( 'erp7sync_fm_apply_import' ) && class_exists( 'WC_Customer' ) ) {
+		try {
+			$erp7sync_fm_customer = new WC_Customer( $user_id );
+		} catch ( Exception $e ) {
+			$erp7sync_fm_customer = null;
+		}
+		if ( $erp7sync_fm_customer && $erp7sync_fm_customer->get_id()
+			&& erp7sync_fm_apply_import( $erp7sync_fm_customer, $partner, 'res.partner', 'customer' ) > 0 ) {
+			$erp7sync_fm_customer->save();
+		}
+	}
 
 	return $user_id;
 }
@@ -1433,7 +1651,28 @@ function erp7sync_write_customer_address( $user_id, $prefix, array $src, $first_
 		return;
 	}
 
-	$code = array_search( $country, WC()->countries->get_countries(), true );
+	// Match on the ISO code, which both systems keep, not on the label, which
+	// they write differently. Odoo calls it "United Kingdom" and WooCommerce
+	// "United Kingdom (UK)", so comparing display names found nothing and threw
+	// away the country AND the state with it — 1,001 imported customers, not one
+	// country between them. The name is still tried, for an Odoo whose country
+	// list has been renamed.
+	$country_odoo_id = ( isset( $src['country_id'] ) && is_array( $src['country_id'] ) ) ? (int) $src['country_id'][0] : 0;
+	$code            = erp7sync_odoo_country_code( $country_odoo_id );
+
+	if ( ! $code ) {
+		$code = array_search( $country, WC()->countries->get_countries(), true );
+	}
+	if ( ! $code ) {
+		// "United Kingdom" against "United Kingdom (UK)": compare without the
+		// bracketed code WooCommerce appends to some of its labels.
+		foreach ( WC()->countries->get_countries() as $wc_code => $wc_name ) {
+			if ( 0 === strcasecmp( trim( preg_replace( '/\s*\([^)]*\)\s*$/', '', (string) $wc_name ) ), $country ) ) {
+				$code = $wc_code;
+				break;
+			}
+		}
+	}
 	if ( ! $code ) {
 		return;
 	}
@@ -1451,6 +1690,62 @@ function erp7sync_write_customer_address( $user_id, $prefix, array $src, $first_
 	if ( $state_code ) {
 		update_user_meta( $user_id, $prefix . '_state', $state_code );
 	}
+}
+
+/**
+ * The ISO code of an Odoo country, by its Odoo id.
+ *
+ * Odoo hands back `[id, "United Kingdom"]` on a partner and keeps the ISO code
+ * on res.country itself. WooCommerce indexes its own list by that code, so the
+ * code is the thing the two agree on — the labels are not.
+ *
+ * The whole list is read once and cached for a day: there are about 250 of
+ * them, they do not change, and a lookup per imported customer would be a
+ * second Odoo call on every contact.
+ *
+ * @param int $odoo_country_id Odoo res.country id.
+ * @return string Two-letter code, or '' when it cannot be resolved.
+ */
+function erp7sync_odoo_country_code( $odoo_country_id ) {
+	$odoo_country_id = (int) $odoo_country_id;
+	if ( $odoo_country_id < 1 ) {
+		return '';
+	}
+
+	static $map = null;
+	if ( null === $map ) {
+		$map = get_transient( 'erp7sync_odoo_country_codes' );
+		if ( ! is_array( $map ) ) {
+			$map = array();
+			if ( function_exists( 'erp7sync_make_api_json2' ) ) {
+				$api  = erp7sync_make_api_json2();
+				$rows = $api ? $api->search_read( 'res.country', array(), array( 'id', 'code' ), 500 ) : null;
+				if ( ! is_wp_error( $rows ) && is_array( $rows ) ) {
+					foreach ( $rows as $row ) {
+						if ( ! empty( $row['id'] ) && ! empty( $row['code'] ) ) {
+							$map[ (int) $row['id'] ] = strtoupper( (string) $row['code'] );
+						}
+					}
+					// Only cache a list that actually arrived. Caching an empty
+					// one would turn a single failed call into a day of
+					// addresses with no country.
+					if ( $map ) {
+						set_transient( 'erp7sync_odoo_country_codes', $map, DAY_IN_SECONDS );
+					}
+				}
+			}
+		}
+	}
+
+	$code = isset( $map[ $odoo_country_id ] ) ? $map[ $odoo_country_id ] : '';
+
+	// Only a code WooCommerce has is any use; an Odoo-only country would write
+	// a value its own address form would then reject.
+	if ( $code && function_exists( 'WC' ) && ! isset( WC()->countries->get_countries()[ $code ] ) ) {
+		return '';
+	}
+
+	return $code;
 }
 
 /**

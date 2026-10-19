@@ -175,6 +175,118 @@ class ERP7Sync_Order_Sync {
 	}
 
 	/**
+	 * Orders waiting for the end of the request before they are queued.
+	 *
+	 * @var int[]
+	 */
+	private static $queue_after_request = array();
+
+	/**
+	 * Queue an order for export once the request that created it has finished.
+	 *
+	 * An order is saved before it is complete. The REST API saves a new order,
+	 * then works out its totals, applies coupons and adds shipping, then saves
+	 * again; an admin building an order by hand does much the same. Queuing on
+	 * that first save exported an order with no discount line and shipping at
+	 * 0 — 75.87 in Odoo for a 123.28 order (QA BUG-06) — and nothing sent the
+	 * lines again. At shutdown the order is whole.
+	 *
+	 * @param int $order_id Order id.
+	 * @return void
+	 */
+	public function queue_order_after_request( $order_id ) {
+		$order_id = absint( $order_id );
+		if ( ! $order_id ) {
+			return;
+		}
+		// Asked now, not at shutdown: by then an order import has ended and
+		// would no longer say so.
+		if ( function_exists( 'erp7sync_order_export_blocked_reason' ) && '' !== erp7sync_order_export_blocked_reason( $order_id ) ) {
+			return;
+		}
+		if ( empty( self::$queue_after_request ) ) {
+			add_action( 'shutdown', array( $this, 'flush_queue_after_request' ), 5 );
+		}
+		self::$queue_after_request[ $order_id ] = $order_id;
+	}
+
+	/**
+	 * Orders waiting for the end of the request (for tests and diagnostics).
+	 *
+	 * @return int[]
+	 */
+	public static function orders_waiting_for_request_end() {
+		return array_values( self::$queue_after_request );
+	}
+
+	/**
+	 * Queue the orders the request created, now that they are complete.
+	 *
+	 * Each is read again: by now it may have been exported by a status hook,
+	 * moved to a status that is not exported, or still be a draft.
+	 *
+	 * @return void
+	 */
+	public function flush_queue_after_request() {
+		$order_ids                 = self::$queue_after_request;
+		self::$queue_after_request = array();
+		remove_action( 'shutdown', array( $this, 'flush_queue_after_request' ), 5 );
+
+		$allowed = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
+		$allowed = is_array( $allowed ) ? $allowed : array( 'processing', 'completed' );
+		foreach ( $order_ids as $order_id ) {
+			$order = wc_get_order( $order_id );
+			if ( ! $order ) {
+				continue;
+			}
+			$status = $order->get_status();
+			if ( in_array( $status, array( 'checkout-draft', 'auto-draft', 'draft' ), true ) || ! in_array( $status, $allowed, true ) ) {
+				continue;
+			}
+			if ( '' !== (string) erp7sync_get_order_meta( $order, '_erp7sync_order_id', true )
+				|| 'yes' === (string) erp7sync_get_order_meta( $order, '_erp7sync_synced', true ) ) {
+				continue;
+			}
+			$this->queue_order_for_sync( $order_id );
+		}
+	}
+
+	/**
+	 * Count a live order into the export run it lands in.
+	 *
+	 * Once per order per run: the same order can be queued twice (its status
+	 * hook and the end-of-request queue), and counting both read "1 exported,
+	 * 0 skipped or failed (of 2 total)".
+	 *
+	 * An order that starts a run starts the count from 0. The "exported"
+	 * counter is shared with the connector queue, which adds to it for every
+	 * order it exports, so a live order after three queued exports logged
+	 * "4 exported … (of 4 total)" (QA 19 Oct). An order that joins a run already
+	 * going — Export Orders, the schedule, another live order — is added to it.
+	 *
+	 * @param int $order_id WooCommerce order id.
+	 * @return void
+	 */
+	public static function count_order_into_export_run( $order_id ) {
+		$order_id = (int) $order_id;
+		$counted  = get_option( 'erp7sync_order_export_counted_ids', array() );
+		$counted  = is_array( $counted ) ? $counted : array();
+		if ( in_array( $order_id, $counted, true ) ) {
+			return;
+		}
+		$running = function_exists( 'erp7sync_order_export_running' ) && erp7sync_order_export_running();
+		if ( ! $running && empty( $counted ) ) {
+			update_option( 'erp7sync_order_export_count', 0 );
+			update_option( 'erp7sync_order_export_remaining', 0 );
+			update_option( 'erp7sync_order_export_successful', 0 );
+		}
+		$counted[] = $order_id;
+		update_option( 'erp7sync_order_export_counted_ids', $counted, false );
+		update_option( 'erp7sync_order_export_count', 1 + (int) get_option( 'erp7sync_order_export_count', 0 ) );
+		update_option( 'erp7sync_order_export_remaining', 1 + (int) get_option( 'erp7sync_order_export_remaining', 0 ) );
+	}
+
+	/**
 	 * Queue order for background sync
 	 *
 	 * @param int  $order_id          Order ID.
@@ -190,6 +302,16 @@ class ERP7Sync_Order_Sync {
 		$order_id = absint( $order_id );
 		if ( ! $order_id ) {
 			return;
+		}
+
+		// Never queue an order that came from Odoo and is not linked to it yet:
+		// that is how an imported order went back as a duplicate.
+		if ( function_exists( 'erp7sync_order_export_blocked_reason' ) ) {
+			$erp7sync_blocked = erp7sync_order_export_blocked_reason( $order_id );
+			if ( '' !== $erp7sync_blocked ) {
+				$this->logger->debug( "Order {$order_id} not queued for export: {$erp7sync_blocked}", 'order' );
+				return;
+			}
 		}
 
 		try {
@@ -406,6 +528,11 @@ class ERP7Sync_Order_Sync {
 
 			$processor = new ERP7Sync_Order_Export();
 			$processor->push_to_queue( $order_id );
+			// A live order is part of the run it lands in, so the closing line
+			// reads "1 exported … (of 1 total)".
+			if ( ! $for_address_update ) {
+				self::count_order_into_export_run( $order_id );
+			}
 			$processor->save()->dispatch();
 
 			$this->logger->debug( "Order {$order_id} queued for background sync" . ( $for_address_update ? ' (address update)' : '' ) . " (Status: {$order_status})", 'order' );
@@ -485,6 +612,17 @@ class ERP7Sync_Order_Sync {
 		}
 
 		$order_id = absint( $order_id );
+
+		// As in queue_order_for_sync(): an order from Odoo without its link is
+		// never exported. True, like the lock below, so callers count it as
+		// skipped rather than failed.
+		if ( function_exists( 'erp7sync_order_export_blocked_reason' ) ) {
+			$erp7sync_blocked = erp7sync_order_export_blocked_reason( $order_id );
+			if ( '' !== $erp7sync_blocked ) {
+				$this->logger->info( "Order {$order_id} not exported: {$erp7sync_blocked}", 'order' );
+				return true;
+			}
+		}
 
 		// Prevent multiple simultaneous sync attempts for the same order.
 		$sync_lock_key = 'erp7sync_order_sync_' . $order_id;
@@ -811,6 +949,33 @@ class ERP7Sync_Order_Sync {
 			return;
 		}
 
+		// Cancelling in WooCommerce can cancel the sale order in Odoo.
+		//
+		// Handled before the export-status gate below, because `cancelled` is
+		// deliberately not an export status: there is nothing to export, there
+		// is something to undo. Without this the two systems simply disagreed —
+		// the shop showed Cancelled while Odoo kept a confirmed, invoiced order
+		// that someone would go on to fulfil.
+		//
+		// Off by default. Cancelling a confirmed order is not reversible from
+		// here, and a shop that cancels routinely (fraud screening, address
+		// checks) may not want Odoo following every one of them.
+		if ( 'cancelled' === $new_status ) {
+			$this->maybe_cancel_odoo_order( $order_id );
+			return;
+		}
+
+		// Paying an invoice the order already has depends only on "mark invoice
+		// paid" for this status — not on the export statuses below, and not on
+		// what the status was before. Asked first, so neither gate can skip it.
+		if ( function_exists( 'erp7sync_pay_existing_invoice_for_status' ) ) {
+			$erp7sync_order_now = wc_get_order( $order_id );
+			if ( $erp7sync_order_now && absint( erp7sync_get_order_meta( $erp7sync_order_now, '_erp7sync_invoice_id', true ) ) > 0 ) {
+				$erp7sync_paid = erp7sync_pay_existing_invoice_for_status( $erp7sync_order_now, $new_status );
+				$this->logger->info( sprintf( 'Order %1$d → %2$s: invoice payment: %3$s', $order_id, $new_status, $erp7sync_paid['reason'] ), 'order' );
+			}
+		}
+
 		// Check allowed export statuses.
 		$allowed_statuses = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
 		if ( ! is_array( $allowed_statuses ) ) {
@@ -856,6 +1021,13 @@ class ERP7Sync_Order_Sync {
 		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
 			$this->debug_log( sprintf( '[ERP7 Sync] Order %d status changed to allowed status "%s", queuing for export', $order_id, $new_status ) );
 		}
+		// An order already in Odoo is not exported again — queuing it did
+		// nothing — but its new status may still want an invoice.
+		$erp7sync_existing = wc_get_order( $order_id );
+		if ( $erp7sync_existing && '' !== (string) erp7sync_get_order_meta( $erp7sync_existing, '_erp7sync_order_id', true ) ) {
+			$this->maybe_create_invoice_for_status_change( $erp7sync_existing, $new_status );
+			return;
+		}
 		$this->logger->debug( "Order {$order_id} status changed to allowed status '{$new_status}', queuing for background export", 'order' );
 		// Queue for background process so sync only runs in cron/export context, not inline on every status change.
 		$this->queue_order_for_sync( $order_id );
@@ -882,6 +1054,14 @@ class ERP7Sync_Order_Sync {
 		if ( 'yes' === $odoo_imported ) {
 			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Skipping invoice creation - order was imported from Odoo', $order_id ) );
 			$this->logger->info( sprintf( 'Order %d: Skipping invoice creation - order was imported from Odoo', $order_id ), 'order' );
+			return;
+		}
+
+		// An order invoiced earlier only needs its invoice paid, which is
+		// decided by "mark invoice paid", not by the statuses that create one.
+		if ( absint( erp7sync_get_order_meta( $order, '_erp7sync_invoice_id', true ) ) > 0 && function_exists( 'erp7sync_pay_existing_invoice_for_status' ) ) {
+			$erp7sync_paid = erp7sync_pay_existing_invoice_for_status( $order, $new_status );
+			$this->logger->info( sprintf( 'Order %1$d: invoice already in Odoo; payment for "%2$s": %3$s', $order_id, $new_status, $erp7sync_paid['reason'] ), 'order' );
 			return;
 		}
 		
@@ -1363,8 +1543,8 @@ class ERP7Sync_Order_Sync {
 					}
 
 					if ( in_array( $new_status, $allowed_statuses, true ) ) {
-						$this->logger->debug( sprintf( 'Order %d: First save detected with allowed status "%s" and not yet synced. Queuing for export.', $order_id, $new_status ), 'order' );
-						$this->queue_order_for_sync( $order_id );
+						$this->logger->debug( sprintf( 'Order %d: First save detected with allowed status "%s" and not yet synced. Queuing for export once the request has finished building it.', $order_id, $new_status ), 'order' );
+						$this->queue_order_after_request( $order_id );
 					}
 				}
 			}
@@ -1459,8 +1639,8 @@ class ERP7Sync_Order_Sync {
 						}
 
 						if ( in_array( $new_status, $allowed_statuses, true ) ) {
-							$this->logger->info( sprintf( 'Order %d: First save detected in check_status_change_after_save with allowed status "%s" and not yet synced. Queuing for export.', $order_id, $new_status ), 'order' );
-							$this->queue_order_for_sync( $order_id );
+							$this->logger->info( sprintf( 'Order %d: First save detected in check_status_change_after_save with allowed status "%s" and not yet synced. Queuing for export once the request has finished building it.', $order_id, $new_status ), 'order' );
+							$this->queue_order_after_request( $order_id );
 						}
 					}
 				}
@@ -1640,6 +1820,26 @@ class ERP7Sync_Order_Sync {
 	 * @param int $refund_id Refund ID.
 	 */
 	public function sync_order_refund( $order_id, $refund_id ) {
+		// A refund the IMPORT just created is not news for Odoo — Odoo is where
+		// it came from. Nothing checked, so an imported credit note was sent
+		// back as a new one: the order was credited twice in Odoo, once by the
+		// finance team and once by this.
+		//
+		// Two signals, because one is not enough. The depth counter covers the
+		// synchronous hook, which fires inside wc_create_refund() before the
+		// importer can mark anything. The marker covers a later pass over the
+		// same refund, where the counter is long gone — it was being written
+		// for exactly this and never read.
+		if ( function_exists( 'erp7sync_refund_export_suppressed' ) && erp7sync_refund_export_suppressed() ) {
+			$this->logger->debug( "Refund {$refund_id} came from Odoo, not exporting it back", 'order' );
+			return;
+		}
+		$erp7sync_refund = wc_get_order( $refund_id );
+		if ( $erp7sync_refund && 'yes' === (string) $erp7sync_refund->get_meta( '_erp7sync_refund_imported' ) ) {
+			$this->logger->info( "Refund {$refund_id} was imported from Odoo, skipping export back to Odoo", 'order' );
+			return;
+		}
+
 		$this->logger->info( "Order refund created for order {$order_id}, refund {$refund_id}", 'order' );
 
 		// Check if refund sync is enabled.
@@ -1938,7 +2138,12 @@ class ERP7Sync_Order_Sync {
 			$odoo_id
 		);
 
-		$label = '#' . $odoo_id;
+		// The order's name (S00015) where Odoo gave one: it is what people
+		// search Odoo for. The database id (#15) only when it did not.
+		$erp7sync_name = (string) ( function_exists( 'erp7sync_get_order_meta' )
+			? erp7sync_get_order_meta( $order, '_erp7sync_order_name', true )
+			: $order->get_meta( '_erp7sync_order_name', true ) );
+		$label = '' !== $erp7sync_name ? $erp7sync_name : '#' . $odoo_id;
 
 		if ( $url ) {
 			printf(
@@ -1952,5 +2157,104 @@ class ERP7Sync_Order_Sync {
 
 		// Odoo URL not configured: still show the id, just not as a link.
 		printf( '<span class="erp7sync-odoo-col" title="%s">%s</span>', esc_attr( $title ), esc_html( $label ) );
+	}
+
+	/**
+	 * Cancel this order's sale order in Odoo, when the shop asked for that.
+	 *
+	 * Deliberately quiet about the two cases that are not failures:
+	 *   - the order was never exported, so there is nothing to cancel;
+	 *   - Odoo already has it cancelled.
+	 *
+	 * And deliberately loud about the one that needs a person: a sale order
+	 * with a posted invoice cannot just be cancelled, because the invoice is a
+	 * legal document that has to be credited. The connector answers 409 for
+	 * that, and the reason is written to the order so whoever cancelled it can
+	 * see what still needs doing in Odoo.
+	 *
+	 * @param int $order_id WooCommerce order id.
+	 * @return void
+	 */
+	private function maybe_cancel_odoo_order( $order_id ) {
+		// Asked through the control a merchant can see: Cancelled among the
+		// statuses that are exported. order_cancel_in_odoo has no control on any
+		// settings screen, so it was 'no' on every store and a cancel in
+		// WooCommerce never reached Odoo, whatever the export statuses said
+		// (QA BUG-07). It still turns cancelling on where it was set.
+		$erp7sync_export_statuses = get_option( 'erp7sync_export_order_status', array( 'processing', 'completed' ) );
+		$erp7sync_cancel_selected = is_array( $erp7sync_export_statuses ) && in_array( 'cancelled', $erp7sync_export_statuses, true );
+		if ( ! $erp7sync_cancel_selected && 'yes' !== erp7sync_get_setting( 'order_cancel_in_odoo', 'no' ) ) {
+			return;
+		}
+
+		$order = wc_get_order( $order_id );
+		if ( ! $order ) {
+			return;
+		}
+
+		$odoo_order_id = absint( erp7sync_get_order_meta( $order, '_erp7sync_order_id', true ) );
+		if ( ! $odoo_order_id ) {
+			return; // never exported; nothing to undo
+		}
+
+		if ( ! function_exists( 'erp7sync_connector_request' ) ) {
+			return;
+		}
+
+		$response = erp7sync_connector_request(
+			'POST',
+			'/orders/' . $odoo_order_id . '/cancel',
+			array()
+		);
+
+		if ( is_wp_error( $response ) ) {
+			$this->logger->warning(
+				sprintf( 'Order %1$d: could not cancel Odoo sale order %2$d — %3$s', $order_id, $odoo_order_id, $response->get_error_message() ),
+				'order'
+			);
+			$order->add_order_note(
+				sprintf(
+					/* translators: 1: Odoo sale order id, 2: reason */
+					__( 'Odoo sale order %1$d was not cancelled: %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$odoo_order_id,
+					$response->get_error_message()
+				)
+			);
+			return;
+		}
+
+		$message = isset( $response['message'] ) ? (string) $response['message'] : '';
+
+		// erp7sync_connector_request() normalises every reply to
+		// { code, data, message }: there is no 'success' key to read. Testing
+		// one meant the check was always true, so a cancel that Odoo had
+		// carried out was logged as "Odoo refused", the order was noted as not
+		// cancelled, and _erp7sync_cancelled_in_odoo was never set. The HTTP
+		// code is what the rest of this plugin judges a connector reply by.
+		$erp7sync_code = isset( $response['code'] ) ? (int) $response['code'] : 0;
+		if ( 200 !== $erp7sync_code ) {
+			$this->logger->warning(
+				sprintf( 'Order %1$d: Odoo refused to cancel sale order %2$d — %3$s', $order_id, $odoo_order_id, $message ),
+				'order'
+			);
+			$order->add_order_note(
+				sprintf(
+					/* translators: %s: reason from Odoo */
+					__( 'Odoo did not cancel this order: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$message
+				)
+			);
+			return;
+		}
+
+		erp7sync_update_order_meta( $order, '_erp7sync_cancelled_in_odoo', 'yes' );
+		$this->logger->success(
+			sprintf( 'Order %1$d: Odoo sale order %2$d cancelled.', $order_id, $odoo_order_id ),
+			'order'
+		);
+		$erp7sync_data = isset( $response['data'] ) && is_array( $response['data'] ) ? $response['data'] : array();
+		if ( empty( $erp7sync_data['already_cancelled'] ) ) {
+			$order->add_order_note( $message ? $message : __( 'Cancelled in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
 	}
 }

@@ -76,7 +76,22 @@ class ERP7Sync_Product_Sync {
 		$this->api = new ERP7Sync_API();
 		$this->logger = new ERP7Sync_Logger();
 
-		if ( 'yes' === erp7sync_get_setting( 'auto_sync_products', 'no' ) ) {
+		// Saving a product sends it to Odoo only when the shop has asked for
+		// that specifically.
+		//
+		// "Enable Product Export" used to register these hooks itself, so the
+		// master switch for the feature was also a commitment to export on
+		// every single save. Anything that saves products in bulk — a CSV
+		// import, a bulk edit, another plugin — then produced one request to
+		// Odoo per product with no pacing, which is a burst the connector has
+		// to absorb and a likely source of the timeouts seen during imports.
+		//
+		// The master now means what it says: products may be exported. This
+		// decides whether a save is one of the things that exports them. Off by
+		// default, and subordinate — with export switched off entirely, saving a
+		// product sends nothing whatever this says.
+		if ( 'yes' === erp7sync_get_setting( 'auto_sync_products', 'no' )
+			&& 'yes' === erp7sync_get_setting( 'product_export_on_save', 'no' ) ) {
 			add_action( 'woocommerce_update_product', array( $this, 'sync_product_action' ), 10, 1 );
 			add_action( 'woocommerce_new_product', array( $this, 'sync_product_action' ), 10, 1 );
 		}
@@ -141,8 +156,29 @@ class ERP7Sync_Product_Sync {
 		if ( self::$importing ||
 			( function_exists( 'erp7sync_product_export_suppressed' ) && erp7sync_product_export_suppressed() ) ||
 			get_option( 'erp7sync_product_import_running', false ) ||
-			get_transient( 'erp7sync_import_in_progress' ) ) {
+			get_transient( 'erp7sync_import_in_progress' ) ||
+			// An order import creates products for lines it cannot match; those
+			// are Odoo's own and must not go back while it runs.
+			( function_exists( 'erp7sync_importing_orders' ) && erp7sync_importing_orders() > 0 ) ) {
 			$this->logger->debug( "Skipping product export for {$product_id} because import is running", 'product' );
+			return true;
+		}
+
+		// Excluded by the merchant: never leaves WooCommerce. Asked before the
+		// lock for the same reason the import check above is — answering the
+		// cheap question first saves two option writes per product.
+		if ( function_exists( 'erp7sync_product_export_excluded' ) && erp7sync_product_export_excluded( $product_id ) ) {
+			$this->logger->info( "Skipping product export for {$product_id}: excluded from export by its ID or category", 'product' );
+			return true;
+		}
+
+		// A placeholder the order import made for an Odoo product it had not
+		// imported is a partial copy of something Odoo already has. Exporting it
+		// created a second Odoo template from it (QA BUG-05: "Zip-Up Hoodie - L,
+		// Charcoal", SKU odoo-64). The queued export already refused these;
+		// the save hooks did not.
+		if ( function_exists( 'erp7sync_is_partial_order_import_product' ) && erp7sync_is_partial_order_import_product( $product_id ) ) {
+			$this->logger->info( "Skipping product export for {$product_id}: it is a placeholder from order import, already in Odoo", 'product' );
 			return true;
 		}
 
@@ -512,6 +548,41 @@ class ERP7Sync_Product_Sync {
 				return new WP_Error( 'excluded_category', __( 'Product excluded by category setting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
+			// …or tagged with something the store does not want. Read from the
+			// payload rather than from Odoo: this guard runs on the callback
+			// path, where another API call is the thing to avoid.
+			$erp7sync_tag_field = erp7sync_odoo_product_tag_field();
+			if ( ! empty( erp7sync_product_excluded_tags( 'import' ) ) && isset( $odoo_product_data[ $erp7sync_tag_field ] ) ) {
+				$erp7sync_incoming_tags = array();
+				foreach ( (array) $odoo_product_data[ $erp7sync_tag_field ] as $erp7sync_entry ) {
+					if ( is_array( $erp7sync_entry ) && isset( $erp7sync_entry[1] ) ) {
+						$erp7sync_incoming_tags[] = (string) $erp7sync_entry[1];
+					} elseif ( is_string( $erp7sync_entry ) ) {
+						$erp7sync_incoming_tags[] = $erp7sync_entry;
+					}
+				}
+				if ( erp7sync_product_tags_excluded( $erp7sync_incoming_tags, 'import' ) ) {
+					$this->logger->info(
+						sprintf( 'Product %1$d excluded: tagged %2$s in Odoo', $odoo_product_data['id'] ?? 0, implode( ', ', $erp7sync_incoming_tags ) ),
+						'product-import'
+					);
+					return new WP_Error( 'excluded_tag', __( 'Product excluded by the Odoo tag skip list', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				}
+			}
+
+			// …or named outright. Same last line of defence: a callback carries
+			// the product straight here without passing the filtered search, so
+			// a template the merchant excluded would otherwise arrive anyway.
+			$erp7sync_excluded_templates = erp7sync_product_import_excluded_template_ids();
+			$erp7sync_template_id        = isset( $odoo_product_data['id'] ) ? absint( $odoo_product_data['id'] ) : 0;
+			if ( $erp7sync_template_id && in_array( $erp7sync_template_id, $erp7sync_excluded_templates, true ) ) {
+				$this->logger->info(
+					sprintf( 'Product %d excluded: its Odoo template id is on the skip list', $erp7sync_template_id ),
+					'product-import'
+				);
+				return new WP_Error( 'excluded_template', __( 'Product excluded by the Odoo product ID skip list', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+
 			// Get SKU mapping setting (default_code or barcode).
 			$sku_mapping = erp7sync_get_setting( 'sku_mapping', 'default_code' );
 			$sku_field = ( 'barcode' === $sku_mapping ) ? 'barcode' : 'default_code';
@@ -575,11 +646,18 @@ class ERP7Sync_Product_Sync {
 						$odoo_id,
 						$sku_field
 					);
-					// Prevent duplicate error logging for the same product within 1 hour.
-					// Use shorter transient name and longer timeout to reduce database clutter.
+					// Counted, not shouted. A catalogue where 34 products have no
+					// barcode produced 34 FAILED lines on every run — one fixable
+					// cause with one answer, logged as if it were 34 unrelated
+					// failures. The run summary reports the total; the per-product
+					// line stays for anyone who needs to know which ones, at a
+					// level that does not read as a plugin fault.
+					if ( function_exists( 'erp7sync_count_import_outcome' ) ) {
+						erp7sync_count_import_outcome( 'no_sku' );
+					}
 					$error_log_key = 'odoo_err_' . $odoo_id;
 					if ( ! get_transient( $error_log_key ) ) {
-						$this->logger->error( $error_message, 'product-import' );
+						$this->logger->info( $error_message, 'product-import' );
 						set_transient( $error_log_key, true, 3600 ); // 1 hour
 					}
 					return new WP_Error( 'missing_sku', $error_message );
@@ -741,6 +819,9 @@ class ERP7Sync_Product_Sync {
 					sprintf( 'Product %d already exists and update is disabled', $existing_product_id ),
 					'product-import'
 				);
+				if ( function_exists( 'erp7sync_count_import_outcome' ) ) {
+					erp7sync_count_import_outcome( 'skipped', $existing_product_id );
+				}
 				$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id, $odoo_product_data );
 				return $existing_product_id;
 			}
@@ -778,6 +859,22 @@ class ERP7Sync_Product_Sync {
 							sprintf( 'Product %d: nothing this import would write has changed in Odoo — no WooCommerce update needed', $existing_product_id ),
 							'product-import'
 						);
+						if ( function_exists( 'erp7sync_count_import_outcome' ) ) {
+							erp7sync_count_import_outcome( 'skipped', $existing_product_id );
+						}
+						// The image is still asked about, because the fingerprint
+						// above deliberately does not include it: a base64 blob is
+						// expensive to hash and the image keeps its own checksum.
+						// That left the two halves each assuming the other looked —
+						// so a product whose only change in Odoo was its picture
+						// kept the old one for good. Verified against Odoo 20:
+						// replacing the image changed nothing until this ran.
+						//
+						// Cheap to call: it hashes the image it was handed and
+						// returns immediately when that matches what is stored.
+						if ( $include_images ) {
+							$this->maybe_set_featured_image_from_odoo( $existing_product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products );
+						}
 						$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id, $odoo_product_data );
 						return $existing_product_id;
 					}
@@ -825,13 +922,31 @@ class ERP7Sync_Product_Sync {
 			// merchant had set by hand in WooCommerce.
 
 			// Set description if included.
+			//
+			// Odoo keeps two of these and they are not interchangeable:
+			// `description` is the INTERNAL note, which staff use for picking
+			// instructions, supplier remarks and anything else nobody outside
+			// the company should read; `description_sale` is the text Odoo
+			// itself puts in front of customers on quotations and invoices.
+			//
+			// This imported the internal note into WooCommerce's long
+			// description — the main body of the public product page. Whatever
+			// was in Odoo's internal notes was published to the storefront, and
+			// nothing on either side said so.
+			//
+			// The customer-facing text is now what reaches the public page. A
+			// store that genuinely wants the internal note there can ask for it,
+			// which also restores exactly what this used to do.
 			if ( $include_description ) {
-				if ( isset( $odoo_product_data['description'] ) ) {
-					$product->set_description( wp_kses_post( $odoo_product_data['description'] ) );
+				$erp7sync_targets = erp7sync_import_description_targets(
+					$odoo_product_data,
+					'yes' === erp7sync_get_setting( 'product_import_internal_notes', 'no' )
+				);
+				if ( null !== $erp7sync_targets['long'] ) {
+					$product->set_description( wp_kses_post( $erp7sync_targets['long'] ) );
 				}
-
-				if ( isset( $odoo_product_data['description_sale'] ) ) {
-					$product->set_short_description( wp_kses_post( $odoo_product_data['description_sale'] ) );
+				if ( null !== $erp7sync_targets['short'] ) {
+					$product->set_short_description( wp_kses_post( $erp7sync_targets['short'] ) );
 				}
 			}
 
@@ -849,20 +964,78 @@ class ERP7Sync_Product_Sync {
 			// whatever the inventory sync or the merchant last set, and a
 			// catalogue re-import must not reset that to zero.
 			if ( ! $existing_product_id && ! $is_variable ) {
-				$product->set_manage_stock( true );
-				$product->set_stock_quantity( 0 );
-				$product->set_stock_status( 'outofstock' );
+				if ( function_exists( 'erp7sync_stock_untracked_mode' ) && erp7sync_stock_untracked_mode() ) {
+					// Odoo decides availability. Created untracked and out of
+					// stock, not in stock: an untracked product with no status
+					// is purchasable, and nothing has confirmed there is any of
+					// it yet. The first inventory sync sets the real status.
+					$product->set_manage_stock( false );
+					$product->set_stock_status( 'outofstock' );
+				} else {
+					$product->set_manage_stock( true );
+					$product->set_stock_quantity( 0 );
+					$product->set_stock_status( 'outofstock' );
+				}
 			}
 
 			// Set status.
 			$is_active = isset( $odoo_product_data['active'] ) ? (bool) $odoo_product_data['active'] : true;
-			$product->set_status( $is_active ? 'publish' : 'draft' );
+			$erp7sync_status = $is_active ? 'publish' : 'draft';
+
+			// A new product with no price is not published yet.
+			//
+			// Price belongs to the inventory and price sync, which runs on its
+			// own schedule — so a catalogue import put products on the
+			// storefront published, out of stock and with no price, and left
+			// them that way until the next price run. On a daily schedule that
+			// is a day of shop a customer can neither buy from nor judge.
+			//
+			// Held as a draft instead, and published by the price sync as soon
+			// as it has a price. Only ever on creation: a product the shop has
+			// already published is never unpublished by an import.
+			//
+			// And only when something will actually publish it later. The price
+			// sync is what does that, and "Update prices" is off by default —
+			// so holding a product back on a store that never runs it meant the
+			// whole imported catalogue sat in draft for good. That is worse
+			// than the problem: an unpriced product on the shelf is at least
+			// visible and fixable, an invisible one is neither. Reported after
+			// an import left every product a draft.
+			// Asked of the same helper the cron schedules by: "Update prices"
+			// alone is not enough, the inventory sync switch must be on too.
+			$erp7sync_price_sync_will_run = erp7sync_price_sync_will_run();
+			if ( ! $existing_product_id && ! $is_variable && 'publish' === $erp7sync_status
+				&& $erp7sync_price_sync_will_run ) {
+				$erp7sync_price_now = $product->get_price( 'edit' );
+				if ( '' === $erp7sync_price_now || null === $erp7sync_price_now ) {
+					$erp7sync_status = 'draft';
+					$product->update_meta_data( '_erp7sync_awaiting_price', 'yes' );
+					$this->logger->info(
+						sprintf(
+							'Product "%1$s" (Odoo %2$d) created as a draft: it has no price yet. The inventory and price sync publishes it once Odoo gives it one.',
+							isset( $odoo_product_data['name'] ) ? $odoo_product_data['name'] : '',
+							(int) $odoo_id
+						),
+						'product-import'
+					);
+				}
+			}
+
+			$product->set_status( $erp7sync_status );
 
 			// Save product.
+			$erp7sync_was_new = ! $existing_product_id;
 			$product_id = $product->save();
 
 			if ( ! $product_id ) {
 				return new WP_Error( 'save_failed', __( 'Failed to save product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+
+			// Recorded here rather than inferred later: this is the only place
+			// that knows whether a product was new, and the summary has been
+			// reporting completed queue rows as creations for want of it.
+			if ( function_exists( 'erp7sync_count_import_outcome' ) ) {
+				erp7sync_count_import_outcome( $erp7sync_was_new ? 'created' : 'updated', $product_id );
 			}
 
 			// Store Odoo product ID (template ID) - always set for parent products
@@ -891,6 +1064,11 @@ class ERP7Sync_Product_Sync {
 			// Additional Product Data: Images (featured image).
 			if ( $include_images ) {
 				$this->maybe_set_featured_image_from_odoo( $product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products );
+			}
+
+			// Tags: Odoo's, or the store's own additions, or both.
+			if ( function_exists( 'erp7sync_product_tag_sync_enabled' ) ) {
+				$this->import_product_tags( $product_id, $odoo_product_data );
 			}
 
 			// Handle categories if setting allows.
@@ -1081,12 +1259,18 @@ class ERP7Sync_Product_Sync {
 
 		$filename  = 'odoo-product-' . ( $odoo_id ? absint( $odoo_id ) : absint( $product_id ) ) . '.jpg';
 		$title     = 'Odoo Product ' . ( $odoo_id ? absint( $odoo_id ) : absint( $product_id ) );
+		// Noted before the replacement: afterwards the product points at the
+		// new file and the old id is unrecoverable.
+		$erp7sync_prev_image = absint( get_post_thumbnail_id( $product_id ) );
 		$attach_id = erp7sync_sideload_base64_image( $image_b64, $filename, $product_id, $title );
 		if ( is_wp_error( $attach_id ) ) {
 			return;
 		}
 
 		set_post_thumbnail( $product_id, $attach_id );
+		if ( function_exists( 'erp7sync_delete_replaced_product_image' ) ) {
+			erp7sync_delete_replaced_product_image( $product_id, $erp7sync_prev_image, (int) $attach_id );
+		}
 		update_post_meta( $product_id, '_odoo_image_hash', $hash );
 		update_post_meta( $product_id, '_erp7sync_image_checksum', $checksum );
 		if ( function_exists( 'erp7sync_product_import_image_field' ) ) {
@@ -1180,6 +1364,121 @@ class ERP7Sync_Product_Sync {
 		wp_remove_object_terms( $product_id, $default_id, 'product_cat' );
 		$this->logger->debug(
 			sprintf( 'Removed default category from product %d after assigning Odoo categories', $product_id ),
+			'product-import'
+		);
+	}
+
+	/**
+	 * Put Odoo's tags on the WooCommerce product.
+	 *
+	 * Odoo sends a many2many as a list of ids, or — when the read was asked for
+	 * details — as [id, name] pairs. Both shapes are accepted, so this works on
+	 * the callback path as well as the direct read.
+	 *
+	 * The field being absent means the import was not asked for tags, or this
+	 * Odoo has none: either way the product's existing WooCommerce tags are left
+	 * exactly as they are. An empty array is different — it means Odoo has this
+	 * product tagged with nothing, and the store should match.
+	 *
+	 * @param int   $product_id WooCommerce product id.
+	 * @param array $odoo_data  The template row from Odoo.
+	 * @return void
+	 */
+	private function import_product_tags( $product_id, $odoo_data ) {
+		$extra = function_exists( 'erp7sync_product_extra_tags' ) ? erp7sync_product_extra_tags( 'import' ) : array();
+		$sync  = erp7sync_product_tag_sync_enabled( 'import' );
+
+		// Nothing wanted in either sense: leave the product's tags alone.
+		if ( ! $sync && empty( $extra ) ) {
+			return;
+		}
+
+		$field = erp7sync_odoo_product_tag_field();
+		$have  = $sync && is_array( $odoo_data ) && array_key_exists( $field, $odoo_data );
+
+		// Only the store's own tags to add, so add them: appending leaves
+		// whatever the product already carries exactly where it is.
+		if ( ! $have ) {
+			if ( ! empty( $extra ) ) {
+				$this->apply_product_tags( $product_id, $extra, true );
+			}
+			return;
+		}
+
+		$raw   = $odoo_data[ $field ];
+		$names = array();
+		$ids   = array();
+
+		foreach ( (array) $raw as $entry ) {
+			if ( is_array( $entry ) && isset( $entry[1] ) ) {
+				$names[] = (string) $entry[1];
+			} elseif ( is_numeric( $entry ) ) {
+				$ids[] = (int) $entry;
+			} elseif ( is_string( $entry ) && '' !== trim( $entry ) ) {
+				$names[] = trim( $entry );
+			}
+		}
+
+		// Ids on their own need one read to become names.
+		if ( ! empty( $ids ) ) {
+			$api = function_exists( 'erp7sync_make_api_json2' ) ? erp7sync_make_api_json2() : null;
+			if ( $api && is_callable( array( $api, 'read_product_tag_names' ) ) ) {
+				$resolved = $api->read_product_tag_names( $ids );
+				if ( is_wp_error( $resolved ) ) {
+					$this->logger->warning(
+						sprintf( 'Product %1$d: could not read Odoo tag names — %2$s', $product_id, $resolved->get_error_message() ),
+						'product-import'
+					);
+					return;
+				}
+				$names = array_merge( $names, (array) $resolved );
+			} else {
+				return;
+			}
+		}
+
+		// Odoo's tags plus the store's own, as one set.
+		$this->apply_product_tags( $product_id, array_merge( $names, $extra ), false );
+	}
+
+	/**
+	 * Put a set of tag names on a product.
+	 *
+	 * @param int      $product_id WooCommerce product id.
+	 * @param string[] $names      Tag names.
+	 * @param bool     $append     True adds to what is there; false makes the
+	 *                             product's tags exactly this set.
+	 * @return void
+	 */
+	private function apply_product_tags( $product_id, array $names, $append ) {
+		// Unique by case, so "Summer" and "summer" do not become two terms.
+		$unique = array();
+		foreach ( $names as $name ) {
+			$name = trim( (string) $name );
+			$key  = erp7sync_fm_lower( $name );
+			if ( '' !== $name && ! isset( $unique[ $key ] ) ) {
+				$unique[ $key ] = $name;
+			}
+		}
+		$unique = array_values( $unique );
+
+		$result = wp_set_object_terms( $product_id, $unique, 'product_tag', (bool) $append );
+		if ( is_wp_error( $result ) ) {
+			$this->logger->warning(
+				sprintf( 'Product %1$d: could not set tags — %2$s', $product_id, $result->get_error_message() ),
+				'product-import'
+			);
+			return;
+		}
+
+		$this->logger->info(
+			sprintf(
+				'Product %1$d: %2$s %3$d tag(s) — %4$s',
+				$product_id,
+				$append ? 'added' : 'set to',
+				count( $unique ),
+				$unique ? implode( ', ', $unique ) : 'none'
+			),
 			'product-import'
 		);
 	}
@@ -1291,7 +1590,17 @@ class ERP7Sync_Product_Sync {
 			return;
 		}
 
-		// ✅ Append instead of overwrite
+		// Appended, so a category the shop added by hand is never wiped by a
+		// sync — but then nothing could ever be removed either, and a category
+		// this import got wrong stayed on the product for good. The reporter was
+		// correcting the same seven products after every sync.
+		//
+		// So the chain this import assigns is recorded, and the next one takes
+		// back only what it put there and no longer sends. A category added in
+		// WooCommerce is untouched because it was never in this list.
+		$previous = get_post_meta($product_id, '_erp7sync_assigned_cats', true);
+		$previous = is_array($previous) ? array_values(array_filter(array_map('absint', $previous))) : array();
+
 		$assign_result = wp_set_object_terms($product_id, $term_ids, 'product_cat', true);
 
 		if (is_wp_error($assign_result)) {
@@ -1301,6 +1610,22 @@ class ERP7Sync_Product_Sync {
 			);
 			return;
 		}
+
+		$stale = array_values(array_diff($previous, $term_ids));
+		if (!empty($stale)) {
+			wp_remove_object_terms($product_id, $stale, 'product_cat');
+			$this->logger->info(
+				sprintf(
+					'Removed categor%1$s this import had assigned and no longer sends from product %2$d: %3$s',
+					count($stale) > 1 ? 'ies' : 'y',
+					$product_id,
+					implode(', ', $stale)
+				),
+				'product-import'
+			);
+		}
+
+		update_post_meta($product_id, '_erp7sync_assigned_cats', $term_ids);
 
 		$this->remove_default_category_if_categorised($product_id, $term_ids);
 
@@ -1375,26 +1700,91 @@ class ERP7Sync_Product_Sync {
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Category lookup by Odoo ID term meta.
 
-		// 🔥 1. STRICT match by Odoo ID (safest)
+		// 1. Match by Odoo ID.
+		//
+		// This lookup is not scoped to the parent, and nothing keeps
+		// _odoo_category_id one-to-one, so more than one term can carry the
+		// same id. It used to take whichever row MySQL returned first — the
+		// oldest termmeta row — and then re-parent it.
+		//
+		// Reported by a store running 2.2.5 and still on 2.3.2: products in
+		// "Mujer / Chalecos" came out of every sync with "Calzado" attached as
+		// well, and products in "Hombre / Cortavientos" with "Camisetas". Same
+		// seven products, same wrong pairing, every run — because the row order
+		// never changes. In each case the wrong term was a SIBLING of the right
+		// one that happened to be older.
+		//
+		// The position in the chain is the thing that disambiguates, so it is
+		// used: a candidate sitting under the parent we are building under is
+		// the one meant. A single candidate in the wrong place is still moved,
+		// because that is the repair this branch exists for. Several candidates
+		// and none of them under the expected parent is genuine ambiguity: say
+		// so and let the name-and-parent match below decide.
 		if ($odoo_category_id > 0) {
-			$term_ids = $wpdb->get_col($wpdb->prepare(
+			$candidate_ids = $wpdb->get_col($wpdb->prepare(
 				"SELECT term_id FROM $wpdb->termmeta WHERE meta_key = '_odoo_category_id' AND meta_value = %s",
 				$odoo_category_id
 			));
 
-			foreach ($term_ids as $tid) {
+			$candidates = array();
+			foreach ($candidate_ids as $tid) {
 				$term = get_term($tid, 'product_cat');
 				if ($term && !is_wp_error($term)) {
+					$candidates[] = $term;
+				}
+			}
 
-					// ✅ Only update parent if safe
-					if ($parent_term_id > 0 && (int) $term->parent !== (int) $parent_term_id) {
-						wp_update_term($term->term_id, 'product_cat', [
-							'parent' => $parent_term_id
-						]);
-					}
+			$name_matches = static function ($term) use ($category_name) {
+				return 0 === strcasecmp(trim((string) $term->name), trim((string) $category_name));
+			};
 
+			// Name AND position: the only pair that identifies one category when
+			// the id does not. Both of the reporter's siblings sat under the
+			// expected parent, so the parent alone settled nothing.
+			foreach ($candidates as $term) {
+				if ($name_matches($term) && (int) $term->parent === (int) $parent_term_id) {
 					return (int) $term->term_id;
 				}
+			}
+
+			// Right name, wrong place: one category, filed somewhere else. Move
+			// it, which is the repair this branch was written for.
+			foreach ($candidates as $term) {
+				if ($name_matches($term)) {
+					if ($parent_term_id > 0 && (int) $term->parent !== (int) $parent_term_id) {
+						wp_update_term($term->term_id, 'product_cat', [
+							'parent' => $parent_term_id,
+						]);
+					}
+					return (int) $term->term_id;
+				}
+			}
+
+			// One candidate under a different name is a category renamed in
+			// Odoo — still the same record, so it is kept and moved if needed.
+			if (1 === count($candidates)) {
+				$term = $candidates[0];
+				if ($parent_term_id > 0 && (int) $term->parent !== (int) $parent_term_id) {
+					wp_update_term($term->term_id, 'product_cat', [
+						'parent' => $parent_term_id,
+					]);
+				}
+				return (int) $term->term_id;
+			}
+
+			if (count($candidates) > 1) {
+				$this->logger->warning(
+					sprintf(
+						'Category mapping is ambiguous: Odoo category %1$d is recorded against %2$d WooCommerce categories (%3$s). Matching "%4$s" by name under its parent instead. Run the category mapping repair to make this one-to-one.',
+						$odoo_category_id,
+						count($candidates),
+						implode(', ', array_map(static function ($t) {
+							return sprintf('%s (%d)', $t->name, $t->term_id);
+						}, $candidates)),
+						$category_name
+					),
+					'product-import'
+				);
 			}
 		}
 
@@ -2639,9 +3029,14 @@ class ERP7Sync_Product_Sync {
 			// inventory sync gives it a real figure; an existing one keeps
 			// whatever stock it already has.
 			if ( ! $existing_variation_id ) {
-				$variation->set_manage_stock( true );
-				$variation->set_stock_quantity( 0 );
-				$variation->set_stock_status( 'outofstock' );
+				if ( function_exists( 'erp7sync_stock_untracked_mode' ) && erp7sync_stock_untracked_mode() ) {
+					$variation->set_manage_stock( false );
+					$variation->set_stock_status( 'outofstock' );
+				} else {
+					$variation->set_manage_stock( true );
+					$variation->set_stock_quantity( 0 );
+					$variation->set_stock_status( 'outofstock' );
+				}
 			}
 
 			// Set status.

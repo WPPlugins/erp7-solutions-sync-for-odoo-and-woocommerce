@@ -208,7 +208,13 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 		$total = (int) get_option( 'erp7sync_order_export_count', 0 );
 		$successful = (int) get_option( 'erp7sync_order_export_successful', 0 );
 		$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
-		$skipped = $total - $successful - $remaining;
+		// These counters are shared: the connector queue adds to "successful",
+		// and a stop or reset puts the total back to 0 while orders can still
+		// finish. Subtracting them as they stood printed "1 exported, -1
+		// skipped or failed (of 0 total)" (QA BUG-16). A run covers at least
+		// what it exported, and nothing it skipped is negative.
+		$total   = max( $total, $successful + $remaining );
+		$skipped = max( 0, $total - $successful - $remaining );
 
 		erp7sync_set_order_export_running( false );
 		update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
@@ -229,8 +235,13 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 			false
 		);
 
-		// Reset successful count for next export.
+		// Reset the run's counters for the next one. The total was left behind,
+		// so a single live order later finished as "1 exported, 4 skipped or
+		// failed (of 5 total)" — the previous batch's total (QA 19 Oct).
 		update_option( 'erp7sync_order_export_successful', 0 );
+		update_option( 'erp7sync_order_export_count', 0 );
+		update_option( 'erp7sync_order_export_remaining', 0 );
+		delete_option( 'erp7sync_order_export_counted_ids' );
 
 		$this->logger->success(
 			sprintf(

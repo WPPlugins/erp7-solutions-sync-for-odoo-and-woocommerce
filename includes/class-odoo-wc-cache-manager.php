@@ -27,6 +27,11 @@ class ERP7Sync_Cache_Manager {
 	const CACHE_PREFIX = 'erp7sync_wc_cache_';
 
 	/**
+	 * Option holding type => expiry timestamp, written by set_data().
+	 */
+	const EXPIRY_OPTION = 'erp7sync_wc_cache_expiry';
+
+	/**
 	 * Available cache types
 	 *
 	 * @var array
@@ -37,15 +42,18 @@ class ERP7Sync_Cache_Manager {
 		'price_lists',
 		'currencies',
 		'sales_teams',
-		'cost_centers',
 		'tax_templates',
-		'territories',
-		'customer_groups',
 		'item_groups',
-		'uoms',
 		'fiscal_positions',
 		'journals',
 		'payment_terms',
+		// 'cost_centers', 'territories', 'customer_groups' and 'uoms' were
+		// listed here and nothing in the plugin ever read them. They are
+		// ERPNext vocabulary left over from the code this started as, and the
+		// only thing they did was appear on the Cache tab as data types to
+		// refresh — inviting an operator to fetch and clear things that do not
+		// exist for this integration. The fetchers stay on the API classes;
+		// only the cache registry stops advertising them.
 	);
 
 	/**
@@ -105,7 +113,20 @@ class ERP7Sync_Cache_Manager {
 		}
 
 		$cache_key = self::CACHE_PREFIX . $type;
-		return set_transient( $cache_key, $data, self::CACHE_EXPIRATION );
+		$stored    = set_transient( $cache_key, $data, self::CACHE_EXPIRATION );
+
+		// Our own note of when this expires, for the Cache tab. WordPress only
+		// writes a `_transient_timeout_` option when transients live in the
+		// database; with a persistent object cache there is none, and every
+		// type read as "Expired" however recently it was refreshed.
+		if ( $stored ) {
+			$expiry          = get_option( self::EXPIRY_OPTION, array() );
+			$expiry          = is_array( $expiry ) ? $expiry : array();
+			$expiry[ $type ] = time() + self::CACHE_EXPIRATION;
+			update_option( self::EXPIRY_OPTION, $expiry, false );
+		}
+
+		return $stored;
 	}
 
 	/**
@@ -127,9 +148,7 @@ class ERP7Sync_Cache_Manager {
 				'price_lists' => 'get_price_lists',
 				'currencies' => 'get_currencies',
 				'sales_teams' => 'get_sales_teams',
-				'cost_centers' => 'get_cost_centers',
 				'tax_templates' => 'get_tax_templates',
-				'territories' => 'get_territories',
 				'customer_groups' => 'get_customer_groups',
 				'item_groups' => 'get_item_groups',
 				'uoms' => 'get_uoms',
@@ -241,11 +260,16 @@ class ERP7Sync_Cache_Manager {
 	 */
 	public static function get_cache_status() {
 		$status = array();
+		$expiry = get_option( self::EXPIRY_OPTION, array() );
+		$expiry = is_array( $expiry ) ? $expiry : array();
 
 		foreach ( self::$cache_types as $type ) {
 			$cache_key = self::CACHE_PREFIX . $type;
 			$cached_data = get_transient( $cache_key );
-			$timeout = get_option( '_transient_timeout_' . $cache_key );
+			$timeout = (int) get_option( '_transient_timeout_' . $cache_key );
+			if ( ! $timeout && false !== $cached_data ) {
+				$timeout = isset( $expiry[ $type ] ) ? (int) $expiry[ $type ] : 0;
+			}
 
 			$status[ $type ] = array(
 				'exists' => false !== $cached_data,

@@ -33,6 +33,32 @@
 	var S = C.strings;
 	var uid = 0;
 
+	// The levels and models this tab offers come from the entity it is editing:
+	// Products has two of each, Orders and Customers one, so those selects are
+	// rendered but locked rather than inviting a choice that does not exist.
+	function defaultLevel() {
+		return ( C.levels && C.levels.length ) ? C.levels[ 0 ] : 'product';
+	}
+
+	function levelChoices() {
+		return ( C.levels || [ 'product' ] ).map( function ( level ) {
+			return [ level, S.levelLabels && S.levelLabels[ level ] ? S.levelLabels[ level ] : level ];
+		} );
+	}
+
+	function modelChoices() {
+		var seen = {};
+		var out = [];
+		( C.levels || [] ).forEach( function ( level ) {
+			var model = C.models && C.models[ level ];
+			if ( model && ! seen[ model ] ) {
+				seen[ model ] = true;
+				out.push( [ model, S.modelLabels && S.modelLabels[ model ] ? S.modelLabels[ model ] : model ] );
+			}
+		} );
+		return out.length ? out : [ [ 'product.template', 'product.template' ] ];
+	}
+
 	function esc( value ) {
 		return String( value === null || value === undefined ? '' : value ).replace( /[&<>"']/g, function ( c ) {
 			return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ c ];
@@ -360,7 +386,10 @@
 		if ( C.acfActive || r.wc_kind === 'acf' ) {
 			kinds.push( [ 'acf', S.kindAcf ] );
 		}
-		kinds.push( [ 'media', S.kindMedia ] );
+		// Only where there is somewhere to put an image: an order has none.
+		if ( S.hasMedia || r.wc_kind === 'media' ) {
+			kinds.push( [ 'media', S.kindMedia ] );
+		}
 		if ( r.wc_kind === 'fixed' ) {
 			kinds.push( [ 'fixed', S.kindFixed ] );
 		}
@@ -375,13 +404,13 @@
 		'</div>';
 		html += '<p class="erp7sync-fm-section">' + esc( S.wooCommerce ) + '</p>';
 		html += '<div class="erp7sync-fm-grid">' +
-			field( p + 'wc_level', S.wcLevel, selectEl( p + 'wc_level', 'wc_level', [ [ 'product', S.levelProduct ], [ 'variation', S.levelVariation ] ], r.wc_level ) ) +
+			field( p + 'wc_level', S.wcLevel, selectEl( p + 'wc_level', 'wc_level', levelChoices(), r.wc_level, levelChoices().length < 2 ) ) +
 			field( p + 'wc_kind', S.wcFieldType, selectEl( p + 'wc_kind', 'wc_kind', kinds, r.wc_kind ) ) +
 			wcFieldControl( r, p ) +
 		'</div>';
 		html += '<p class="erp7sync-fm-section">' + esc( S.odoo ) + '</p>';
 		html += '<div class="erp7sync-fm-grid">' +
-			field( p + 'odoo_model', S.odooModel, selectEl( p + 'odoo_model', 'odoo_model', [ [ 'product.template', S.modelTemplate ], [ 'product.product', S.modelVariant ] ], r.odoo_model, r.wc_level === 'variation' ) ) +
+			field( p + 'odoo_model', S.odooModel, selectEl( p + 'odoo_model', 'odoo_model', modelChoices(), r.odoo_model, modelChoices().length < 2 || r.wc_level === 'variation' ) ) +
 			field( p + 'odoo_kind', S.odooFieldType, selectEl( p + 'odoo_kind', 'odoo_kind', [ [ 'standard', S.odooKindStandard ], [ 'custom', S.odooKindCustom ] ], r.odoo_kind ) ) +
 			odooFieldControl( r, p ) +
 		'</div>';
@@ -478,10 +507,10 @@
 			id: 'new' + Date.now().toString( 36 ) + uid,
 			enabled: true,
 			direction: 'import',
-			wc_level: 'product',
+			wc_level: defaultLevel(),
 			wc_kind: 'meta',
 			wc_key: '',
-			odoo_model: 'product.template',
+			odoo_model: C.models[ defaultLevel() ],
 			odoo_field: '',
 			odoo_ttype: '',
 			condition: null
@@ -555,6 +584,7 @@
 		$.post( erp7sync_ajax.ajax_url, {
 			action: 'erp7sync_fm_save',
 			nonce: erp7sync_ajax.nonce,
+			entity: C.entity,
 			rules: JSON.stringify( state.rules.filter( complete ).map( strip ) )
 		} ).done( function ( res ) {
 			if ( res && res.success && res.data && Array.isArray( res.data.rules ) ) {
@@ -584,8 +614,8 @@
 		var value = el.type === 'checkbox' ? el.checked : el.value;
 		if ( key === 'wc_level' && r.wc_level !== value ) {
 			r.wc_key = '';
-			if ( value === 'variation' ) {
-				r.odoo_model = 'product.product';
+			if ( C.models[ value ] && C.models[ value ] !== r.odoo_model ) {
+				r.odoo_model = C.models[ value ];
 				r.odoo_field = '';
 				r.odoo_ttype = '';
 			}

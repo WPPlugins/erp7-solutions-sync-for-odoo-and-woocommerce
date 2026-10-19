@@ -223,6 +223,18 @@ abstract class ERP7Sync_API_Base {
 			$login_payload['odoo_plugin_version'] = ERP7SYNC_VERSION;
 		}
 		$login_payload = array_merge( $login_payload, $this->get_synced_count_payload() );
+		// The company the connector holds every Odoo call to (0: the Odoo
+		// user's default). Sent on every login, so a change reaches the
+		// connector with the next token.
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$login_payload['odoo_company_id'] = ERP7Sync_Company_Helper::get_restricted_company_id();
+		}
+		// Reported alongside the counts that already travel here, so support can
+		// answer "how was this store configured?" without site access. Redacted
+		// — see erp7sync_settings_for_support().
+		if ( function_exists( 'erp7sync_settings_for_support' ) ) {
+			$login_payload['plugin_settings'] = erp7sync_settings_for_support();
+		}
 
 		$this->logger->info( 'Attempting middleware login', 'api' );
 		$response = $this->post_auth_request( '/auth/login', $login_payload );
@@ -319,6 +331,12 @@ abstract class ERP7Sync_API_Base {
 			'webhook_secret'       => function_exists( 'erp7sync_ensure_order_sync_webhook_secret' ) ? erp7sync_ensure_order_sync_webhook_secret() : '',
 		);
 		$data = array_merge( $data, $this->get_synced_count_payload() );
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$data['odoo_company_id'] = ERP7Sync_Company_Helper::get_restricted_company_id();
+		}
+		if ( function_exists( 'erp7sync_settings_for_support' ) ) {
+			$data['plugin_settings'] = erp7sync_settings_for_support();
+		}
 
 		// Free tier: product sync without paid subscription (middleware may provision a free plan).
 		$plan_type = is_string( $forced_plan_type ) ? $forced_plan_type : '';
@@ -418,7 +436,7 @@ abstract class ERP7Sync_API_Base {
 			rtrim( $this->api_url, '/' ) . $endpoint,
 			array(
 				'headers' => array( 'Content-Type' => 'application/json' ),
-				'body'    => wp_json_encode( $payload ),
+				'body'    => erp7sync_json_encode( $payload ),
 				'timeout' => 30,
 			)
 		);
@@ -726,9 +744,68 @@ abstract class ERP7Sync_API_Base {
 			throw new Exception( esc_html( sprintf( __( 'Product %d has no name', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $product_id ) ) ); // phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
 		}
 
+		// A product with no SKU is not sent to Odoo.
+		//
+		// SKU is what the two systems match on — it becomes Odoo's Internal
+		// Reference (or Barcode, per the SKU mapping setting), and it is how a
+		// later export finds the record it already created instead of making a
+		// second one. Sending a blank left Odoo with a product nothing could be
+		// matched against.
+		//
+		// Variations were already refused for this reason, with the product and
+		// the remedy named. Templates were not, so the same store could export
+		// a SKU-less simple product while its SKU-less variations were skipped.
+		// This makes the rule one rule.
+		//
+		// Thrown rather than returned: both callers already catch, log and move
+		// to the next product, so one unidentifiable product does not stop a
+		// catalogue export.
 		$sku = $product->get_sku();
-		if ( empty( $sku ) ) {
-			$sku = '';
+		$sku = is_string( $sku ) ? trim( $sku ) : '';
+		if ( '' === $sku ) {
+			// A variable product is allowed no reference of its own.
+			//
+			// That is how Odoo holds them: the reference lives on each
+			// product.product, and the template commonly has none, because one
+			// field cannot stand for many variants. WooCommerce mirrors it —
+			// the parent is a container and each variation carries the SKU. So
+			// a missing parent SKU is normal here, not a mistake, and refusing
+			// it would reject correctly built catalogues.
+			//
+			// What is refused is a variable product where nothing underneath
+			// carries a reference either: then there is nothing for Odoo to
+			// match on at any level.
+			$erp7sync_child_has_sku = false;
+			if ( $product->is_type( 'variable' ) ) {
+				foreach ( $product->get_children() as $erp7sync_child_id ) {
+					$erp7sync_child = wc_get_product( $erp7sync_child_id );
+					if ( ! $erp7sync_child ) {
+						continue;
+					}
+					$erp7sync_child_sku = $erp7sync_child->get_sku();
+					$erp7sync_child_sku = is_string( $erp7sync_child_sku ) ? trim( $erp7sync_child_sku ) : '';
+					// Through the same filter the variation payload uses, so a
+					// store that supplies SKUs there is not refused here.
+					$erp7sync_child_sku = (string) apply_filters( 'erp7sync_variation_sku_for_export', $erp7sync_child_sku, $erp7sync_child, $product );
+					if ( '' !== trim( $erp7sync_child_sku ) ) {
+						$erp7sync_child_has_sku = true;
+						break;
+					}
+				}
+			}
+
+			if ( ! $erp7sync_child_has_sku ) {
+				// No quotes around the name on purpose: the message is escaped
+				// on the way out, and a product called WooCommerce "Gimme the
+				// Money" Zipper Hoodie would otherwise reach the log full of
+				// &quot;.
+				$erp7sync_reason = $product->is_type( 'variable' )
+					/* translators: 1: product name, 2: product ID. */
+					? __( 'Variable product %1$s (ID: %2$d) has no SKU and neither does any of its variations. Skipping from export. Add a SKU to each variation so Odoo has an Internal Reference to match on.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					/* translators: 1: product name, 2: product ID. */
+					: __( 'Product %1$s (ID: %2$d) has no SKU. Skipping from export. Add a SKU so Odoo has an Internal Reference to match on.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				throw new Exception( esc_html( sprintf( $erp7sync_reason, $product->get_name(), $product_id ) ) );
+			}
 		}
 
 		$stock_quantity = $product->get_stock_quantity();
@@ -745,23 +822,79 @@ abstract class ERP7Sync_API_Base {
 			'type' => sanitize_text_field( $product->get_type() ),
 		);
 
+		// Only when the store syncs inactive products, and only then, because
+		// this is the one key here that can archive something in Odoo. A store
+		// that never asked for it keeps the old behaviour exactly: nothing in
+		// the payload mentions `active`, so Odoo decides for itself.
+		if ( function_exists( 'erp7sync_sync_inactive_products' ) && erp7sync_sync_inactive_products( 'export' ) ) {
+			$product_data['active'] = ( 'publish' === $product->get_status() );
+		}
+
 		// Price and stock are opt-out, defaulting to 'yes': every store that
 		// predates these controls keeps exporting both exactly as before.
 		//
 		// Turned off, the keys are OMITTED rather than sent empty. Sending 0 would
 		// overwrite the Odoo value with zero, which is the opposite of "leave this
 		// field to Odoo" — and for stock that would zero real on-hand quantities.
+		//
+		// A field is also withheld when it has not changed in WooCommerce since
+		// this store last sent it. Pressing Update on an untouched product used
+		// to rewrite Odoo with whatever WooCommerce held — and what it held was
+		// stale, because the product import does not write price. The shop was
+		// overwriting Odoo with Odoo's own number, minus the updates it had
+		// never been told about.
+		$erp7sync_pid = (int) $product->get_id();
+		// What price and stock are now, sent or not. The export hash covers
+		// these rather than the payload's keys: the keys come and go with the
+		// baselines, so a product whose price had just been sent looked changed
+		// on the very next run, when the same price was left out.
+		$erp7sync_current = array();
 		if ( 'yes' === erp7sync_get_setting( 'product_export_price', 'yes' ) ) {
-			$product_data['price']      = erp7sync_format_price( $product->get_regular_price() );
-			$product_data['sale_price'] = erp7sync_format_price( $product->get_sale_price() );
+			$erp7sync_regular = erp7sync_format_price( $product->get_regular_price() );
+			$erp7sync_sale    = erp7sync_format_price( $product->get_sale_price() );
+			$erp7sync_current['price']      = $erp7sync_regular;
+			$erp7sync_current['sale_price'] = $erp7sync_sale;
+			if ( ! function_exists( 'erp7sync_export_value_changed' )
+				|| erp7sync_export_value_changed( $erp7sync_pid, 'price', $erp7sync_regular )
+				|| erp7sync_export_value_changed( $erp7sync_pid, 'sale_price', $erp7sync_sale ) ) {
+				// Sent together: a sale price without its regular price, or the
+				// reverse, is not a price Odoo can reason about.
+				$product_data['price']      = $erp7sync_regular;
+				$product_data['sale_price'] = $erp7sync_sale;
+			}
 		}
 
 		// manage_stock travels with the quantity: announcing "Woo manages stock"
 		// while never sending a quantity would leave Odoo expecting updates that
 		// never arrive.
 		if ( 'yes' === erp7sync_get_setting( 'product_export_stock', 'yes' ) ) {
-			$product_data['stock_quantity'] = absint( $stock_quantity );
-			$product_data['manage_stock']   = $product->get_manage_stock() ? true : false;
+			$erp7sync_qty = absint( $stock_quantity );
+			$erp7sync_current['stock_quantity'] = $erp7sync_qty;
+			$erp7sync_current['manage_stock']   = $product->get_manage_stock() ? true : false;
+			if ( ! function_exists( 'erp7sync_export_value_changed' )
+				|| erp7sync_export_value_changed( $erp7sync_pid, 'stock', $erp7sync_qty ) ) {
+				$product_data['stock_quantity'] = $erp7sync_qty;
+				$product_data['manage_stock']   = $product->get_manage_stock() ? true : false;
+			}
+		}
+
+		if ( function_exists( 'erp7sync_export_current_values' ) ) {
+			erp7sync_export_current_values( $erp7sync_pid, $erp7sync_current );
+		}
+
+		// Noted for the callback to promote once Odoo accepts the payload. Not
+		// written as the baseline here: an export that fails must not leave the
+		// shop believing those values are already in Odoo.
+		$erp7sync_sending = array();
+		if ( array_key_exists( 'price', $product_data ) ) {
+			$erp7sync_sending['price']      = $product_data['price'];
+			$erp7sync_sending['sale_price'] = isset( $product_data['sale_price'] ) ? $product_data['sale_price'] : '';
+		}
+		if ( array_key_exists( 'stock_quantity', $product_data ) ) {
+			$erp7sync_sending['stock'] = $product_data['stock_quantity'];
+		}
+		if ( $erp7sync_sending && $erp7sync_pid ) {
+			update_post_meta( $erp7sync_pid, '_erp7sync_export_sent_values', $erp7sync_sending );
 		}
 
 		// Tell the connector which Odoo records this product already is, so it can
@@ -788,6 +921,49 @@ abstract class ERP7Sync_API_Base {
 			$product_data['attributes'] = $this->prepare_attributes_data( $product );
 		}
 
+		// Product tags. Sent through the same custom_fields channel the connector
+		// writes onto product.template.
+		//
+		// Which Odoo command depends on what was asked for, and the difference is
+		// the whole point:
+		//
+		//   sync on  → 6 (replace). Odoo's tags become WooCommerce's, so removing
+		//              a tag in the shop removes it in Odoo.
+		//   sync off → 4 (link). Only the store's own extra tags are added, and
+		//              nothing Odoo already has is touched. Replacing here would
+		//              wipe tags the warehouse set, for a store that never asked
+		//              to sync tags at all.
+		if ( function_exists( 'erp7sync_product_tag_sync_enabled' ) && is_callable( array( $this, 'resolve_product_tag_ids' ) ) ) {
+			$erp7sync_tag_sync  = erp7sync_product_tag_sync_enabled( 'export' );
+			$erp7sync_tag_extra = function_exists( 'erp7sync_product_extra_tags' ) ? erp7sync_product_extra_tags( 'export' ) : array();
+			$erp7sync_tag_names = array();
+
+			if ( $erp7sync_tag_sync ) {
+				$erp7sync_own = wp_get_post_terms( $product_id, 'product_tag', array( 'fields' => 'names' ) );
+				if ( ! is_wp_error( $erp7sync_own ) ) {
+					$erp7sync_tag_names = (array) $erp7sync_own;
+				}
+			}
+			$erp7sync_tag_names = array_merge( $erp7sync_tag_names, $erp7sync_tag_extra );
+
+			if ( $erp7sync_tag_sync || ! empty( $erp7sync_tag_extra ) ) {
+				$erp7sync_tag_ids = $this->resolve_product_tag_ids( $erp7sync_tag_names );
+				if ( ! is_wp_error( $erp7sync_tag_ids ) ) {
+					if ( $erp7sync_tag_sync ) {
+						$erp7sync_command = array( array( 6, 0, array_map( 'intval', $erp7sync_tag_ids ) ) );
+					} else {
+						$erp7sync_command = array();
+						foreach ( $erp7sync_tag_ids as $erp7sync_tag_id ) {
+							$erp7sync_command[] = array( 4, (int) $erp7sync_tag_id );
+						}
+					}
+					if ( ! empty( $erp7sync_command ) ) {
+						$product_data['custom_fields'][ erp7sync_odoo_product_tag_field() ] = $erp7sync_command;
+					}
+				}
+			}
+		}
+
 		// Field mapping rules (Settings → Field mapping). Template rules go under
 		// custom_fields, which the connector writes onto product.template; a
 		// simple product's variant rules go under variant_custom_fields, written
@@ -800,7 +976,12 @@ abstract class ERP7Sync_API_Base {
 				array_flip( array_keys( $product_data ) )
 			);
 			if ( ! empty( $erp7sync_custom ) ) {
-				$product_data['custom_fields'] = $erp7sync_custom;
+				// Merge, never replace: the tag block above may already have put
+				// product_tag_ids here, and assigning would have thrown it away.
+				$product_data['custom_fields'] = array_merge(
+					isset( $product_data['custom_fields'] ) && is_array( $product_data['custom_fields'] ) ? $product_data['custom_fields'] : array(),
+					$erp7sync_custom
+				);
 			}
 			if ( ! $product->is_type( 'variable' ) ) {
 				$erp7sync_variant_custom = erp7sync_fm_export_fields( $product, 'product.product', 'product' );
@@ -823,6 +1004,12 @@ abstract class ERP7Sync_API_Base {
 		if ( ! is_a( $product, 'WC_Product_Variable' ) ) {
 			return array();
 		}
+
+		// Read once, not per variation: these are the same two settings the
+		// simple-product payload consults, and until now this path consulted
+		// neither.
+		$erp7sync_export_variation_price = 'yes' === erp7sync_get_setting( 'product_export_price', 'yes' );
+		$erp7sync_export_variation_stock = 'yes' === erp7sync_get_setting( 'product_export_stock', 'yes' );
 
 		$variations = array();
 		$children = $product->get_children();
@@ -953,13 +1140,30 @@ abstract class ERP7Sync_API_Base {
 			$formatted_price = erp7sync_format_price( $variation_regular_price );
 			$formatted_sale_price = erp7sync_format_price( $variation_sale_price );
 			
+			// Export Price and Export Stock apply here too.
+			//
+			// They did not: this path never read either setting, so a store that
+			// had turned Export Price off kept sending variation prices while
+			// its simple products withheld theirs. The settings quietly meant
+			// "simple products only", which is not what they say.
+			//
+			// Omitted rather than zeroed. The variant write treats a missing
+			// price as "leave Odoo's alone", and the stock write is gated on
+			// manage_stock, so dropping the keys is what "do not export this"
+			// has to mean.
 			$variation_data = array(
 				'woo_id' => $variation_id,
 				'sku' => sanitize_text_field( $variation_sku ),
-				'price' => $formatted_price,
-				'sale_price' => $formatted_sale_price,
-				'stock_quantity' => absint( $variation_stock ),
-				'manage_stock' => $variation->get_manage_stock() ? true : false,
+			);
+			if ( $erp7sync_export_variation_price ) {
+				$variation_data['price']      = $formatted_price;
+				$variation_data['sale_price'] = $formatted_sale_price;
+			}
+			if ( $erp7sync_export_variation_stock ) {
+				$variation_data['stock_quantity'] = absint( $variation_stock );
+				$variation_data['manage_stock']   = $variation->get_manage_stock() ? true : false;
+			}
+			$variation_data += array(
 				'attributes' => $variation_attributes,
 				'image_id' => $variation->get_image_id(),
 			);
@@ -1215,6 +1419,29 @@ abstract class ERP7Sync_API_Base {
 			}
 		}
 
+		// Field mapping rules, the same engine products use. Merged into the
+		// same key, after the older card's rows and never over a structured
+		// address field this method already computed.
+		if ( function_exists( 'erp7sync_fm_export_fields' ) && class_exists( 'WC_Customer' ) ) {
+			try {
+				$erp7sync_fm_customer = new WC_Customer( (int) $customer_id );
+			} catch ( Exception $e ) {
+				$erp7sync_fm_customer = null;
+			}
+			if ( $erp7sync_fm_customer && $erp7sync_fm_customer->get_id() ) {
+				$erp7sync_fm_fields = array_diff_key(
+					erp7sync_fm_export_fields( $erp7sync_fm_customer, 'res.partner', 'customer' ),
+					array_flip( array_keys( $customer_data ) )
+				);
+				if ( ! empty( $erp7sync_fm_fields ) ) {
+					$customer_data['custom_fields'] = array_merge(
+						isset( $customer_data['custom_fields'] ) && is_array( $customer_data['custom_fields'] ) ? $customer_data['custom_fields'] : array(),
+						$erp7sync_fm_fields
+					);
+				}
+			}
+		}
+
 		return $customer_data;
 	}
 
@@ -1233,6 +1460,16 @@ abstract class ERP7Sync_API_Base {
 		$order_id = $order->get_id();
 		if ( ! $order_id ) {
 			throw new Exception( esc_html__( 'Order ID is missing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// Both queued export paths build their payload here, so this is the last
+		// place an order from Odoo can be stopped from going back as a duplicate.
+		if ( function_exists( 'erp7sync_order_export_blocked_reason' ) ) {
+			$erp7sync_blocked = erp7sync_order_export_blocked_reason( $order );
+			if ( '' !== $erp7sync_blocked ) {
+				/* translators: %s: why the order is not exported */
+				throw new Exception( esc_html( sprintf( __( 'Not exported: %s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_blocked ) ) );
+			}
 		}
 
 		// Validate + choose emails for payload.
@@ -1393,10 +1630,13 @@ abstract class ERP7Sync_API_Base {
 					'sku' => sanitize_text_field( $item_sku_final ),
 					'quantity' => absint( $quantity ),
 					'price' => erp7sync_format_price( (float) $item->get_total() / max( 1, absint( $quantity ) ) ),
+					// The line's own price before any coupon. With the coupon sent as
+					// its own line, the connector prices the product line at this.
+					'price_before_discount' => erp7sync_format_price( (float) $item->get_subtotal() / max( 1, absint( $quantity ) ) ),
 					'regular_price' => erp7sync_format_price( $product_regular_price ),
 					'stock_quantity' => 0, // Unknown since product doesn't exist in WC.
 					'total' => erp7sync_format_price( $item->get_total() ),
-				);
+				) + erp7sync_order_line_tax_field( $item );
 				
 				continue; // Skip the rest of the loop since we've added the item.
 			}
@@ -1502,10 +1742,15 @@ abstract class ERP7Sync_API_Base {
 				'sku' => $product ? sanitize_text_field( $product->get_sku() ) : '',
 				'quantity' => absint( $quantity ),
 				'price' => erp7sync_format_price( (float) $item->get_total() / max( 1, absint( $quantity ) ) ), // Order line price (for order line creation).
+				// Before any coupon, and including a sale price: what the customer
+				// was charged for the line ahead of the discount line below. The
+				// product's catalogue regular_price is not that — it ignores a sale
+				// price and moves whenever the product is repriced.
+				'price_before_discount' => erp7sync_format_price( (float) $item->get_subtotal() / max( 1, absint( $quantity ) ) ),
 				'regular_price' => erp7sync_format_price( $product_regular_price ), // Product's regular price (for variant creation).
 				'stock_quantity' => absint( $product ? $product->get_stock_quantity() : 0 ), // Stock quantity for variant creation.
 				'total' => erp7sync_format_price( $item->get_total() ),
-			);
+			) + erp7sync_order_line_tax_field( $item );
 		}
 
 		$this->logger->info( sprintf( 'Order %d: Prepared %d valid line items out of %d total items', $order_id, count( $line_items ), $total_items_count ), 'api' );
@@ -1630,12 +1875,48 @@ abstract class ERP7Sync_API_Base {
 				'stock_quantity' => 0,
 				'total' => erp7sync_format_price( $shipping_total ),
 				'is_shipping' => true,
-			);
+			) + ( null === erp7sync_order_shipping_tax_rates( $order ) ? array() : array( 'tax_rates' => erp7sync_order_shipping_tax_rates( $order ) ) );
 		}
 
-		// Add discount as line item if default_discount_product is set and not mapping to product lines.
+		// The coupon as a line of its own, unless the store chose to take it off
+		// the product lines instead. With no discount product named, the line
+		// uses wc-discount, as the setting's help text says and as a direct
+		// export always has: previously this path sent no line at all, and the
+		// coupon reached Odoo only as cheaper product lines.
 		$discount_total = abs( (float) $order->get_total_discount() );
-		if ( $discount_total > 0 && ! empty( $order_default_discount_product ) ) {
+		// One line per VAT rate, each carrying its rate, so the coupon takes the
+		// tax down as it does in WooCommerce; a store without tax keeps one line.
+		$erp7sync_discount_groups = $discount_total > 0 && ! $order_map_discount_to_product_line_effective && function_exists( 'erp7sync_order_discount_by_rate' )
+			? erp7sync_order_discount_by_rate( $order )
+			: null;
+		if ( $erp7sync_discount_groups ) {
+			foreach ( $erp7sync_discount_groups as $erp7sync_group ) {
+				$line_items[] = array(
+					'product_id' => 0,
+					'product_template_id' => 0,
+					'odoo_variant_id' => 0,
+					'woo_product_id' => 0,
+					'woo_variation_id' => 0,
+					'variation_id' => 0,
+					'parent_id' => null,
+					'parent_name' => '',
+					'variation_attributes' => array(),
+					'all_parent_attributes' => array(),
+					'name' => count( $erp7sync_discount_groups ) > 1 && $erp7sync_group['rates']
+						/* translators: %s: VAT rate(s), e.g. 20% */
+						? sprintf( __( 'Discount (%s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), implode( ' + ', array_map( static function ( $r ) { return rtrim( rtrim( number_format( $r, 4, '.', '' ), '0' ), '.' ) . '%'; }, $erp7sync_group['rates'] ) ) )
+						: __( 'Discount', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'sku' => sanitize_text_field( '' !== $order_default_discount_product ? $order_default_discount_product : 'wc-discount' ),
+					'quantity' => 1,
+					'price' => erp7sync_format_price( -$erp7sync_group['amount'] ),
+					'regular_price' => erp7sync_format_price( -$erp7sync_group['amount'] ),
+					'stock_quantity' => 0,
+					'total' => erp7sync_format_price( -$erp7sync_group['amount'] ),
+					'is_discount' => true,
+					'tax_rates' => $erp7sync_group['rates'],
+				);
+			}
+		} elseif ( $discount_total > 0 && ! $order_map_discount_to_product_line_effective ) {
 			$line_items[] = array(
 				'product_id' => 0, // Will be resolved by connector server using default_discount_product.
 				'product_template_id' => 0,
@@ -1648,7 +1929,7 @@ abstract class ERP7Sync_API_Base {
 				'variation_attributes' => array(),
 				'all_parent_attributes' => array(),
 				'name' => __( 'Discount', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-				'sku' => sanitize_text_field( $order_default_discount_product ),
+				'sku' => sanitize_text_field( '' !== $order_default_discount_product ? $order_default_discount_product : 'wc-discount' ),
 				'quantity' => 1,
 				'price' => erp7sync_format_price( -$discount_total ), // Negative for discount.
 				'regular_price' => erp7sync_format_price( -$discount_total ),
@@ -1737,6 +2018,12 @@ abstract class ERP7Sync_API_Base {
 			'tax_total' => erp7sync_format_price( $order->get_total_tax() ),
 			'shipping_total' => erp7sync_format_price( $order->get_shipping_total() ),
 			'discount_total' => erp7sync_format_price( $discount_total ),
+			// The coupons used, so Odoo's order says which. The connector writes
+			// them on the order note; an older connector ignores the field.
+			'coupon_codes' => array_values( array_map( 'sanitize_text_field', (array) $order->get_coupon_codes() ) ),
+			// The customer's note from checkout. The connector has always read
+			// this field for the Odoo note; the plugin never sent it.
+			'customer_note' => sanitize_textarea_field( (string) $order->get_customer_note() ),
 			'sku_mapping' => sanitize_text_field( $sku_mapping ), // Pass SKU mapping setting to connector.
 			'line_items' => $line_items,
 			// Order settings.
@@ -1941,7 +2228,19 @@ abstract class ERP7Sync_API_Base {
 	 * @return array Formatted many2one array with id and name.
 	 */
 	protected function format_many2one_value( $value ) {
-		if ( is_array( $value ) && count( $value ) >= 2 ) {
+		// The same link also arrives as a record — {id, name} once this method
+		// has formatted it, {id, display_name} from some reads. Those have two
+		// entries and no key 0, so the pair check below took them, raised
+		// "Undefined array key 0" on live sites and returned id 0.
+		if ( is_array( $value ) && array_key_exists( 'id', $value ) ) {
+			$name = isset( $value['name'] ) ? $value['name'] : ( isset( $value['display_name'] ) ? $value['display_name'] : '' );
+			return array(
+				'id'   => absint( $value['id'] ),
+				'name' => sanitize_text_field( (string) $name ),
+			);
+		}
+
+		if ( is_array( $value ) && array_key_exists( 0, $value ) && array_key_exists( 1, $value ) ) {
 			return array(
 				'id'   => absint( $value[0] ),
 				'name' => sanitize_text_field( $value[1] ),
@@ -2172,7 +2471,13 @@ abstract class ERP7Sync_API_Base {
 			$this->logger->debug( 'Added sale_ok filter to product import conditions', 'api' );
 		}
 		if ( ! $has_active ) {
-			array_unshift( $normalized, array( 'active', '=', true ) );
+			// Which term depends on whether the store syncs archived products.
+			// Odoo hides archived records unless the domain mentions `active`,
+			// so "both" has to be said explicitly.
+			$erp7sync_active = function_exists( 'erp7sync_product_import_active_condition' )
+				? erp7sync_product_import_active_condition()
+				: array( 'active', '=', true );
+			array_unshift( $normalized, $erp7sync_active );
 			$this->logger->debug( 'Added active filter to product import conditions', 'api' );
 		}
 

@@ -70,7 +70,47 @@ class ERP7Sync_Customer_Sync {
 	 * @return void
 	 */
 	public function sync_customer_action( $customer_id ) {
+		// A user whose role is not exported is not a customer this flow serves,
+		// so it is passed over without a word. These hooks fire on every save of
+		// a WooCommerce customer — for an administrator in wp-admin that is every
+		// few seconds — and each one logged "not selected for export — skipping"
+		// into the customer export's log, where it read as a record the export
+		// had counted.
+		// Not even at debug level: on a store logging at Debug that line came
+		// back every few seconds, which is the noise this exists to stop.
+		if ( function_exists( 'erp7sync_customer_role_allowed' ) && ! erp7sync_customer_role_allowed( $customer_id ) ) {
+			return;
+		}
+
+		// On the storefront these hooks fire during checkout — a new account, the
+		// address saved with the order, the Store API persisting the customer —
+		// and sending the customer here made the shopper wait 15–30 seconds for
+		// Odoo (QA BUG-15). Queue it for the background worker instead, once
+		// however many hooks fire. wp-admin saves still go at once.
+		if ( ! is_admin() && ! wp_doing_cron() && $this->queue_customer_export( $customer_id ) ) {
+			return;
+		}
+
 		$this->sync_customer( $customer_id );
+	}
+
+	/**
+	 * Queue a customer for the background export, unless already queued.
+	 *
+	 * @param int $customer_id Customer ID.
+	 * @return bool True when the customer is (now) queued; false to send it now.
+	 */
+	private function queue_customer_export( $customer_id ) {
+		$customer_id = absint( $customer_id );
+		if ( ! $customer_id || ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+			return false;
+		}
+		$queue   = new ERP7Sync_Api_Queue();
+		$payload = array( 'customer_id' => $customer_id );
+		if ( method_exists( $queue, 'find_active_duplicate' ) && $queue->find_active_duplicate( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT, $payload ) ) {
+			return true;
+		}
+		return (bool) $queue->enqueue( ERP7Sync_Api_Queue::TYPE_CUSTOMER_EXPORT, $payload );
 	}
 
 	/**
@@ -97,6 +137,24 @@ class ERP7Sync_Customer_Sync {
 
 		if ( ! $customer_export_enabled ) {
 			$this->logger->info( "Customer export is disabled, skipping customer sync for customer {$customer_id}", 'customer' );
+			return false;
+		}
+
+		// "Only users with the selected roles are exported" — which was true of
+		// the manual and scheduled exports and not of this path, so a store that
+		// had selected no roles exported nothing in bulk while every customer
+		// created or edited went to Odoo one at a time. A registered user is
+		// checked against the list; a guest has no role and is governed by the
+		// guest switch instead.
+		if ( function_exists( 'erp7sync_customer_role_allowed' ) && ! erp7sync_customer_role_allowed( $customer_id ) ) {
+			$erp7sync_user       = get_userdata( $customer_id );
+			$erp7sync_user_roles = ( $erp7sync_user && is_array( $erp7sync_user->roles ) ) ? $erp7sync_user->roles : array();
+			$this->logger->info(
+				empty( $unified_settings['customer_export_roles'] )
+					? "No customer export roles are selected, skipping customer sync for customer {$customer_id}"
+					: sprintf( 'Customer %d has role(s) %s, which are not selected for export — skipping', $customer_id, implode( ', ', $erp7sync_user_roles ) ),
+				'customer'
+			);
 			return false;
 		}
 
@@ -206,6 +264,13 @@ class ERP7Sync_Customer_Sync {
 			if ( ! is_numeric( $customer_id ) || $customer_id <= 0 ) {
 				$results['skipped']++;
 				$this->logger->warning( "Skipped invalid customer ID: {$customer_id}", 'customer' );
+				continue;
+			}
+
+			// Skipped, not failed: a role the store does not export is a choice,
+			// not an error to report.
+			if ( function_exists( 'erp7sync_customer_role_allowed' ) && ! erp7sync_customer_role_allowed( $customer_id ) ) {
+				$results['skipped']++;
 				continue;
 			}
 
