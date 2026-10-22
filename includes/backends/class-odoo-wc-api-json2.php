@@ -2219,6 +2219,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'client_order_ref'   => $order_number, // What the connector path stamps; see find_existing_odoo_order_by_origin().
 			'state'              => $odoo_state, // Set state based on setting
 		);
+		// The team chosen under Sales Team Mapping. Only the connector path sent
+		// it, so orders exported from here landed in Odoo's default team.
+		$order_vals += $this->order_sales_team_vals( $unified_settings );
 		// The customer's note from checkout, then the coupons used, so whoever
 		// reads the order in Odoo sees both. Neither ever reached Odoo from this
 		// path (QA 19 Oct).
@@ -6033,6 +6036,24 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			)
 		);
 		return ! empty( $found );
+	}
+
+	/**
+	 * The sales team a new Odoo order goes to, as sale.order values.
+	 *
+	 * Empty when none is chosen, so Odoo picks its default as it always has.
+	 * The setting holds the team's id; an older store may hold a typed name,
+	 * which was never a team id and is not sent.
+	 *
+	 * @param array $settings Unified settings.
+	 * @return array
+	 */
+	protected function order_sales_team_vals( $settings ) {
+		$team = isset( $settings['order_sales_team'] ) ? trim( (string) $settings['order_sales_team'] ) : '';
+		if ( '' === $team || ! ctype_digit( $team ) || 0 === absint( $team ) ) {
+			return array();
+		}
+		return array( 'team_id' => absint( $team ) );
 	}
 
 	/**

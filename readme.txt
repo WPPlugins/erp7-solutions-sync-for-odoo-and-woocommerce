@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.3
+Stable tag: 2.3.4
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -175,6 +175,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 
 == Changelog ==
 
+= 2.3.4 =
+* Fixed - Orders sent to Odoo as they happen go into the sales team chosen under Sales Team Mapping. Only orders sent with Export Orders carried it; every other order landed in Odoo's default team, so a store that picked "Website" found its orders under "Sales" (or its translation). Orders already in Odoo keep their team, and with no team chosen Odoo still picks one
+
 = 2.3.3 =
 * Added - Customer import (Odoo → WooCommerce) has controls you can find. The flow existed but had no screen: its switch and frequency were on a tab that is not in the menu, there was no way to start it, and nothing said whether it had ever run. It now has a card on the Customers tab with a switch, a frequency, an Import Customers button and the time of the last run. Addresses are optional: off, only the name, email and phone come over and WooCommerce's own addresses are left alone. A run queues every customer Odoo has, instead of the same arbitrary 500 every time while the rest stayed unreachable. Contacts are read in batches rather than one at a time, so a thousand customers take a minute instead of eight. An Odoo too large for one run carries on from where it stopped. A run shows its progress and names each contact as it arrives — customer import was missing from the list the sync widget reads, so it reported nothing anywhere
 * Added - Field mapping for Orders and Customers. The tabs said "Coming soon" for something three-quarters built: the sync paths already applied a mapping and only the editor was missing. Order export, order import, customer export and customer import now all map custom fields
@@ -272,6 +275,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 For older releases, see the full changelog: https://plugins.svn.wordpress.org/erp7-solutions-sync-for-odoo-and-woocommerce/trunk/changelog.txt
 
 == Upgrade Notice ==
+
+= 2.3.4 =
+Orders sent to Odoo as they happen now go into the sales team you chose under Sales Team Mapping, instead of Odoo's default team.
 
 = 2.3.3 =
 Exported orders match WooCommerce — coupons, VAT per line, totals — Export Products no longer overwrites Odoo's prices or cost, and checkout no longer waits for Odoo. The first Export Products after updating sends each product once more.
