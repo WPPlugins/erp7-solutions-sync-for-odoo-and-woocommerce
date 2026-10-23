@@ -154,10 +154,18 @@ function erp7sync_settings_layout() {
 		'erp7sync_order_default_discount_product'         => __( 'Discount product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_map_discount_to_product_line'     => __( 'Discount the product lines instead', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_line_tax_from_wc'                 => __( 'VAT from WooCommerce on each line', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_tax_rate_map'                     => __( 'Odoo tax for each WooCommerce rate', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_map_to_single_customer'           => __( 'Map Orders to Single Odoo Customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_single_customer_type'             => __( 'Which orders to map to that customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_single_customer_email'            => __( 'Odoo Customer Email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_sales_team'                       => __( 'Sales Team Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_tracking_sync'                    => __( 'Send shipment tracking to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_tracking_source'                  => __( 'Tracking comes from', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_tracking_meta_keys'               => __( 'Custom tracking fields', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_tracking_note_line'               => __( 'Tracking as a note line', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_tracking_validate'                => __( 'Mark the Odoo delivery done', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_shipment_import'                  => __( 'Get shipping status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_shipment_complete'                => __( 'Complete shipped orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 	) );
 
 	$add( 'Orders', '', __( 'Import orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), array(

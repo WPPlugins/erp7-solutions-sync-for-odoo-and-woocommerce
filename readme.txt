@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.4
+Stable tag: 2.3.5
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -175,6 +175,14 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 
 == Changelog ==
 
+= 2.3.5 =
+* Added - Shipment tracking reaches Odoo. With "Send shipment tracking to Odoo" on (Orders tab, off by default), the tracking number and status a shipping plugin stores on an order go to that order's delivery in Odoo, with a note on the delivery and on the sales order naming the carrier, number and status. It reads WooCommerce Shipment Tracking, Advanced Shipment Tracking, AfterShip, YITH Order Tracking and Germanized, the fields many smaller plugins use, and any field you name under "Custom tracking fields"; the same number from two plugins is sent once. Only news is sent: a new number or a changed status. A private note on the WooCommerce order says what went where. "Tracking as a note line" also puts each new number on the Odoo sales order as a line. Where Odoo has no Delivery app the number goes in the delivery's notes. Needs the matching connector update
+* Added - "Get shipping status from Odoo" (Orders tab, off by default). Once an order's deliveries are validated in Odoo, the WooCommerce order gets their tracking numbers — through WooCommerce Shipment Tracking or Advanced Shipment Tracking when installed, otherwise in the order emails — and a note naming the delivery, and is marked Completed unless "Complete shipped orders" is off. Open orders are checked once an hour in one request. Needs the matching connector update
+* Added - "Mark the Odoo delivery done" (shown with shipment tracking, off by default). When every package on an order reports Delivered, the Odoo delivery is validated with its full quantities, once per order. This takes the stock out in Odoo. A delivery Odoo will not validate as it stands (a back order, lot or serial numbers) is left alone and the order notes why. Needs the matching connector update
+* Added - "Odoo tax for each WooCommerce rate" on the Orders tab: map each WooCommerce tax rate to the Odoo sales tax it means. Matching by percentage cannot tell two Odoo taxes of the same rate apart — goods and services both at 20%, a reverse-charge 0% — and took the first. A mapped rate gets the tax you chose on product, shipping and coupon discount lines; a rate left on "Match by rate", and every store that never fills the table, works as before. Needs the matching connector update
+* Added - A Health check under Health → Overview. One button checks the site address (HTTPS, not a local address), WordPress's scheduler, the OdooConnector service and, through it, Odoo access with your address, database and key, the chosen company, and whether results from Odoo can reach this site — and says how to fix each problem it finds. Needs the matching connector update; without it the Odoo checks show as not checked
+* Fixed - Export Orders respects the export date range. The scheduled export and live orders kept to it, but the Export Orders button queued every unsynced order, so orders outside the range were sent to Odoo anyway. The button now picks only orders dated in the range, and the queue checks the range before sending, so an order queued before the range was set is skipped too
+
 = 2.3.4 =
 * Fixed - Orders sent to Odoo as they happen go into the sales team chosen under Sales Team Mapping. Only orders sent with Export Orders carried it; every other order landed in Odoo's default team, so a store that picked "Website" found its orders under "Sales" (or its translation). Orders already in Odoo keep their team, and with no team chosen Odoo still picks one
 
@@ -275,6 +283,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 For older releases, see the full changelog: https://plugins.svn.wordpress.org/erp7-solutions-sync-for-odoo-and-woocommerce/trunk/changelog.txt
 
 == Upgrade Notice ==
+
+= 2.3.5 =
+Shipment tracking to Odoo, shipping status back from Odoo, a tax mapping for each WooCommerce rate, and a Health check that names each problem and its fix. All new options are off until you turn them on. Export Orders now keeps to the export date range.
 
 = 2.3.4 =
 Orders sent to Odoo as they happen now go into the sales team you chose under Sales Team Mapping, instead of Odoo's default team.

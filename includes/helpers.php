@@ -1447,6 +1447,107 @@ function erp7sync_wc_item_charged_rates( $item ) {
 }
 
 /**
+ * The store's own tax mapping: WooCommerce tax rate id => Odoo sales tax id.
+ *
+ * Matching by percentage cannot choose between two Odoo taxes with the same
+ * rate (goods and services both at 20%, a reverse-charge 0%), so a merchant
+ * can say which Odoo tax each WooCommerce rate means. Empty for every store
+ * that has not filled it in, which then matches by rate as before.
+ *
+ * @return array<int,int>
+ */
+function erp7sync_tax_rate_map() {
+	$raw = erp7sync_get_setting( 'order_tax_rate_map', array() );
+	$map = array();
+	foreach ( is_array( $raw ) ? $raw : array() as $rate_id => $tax_id ) {
+		if ( absint( $rate_id ) && absint( $tax_id ) ) {
+			$map[ absint( $rate_id ) ] = absint( $tax_id );
+		}
+	}
+	return $map;
+}
+
+/**
+ * The WooCommerce tax rate ids charged on an order item.
+ *
+ * @param WC_Order_Item $item Product, shipping or fee item.
+ * @return int[] Sorted, empty for an untaxed item.
+ */
+function erp7sync_wc_item_charged_rate_ids( $item ) {
+	if ( ! is_object( $item ) || ! method_exists( $item, 'get_taxes' ) ) {
+		return array();
+	}
+	$taxes = $item->get_taxes();
+	$ids   = array();
+	foreach ( ( isset( $taxes['total'] ) && is_array( $taxes['total'] ) ? $taxes['total'] : array() ) as $rate_id => $amount ) {
+		if ( '' === $amount || abs( (float) $amount ) < 0.00001 || ! absint( $rate_id ) ) {
+			continue;
+		}
+		$ids[] = absint( $rate_id );
+	}
+	$ids = array_values( array_unique( $ids ) );
+	sort( $ids );
+	return $ids;
+}
+
+/**
+ * The Odoo taxes the store mapped a set of WooCommerce rates to.
+ *
+ * All or nothing: when one of the rates has no mapping the line is matched by
+ * rate as before, rather than getting part of its tax.
+ *
+ * @param int[] $rate_ids WooCommerce tax rate ids.
+ * @return int[]|null Null when nothing applies.
+ */
+function erp7sync_mapped_tax_ids_for_rates( $rate_ids ) {
+	$map = erp7sync_tax_rate_map();
+	if ( empty( $map ) || empty( $rate_ids ) ) {
+		return null;
+	}
+	$ids = array();
+	foreach ( (array) $rate_ids as $rate_id ) {
+		if ( ! isset( $map[ absint( $rate_id ) ] ) ) {
+			return null;
+		}
+		$ids[] = $map[ absint( $rate_id ) ];
+	}
+	return array_values( array_unique( $ids ) );
+}
+
+/**
+ * The mapped Odoo taxes for an exported order line, sent beside its rates.
+ *
+ * Only where the rates themselves are sent ("VAT from WooCommerce on each
+ * line"), so turning the setting off still leaves Odoo choosing the tax.
+ *
+ * @param WC_Order_Item $item Order item.
+ * @return int[]|null
+ */
+function erp7sync_order_item_mapped_tax_ids( $item ) {
+	if ( ! erp7sync_order_line_tax_from_wc() ) {
+		return null;
+	}
+	return erp7sync_mapped_tax_ids_for_rates( erp7sync_wc_item_charged_rate_ids( $item ) );
+}
+
+/**
+ * The mapped Odoo taxes for an order's shipping, as for a line.
+ *
+ * @param WC_Order $order Order.
+ * @return int[]|null
+ */
+function erp7sync_order_shipping_mapped_tax_ids( $order ) {
+	if ( ! erp7sync_order_line_tax_from_wc() || ! is_object( $order ) ) {
+		return null;
+	}
+	$rate_ids = array();
+	foreach ( $order->get_items( 'shipping' ) as $shipping_item ) {
+		$rate_ids = array_merge( $rate_ids, erp7sync_wc_item_charged_rate_ids( $shipping_item ) );
+	}
+	return erp7sync_mapped_tax_ids_for_rates( array_values( array_unique( $rate_ids ) ) );
+}
+
+/**
  * An order's coupon discount, split by the VAT rate of the lines it came off.
  *
  * WooCommerce takes a coupon off each line before tax, so the tax goes down
@@ -1455,7 +1556,7 @@ function erp7sync_wc_item_charged_rates( $item ) {
  * carrying that rate, takes the tax down by what WooCommerce took off.
  *
  * @param WC_Order $order Order.
- * @return array<int,array{rates:float[],amount:float}>|null Null when the
+ * @return array<int,array{rates:float[],amount:float,odoo_tax_ids?:int[]}>|null Null when the
  *         store does not calculate tax: one untaxed line is right then.
  */
 function erp7sync_order_discount_by_rate( $order ) {
@@ -1468,10 +1569,14 @@ function erp7sync_order_discount_by_rate( $order ) {
 		if ( $off < 0.005 ) {
 			continue;
 		}
-		$rates = erp7sync_wc_item_charged_rates( $item );
-		$key   = implode( '+', $rates );
+		$rates  = erp7sync_wc_item_charged_rates( $item );
+		$mapped = erp7sync_mapped_tax_ids_for_rates( erp7sync_wc_item_charged_rate_ids( $item ) );
+		// Grouped by the mapped taxes too: two rates of the same percentage
+		// mapped to different Odoo taxes are different discounts. Without a
+		// mapping the key is the rates alone, as before.
+		$key = implode( '+', $rates ) . ( null === $mapped ? '' : '|' . implode( ',', $mapped ) );
 		if ( ! isset( $groups[ $key ] ) ) {
-			$groups[ $key ] = array( 'rates' => $rates, 'amount' => 0.0 );
+			$groups[ $key ] = array( 'rates' => $rates, 'amount' => 0.0 ) + ( null === $mapped ? array() : array( 'odoo_tax_ids' => $mapped ) );
 		}
 		$groups[ $key ]['amount'] += $off;
 	}
@@ -1492,7 +1597,11 @@ function erp7sync_order_discount_by_rate( $order ) {
  */
 function erp7sync_order_line_tax_field( $item ) {
 	$rates = erp7sync_order_item_tax_rates( $item );
-	return null === $rates ? array() : array( 'tax_rates' => $rates );
+	if ( null === $rates ) {
+		return array();
+	}
+	$mapped = erp7sync_order_item_mapped_tax_ids( $item );
+	return array( 'tax_rates' => $rates ) + ( null === $mapped ? array() : array( 'odoo_tax_ids' => $mapped ) );
 }
 
 /**

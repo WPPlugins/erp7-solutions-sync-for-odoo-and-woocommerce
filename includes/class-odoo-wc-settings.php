@@ -371,6 +371,8 @@ class ERP7Sync_Settings {
 					/* translators: 1: products imported so far, 2: products in this run */
 					'import_progress' => __( 'Imported %1$d of %2$d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'import_finished' => __( 'Import finished', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'health_running' => __( 'Checking…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'health_failed' => __( 'The health check could not run. Reload the page and try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 				),
 			)
 		);
@@ -3311,6 +3313,10 @@ class ERP7Sync_Settings {
 				'key' => 'erp7sync_order_line_tax_from_wc',
 				'default' => 'no',
 			),
+			'order_tax_rate_map' => array(
+				'key' => 'erp7sync_order_tax_rate_map',
+				'default' => array(),
+			),
 			'order_default_shipping_product' => array(
 				'key' => 'erp7sync_order_default_shipping_product',
 				'default' => '',
@@ -3342,6 +3348,34 @@ class ERP7Sync_Settings {
 			'order_sales_team' => array(
 				'key' => 'erp7sync_order_sales_team',
 				'default' => '',
+			),
+			'order_tracking_sync' => array(
+				'key' => 'erp7sync_order_tracking_sync',
+				'default' => 'no',
+			),
+			'order_tracking_source' => array(
+				'key' => 'erp7sync_order_tracking_source',
+				'default' => 'auto',
+			),
+			'order_tracking_meta_keys' => array(
+				'key' => 'erp7sync_order_tracking_meta_keys',
+				'default' => '',
+			),
+			'order_tracking_note_line' => array(
+				'key' => 'erp7sync_order_tracking_note_line',
+				'default' => 'no',
+			),
+			'order_tracking_validate' => array(
+				'key' => 'erp7sync_order_tracking_validate',
+				'default' => 'no',
+			),
+			'order_shipment_import' => array(
+				'key' => 'erp7sync_order_shipment_import',
+				'default' => 'no',
+			),
+			'order_shipment_complete' => array(
+				'key' => 'erp7sync_order_shipment_complete',
+				'default' => 'yes',
 			),
 			'order_status_mapping' => array(
 				'key' => 'erp7sync_order_status_mapping',
@@ -5355,6 +5389,34 @@ class ERP7Sync_Settings {
 		 * @param string $usage Tax usage type.
 		 * @return array Tax options array.
 		 */
+	/**
+	 * WooCommerce's tax rates, labelled for the tax mapping table.
+	 *
+	 * @return array<int,string> Rate id => "Country · State · Name · 20%".
+	 */
+	private function get_wc_tax_rates_for_mapping() {
+		global $wpdb;
+		if ( ! function_exists( 'wc_tax_enabled' ) || ! wc_tax_enabled() ) {
+			return array();
+		}
+		$rows = $wpdb->get_results( "SELECT tax_rate_id, tax_rate_country, tax_rate_state, tax_rate, tax_rate_name, tax_rate_class FROM {$wpdb->prefix}woocommerce_tax_rates ORDER BY tax_rate_class, tax_rate_order, tax_rate_id LIMIT 200", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- WooCommerce has no API listing every rate across classes.
+		$rates = array();
+		foreach ( (array) $rows as $row ) {
+			$parts = array_filter(
+				array(
+					'' !== (string) $row['tax_rate_country'] ? $row['tax_rate_country'] : __( 'All countries', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					(string) $row['tax_rate_state'],
+					(string) $row['tax_rate_name'],
+					'' !== (string) $row['tax_rate_class'] ? $row['tax_rate_class'] : '',
+					rtrim( rtrim( number_format( (float) $row['tax_rate'], 4, '.', '' ), '0' ), '.' ) . '%',
+				),
+				'strlen'
+			);
+			$rates[ absint( $row['tax_rate_id'] ) ] = implode( ' · ', $parts );
+		}
+		return $rates;
+	}
+
 	private function get_cached_tax_options( $company_id, $usage = 'sale' ) {
 		$results = array();
 		if ( ! $company_id ) {
@@ -6559,6 +6621,24 @@ class ERP7Sync_Settings {
 			</div>
 		</div>
 
+		<?php $erp7sync_last_health = get_option( 'erp7sync_last_health_check', null ); ?>
+		<div class="erp7sync-card erp7sync-card--single erp7sync-health-check">
+			<div class="erp7sync-card__header">
+				<h2><?php esc_html_e( 'Health check', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+			</div>
+			<p class="description"><?php esc_html_e( 'Checks everything a sync needs: this site\'s address and scheduler, the OdooConnector service, Odoo access and company, and whether results from Odoo can reach this site. Each problem comes with how to fix it.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+			<p>
+				<button type="button" class="button button-primary" id="erp7sync-run-health-check"><?php esc_html_e( 'Run health check', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+			</p>
+			<div id="erp7sync-health-check-results" aria-live="polite">
+				<?php
+				if ( is_array( $erp7sync_last_health ) && class_exists( 'ERP7Sync_Health_Check' ) ) {
+					echo ERP7Sync_Health_Check::render( $erp7sync_last_health ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- render() escapes every value.
+				}
+				?>
+			</div>
+		</div>
+
 		<div class="erp7sync-card erp7sync-card--single">
 			<div class="erp7sync-card__header">
 				<h2><?php esc_html_e( 'Recent activity', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
@@ -6672,6 +6752,16 @@ class ERP7Sync_Settings {
 					'order_map_customer_by_tag' => isset( $_POST['erp7sync_order_map_customer_by_tag'] ) ? 'yes' : 'no',
 					'order_tag_customer_mappings' => isset( $_POST['erp7sync_order_tag_customer_mappings'] ) && is_array( $_POST['erp7sync_order_tag_customer_mappings'] ) ? $this->sanitize_tag_customer_mappings( wp_unslash( $_POST['erp7sync_order_tag_customer_mappings'] ) ) : array(), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized via sanitize_tag_customer_mappings().
 					'order_sales_team' => sanitize_text_field( wp_unslash( $_POST['erp7sync_order_sales_team'] ?? '' ) ),
+					'order_tracking_sync' => isset( $_POST['erp7sync_order_tracking_sync'] ) ? 'yes' : 'no',
+					'order_tracking_note_line' => isset( $_POST['erp7sync_order_tracking_note_line'] ) ? 'yes' : 'no',
+					'order_tracking_validate' => isset( $_POST['erp7sync_order_tracking_validate'] ) ? 'yes' : 'no',
+					'order_shipment_import' => isset( $_POST['erp7sync_order_shipment_import'] ) ? 'yes' : 'no',
+					'order_shipment_complete' => isset( $_POST['erp7sync_order_shipment_complete'] ) ? 'yes' : 'no',
+					'order_tracking_source' => class_exists( 'ERP7Sync_Shipment_Tracking' ) && array_key_exists( sanitize_key( wp_unslash( $_POST['erp7sync_order_tracking_source'] ?? 'auto' ) ), ERP7Sync_Shipment_Tracking::sources() ) ? sanitize_key( wp_unslash( $_POST['erp7sync_order_tracking_source'] ) ) : 'auto',
+					'order_tracking_meta_keys' => implode( ', ', array_filter( array_map( static function ( $key ) {
+						$key = trim( $key );
+						return 1 === preg_match( '/^[A-Za-z0-9_\-]{1,100}$/', $key ) ? $key : '';
+					}, explode( ',', sanitize_text_field( wp_unslash( $_POST['erp7sync_order_tracking_meta_keys'] ?? '' ) ) ) ) ) ),
 					'order_status_mapping' => isset( $_POST['erp7sync_order_status_mapping'] ) && is_array( $_POST['erp7sync_order_status_mapping'] ) ? array_map( 'sanitize_text_field', wp_unslash( $_POST['erp7sync_order_status_mapping'] ) ) : array(),
 				);
 
@@ -6680,6 +6770,18 @@ class ERP7Sync_Settings {
 				// as stored by save_unified_settings(), so a save never blanks it.
 				if ( isset( $_POST['erp7sync_order_default_warehouse'] ) ) {
 					$settings['order_default_warehouse'] = sanitize_text_field( wp_unslash( $_POST['erp7sync_order_default_warehouse'] ) );
+				}
+
+				// The tax mapping table is only drawn when WooCommerce has tax rates;
+				// without it on the page the saved mapping is left alone.
+				if ( isset( $_POST['erp7sync_order_tax_rate_map'] ) && is_array( $_POST['erp7sync_order_tax_rate_map'] ) ) {
+					$erp7sync_tax_map = array();
+					foreach ( wp_unslash( $_POST['erp7sync_order_tax_rate_map'] ) as $erp7sync_rate_id => $erp7sync_tax_id ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Each key and value is passed through absint().
+						if ( absint( $erp7sync_rate_id ) && absint( $erp7sync_tax_id ) ) {
+							$erp7sync_tax_map[ absint( $erp7sync_rate_id ) ] = absint( $erp7sync_tax_id );
+						}
+					}
+					$settings['order_tax_rate_map'] = $erp7sync_tax_map;
 				}
 
 				$this->save_unified_settings( $settings );
@@ -6875,6 +6977,10 @@ class ERP7Sync_Settings {
 		$order_default_discount_product = $unified_settings['order_default_discount_product'] ?? '';
 		$order_map_discount_to_product_line = ( $unified_settings['order_map_discount_to_product_line'] ?? 'no' ) === 'yes';
 		$order_line_tax_from_wc             = ( $unified_settings['order_line_tax_from_wc'] ?? 'no' ) === 'yes';
+		$order_tax_rate_map                 = function_exists( 'erp7sync_tax_rate_map' ) ? erp7sync_tax_rate_map() : array();
+		$order_wc_tax_rates                 = $this->get_wc_tax_rates_for_mapping();
+		$order_odoo_tax_company             = absint( $unified_settings['company'] ?? 0 );
+		$order_odoo_tax_options             = $order_odoo_tax_company ? $this->get_cached_tax_options( $order_odoo_tax_company, 'sale' ) : array();
 		$order_default_shipping_product = $unified_settings['order_default_shipping_product'] ?? '';
 		$order_map_to_single_customer = ( $unified_settings['order_map_to_single_customer'] ?? 'no' ) === 'yes';
 		$order_single_customer_type = $unified_settings['order_single_customer_type'] ?? 'guest_only';
@@ -6886,6 +6992,13 @@ class ERP7Sync_Settings {
 		}
 		$order_default_warehouse = $unified_settings['order_default_warehouse'] ?? '';
 		$order_sales_team = $unified_settings['order_sales_team'] ?? '';
+		$order_tracking_sync      = 'yes' === ( $unified_settings['order_tracking_sync'] ?? 'no' );
+		$order_tracking_source    = $unified_settings['order_tracking_source'] ?? 'auto';
+		$order_tracking_meta_keys = $unified_settings['order_tracking_meta_keys'] ?? '';
+		$order_tracking_note_line = 'yes' === ( $unified_settings['order_tracking_note_line'] ?? 'no' );
+		$order_tracking_validate  = 'yes' === ( $unified_settings['order_tracking_validate'] ?? 'no' );
+		$order_shipment_import    = 'yes' === ( $unified_settings['order_shipment_import'] ?? 'no' );
+		$order_shipment_complete  = 'yes' === ( $unified_settings['order_shipment_complete'] ?? 'yes' );
 		$order_status_mapping = $unified_settings['order_status_mapping'] ?? array(
 			'draft' => 'pending',
 			'sent' => 'pending',
@@ -7741,6 +7854,59 @@ class ERP7Sync_Settings {
 							</p>
 						</td>
 					</tr>
+					<?php if ( ! empty( $order_wc_tax_rates ) ) : ?>
+					<tr>
+						<th scope="row">
+							<?php esc_html_e( 'Odoo tax for each WooCommerce rate', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						</th>
+						<td>
+							<?php // Always posted with the table, so a save that clears every row clears the mapping; id 0 is ignored. ?>
+							<input type="hidden" name="erp7sync_order_tax_rate_map[0]" value="">
+							<div class="erp7sync-map-grid">
+								<span class="erp7sync-map-grid__head"><?php esc_html_e( 'WooCommerce tax rate', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<span class="erp7sync-map-grid__head"><?php esc_html_e( 'Odoo sales tax', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								<?php foreach ( $order_wc_tax_rates as $erp7sync_rate_id => $erp7sync_rate_label ) : ?>
+									<?php $erp7sync_mapped_tax = isset( $order_tax_rate_map[ $erp7sync_rate_id ] ) ? (string) $order_tax_rate_map[ $erp7sync_rate_id ] : ''; ?>
+									<span class="erp7sync-map-grid__state"><?php echo esc_html( $erp7sync_rate_label ); ?></span>
+									<span class="erp7sync-map-grid__control">
+										<label class="screen-reader-text" for="erp7sync_order_tax_rate_map_<?php echo esc_attr( $erp7sync_rate_id ); ?>">
+											<?php
+											printf(
+												/* translators: %s: WooCommerce tax rate, e.g. "FR · TVA · 20%" */
+												esc_html__( 'Odoo sales tax for %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+												esc_html( $erp7sync_rate_label )
+											);
+											?>
+										</label>
+										<select id="erp7sync_order_tax_rate_map_<?php echo esc_attr( $erp7sync_rate_id ); ?>" name="erp7sync_order_tax_rate_map[<?php echo esc_attr( $erp7sync_rate_id ); ?>]">
+											<option value=""><?php esc_html_e( '-- Match by rate --', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+											<?php foreach ( $order_odoo_tax_options as $erp7sync_tax_id => $erp7sync_tax_label ) : ?>
+												<option value="<?php echo esc_attr( $erp7sync_tax_id ); ?>" <?php selected( $erp7sync_mapped_tax, (string) $erp7sync_tax_id ); ?>><?php echo esc_html( $erp7sync_tax_label ); ?></option>
+											<?php endforeach; ?>
+											<?php if ( '' !== $erp7sync_mapped_tax && ! isset( $order_odoo_tax_options[ $erp7sync_mapped_tax ] ) ) : ?>
+												<option value="<?php echo esc_attr( $erp7sync_mapped_tax ); ?>" selected>
+													<?php
+													/* translators: %s: Odoo tax ID */
+													echo esc_html( sprintf( __( 'Current selection (ID %s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_mapped_tax ) );
+													?>
+												</option>
+											<?php endif; ?>
+										</select>
+									</span>
+								<?php endforeach; ?>
+							</div>
+							<?php if ( empty( $order_odoo_tax_options ) ) : ?>
+								<p class="description"><?php esc_html_e( 'No Odoo sales taxes are loaded yet. Choose the company in Settings → Configuration, then click Refresh on the Cache tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php endif; ?>
+							<p class="description">
+								<?php esc_html_e( 'Use this when two Odoo taxes share a rate — goods and services both at 20%, or a reverse-charge 0% — and matching by rate picks the wrong one. A mapped rate gets the Odoo tax you choose; a rate left on "Match by rate" is matched by its percentage as before.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+							<p class="description">
+								<?php esc_html_e( 'Used where WooCommerce\'s rate is used: on every line with "VAT from WooCommerce on each line" on, on coupon discount lines, and on orders exported as they happen when no Order tax is set.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+						</td>
+					</tr>
+					<?php endif; ?>
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_order_map_to_single_customer">
@@ -7820,6 +7986,102 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<p class="description"><?php esc_html_e( 'Assign exported orders to an Odoo sales team. Odoo matches on the team id, so this must be chosen from the list — a typed name is ignored.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_order_tracking_sync"><?php esc_html_e( 'Send shipment tracking to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label class="erp7sync-check-label">
+								<input type="checkbox" id="erp7sync_order_tracking_sync" name="erp7sync_order_tracking_sync" value="1" <?php checked( $order_tracking_sync ); ?>>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Put tracking numbers on the order\'s delivery in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description">
+								<?php esc_html_e( 'When a tracking number is added to an order already in Odoo, or its shipment status changes, it is written into the delivery\'s Tracking Reference and noted on the delivery with the carrier, link and status. Tracking Reference needs Odoo\'s Delivery app; without it, the number goes in the note. Only changes are sent.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+						</td>
+					</tr>
+					<tr id="erp7sync_order_tracking_note_line_row" style="<?php echo $order_tracking_sync ? '' : 'display: none;'; ?>">
+						<th scope="row">
+							<label for="erp7sync_order_tracking_note_line"><?php esc_html_e( 'Tracking as a note line', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label class="erp7sync-check-label">
+								<input type="checkbox" id="erp7sync_order_tracking_note_line" name="erp7sync_order_tracking_note_line" value="1" <?php checked( $order_tracking_note_line ); ?>>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Also add each new tracking number as a note line on the Odoo sales order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description">
+								<?php esc_html_e( 'A note line has no price, so the order total does not change. One line per new number, with carrier and link; status changes go in the order\'s notes. Note lines can also appear on the invoice. If Odoo has locked the confirmed order, the line is skipped and the notes still go.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+						</td>
+					</tr>
+					<tr id="erp7sync_order_tracking_validate_row" style="<?php echo $order_tracking_sync ? '' : 'display: none;'; ?>">
+						<th scope="row">
+							<label for="erp7sync_order_tracking_validate"><?php esc_html_e( 'Mark the Odoo delivery done', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label class="erp7sync-check-label">
+								<input type="checkbox" id="erp7sync_order_tracking_validate" name="erp7sync_order_tracking_validate" value="1" <?php checked( $order_tracking_validate ); ?>>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Validate the Odoo delivery when every package on the order is delivered', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description">
+								<?php esc_html_e( 'Validating takes the stock out in Odoo, with the full quantities ordered. Leave this off if your team validates deliveries in Odoo, or if Export Stock also sends stock to Odoo. A delivery Odoo refuses (for example one needing lot numbers) is noted on the order to validate in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+						</td>
+					</tr>
+					<tr id="erp7sync_order_tracking_source_row" style="<?php echo $order_tracking_sync ? '' : 'display: none;'; ?>">
+						<th scope="row">
+							<label for="erp7sync_order_tracking_source"><?php esc_html_e( 'Tracking comes from', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<select id="erp7sync_order_tracking_source" name="erp7sync_order_tracking_source" class="regular-text">
+								<?php foreach ( ( class_exists( 'ERP7Sync_Shipment_Tracking' ) ? ERP7Sync_Shipment_Tracking::sources() : array() ) as $erp7sync_src_key => $erp7sync_src_label ) : ?>
+									<option value="<?php echo esc_attr( $erp7sync_src_key ); ?>" <?php selected( $order_tracking_source, $erp7sync_src_key ); ?>><?php echo esc_html( $erp7sync_src_label ); ?></option>
+								<?php endforeach; ?>
+							</select>
+							<p class="description">
+								<?php esc_html_e( 'Automatic reads WooCommerce Shipment Tracking, Advanced Shipment Tracking, AfterShip, YITH Order Tracking, Germanized and the fields many other shipping plugins use. Choose one if two plugins hold different numbers.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+						</td>
+					</tr>
+					<tr id="erp7sync_order_tracking_meta_keys_row" style="<?php echo $order_tracking_sync ? '' : 'display: none;'; ?>">
+						<th scope="row">
+							<label for="erp7sync_order_tracking_meta_keys"><?php esc_html_e( 'Custom tracking fields', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<input type="text" id="erp7sync_order_tracking_meta_keys" name="erp7sync_order_tracking_meta_keys" class="regular-text" value="<?php echo esc_attr( $order_tracking_meta_keys ); ?>" placeholder="_my_tracking_number">
+							<p class="description">
+								<?php esc_html_e( 'For a shipping plugin not listed above: the order meta key(s) it saves the tracking number in, comma separated. Your shipping plugin\'s documentation, or its developer, can tell you the key.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_order_shipment_import"><?php esc_html_e( 'Get shipping status from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label class="erp7sync-check-label">
+								<input type="checkbox" id="erp7sync_order_shipment_import" name="erp7sync_order_shipment_import" value="1" <?php checked( $order_shipment_import ); ?>>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'When you ship from Odoo, show it on the WooCommerce order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description">
+								<?php esc_html_e( 'Every hour, open orders that are in Odoo are checked. When all of an order\'s Odoo deliveries are validated, its tracking numbers are added to the order (in your shipment tracking plugin when one is installed, otherwise in the order emails) with a note.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
+						</td>
+					</tr>
+					<tr id="erp7sync_order_shipment_complete_row" style="<?php echo $order_shipment_import ? '' : 'display: none;'; ?>">
+						<th scope="row">
+							<label for="erp7sync_order_shipment_complete"><?php esc_html_e( 'Complete shipped orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label class="erp7sync-check-label">
+								<input type="checkbox" id="erp7sync_order_shipment_complete" name="erp7sync_order_shipment_complete" value="1" <?php checked( $order_shipment_complete ); ?>>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Mark the order Completed when Odoo ships it', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description">
+								<?php esc_html_e( 'WooCommerce then sends the customer its "order complete" email, with the tracking.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p>
 						</td>
 					</tr>
 					</table>
@@ -9706,6 +9968,20 @@ class ERP7Sync_Settings {
 					),
 				),
 			);
+
+			// The export date range, as the scheduled export applies it. Without
+			// it this button exported every unsynced order, including ones the
+			// store had chosen to leave out.
+			$erp7sync_window = function_exists( 'erp7sync_order_sync_date_window' )
+				? erp7sync_order_sync_date_window( 'export' )
+				: array( 'from_ts' => null, 'to_ts' => null );
+			if ( null !== $erp7sync_window['from_ts'] && null !== $erp7sync_window['to_ts'] ) {
+				$args['date_created'] = $erp7sync_window['from_ts'] . '...' . $erp7sync_window['to_ts'];
+			} elseif ( null !== $erp7sync_window['from_ts'] ) {
+				$args['date_created'] = '>=' . $erp7sync_window['from_ts'];
+			} elseif ( null !== $erp7sync_window['to_ts'] ) {
+				$args['date_created'] = '<=' . $erp7sync_window['to_ts'];
+			}
 
 			// Get all unsynced orders in batches (handle more than 1000 orders)
 			$all_order_ids = array();

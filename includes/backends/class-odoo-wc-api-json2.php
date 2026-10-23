@@ -2725,8 +2725,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( $erp7sync_discount_split ) {
 				$tax_field_name = $this->get_tax_field_name_for_sale_order_line();
 				foreach ( $erp7sync_discount_split as $erp7sync_group ) {
-					$erp7sync_group_taxes = array();
-					foreach ( $erp7sync_group['rates'] as $erp7sync_rate ) {
+					$erp7sync_group_taxes = empty( $erp7sync_group['odoo_tax_ids'] ) ? array() : $erp7sync_group['odoo_tax_ids'];
+					foreach ( ( $erp7sync_group_taxes ? array() : $erp7sync_group['rates'] ) as $erp7sync_rate ) {
 						$erp7sync_tax = $this->find_odoo_tax_by_rate( $erp7sync_rate, $order_id );
 						if ( ! $erp7sync_tax ) {
 							$erp7sync_discount_lines = array();
@@ -2857,8 +2857,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					'name'           => $shipping_method_name,
 				);
 				$erp7sync_ship_rates = function_exists( 'erp7sync_order_shipping_tax_rates' ) ? erp7sync_order_shipping_tax_rates( $order ) : null;
-				$erp7sync_ship_taxes = null;
-				if ( null !== $erp7sync_ship_rates ) {
+				$erp7sync_ship_taxes = function_exists( 'erp7sync_order_shipping_mapped_tax_ids' ) ? erp7sync_order_shipping_mapped_tax_ids( $order ) : null;
+				if ( null === $erp7sync_ship_taxes && null !== $erp7sync_ship_rates ) {
 					$erp7sync_ship_taxes = array();
 					foreach ( $erp7sync_ship_rates as $erp7sync_ship_rate ) {
 						$erp7sync_ship_tax = $this->find_odoo_tax_by_rate( $erp7sync_ship_rate, $order_id );
@@ -4686,6 +4686,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$clean_tax_rate_id = absint( $clean_tax_rate_id );
 			
 			if ( ! $clean_tax_rate_id ) {
+				continue;
+			}
+
+			// The Odoo tax the store mapped this rate to, ahead of matching by
+			// percentage, which cannot tell two taxes of the same rate apart.
+			$erp7sync_map = function_exists( 'erp7sync_tax_rate_map' ) ? erp7sync_tax_rate_map() : array();
+			if ( isset( $erp7sync_map[ $clean_tax_rate_id ] ) ) {
+				$tax_ids[] = $erp7sync_map[ $clean_tax_rate_id ];
+				$this->logger->info( sprintf( 'Order %1$d: WooCommerce tax rate %2$d is mapped to Odoo tax ID %3$d', $order_id, $clean_tax_rate_id, $erp7sync_map[ $clean_tax_rate_id ] ), 'api' );
 				continue;
 			}
 			

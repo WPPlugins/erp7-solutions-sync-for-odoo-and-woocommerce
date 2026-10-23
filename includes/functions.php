@@ -1196,6 +1196,9 @@ function erp7sync_load_files() {
 		// core so the api-queue dispatcher can be scheduled from front-end hits.
 		'class-odoo-wc-order-sync.php',
 		'class-odoo-wc-customer-sync.php',
+		'class-odoo-wc-shipment-tracking.php',
+		'class-odoo-wc-shipment-import.php',
+		'class-odoo-wc-health-check.php',
 		'class-odoo-wc-cron.php',
 	);
 

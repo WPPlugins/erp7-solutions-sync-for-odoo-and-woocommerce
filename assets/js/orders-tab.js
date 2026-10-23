@@ -27,6 +27,16 @@
 				}
 			}
 
+			// Where tracking comes from only matters while it is being sent.
+			function toggleTrackingFields() {
+				var $rows = $('#erp7sync_order_tracking_validate_row, #erp7sync_order_tracking_note_line_row, #erp7sync_order_tracking_source_row, #erp7sync_order_tracking_meta_keys_row');
+				if ($('#erp7sync_order_tracking_sync').is(':checked')) {
+					$rows.slideDown();
+				} else {
+					$rows.slideUp();
+				}
+			}
+
 			function toggleInvoicePaidForFields() {
 				if ($('#erp7sync_order_mark_invoice_paid').is(':checked')) {
 					$('#erp7sync_order_invoice_paid_for_options').slideDown();
@@ -164,6 +174,10 @@
 			// Bind change events
 			$('#erp7sync_order_use_wc_order_number').on('change', toggleOrderNumberFields);
 			$('#erp7sync_order_export_invoice').on('change', toggleInvoiceCreateForFields);
+			$('#erp7sync_order_tracking_sync').on('change', toggleTrackingFields);
+			$('#erp7sync_order_shipment_import').on('change', function() {
+				$('#erp7sync_order_shipment_complete_row')[ $(this).is(':checked') ? 'slideDown' : 'slideUp' ]();
+			});
 			$('#erp7sync_order_mark_invoice_paid').on('change', toggleInvoicePaidForFields);
 			
 			// Checkout export statuses only apply while Export on Checkout is enabled

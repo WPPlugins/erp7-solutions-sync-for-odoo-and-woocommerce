@@ -1875,7 +1875,8 @@ abstract class ERP7Sync_API_Base {
 				'stock_quantity' => 0,
 				'total' => erp7sync_format_price( $shipping_total ),
 				'is_shipping' => true,
-			) + ( null === erp7sync_order_shipping_tax_rates( $order ) ? array() : array( 'tax_rates' => erp7sync_order_shipping_tax_rates( $order ) ) );
+			) + ( null === erp7sync_order_shipping_tax_rates( $order ) ? array() : array( 'tax_rates' => erp7sync_order_shipping_tax_rates( $order ) ) )
+				+ ( null === erp7sync_order_shipping_mapped_tax_ids( $order ) ? array() : array( 'odoo_tax_ids' => erp7sync_order_shipping_mapped_tax_ids( $order ) ) );
 		}
 
 		// The coupon as a line of its own, unless the store chose to take it off
@@ -1914,7 +1915,7 @@ abstract class ERP7Sync_API_Base {
 					'total' => erp7sync_format_price( -$erp7sync_group['amount'] ),
 					'is_discount' => true,
 					'tax_rates' => $erp7sync_group['rates'],
-				);
+				) + ( empty( $erp7sync_group['odoo_tax_ids'] ) ? array() : array( 'odoo_tax_ids' => $erp7sync_group['odoo_tax_ids'] ) );
 			}
 		} elseif ( $discount_total > 0 && ! $order_map_discount_to_product_line_effective ) {
 			$line_items[] = array(

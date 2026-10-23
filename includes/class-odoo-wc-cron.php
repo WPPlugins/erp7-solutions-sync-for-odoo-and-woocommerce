@@ -921,6 +921,18 @@ class ERP7Sync_Cron {
 				continue;
 			}
 
+			// Likewise an order outside the export date range: the Export Orders
+			// button queued every unsynced order regardless of it, and a row
+			// queued before the range was set is still here.
+			$erp7sync_created = $order->get_date_created();
+			$erp7sync_ts      = $erp7sync_created ? $erp7sync_created->getTimestamp() : 0;
+			if ( $erp7sync_ts && function_exists( 'erp7sync_order_within_sync_window' ) && ! erp7sync_order_within_sync_window( $erp7sync_ts, 'export' ) ) {
+				$api_queue->mark_completed( $row['id'] );
+				$this->decrement_order_export_remaining();
+				$this->logger->info( sprintf( 'Order export queue: order %1$d skipped — dated %2$s, outside the export date range', $order_id, gmdate( 'Y-m-d', $erp7sync_ts ) ), 'order-export' );
+				continue;
+			}
+
 			// The direct export (sync_order(), started by checkout or a status change)
 			// holds this lock while it creates the order through the plugin. Sending
 			// the same first export to the connector now would race it into a second

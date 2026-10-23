@@ -9,6 +9,33 @@
         metadataCache: {},
 
         /**
+         * Health → Overview: run every check and show the results. The server
+         * renders (and escapes) the list; it is put in as it comes.
+         */
+        bindHealthCheck: function() {
+            $('#erp7sync-run-health-check').on('click', function() {
+                const $btn = $(this);
+                const $out = $('#erp7sync-health-check-results');
+                const label = $btn.text();
+                $btn.prop('disabled', true).text(erp7sync_ajax.strings.health_running);
+                $.post(erp7sync_ajax.ajax_url, { action: 'erp7sync_run_health_check', nonce: erp7sync_ajax.nonce })
+                    .done(function(response) {
+                        if (response && response.success && response.data && typeof response.data.html === 'string') {
+                            $out.html(response.data.html);
+                        } else {
+                            $out.empty().append($('<p class="erp7sync-health-check__failed"></p>').text((response && response.data && response.data.message) || erp7sync_ajax.strings.health_failed));
+                        }
+                    })
+                    .fail(function() {
+                        $out.empty().append($('<p class="erp7sync-health-check__failed"></p>').text(erp7sync_ajax.strings.health_failed));
+                    })
+                    .always(function() {
+                        $btn.prop('disabled', false).text(label);
+                    });
+            });
+        },
+
+        /**
          * Initialize all event handlers
          */
         init: function() {
@@ -18,6 +45,7 @@
             this.bindCacheManagement();
             this.bindLogManagement();
             this.loadCacheStatus();
+            this.bindHealthCheck();
             this.bindConfigurationDropdowns();
             this.bindFieldMapping();
             this.bindOrderSyncSettings();

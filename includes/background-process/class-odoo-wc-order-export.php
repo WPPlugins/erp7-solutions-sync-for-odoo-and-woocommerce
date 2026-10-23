@@ -103,6 +103,28 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 				$already_synced = 'yes' === erp7sync_get_order_meta( $order, '_erp7sync_synced', true );
 			}
 
+			// Outside the export date range? Leave it, as the scheduled export
+			// and live orders do. The Export Orders button queued every unsynced
+			// order regardless of the range, and this sent each one straight to
+			// Odoo, so an order the store had chosen to leave alone was exported
+			// anyway. Checked here too, not only where orders are picked, so an
+			// order queued before the range was set is not sent either.
+			if ( $order && function_exists( 'erp7sync_order_within_sync_window' ) ) {
+				$erp7sync_created = $order->get_date_created();
+				$erp7sync_ts      = $erp7sync_created ? $erp7sync_created->getTimestamp() : 0;
+				if ( $erp7sync_ts && ! erp7sync_order_within_sync_window( $erp7sync_ts, 'export' ) ) {
+					$remaining = (int) get_option( 'erp7sync_order_export_remaining', 0 );
+					if ( $remaining > 0 ) {
+						update_option( 'erp7sync_order_export_remaining', max( 0, $remaining - 1 ) );
+					}
+					$this->logger->info(
+						sprintf( 'Order %1$d (%2$s) is outside the export date range; not exported.', $order_id, gmdate( 'Y-m-d', $erp7sync_ts ) ),
+						'order'
+					);
+					return false;
+				}
+			}
+
 			// Export order to Odoo FIRST, then update count only on success.
 			$order_sync = new ERP7Sync_Order_Sync();
 			$result = $order_sync->sync_order( $order_id );

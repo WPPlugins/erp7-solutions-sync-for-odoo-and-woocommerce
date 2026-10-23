@@ -4034,3 +4034,20 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 	.wc-odoo-settings .erp7sync-field-map__actions .button { flex: 1 1 auto; justify-content: center; }
 	.wc-odoo-settings .erp7sync-field-map__actions .description { flex: 1 1 100%; }
 }
+
+/* Health check: one row per check, its status as a small pill on the left. */
+.erp7sync-health-check__list { list-style: none; margin: 12px 0 0; padding: 0; }
+.erp7sync-health-check__item { display: flex; gap: 12px; align-items: flex-start; padding: 12px 0; border-top: 1px solid #f0f0f1; }
+.erp7sync-health-check__item:first-child { border-top: 0; }
+.erp7sync-health-check__badge { flex: 0 0 auto; min-width: 86px; text-align: center; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #f0f0f1; color: #50575e; }
+.erp7sync-health-check__item.is-ok .erp7sync-health-check__badge { background: #edfaef; color: #00701a; }
+.erp7sync-health-check__item.is-warning .erp7sync-health-check__badge { background: #fcf9e8; color: #8a5a00; }
+.erp7sync-health-check__item.is-error .erp7sync-health-check__badge { background: #fcf0f1; color: #b32d2e; }
+.erp7sync-health-check__body { min-width: 0; overflow-wrap: anywhere; }
+.erp7sync-health-check__body p { margin: 4px 0 0; }
+.erp7sync-health-check__fix { color: #1d2327; }
+.erp7sync-health-check__failed { color: #b32d2e; }
+@media (max-width: 600px) {
+	.erp7sync-health-check__item { flex-direction: column; gap: 6px; }
+	.erp7sync-health-check__badge { align-self: flex-start; }
+}
