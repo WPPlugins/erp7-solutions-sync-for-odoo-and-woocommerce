@@ -36,6 +36,16 @@
         },
 
         /**
+         * Text made safe to put into HTML. Labels come from translations,
+         * which can hold quotes and ampersands.
+         */
+        escapeHtml: function(value) {
+            return String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+        },
+
+        /**
          * Initialize all event handlers
          */
         init: function() {
@@ -48,6 +58,7 @@
             this.bindHealthCheck();
             this.bindConfigurationDropdowns();
             this.bindFieldMapping();
+            this.bindSettingsTransfer();
             this.bindOrderSyncSettings();
             this.bindLogPagination();
             this.initLastSyncTimer();
@@ -214,7 +225,7 @@
                 // 16-18 sites missing a username get a clear error from the service.
                 const hasSavedPassword = $('#erp7sync_password').data('saved') == 1;
                 if (!useSaved && (!formData.api_url || !formData.odoo_url || !formData.database || (!formData.password && !hasSavedPassword))) {
-                    self.showMessage($result, erp7sync_ajax.strings.error + ' Please fill in all required fields.', 'error');
+                    self.showMessage($result, erp7sync_ajax.strings.error + ' ' + erp7sync_ajax.strings.fill_required, 'error');
                     return;
                 }
                 
@@ -332,7 +343,7 @@
             if (connected && data.odoo_version) {
                 const $chip = $('#erp7sync-panel-odoo-version');
                 if ($chip.length) {
-                    $chip.find('.erp7sync-connection-panel__version-text').text('Odoo ' + data.odoo_version);
+                    $chip.find('.erp7sync-connection-panel__version-text').text(erp7sync_ajax.strings.odoo_version.replace('%s', data.odoo_version));
                     $chip.show();
                 }
             }
@@ -415,11 +426,11 @@
                         let errorMessage = response.data.message || erp7sync_ajax.strings.sync_failed;
 
                         if (response.data.message && response.data.message.includes('401')) {
-                            errorMessage = 'Authentication failed. Please check your Odoo API credentials and try again.';
+                            errorMessage = erp7sync_ajax.strings.err_auth_odoo;
                         } else if (response.data.message && response.data.message.includes('connection')) {
-                            errorMessage = 'Connection failed. Please check your internet connection and Odoo server status.';
+                            errorMessage = erp7sync_ajax.strings.err_connection_odoo;
                         } else if (response.data.message && response.data.message.includes('timeout')) {
-                            errorMessage = 'Request timed out. The Odoo server may be busy. Please try again later.';
+                            errorMessage = erp7sync_ajax.strings.err_timeout;
                         }
 
                         self.showMessage($progress, errorMessage, 'error');
@@ -432,15 +443,15 @@
 
                     // Provide more specific error messages based on HTTP status
                     if (xhr.status === 401) {
-                        errorMessage = 'Authentication failed. Please check your API credentials in the settings.';
+                        errorMessage = erp7sync_ajax.strings.err_auth_api;
                     } else if (xhr.status === 403) {
-                        errorMessage = 'Access denied. You may not have permission to perform this action.';
+                        errorMessage = erp7sync_ajax.strings.err_forbidden;
                     } else if (xhr.status === 404) {
-                        errorMessage = 'Service not found. Please check your API URL configuration.';
+                        errorMessage = erp7sync_ajax.strings.err_not_found;
                     } else if (xhr.status === 500) {
-                        errorMessage = 'Server error. The Odoo server encountered an error. Please try again later.';
+                        errorMessage = erp7sync_ajax.strings.err_server_odoo;
                     } else if (xhr.status === 0) {
-                        errorMessage = 'Connection failed. Please check your internet connection and try again.';
+                        errorMessage = erp7sync_ajax.strings.err_connection;
                     }
 
                     self.showMessage($progress, errorMessage, 'error');
@@ -567,6 +578,7 @@
          * Load cache status
          */
         loadCacheStatus: function() {
+            const self = this;
             const $tbody = $('#cache-status-tbody');
             if ($tbody.length === 0) {
                 return;
@@ -585,25 +597,29 @@
                         
                         const status = response.data.status;
                         $.each(status, function(type, info) {
-                            const statusBadge = info.exists ? 
-                                '<span class="cache-status-badge cached">Cached</span>' : 
-                                '<span class="cache-status-badge empty">Empty</span>';
-                            
-                            const expiresIn = info.expires_in > 0 ? 
-                                Math.floor(info.expires_in / 3600) + 'h ' + Math.floor((info.expires_in % 3600) / 60) + 'm' : 
-                                'Expired';
-                            
+                            const strings = erp7sync_ajax.strings;
+                            const statusBadge = info.exists ?
+                                '<span class="cache-status-badge cached">' + self.escapeHtml(strings.cache_cached) + '</span>' :
+                                '<span class="cache-status-badge empty">' + self.escapeHtml(strings.cache_empty) + '</span>';
+
+                            const expiresIn = info.expires_in > 0 ?
+                                strings.cache_hours_minutes
+                                    .replace('%1$d', Math.floor(info.expires_in / 3600))
+                                    .replace('%2$d', Math.floor((info.expires_in % 3600) / 60)) :
+                                strings.cache_expired;
+
+                            const typeLabel = info.label || type.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
                             const row = `<tr>
-                                <td>${type.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase())}</td>
+                                <td>${self.escapeHtml(typeLabel)}</td>
                                 <td>${statusBadge}</td>
                                 <td>${info.count}</td>
                                 <td>${expiresIn}</td>
                                 <td>
                                     <button type="button" class="button button-small refresh-cache-btn" data-type="${type}">
-                                        <span class="dashicons dashicons-update"></span> Refresh
+                                        <span class="dashicons dashicons-update"></span> ${self.escapeHtml(strings.refresh)}
                                     </button>
                                     <button type="button" class="button button-small clear-cache-btn" data-type="${type}">
-                                        <span class="dashicons dashicons-trash"></span> Clear
+                                        <span class="dashicons dashicons-trash"></span> ${self.escapeHtml(strings.clear)}
                                     </button>
                                 </td>
                             </tr>`;
@@ -613,7 +629,7 @@
                     }
                 },
                 error: function() {
-                    $tbody.html('<tr><td colspan="5" style="text-align: center;">Failed to load cache status</td></tr>');
+                    $tbody.html('<tr><td colspan="5" style="text-align: center;"></td></tr>').find('td').text(erp7sync_ajax.strings.cache_status_failed);
                 }
             });
         },
@@ -758,6 +774,264 @@
          * not own any of those, so sharing that function made every control here
          * depend on an unrelated dropdown happening to be rendered nearby.
          */
+        /**
+         * Move settings: download this store's, or apply another store's.
+         *
+         * The file is read in the browser and posted as text, so the server
+         * never grows upload handling — the same shape the field mapping
+         * editor already posts its rules in.
+         */
+        bindSettingsTransfer: function () {
+            const self = this;
+            const $export = $('#erp7sync-transfer-export');
+            const $file = $('#erp7sync-transfer-file');
+
+            if (!$export.length && !$file.length) {
+                return;
+            }
+
+            const esc = function (value) {
+                return $('<span>').text(value === null || value === undefined ? '' : String(value)).html();
+            };
+
+            $export.on('click', function (e) {
+                e.preventDefault();
+                const $button = $(this);
+                const original = $button.html();
+                self.showLoading($button, erp7sync_ajax.strings.transfer_preparing || 'Preparing…');
+                $.ajax({
+                    url: erp7sync_ajax.ajax_url,
+                    type: 'POST',
+                    data: { action: 'erp7sync_transfer_export', nonce: erp7sync_ajax.nonce },
+                    success: function (response) {
+                        self.hideLoading($button, original);
+                        if (!response.success) {
+                            self.notify((response.data && response.data.message) || '', 'error');
+                            return;
+                        }
+                        // Decoded as TEXT, not with atob(). atob() is
+                        // byte-oriented, which never mattered for the ASCII
+                        // log CSV beside this — a settings file carries
+                        // translated labels and merchant-typed values, and
+                        // atob() would mangle every one of them.
+                        const binary = window.atob(response.data.content);
+                        const bytes = new Uint8Array(binary.length);
+                        for (let i = 0; i < binary.length; i++) {
+                            bytes[i] = binary.charCodeAt(i);
+                        }
+                        const text = new TextDecoder('utf-8').decode(bytes);
+                        const blob = new Blob([text], { type: 'application/json' });
+                        const url = window.URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = response.data.filename;
+                        document.body.appendChild(a);
+                        a.click();
+                        window.URL.revokeObjectURL(url);
+                        document.body.removeChild(a);
+                    },
+                    error: function () {
+                        self.hideLoading($button, original);
+                        self.notify(erp7sync_ajax.strings.transfer_failed || '', 'error');
+                    }
+                });
+            });
+
+            let chosen = '';
+
+            const renderPreview = function (data) {
+                const $out = $('#erp7sync-transfer-preview');
+                let html = '';
+
+                if (data.no_odoo) {
+                    html += '<div class="notice notice-info inline"><p>'
+                        + esc(erp7sync_ajax.strings.transfer_no_odoo || '')
+                        + '</p></div>';
+                } else if (data.different_odoo) {
+                    html += '<div class="notice notice-warning inline"><p>'
+                        + esc(erp7sync_ajax.strings.transfer_other_odoo || '')
+                        + '</p></div>';
+                }
+
+                // Shown the way the settings screens are laid out, under the
+                // tab each setting lives on. A list of storage keys is not
+                // something a merchant can check: they have never seen
+                // product_import_frequency, only "Sync Frequency" on Products.
+                const show = function (value) {
+                    if (value === '' || value === null || value === undefined) {
+                        return erp7sync_ajax.strings.transfer_empty || '—';
+                    }
+                    if (typeof value === 'object') {
+                        return JSON.stringify(value);
+                    }
+                    return String(value);
+                };
+
+                const changes = data.changes || [];
+                if (!changes.length) {
+                    html += '<p>' + esc(erp7sync_ajax.strings.transfer_nothing || '') + '</p>';
+                } else {
+                    // One setting, not one settings.
+                    const changeWord = changes.length === 1
+                        ? (erp7sync_ajax.strings.transfer_will_change_one || '')
+                        : (erp7sync_ajax.strings.transfer_will_change || '');
+                    html += '<p><strong>' + esc(changes.length) + '</strong> ' + esc(changeWord) + '</p>';
+
+                    const groups = {};
+                    const order = [];
+                    changes.forEach(function (row) {
+                        const where = [row.tab, row.subtab].filter(Boolean).join(' → ');
+                        if (!groups[where]) {
+                            groups[where] = [];
+                            order.push(where);
+                        }
+                        groups[where].push(row);
+                    });
+
+                    order.forEach(function (where) {
+                        if (where) {
+                            html += '<h4 class="erp7sync-transfer-group">' + esc(where) + '</h4>';
+                        }
+                        html += '<table class="widefat striped"><tbody>';
+                        groups[where].forEach(function (row) {
+                            html += '<tr><td>' + esc(row.label || row.key)
+                                + '<div class="muted erp7sync-transfer-key">' + esc(row.key) + '</div></td>'
+                                + '<td class="muted">' + esc(show(row.from)) + ' &rarr; </td>'
+                                + '<td><strong>' + esc(show(row.to)) + '</strong></td></tr>';
+                        });
+                        html += '</tbody></table>';
+                    });
+                }
+
+                const skipped = data.skipped || [];
+                if (skipped.length) {
+                    html += '<p><strong>' + esc(erp7sync_ajax.strings.transfer_skipped || '') + '</strong></p><ul>';
+                    skipped.forEach(function (row) {
+                        // Named the way the screen names it: this is the one
+                        // the merchant has to go and set by hand.
+                        html += '<li><strong>' + esc(row.label || row.key) + '</strong>'
+                            + (row.tab ? ' <span class="muted">(' + esc([row.tab, row.subtab].filter(Boolean).join(' → ')) + ')</span>' : '')
+                            + ' — ' + esc(row.reason) + '</li>';
+                    });
+                    html += '</ul>';
+                }
+
+                const ignored = data.ignored || [];
+                if (ignored.length) {
+                    html += '<p class="description">' + esc(erp7sync_ajax.strings.transfer_ignored || '')
+                        + ' ' + esc(ignored.map(function (row) { return row.label || row.key; }).join(', ')) + '</p>';
+                }
+
+                $out.html(html);
+                $('#erp7sync-transfer-actions').toggle(changes.length > 0);
+            };
+
+            // Choosing a file is not instant. The file is read, then the
+            // preview checks every Odoo record it names — filling any
+            // catalogue this store has not loaded yet, which on a newly
+            // connected store is several requests to Odoo. Without this the
+            // page looks like it ignored the file.
+            const busy = function (message) {
+                $('#erp7sync-transfer-preview').html(
+                    '<p class="erp7sync-transfer-busy"><span class="spinner is-active"></span>'
+                    + esc(message) + '</p>'
+                );
+            };
+
+            $file.on('change', function () {
+                const file = this.files && this.files[0];
+                const $picker = $(this);
+                $('#erp7sync-transfer-result').empty();
+                $('#erp7sync-transfer-actions').hide();
+                if (!file) {
+                    $('#erp7sync-transfer-preview').empty();
+                    return;
+                }
+                busy(erp7sync_ajax.strings.transfer_reading || '');
+                // Closed while the check runs: choosing a second file now
+                // would leave two previews racing, and the slower would win.
+                $picker.prop('disabled', true);
+                const done = function () { $picker.prop('disabled', false); };
+
+                const reader = new FileReader();
+                reader.onerror = function () {
+                    done();
+                    $('#erp7sync-transfer-preview').html(
+                        '<div class="notice notice-error inline"><p>'
+                        + esc(erp7sync_ajax.strings.transfer_unreadable || '') + '</p></div>'
+                    );
+                };
+                reader.onload = function () {
+                    chosen = String(reader.result || '');
+                    busy(erp7sync_ajax.strings.transfer_checking || '');
+                    $.ajax({
+                        url: erp7sync_ajax.ajax_url,
+                        type: 'POST',
+                        data: {
+                            action: 'erp7sync_transfer_preview',
+                            nonce: erp7sync_ajax.nonce,
+                            file: chosen
+                        },
+                        success: function (response) {
+                            done();
+                            if (!response.success) {
+                                chosen = '';
+                                $('#erp7sync-transfer-actions').hide();
+                                $('#erp7sync-transfer-preview').html(
+                                    '<div class="notice notice-error inline"><p>'
+                                    + esc((response.data && response.data.message) || '') + '</p></div>'
+                                );
+                                return;
+                            }
+                            renderPreview(response.data);
+                        },
+                        error: function () {
+                            done();
+                            $('#erp7sync-transfer-preview').empty();
+                            self.notify(erp7sync_ajax.strings.transfer_failed || '', 'error');
+                        }
+                    });
+                };
+                reader.readAsText(file);
+            });
+
+            $('#erp7sync-transfer-apply').on('click', function (e) {
+                e.preventDefault();
+                if (!chosen) {
+                    return;
+                }
+                const $button = $(this);
+                const original = $button.html();
+                self.showLoading($button, erp7sync_ajax.strings.transfer_applying || '');
+                $.ajax({
+                    url: erp7sync_ajax.ajax_url,
+                    type: 'POST',
+                    data: {
+                        action: 'erp7sync_transfer_apply',
+                        nonce: erp7sync_ajax.nonce,
+                        file: chosen
+                    },
+                    success: function (response) {
+                        self.hideLoading($button, original);
+                        if (!response.success) {
+                            self.notify((response.data && response.data.message) || '', 'error');
+                            return;
+                        }
+                        $('#erp7sync-transfer-actions').hide();
+                        $('#erp7sync-transfer-preview').empty();
+                        $('#erp7sync-transfer-result').html(
+                            '<div class="notice notice-success inline"><p>'
+                            + esc(response.data.message || '') + '</p></div>'
+                        );
+                    },
+                    error: function () {
+                        self.hideLoading($button, original);
+                        self.notify(erp7sync_ajax.strings.transfer_failed || '', 'error');
+                    }
+                });
+            });
+        },
+
         bindFieldMapping: function () {
             const self = this;
             const $cards = $('.erp7sync-field-map-card');
@@ -1023,6 +1297,11 @@
                 self.loadSelectOptions($('#erp7sync_invoice_journal'), true, true);
             });
 
+            $('#refresh-odoo-lang-btn').on('click', function(e) {
+                e.preventDefault();
+                self.loadSelectOptions($('#erp7sync_odoo_lang'), true, true);
+            });
+
             $('#refresh-company-btn').on('click', function(e) {
                 e.preventDefault();
                 self.loadSelectOptions($('#erp7sync_company'), true, true);
@@ -1250,7 +1529,7 @@
             const companyId = this.getSelectedCompany();
 
             if (requiresCompany && !companyId) {
-                const msg = $select.data('requires-company-text') || erp7sync_ajax.strings.select_company || 'Select a company to load options.';
+                const msg = $select.data('requires-company-text') || erp7sync_ajax.strings.select_company;
                 this.resetSelect($select, msg, true);
                 return;
             }
@@ -1420,10 +1699,13 @@
                 $select.append(new Option(placeholder, '', '' === currentValue, '' === currentValue));
             }
 
+            // Most lists are chosen by Odoo id; a list can name another field
+            // (languages are chosen by code).
+            const valueField = $select.data('value-field') || 'id';
             filteredItems.forEach(function(item) {
-                const value = item.id ? String(item.id) : '';
+                const value = item[valueField] ? String(item[valueField]) : '';
                 // Try multiple possible name fields
-                const label = item.name || item.label || item.display_name || (item.id ? 'Item #' + item.id : value);
+                const label = item.name || item.label || item.display_name || (item.id ? erp7sync_ajax.strings.item_number.replace('%d', item.id) : value);
                 const selected = currentValue === value;
                 $select.append(new Option(label, value, selected, selected));
             });
@@ -1476,6 +1758,7 @@
                 fiscal_positions: 'erp7sync_get_fiscal_positions',
                 payment_terms: 'erp7sync_get_payment_terms',
                 categories: 'erp7sync_get_categories',
+                languages: 'erp7sync_get_languages',
             };
 
             return map[source] || null;
@@ -1503,16 +1786,16 @@
                 if (!placeholder) {
                     const selectId = $select.attr('id');
                     if (selectId === 'erp7sync_default_tax') {
-                        placeholder = 'Select Tax Type';
+                        placeholder = erp7sync_ajax.strings.select_tax_type;
                     } else if (selectId === 'erp7sync_shipping_tax') {
-                        placeholder = 'Select Shipping Tax Type';
+                        placeholder = erp7sync_ajax.strings.select_shipping_tax_type;
                     }
                 }
                 $select.data('placeholder-text', placeholder);
             }
             
             $select.prop('disabled', true);
-            const loadingText = erp7sync_ajax.strings.loading || 'Loading...';
+            const loadingText = erp7sync_ajax.strings.loading;
             $select.html('<option value="">' + loadingText + '</option>');
         },
 
@@ -1525,7 +1808,7 @@
             
             // If select only has "Loading..." option, restore the placeholder
             const options = $select.find('option');
-            if (options.length === 1 && options.first().text().indexOf('Loading') !== -1) {
+            if (options.length === 1 && options.first().text() === erp7sync_ajax.strings.loading) {
                 const placeholder = $select.data('placeholder-text') || '';
                 if (placeholder) {
                     $select.html('<option value="">' + placeholder + '</option>');
@@ -1534,9 +1817,9 @@
                     const selectId = $select.attr('id');
                     let defaultPlaceholder = '';
                     if (selectId === 'erp7sync_default_tax') {
-                        defaultPlaceholder = 'Select Tax Type';
+                        defaultPlaceholder = erp7sync_ajax.strings.select_tax_type;
                     } else if (selectId === 'erp7sync_shipping_tax') {
-                        defaultPlaceholder = 'Select Shipping Tax Type';
+                        defaultPlaceholder = erp7sync_ajax.strings.select_shipping_tax_type;
                     }
                     if (defaultPlaceholder) {
                         $select.html('<option value="">' + defaultPlaceholder + '</option>');
@@ -1878,11 +2161,11 @@
                     $body.html(response.data.html);
                 } else {
                     $body.html('<p class="erp7sync-plan-change__problem" role="alert"></p>')
-                        .find('p').text('We couldn’t price the switch right now. Try again in a few minutes.');
+                        .find('p').text(erp7sync_ajax.strings.plan_price_failed);
                 }
             }).fail(function() {
                 $body.html('<p class="erp7sync-plan-change__problem" role="alert"></p>')
-                    .find('p').text('We couldn’t price the switch right now. Try again in a few minutes.');
+                    .find('p').text(erp7sync_ajax.strings.plan_price_failed);
             });
             $section.on('submit', '.erp7sync-plan-change__form', function() {
                 $(this).find('button').prop('disabled', true).attr('aria-busy', 'true');
@@ -2084,7 +2367,7 @@
                     // Handle both success and error responses gracefully
                     if (response && response.success && response.data) {
                         // Update with last_sync value, or "Never" if not set (fresh install)
-                        const lastSync = response.data.last_sync || 'Never';
+                        const lastSync = response.data.last_sync || erp7sync_ajax.strings.never;
                         $lastSyncElement.text(lastSync);
                     } else if (response && response.data && response.data.last_sync) {
                         // Fallback: check if last_sync exists directly

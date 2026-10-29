@@ -103,7 +103,7 @@ class ERP7Sync_Pro_Cron {
 			}
 			wp_clear_scheduled_hook( $hook );
 			$this->logger->info(
-				sprintf( '%s: schedule %s -> %s, re-registering', $hook, $erp7sync_now ? $erp7sync_now : 'unknown', $interval ),
+				sprintf( erp7sync_log_text( '%s: schedule %s -> %s, re-registering' ), $hook, $erp7sync_now ? $erp7sync_now : 'unknown', $interval ),
 				'cron'
 			);
 		}
@@ -245,7 +245,7 @@ class ERP7Sync_Pro_Cron {
 		// Stores that would rather have the catch-up can switch it back on.
 		if ( ! (bool) apply_filters( 'erp7sync_defer_blocked_runs', false, $hook, $busy ) ) {
 			$this->logger->info(
-				sprintf( '%1$s skipped: %2$s is still running. It will run again at its next scheduled time.', $hook, $busy ),
+				sprintf( erp7sync_log_text( '%1$s skipped: %2$s is still running. It will run again at its next scheduled time.' ), $hook, $busy ),
 				'cron'
 			);
 			return;
@@ -264,7 +264,7 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		$this->logger->info(
-			sprintf( '%s deferred: %s is still running; it will start when that finishes', $hook, $busy ),
+			sprintf( erp7sync_log_text( '%s deferred: %s is still running; it will start when that finishes' ), $hook, $busy ),
 			'cron'
 		);
 	}
@@ -298,7 +298,7 @@ class ERP7Sync_Pro_Cron {
 				unset( $erp7sync_deferred[ $erp7sync_hook ] );
 				$erp7sync_changed = true;
 				$this->logger->warning(
-					sprintf( '%s was deferred for over %ds and has been dropped; its next scheduled run stands.', $erp7sync_hook, $erp7sync_ttl ),
+					sprintf( erp7sync_log_text( '%s was deferred for over %ds and has been dropped; its next scheduled run stands.' ), $erp7sync_hook, $erp7sync_ttl ),
 					'cron'
 				);
 				continue;
@@ -319,7 +319,7 @@ class ERP7Sync_Pro_Cron {
 			update_option( 'erp7sync_deferred_runs', $erp7sync_deferred, false );
 
 			$this->logger->info(
-				sprintf( '%s starting now: the flow it was waiting for has finished', $erp7sync_hook ),
+				sprintf( erp7sync_log_text( '%s starting now: the flow it was waiting for has finished' ), $erp7sync_hook ),
 				'cron'
 			);
 			do_action( $erp7sync_hook );
@@ -426,7 +426,7 @@ class ERP7Sync_Pro_Cron {
 
 		$this->logger->warning(
 			sprintf(
-				'%s sync finalised by the watchdog: the queue was empty and idle for %ds, but the run never reported completion (%d of %d still counted as remaining).',
+				erp7sync_log_text( '%s sync finalised by the watchdog: the queue was empty and idle for %ds, but the run never reported completion (%d of %d still counted as remaining).' ),
 				ucfirst( $erp7sync_type ),
 				$erp7sync_grace,
 				$erp7sync_remaining,
@@ -516,7 +516,7 @@ class ERP7Sync_Pro_Cron {
 						$api_queue->mark_failed( (int) $entry['row']['id'], $erp7sync_reason );
 						erp7sync_decrement_product_import_remaining();
 					}
-					$this->logger->error( sprintf( 'Product import stopped: %s', $erp7sync_reason ), 'product-import' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Product import stopped: %s' ), $erp7sync_reason ), 'product-import' );
 					if ( function_exists( 'erp7sync_set_sync_blocked_reason' ) ) {
 						erp7sync_set_sync_blocked_reason( 'product_import', $erp7sync_reason );
 					}
@@ -531,7 +531,7 @@ class ERP7Sync_Pro_Cron {
 				foreach ( $chunk as $entry ) {
 					$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ) );
 				}
-				$this->logger->error( sprintf( 'Product import: batch of %d failed - %s', count( $template_ids ), $result->get_error_message() ), 'product-import' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Product import: batch of %d failed - %s' ), count( $template_ids ), $result->get_error_message() ), 'product-import' );
 				continue;
 			}
 
@@ -545,7 +545,7 @@ class ERP7Sync_Pro_Cron {
 					}
 					continue;
 				}
-				$this->logger->info( sprintf( 'Asked Odoo for %d products — waiting for their details.', count( $template_ids ) ), 'product-import' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Asked Odoo for %d products — waiting for their details.' ), count( $template_ids ) ), 'product-import' );
 				$this->logger->debug( sprintf( 'Product import batch of %1$d: connector job %2$s', count( $template_ids ), $job_id ), 'product-import' );
 				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 					erp7sync_append_realtime_sync_log(
@@ -648,7 +648,7 @@ class ERP7Sync_Pro_Cron {
 						foreach ( $chunk as $entry ) {
 							$api_queue->mark_failed( (int) $entry['row']['id'], $erp7sync_reason );
 						}
-						$this->logger->error( sprintf( 'Inventory sync stopped: %s', $erp7sync_reason ), 'inventory-sync' );
+						$this->logger->error( sprintf( erp7sync_log_text( 'Inventory sync stopped: %s' ), $erp7sync_reason ), 'inventory-sync' );
 						if ( function_exists( 'erp7sync_set_sync_blocked_reason' ) ) {
 							erp7sync_set_sync_blocked_reason( 'inventory_sync', $erp7sync_reason );
 						}
@@ -661,7 +661,7 @@ class ERP7Sync_Pro_Cron {
 					foreach ( $chunk as $entry ) {
 						$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ) );
 					}
-					$this->logger->error( sprintf( 'Inventory sync: batch of %d failed - %s', count( $template_ids ), $result->get_error_message() ), 'inventory-sync' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Inventory sync: batch of %d failed - %s' ), count( $template_ids ), $result->get_error_message() ), 'inventory-sync' );
 					continue;
 				}
 
@@ -676,7 +676,7 @@ class ERP7Sync_Pro_Cron {
 						}
 						continue;
 					}
-					$this->logger->info( sprintf( 'Asked Odoo for the stock and price of %d products.', count( $template_ids ) ), 'inventory-sync' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Asked Odoo for the stock and price of %d products.' ), count( $template_ids ) ), 'inventory-sync' );
 					$this->logger->debug( sprintf( 'Inventory batch of %1$d: connector job %2$s', count( $template_ids ), $job_id ), 'inventory-sync' );
 					if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 						erp7sync_append_realtime_sync_log(
@@ -779,7 +779,7 @@ class ERP7Sync_Pro_Cron {
 			|| ( function_exists( 'erp7sync_is_plan_refusal' ) && erp7sync_is_plan_refusal( $error ) ) );
 
 		$this->logger->error(
-			sprintf( 'Product export API queue: batch of %d - %s', count( $chunk_ids ), $err_msg ),
+			sprintf( erp7sync_log_text( 'Product export API queue: batch of %d - %s' ), count( $chunk_ids ), $err_msg ),
 			'product'
 		);
 
@@ -916,7 +916,7 @@ class ERP7Sync_Pro_Cron {
 		$batch_size = max( 1, min( 50, (int) apply_filters( 'erp7sync_product_export_per_tick', 10 ) ) );
 
 		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
-			$this->logger->error( 'Product export API queue: ERP7Sync_API_JSON2 not loaded', 'product' );
+			$this->logger->error( erp7sync_log_text( 'Product export API queue: ERP7Sync_API_JSON2 not loaded' ), 'product' );
 			return false;
 		}
 		$middleware_api = new ERP7Sync_API_JSON2();
@@ -978,7 +978,7 @@ class ERP7Sync_Pro_Cron {
 					(int) apply_filters( 'erp7sync_product_export_webhook_timeout_minutes', 15 )
 				);
 				if ( $timed_out > 0 ) {
-					$this->logger->warning( sprintf( 'Product export: %d products got no answer from Odoo in time.', $timed_out ), 'product' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Product export: %d products got no answer from Odoo in time.' ), $timed_out ), 'product' );
 				}
 			}
 			// Count pending BY STATUS, not count_pending(): the latter only sees
@@ -1058,7 +1058,7 @@ class ERP7Sync_Pro_Cron {
 				$erp7sync_pe_skipped = (int) get_option( 'erp7sync_product_export_quota_skipped', 0 );
 				if ( $erp7sync_pe_skipped > 0 ) {
 					$erp7sync_pe_total = (int) get_option( 'erp7sync_product_export_batch_total', 0 );
-					$this->logger->warning( sprintf( 'Product export capped at %1$d of %2$d products (free plan limit).', max( 0, $erp7sync_pe_total - $erp7sync_pe_skipped ), $erp7sync_pe_total ), 'product' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Product export capped at %1$d of %2$d products (free plan limit).' ), max( 0, $erp7sync_pe_total - $erp7sync_pe_skipped ), $erp7sync_pe_total ), 'product' );
 				}
 			}
 			// The apply pass above may have done work even with nothing to dispatch.
@@ -1203,7 +1203,7 @@ class ERP7Sync_Pro_Cron {
 					continue;
 				}
 
-				$this->logger->info( sprintf( 'Sending %d products to Odoo…', count( $chunk_ids ) ), 'product' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Sending %d products to Odoo…' ), count( $chunk_ids ) ), 'product' );
 				$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( 'Sending %d product(s) to middleware...', count( $chunk_ids ) ), 'type' => 'info' );
 
 				$result = $middleware_api->sync_prepared_products_bulk_sync_queued( $chunk );
@@ -1220,7 +1220,7 @@ class ERP7Sync_Pro_Cron {
 					$row_ids = array_map( function ( $r ) { return (int) $r['id']; }, $chunk_rows );
 					$updated = $api_queue->mark_awaiting_webhook_bulk( $row_ids, $job_id );
 					if ( $updated === count( $row_ids ) ) {
-						$this->logger->info( sprintf( 'Sent %d products to Odoo — waiting for Odoo to answer.', count( $chunk_ids ) ), 'product' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Sent %d products to Odoo — waiting for Odoo to answer.' ), count( $chunk_ids ) ), 'product' );
 						$this->logger->debug( sprintf( 'Product export batch of %1$d: connector job %2$s', count( $chunk_ids ), $job_id ), 'product' );
 						$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( 'Queued %d product(s) on middleware (job_id: %s). Waiting for callback...', count( $chunk_ids ), $job_id ), 'type' => 'info' );
 					} else {
@@ -1285,7 +1285,7 @@ class ERP7Sync_Pro_Cron {
 		} catch ( Throwable $e ) {
 			delete_transient( $lock );
 			if ( $this->logger ) {
-				$this->logger->warning( 'Category mapping refresh exception: ' . $e->getMessage(), 'product' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Category mapping refresh exception: %s' ), $e->getMessage() ), 'product' );
 			}
 			return false;
 		}
@@ -1314,7 +1314,7 @@ class ERP7Sync_Pro_Cron {
 					erp7sync_append_realtime_sync_log( $erp7sync_reason, 'error', 'export' );
 				}
 				if ( $this->logger ) {
-					$this->logger->error( sprintf( 'Product export stopped: %s', $erp7sync_reason ), 'product' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Product export stopped: %s' ), $erp7sync_reason ), 'product' );
 				}
 				// Only the export run is over; another flow may own the shared flag.
 				if ( 'export' === (string) get_option( 'erp7sync_realtime_sync_type', '' ) ) {
@@ -1323,14 +1323,14 @@ class ERP7Sync_Pro_Cron {
 				return false;
 			}
 			if ( $this->logger ) {
-				$this->logger->warning( 'Category mapping refresh failed: ' . $result->get_error_message(), 'product' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Category mapping refresh failed: %s' ), $result->get_error_message() ), 'product' );
 			}
 			return false;
 		}
 
 		delete_option( 'erp7sync_product_export_category_refresh_pending' );
 		if ( $this->logger ) {
-			$this->logger->info( sprintf( 'Category mapping refresh complete: %d WooCommerce term(s) mapped.', (int) $result ), 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Category mapping refresh complete: %d WooCommerce term(s) mapped.' ), (int) $result ), 'product' );
 		}
 		return true;
 	}
@@ -1376,7 +1376,7 @@ class ERP7Sync_Pro_Cron {
 
 		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
 			if ( $this->logger ) {
-				$this->logger->error( 'Product export extras: ERP7Sync_API_JSON2 not loaded', 'product' );
+				$this->logger->error( erp7sync_log_text( 'Product export extras: ERP7Sync_API_JSON2 not loaded' ), 'product' );
 			}
 			return false;
 		}
@@ -1403,7 +1403,7 @@ class ERP7Sync_Pro_Cron {
 				$message = $result->get_error_message();
 				if ( $this->logger ) {
 					$this->logger->warning(
-						sprintf( 'Product export extras: product %d template %d — %s', $product_id, $template_id, $message ),
+						sprintf( erp7sync_log_text( 'Product export extras: product %d template %d — %s' ), $product_id, $template_id, $message ),
 						'product'
 					);
 				}
@@ -1418,7 +1418,7 @@ class ERP7Sync_Pro_Cron {
 			$api_queue->mark_completed( $row['id'] );
 			if ( $this->logger ) {
 				$this->logger->info(
-					sprintf( 'Product export extras completed for product %d (template %d).', $product_id, $template_id ),
+					sprintf( erp7sync_log_text( 'Product export extras completed for product %d (template %d).' ), $product_id, $template_id ),
 					'product'
 				);
 			}
@@ -1472,7 +1472,7 @@ class ERP7Sync_Pro_Cron {
 
 		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
 			if ( $this->logger ) {
-				$this->logger->error( 'Product import extras: ERP7Sync_API_JSON2 not loaded', 'product-import' );
+				$this->logger->error( erp7sync_log_text( 'Product import extras: ERP7Sync_API_JSON2 not loaded' ), 'product-import' );
 			}
 			return false;
 		}
@@ -1495,7 +1495,7 @@ class ERP7Sync_Pro_Cron {
 			// wrongly closing rows that may well have content.
 			if ( $this->logger ) {
 				$this->logger->warning(
-					'Product import extras: batch detection failed, falling back per product — ' . $needs_extras->get_error_message(),
+					sprintf( erp7sync_log_text( 'Product import extras: batch detection failed, falling back per product — %s' ), $needs_extras->get_error_message() ),
 					'product-import'
 				);
 			}
@@ -1569,7 +1569,7 @@ class ERP7Sync_Pro_Cron {
 				$message = $result->get_error_message();
 				if ( $this->logger ) {
 					$this->logger->warning(
-						sprintf( 'Product import extras: product %d template %d — %s', $product_id, $template_id, $message ),
+						sprintf( erp7sync_log_text( 'Product import extras: product %d template %d — %s' ), $product_id, $template_id, $message ),
 						'product-import'
 					);
 				}
@@ -1584,7 +1584,7 @@ class ERP7Sync_Pro_Cron {
 			$api_queue->mark_completed( $row['id'] );
 			if ( $this->logger ) {
 				$this->logger->info(
-					sprintf( 'Media import row completed for product %d (template %d).', $product_id, $template_id ),
+					sprintf( erp7sync_log_text( 'Media import row completed for product %d (template %d).' ), $product_id, $template_id ),
 					'product-import'
 				);
 			}
@@ -1739,7 +1739,7 @@ class ERP7Sync_Pro_Cron {
 						for ( $i = 0; $i < $timed_out; $i++ ) {
 							$this->decrement_product_import_remaining();
 						}
-						$this->logger->warning( sprintf( 'Product import: %d products got no answer from Odoo in time; they are marked failed so the run can finish.', $timed_out ), 'product-import' );
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Product import: %d products got no answer from Odoo in time; they are marked failed so the run can finish.' ), $timed_out ), 'product-import' );
 						if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 							/* translators: %d: number of timed-out jobs */
 							erp7sync_append_realtime_sync_log( sprintf( __( '%d job(s) timed out waiting for the middleware webhook — marked failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $timed_out ), 'warning' );
@@ -1802,7 +1802,7 @@ class ERP7Sync_Pro_Cron {
 		$did_work = true;
 
 		if ( ! class_exists( 'ERP7Sync_API' ) ) {
-			$this->logger->error( 'Product import API queue: ERP7Sync_API not loaded', 'product-import' );
+			$this->logger->error( erp7sync_log_text( 'Product import API queue: ERP7Sync_API not loaded' ), 'product-import' );
 			return false;
 		}
 		// The product-sync class file is in the Lite loader's admin/cron-only
@@ -1812,7 +1812,7 @@ class ERP7Sync_Pro_Cron {
 			erp7sync_ensure_class( 'ERP7Sync_Product_Sync' );
 		}
 		if ( ! class_exists( 'ERP7Sync_Product_Sync' ) ) {
-			$this->logger->error( 'Product import API queue: ERP7Sync_Product_Sync not loaded', 'product-import' );
+			$this->logger->error( erp7sync_log_text( 'Product import API queue: ERP7Sync_Product_Sync not loaded' ), 'product-import' );
 			return false;
 		}
 
@@ -1857,7 +1857,7 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 			
-			$this->logger->info( sprintf( 'Asking Odoo for product %d…', $template_id ), 'product-import' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Asking Odoo for product %d…' ), $template_id ), 'product-import' );
 			erp7sync_log_item(
 				'product-import',
 				/* translators: %d: Odoo product template id */
@@ -1905,7 +1905,7 @@ class ERP7Sync_Pro_Cron {
 			
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Asked Odoo for product %d — waiting for its details.', $template_id ), 'product-import' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Asked Odoo for product %d — waiting for its details.' ), $template_id ), 'product-import' );
 					$this->logger->debug( sprintf( 'Odoo product %1$d: connector job %2$s', $template_id, $job_id ), 'product-import' );
 					if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 						erp7sync_append_realtime_sync_log(
@@ -2048,7 +2048,7 @@ class ERP7Sync_Pro_Cron {
 			if ( $erp7sync_inv_dead > 0 ) {
 				$this->logger->warning(
 					sprintf(
-						'Inventory sync: %d row(s) got no callback within %d minutes; marked failed so the run can continue.',
+						erp7sync_log_text( 'Inventory sync: %d row(s) got no callback within %d minutes; marked failed so the run can continue.' ),
 						$erp7sync_inv_dead,
 						$erp7sync_inv_stale
 					),
@@ -2083,7 +2083,7 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		if ( ! class_exists( 'ERP7Sync_API' ) ) {
-			$this->logger->error( 'Inventory sync API queue: ERP7Sync_API not loaded', 'inventory-sync' );
+			$this->logger->error( erp7sync_log_text( 'Inventory sync API queue: ERP7Sync_API not loaded' ), 'inventory-sync' );
 			return false;
 		}
 
@@ -2117,7 +2117,7 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 
-			$this->logger->info( sprintf( 'Asking Odoo for the stock and price of product %d…', $template_id ), 'inventory-sync' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Asking Odoo for the stock and price of product %d…' ), $template_id ), 'inventory-sync' );
 			// Console + Logs tab. The console helper defaults to products-only, so
 			// an inventory run must name its own type or every line is dropped.
 			erp7sync_append_realtime_sync_log(
@@ -2261,7 +2261,7 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
-			$this->logger->error( 'Customer export API queue: ERP7Sync_API_JSON2 not loaded', 'customer-export' );
+			$this->logger->error( erp7sync_log_text( 'Customer export API queue: ERP7Sync_API_JSON2 not loaded' ), 'customer-export' );
 			return false;
 		}
 		$middleware_api = new ERP7Sync_API_JSON2();
@@ -2296,7 +2296,7 @@ class ERP7Sync_Pro_Cron {
 			} catch ( Throwable $e ) {
 				// Per-customer: one bad row fails itself and the loop carries on,
 				// instead of an Error ending the run with this row still claimed.
-				$this->logger->error( sprintf( 'Customer export API queue: customer %d - %s', $customer_id, $e->getMessage() ), 'customer-export' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Customer export API queue: customer %d - %s' ), $customer_id, $e->getMessage() ), 'customer-export' );
 				$api_queue->mark_failed( $row['id'], $e->getMessage() );
 				$this->decrement_customer_export_remaining();
 				continue;
@@ -2307,7 +2307,7 @@ class ERP7Sync_Pro_Cron {
 				continue;
 			}
 
-			$this->logger->info( sprintf( 'Sending customer #%d to Odoo…', $customer_id ), 'customer-export' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Sending customer #%d to Odoo…' ), $customer_id ), 'customer-export' );
 			$erp7sync_cu = get_userdata( (int) $customer_id );
 			erp7sync_log_item(
 				'customer-export',
@@ -2322,7 +2322,7 @@ class ERP7Sync_Pro_Cron {
 
 			if ( is_wp_error( $result ) ) {
 				$err_msg = $result->get_error_message();
-				$this->logger->error( sprintf( 'Customer export API queue: customer %d - %s', $customer_id, $err_msg ), 'customer-export' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Customer export API queue: customer %d - %s' ), $customer_id, $err_msg ), 'customer-export' );
 				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
 				continue;
 			}
@@ -2331,7 +2331,7 @@ class ERP7Sync_Pro_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Customer #%d sent to Odoo — waiting for Odoo to answer.', $customer_id ), 'customer-export' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Customer #%d sent to Odoo — waiting for Odoo to answer.' ), $customer_id ), 'customer-export' );
 					$this->logger->debug( sprintf( 'Customer #%1$d: connector job %2$s', $customer_id, $job_id ), 'customer-export' );
 				} else {
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
@@ -2348,10 +2348,10 @@ class ERP7Sync_Pro_Cron {
 				if ( ! empty( $result['data']['odoo_customer_id'] ) ) {
 					update_user_meta( $customer_id, '_odoo_customer_id', absint( $result['data']['odoo_customer_id'] ) );
 				}
-				$this->logger->info( sprintf( 'Customer export queue: customer %d exported', $customer_id ), 'customer-export' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Customer export queue: customer %d exported' ), $customer_id ), 'customer-export' );
 			} else {
 				$err_msg = isset( $result['message'] ) ? (string) $result['message'] : __( 'Middleware returned error', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-				$this->logger->error( sprintf( 'Customer export API queue: customer %d - %s', $customer_id, $err_msg ), 'customer-export' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Customer export API queue: customer %d - %s' ), $customer_id, $err_msg ), 'customer-export' );
 				$api_queue->mark_failed( $row['id'], sanitize_text_field( $err_msg ) );
 			}
 			$this->decrement_customer_export_remaining();
@@ -2468,11 +2468,11 @@ class ERP7Sync_Pro_Cron {
 	public function sync_products_import() {
 		// Check if process is already running.
 		if ( get_option( 'erp7sync_product_import_running', false ) ) {
-			$this->logger->info( 'Product import already running, skipping', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Product import already running, skipping' ), 'cron' );
 			return;
 		}
 
-		$this->logger->info( 'Starting scheduled product import from Odoo', 'cron' );
+		$this->logger->info( erp7sync_log_text( 'Starting scheduled product import from Odoo' ), 'cron' );
 
 		// Get batch size from settings.
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
@@ -2503,23 +2503,23 @@ class ERP7Sync_Pro_Cron {
 		// it would undo, every hour, exactly what the merchant excluded.
 		$conditions = array_merge( $conditions, erp7sync_product_import_exclude_conditions() );
 		
-		$this->logger->info( 'Fetching product template IDs from Odoo (saleable and active templates only)', 'cron' );
+		$this->logger->info( erp7sync_log_text( 'Fetching product template IDs from Odoo (saleable and active templates only)' ), 'cron' );
 		// Batch size is the Odoo read page, not a cap on what may be queued: the
 		// catalogue arrives a page at a time so memory stays flat on a large one.
 		$product_template_ids = $api->get_product_template_ids_for_import( $conditions, $batch_size );
 
 		if ( is_wp_error( $product_template_ids ) ) {
-			$this->logger->error( 'Failed to fetch product templates from Odoo for import: ' . $product_template_ids->get_error_message(), 'cron' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to fetch product templates from Odoo for import: %s' ), $product_template_ids->get_error_message() ), 'cron' );
 			return;
 		}
 
 		if ( empty( $product_template_ids ) || ! is_array( $product_template_ids ) ) {
-			$this->logger->info( 'No product templates found in Odoo to import', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'No product templates found in Odoo to import' ), 'cron' );
 			return;
 		}
 
 		$this->logger->info(
-			sprintf( 'Found %d product template IDs from Odoo (before batch limit)', count( $product_template_ids ) ),
+			sprintf( erp7sync_log_text( 'Found %d product template IDs from Odoo (before batch limit)' ), count( $product_template_ids ) ),
 			'cron'
 		);
 
@@ -2528,11 +2528,11 @@ class ERP7Sync_Pro_Cron {
 		$erp7sync_quota_rem = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'products' ) : null;
 		if ( null !== $erp7sync_quota_rem ) {
 			if ( 0 === $erp7sync_quota_rem ) {
-				$this->logger->warning( 'Scheduled product import skipped: monthly free product sync limit reached.', 'cron' );
+				$this->logger->warning( erp7sync_log_text( 'Scheduled product import skipped: monthly free product sync limit reached.' ), 'cron' );
 				return;
 			}
 			if ( $erp7sync_quota_rem < count( $product_template_ids ) ) {
-				$this->logger->warning( sprintf( 'Scheduled product import capped at %d (free plan limit).', $erp7sync_quota_rem ), 'cron' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Scheduled product import capped at %d (free plan limit).' ), $erp7sync_quota_rem ), 'cron' );
 			}
 		}
 		$erp7sync_found_total = count( $product_template_ids );
@@ -2555,7 +2555,7 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		$this->logger->info(
-			sprintf( 'Read in pages of %1$d: %2$d product template ID(s) to queue', $batch_size, count( $product_template_ids ) ),
+			sprintf( erp7sync_log_text( 'Read in pages of %1$d: %2$d product template ID(s) to queue' ), $batch_size, count( $product_template_ids ) ),
 			'cron'
 		);
 
@@ -2596,14 +2596,14 @@ class ERP7Sync_Pro_Cron {
 
 		// Enqueue product templates into API queue (wp_odoo_api_queue) so middleware_job_id/webhook flow works.
 		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
-			$this->logger->error( 'Product import cron: ERP7Sync_Api_Queue not loaded', 'cron' );
+			$this->logger->error( erp7sync_log_text( 'Product import cron: ERP7Sync_Api_Queue not loaded' ), 'cron' );
 			return;
 		}
 		$api_queue = new ERP7Sync_Api_Queue();
 		if ( method_exists( $api_queue, 'delete_completed_and_failed_for_type' ) ) {
 			$cleared = $api_queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
 			if ( $cleared ) {
-				$this->logger->info( sprintf( 'Scheduled product import: removed %d completed/failed queue row(s) before new batch.', (int) $cleared ), 'cron' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Scheduled product import: removed %d completed/failed queue row(s) before new batch.' ), (int) $cleared ), 'cron' );
 			}
 		}
 		$enqueued          = 0;
@@ -2627,7 +2627,7 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		if ( $enqueued > 0 ) {
-			$this->logger->info( sprintf( 'Queued %d product template IDs for import into API queue', $enqueued ), 'cron' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Queued %d product template IDs for import into API queue' ), $enqueued ), 'cron' );
 
 			// Update status (keeps existing UI/progress behavior).
 			// A new run must not inherit the previous run's outcome, or the
@@ -2689,11 +2689,11 @@ class ERP7Sync_Pro_Cron {
 
 		// Check if process is already running.
 		if ( get_option( 'erp7sync_customer_export_running', false ) ) {
-			$this->logger->info( 'Customer export already running, skipping', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Customer export already running, skipping' ), 'cron' );
 			return;
 		}
 
-		$this->logger->info( 'Starting scheduled customer export to Odoo', 'cron' );
+		$this->logger->info( erp7sync_log_text( 'Starting scheduled customer export to Odoo' ), 'cron' );
 
 		// Get selected roles from settings.
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
@@ -2704,11 +2704,11 @@ class ERP7Sync_Pro_Cron {
 
 		// If no roles selected, skip export.
 		if ( empty( $export_roles ) ) {
-			$this->logger->warning( 'Customer export: No user roles selected. Please select at least one user role in Customer Export settings.', 'cron' );
+			$this->logger->warning( erp7sync_log_text( 'Customer export: No user roles selected. Please select at least one user role in Customer Export settings.' ), 'cron' );
 			return;
 		}
 
-		$this->logger->info( 'Customer export: Exporting users with roles: ' . implode( ', ', $export_roles ), 'cron' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Customer export: Exporting users with roles: %s' ), implode( ', ', $export_roles ) ), 'cron' );
 
 		// Get users with selected roles who are not yet synced.
 		$users = array();
@@ -2754,7 +2754,7 @@ class ERP7Sync_Pro_Cron {
 		);
 
 		if ( empty( $customer_ids ) ) {
-			$this->logger->info( 'No customers found to export to Odoo', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'No customers found to export to Odoo' ), 'cron' );
 			return;
 		}
 
@@ -2764,12 +2764,12 @@ class ERP7Sync_Pro_Cron {
 		$erp7sync_cust_cap         = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'customers' ) : null;
 		if ( null !== $erp7sync_cust_cap && $erp7sync_cust_batch_total > $erp7sync_cust_cap ) {
 			if ( 0 === $erp7sync_cust_cap ) {
-				$this->logger->warning( sprintf( 'Scheduled customer export skipped: monthly free customer sync limit reached (%d customers waiting).', $erp7sync_cust_batch_total ), 'cron' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Scheduled customer export skipped: monthly free customer sync limit reached (%d customers waiting).' ), $erp7sync_cust_batch_total ), 'cron' );
 				return;
 			}
 			$customer_ids          = array_slice( $customer_ids, 0, $erp7sync_cust_cap );
 			$erp7sync_cust_skipped = $erp7sync_cust_batch_total - $erp7sync_cust_cap;
-			$this->logger->warning( sprintf( 'Scheduled customer export capped at %1$d of %2$d (free plan limit; %3$d skipped).', count( $customer_ids ), $erp7sync_cust_batch_total, $erp7sync_cust_skipped ), 'cron' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Scheduled customer export capped at %1$d of %2$d (free plan limit; %3$d skipped).' ), count( $customer_ids ), $erp7sync_cust_batch_total, $erp7sync_cust_skipped ), 'cron' );
 		}
 
 		// Queue customers for background export.
@@ -2790,7 +2790,7 @@ class ERP7Sync_Pro_Cron {
 		update_option( 'erp7sync_customer_export_quota_skipped', $erp7sync_cust_skipped );
 
 		$this->logger->info(
-			sprintf( 'Queued %d customers for export to Odoo', count( $customer_ids ) ),
+			sprintf( erp7sync_log_text( 'Queued %d customers for export to Odoo' ), count( $customer_ids ) ),
 			'cron'
 		);
 	}
@@ -2810,7 +2810,7 @@ class ERP7Sync_Pro_Cron {
 
 		// Check if process is already running.
 		if ( get_option( 'erp7sync_realtime_sync_running', false ) ) {
-			$this->logger->info( 'Inventory/Price sync skipped - real-time sync already running', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Inventory/Price sync skipped - real-time sync already running' ), 'cron' );
 			return;
 		}
 		// The flag alone let an hourly run start on top of the last one's batches —
@@ -2818,7 +2818,7 @@ class ERP7Sync_Pro_Cron {
 		// queued mean the previous run is not finished.
 		$erp7sync_batches_left = erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' );
 		if ( $erp7sync_batches_left > 0 ) {
-			$this->logger->info( sprintf( 'Inventory/Price sync skipped - the previous run still has %d batch(es) queued', $erp7sync_batches_left ), 'cron' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Inventory/Price sync skipped - the previous run still has %d batch(es) queued' ), $erp7sync_batches_left ), 'cron' );
 			return;
 		}
 
@@ -2830,15 +2830,15 @@ class ERP7Sync_Pro_Cron {
 
 		// If neither sync is enabled, skip
 		if ( ! $sync_inventory && ! $sync_price ) {
-			$this->logger->info( 'Scheduled inventory/price sync skipped - both "Enable Stock Sync" and "Enable Price Sync" are disabled', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Scheduled inventory/price sync skipped - both "Enable Stock Sync" and "Enable Price Sync" are disabled' ), 'cron' );
 			return;
 		}
 
 		if ( $sync_inventory ) {
-			$this->logger->info( 'Starting scheduled inventory sync from Odoo', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Starting scheduled inventory sync from Odoo' ), 'cron' );
 		}
 		if ( $sync_price ) {
-			$this->logger->info( 'Starting scheduled price sync from Odoo', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Starting scheduled price sync from Odoo' ), 'cron' );
 		}
 
 		// Get filter settings
@@ -2903,7 +2903,7 @@ class ERP7Sync_Pro_Cron {
 
 		if ( ! empty( $inventory_sync_category_ids ) && $filtered_count > 0 ) {
 			$this->logger->info( 
-				sprintf( 'Category filter applied: %d products filtered out, %d products will be synced', 
+				sprintf( erp7sync_log_text( 'Category filter applied: %d products filtered out, %d products will be synced' ), 
 					$filtered_count, 
 					count( $product_ids ) 
 				), 
@@ -2912,7 +2912,7 @@ class ERP7Sync_Pro_Cron {
 		}
 
 		if ( empty( $product_ids ) ) {
-			$this->logger->info( 'No synced products found for stock sync' . ( ! empty( $inventory_sync_categories ) ? ' (after category filtering)' : '' ), 'cron' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'No synced products found for stock sync%s' ), ( ! empty( $inventory_sync_categories ) ? ' (after category filtering)' : '' ) ), 'cron' );
 			return;
 		}
 
@@ -2965,7 +2965,7 @@ class ERP7Sync_Pro_Cron {
 		}
 		
 		$this->logger->info(
-			sprintf( 'Queued %d products for %s sync', count( $product_ids ), implode( ' and ', $sync_types ) ),
+			sprintf( erp7sync_log_text( 'Queued %d products for %s sync' ), count( $product_ids ), implode( ' and ', $sync_types ) ),
 			'cron'
 		);
 	}
@@ -3250,7 +3250,7 @@ class ERP7Sync_Pro_Cron {
 			return;
 		}
 		if ( get_option( 'erp7sync_customer_import_running', false ) ) {
-			$this->logger->info( 'Customer import already running, skipping', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Customer import already running, skipping' ), 'cron' );
 			return;
 		}
 
@@ -3298,7 +3298,7 @@ class ERP7Sync_Pro_Cron {
 			if ( is_wp_error( $partners ) ) {
 				// Everything queued so far stands, and the cursor has moved with
 				// it, so a failure part-way is a pause rather than a loss.
-				$this->logger->error( 'Customer import: could not read partners from Odoo — ' . $partners->get_error_message(), 'customer-import' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Customer import: could not read partners from Odoo — %s' ), $partners->get_error_message() ), 'customer-import' );
 				$erp7sync_failed_read = true;
 				$erp7sync_more        = true;
 				break;
@@ -3326,12 +3326,12 @@ class ERP7Sync_Pro_Cron {
 			}
 			if ( $erp7sync_read >= $erp7sync_ceiling ) {
 				$erp7sync_more = true;
-				$this->logger->info( sprintf( 'Customer import: stopped at %d contacts this run; more remain.', $erp7sync_read ), 'customer-import' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Customer import: stopped at %d contacts this run; more remain.' ), $erp7sync_read ), 'customer-import' );
 				break;
 			}
 			if ( ( microtime( true ) - $erp7sync_started ) > $erp7sync_budget ) {
 				$erp7sync_more = true;
-				$this->logger->info( sprintf( 'Customer import: queued %d contacts before running out of time this run; more remain.', $erp7sync_read ), 'customer-import' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Customer import: queued %d contacts before running out of time this run; more remain.' ), $erp7sync_read ), 'customer-import' );
 				break;
 			}
 		}
@@ -3382,7 +3382,7 @@ class ERP7Sync_Pro_Cron {
 				'info'
 			);
 		}
-		$this->logger->info( sprintf( 'Customer import: queued %d customer(s) from Odoo', $queued ), 'customer-import' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Customer import: queued %d customer(s) from Odoo' ), $queued ), 'customer-import' );
 	}
 
 }

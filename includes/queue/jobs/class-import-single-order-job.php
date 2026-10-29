@@ -42,7 +42,7 @@ class ERP7Sync_Import_Single_Order_Job extends ERP7Sync_Job {
 	public function handle() {
 		$logger = new ERP7Sync_Logger();
 
-		$logger->info( sprintf( 'Queue: Importing order %d from Odoo (batch_id: %s)', $this->odoo_order_id, $this->batch_id ? $this->batch_id : 'none' ), 'queue' );
+		$logger->info( sprintf( erp7sync_log_text( 'Queue: Importing order %d from Odoo (batch_id: %s)' ), $this->odoo_order_id, $this->batch_id ? $this->batch_id : 'none' ), 'queue' );
 
 		// ERP7Sync_Settings is loaded for admin, cron and REST only. A job running
 		// anywhere else (WP-CLI, most plainly) found no class and died with an
@@ -60,12 +60,12 @@ class ERP7Sync_Import_Single_Order_Job extends ERP7Sync_Job {
 		}
 
 		if ( isset( $result['skipped'] ) && $result['skipped'] ) {
-			$logger->info( sprintf( 'Queue: Order %d already exists (WC Order %d), skipped', $this->odoo_order_id, $result['wc_order_id'] ), 'queue' );
+			$logger->info( sprintf( erp7sync_log_text( 'Queue: Order %d already exists (WC Order %d), skipped' ), $this->odoo_order_id, $result['wc_order_id'] ), 'queue' );
 			return $result;
 		}
 
 		if ( isset( $result['wc_order_id'] ) ) {
-			$logger->info( sprintf( 'Queue: Successfully imported order %d -> WC Order %d (batch_id: %s)', $this->odoo_order_id, $result['wc_order_id'], $this->batch_id ? $this->batch_id : 'none' ), 'queue' );
+			$logger->info( sprintf( erp7sync_log_text( 'Queue: Successfully imported order %d -> WC Order %d (batch_id: %s)' ), $this->odoo_order_id, $result['wc_order_id'], $this->batch_id ? $this->batch_id : 'none' ), 'queue' );
 			return $result;
 		}
 
@@ -81,7 +81,7 @@ class ERP7Sync_Import_Single_Order_Job extends ERP7Sync_Job {
 	public function failed( $exception ) {
 		$logger = new ERP7Sync_Logger();
 		$logger->error(
-			sprintf( 'Queue: Failed to import order %d after %d attempts: %s (batch_id: %s)', $this->odoo_order_id, $this->attempts, $exception->getMessage(), $this->batch_id ? $this->batch_id : 'none' ),
+			sprintf( erp7sync_log_text( 'Queue: Failed to import order %d after %d attempts: %s (batch_id: %s)' ), $this->odoo_order_id, $this->attempts, $exception->getMessage(), $this->batch_id ? $this->batch_id : 'none' ),
 			'queue'
 		);
 	}

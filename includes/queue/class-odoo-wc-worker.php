@@ -78,7 +78,7 @@ class ERP7Sync_Worker {
 		$queue_size_before = ERP7Sync_Queue::size( $queue );
 
 		$this->logger->info( 
-			sprintf( 'Queue worker started: queue=%s, max_jobs=%d, queued_jobs=%d', $queue, $max_jobs, $queue_size_before ), 
+			sprintf( erp7sync_log_text( 'Queue worker started: queue=%s, max_jobs=%d, queued_jobs=%d' ), $queue, $max_jobs, $queue_size_before ), 
 			'queue' 
 		);
 
@@ -135,7 +135,7 @@ class ERP7Sync_Worker {
 
 		if ( $processed > 0 ) {
 			$this->logger->info( 
-				sprintf( 'Queue worker finished: queue=%s, processed=%d, remaining=%d', $queue, $processed, ERP7Sync_Queue::size( $queue ) ), 
+				sprintf( erp7sync_log_text( 'Queue worker finished: queue=%s, processed=%d, remaining=%d' ), $queue, $processed, ERP7Sync_Queue::size( $queue ) ), 
 				'queue' 
 			);
 		}
@@ -190,7 +190,7 @@ class ERP7Sync_Worker {
 
 			$this->logger->warning(
 				sprintf(
-					'Job %s failed (attempt %d/%d), retrying in %d seconds: %s',
+					erp7sync_log_text( 'Job %s failed (attempt %d/%d), retrying in %d seconds: %s' ),
 					get_class( $job ),
 					$job->attempts,
 					$job->maxAttempts,
@@ -210,7 +210,7 @@ class ERP7Sync_Worker {
 
 			$this->logger->error(
 				sprintf(
-					'Job %s failed after %d attempts: %s',
+					erp7sync_log_text( 'Job %s failed after %d attempts: %s' ),
 					get_class( $job ),
 					$job->attempts,
 					$exception->getMessage()

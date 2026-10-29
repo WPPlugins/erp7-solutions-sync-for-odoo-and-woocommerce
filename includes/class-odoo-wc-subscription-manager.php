@@ -51,7 +51,7 @@ class ERP7Sync_Subscription_Manager {
 					home_url()
 				);
 				if ( ! is_wp_error( $cancel_result ) ) {
-					$this->logger->info( sprintf( 'Billing API: Canceled existing subscription %s before creating new one.', $existing_contract_id ), 'billing' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Billing API: Canceled existing subscription %s before creating new one.' ), $existing_contract_id ), 'billing' );
 				}
 			}
 		}
@@ -386,7 +386,7 @@ class ERP7Sync_Subscription_Manager {
 			$this->mark_subscription_canceled_locally( $contract_id, $user_id );
 			$this->clear_subscription_cache();
 			$this->logger->warning(
-				sprintf( 'Billing API: No remote subscription found for contract %s; marked local record canceled.', $contract_id ),
+				sprintf( erp7sync_log_text( 'Billing API: No remote subscription found for contract %s; marked local record canceled.' ), $contract_id ),
 				'billing'
 			);
 			return true;
@@ -637,7 +637,7 @@ class ERP7Sync_Subscription_Manager {
 			// no clue why — so say it, with the length that would not fit.
 			$this->logger->error(
 				sprintf(
-					'Could not save subscription record for contract %1$s (%2$d chars): %3$s',
+					erp7sync_log_text( 'Could not save subscription record for contract %1$s (%2$d chars): %3$s' ),
 					$data['contract_id'],
 					strlen( (string) $data['contract_id'] ),
 					$wpdb->last_error ? $wpdb->last_error : 'unknown database error'

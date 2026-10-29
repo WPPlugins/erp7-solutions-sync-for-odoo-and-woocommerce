@@ -783,7 +783,7 @@ function erp7sync_process_product_import_queue_row( $row, $job_id = '' ) {
 
 	update_option( 'erp7sync_product_import_last_sync', current_time( 'mysql' ) );
 	$logger->info(
-		sprintf( 'Product import: template %d imported (WooCommerce ID: %s) (job_id: %s)', $template_id, (string) $imported_id, (string) $job_id ),
+		sprintf( erp7sync_log_text( 'Product import: template %d imported (WooCommerce ID: %s) (job_id: %s)' ), $template_id, (string) $imported_id, (string) $job_id ),
 		'product-import'
 	);
 	// Plain-language line for the Logs tab. The name only exists once the
@@ -1035,7 +1035,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				$erp7sync_logger = new ERP7Sync_Logger();
 				$erp7sync_logger->warning(
 					sprintf(
-						'Product export: no Odoo template id returned for WooCommerce #%d; leaving its mapping unchanged.',
+						erp7sync_log_text( 'Product export: no Odoo template id returned for WooCommerce #%d; leaving its mapping unchanged.' ),
 						$product_id
 					),
 					'product'
@@ -1084,7 +1084,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				$log_msg .= sprintf( ' — %d variation(s) mapped to Odoo', $var_map_count );
 			}
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => $log_msg, 'type' => 'info' );
-			$logger->info( sprintf( 'Product #%d saved in Odoo.', $product_id ), 'product' );
+			$logger->info( sprintf( erp7sync_log_text( 'Product #%d saved in Odoo.' ), $product_id ), 'product' );
 			$logger->debug( sprintf( 'Product #%1$d: connector job %2$s', $product_id, $job_id ), 'product' );
 
 			// Durable per-product trail for the Logs tab.
@@ -1114,7 +1114,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			// don't stamp a sync error on the product for something that is
 			// about to be attempted again.
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( '⏳ Product %d temporarily failed (%s) — will retry', $product_id, $message ), 'type' => 'warning' );
-			$logger->warning( sprintf( 'Product #%1$d: Odoo was busy (%2$s) — it will be tried again.', $product_id, $message ), 'product' );
+			$logger->warning( sprintf( erp7sync_log_text( 'Product #%1$d: Odoo was busy (%2$s) — it will be tried again.' ), $product_id, $message ), 'product' );
 			$logger->debug( sprintf( 'Product #%1$d retry: connector job %2$s', $product_id, $job_id ), 'product' );
 			if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
 				wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
@@ -1124,7 +1124,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			update_post_meta( $product_id, '_odoo_sync_error', sanitize_text_field( $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			update_post_meta( $product_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
 			$logs[] = array( 'time' => current_time( 'mysql' ), 'message' => sprintf( '✗ Product %d failed (webhook): %s', $product_id, $message ), 'type' => 'error' );
-			$logger->error( sprintf( 'Product #%1$d could not be saved in Odoo — %2$s', $product_id, $message ), 'product' );
+			$logger->error( sprintf( erp7sync_log_text( 'Product #%1$d could not be saved in Odoo — %2$s' ), $product_id, $message ), 'product' );
 			$logger->debug( sprintf( 'Product #%1$d failed: connector job %2$s', $product_id, $job_id ), 'product' );
 
 			// Per-item failure, in the same plain language as the success line.
@@ -1180,7 +1180,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			$product_data = erp7sync_extract_product_import_payload_from_webhook( $data );
 			if ( empty( $product_data ) ) {
 				$api_queue->mark_failed( $row['id'], __( 'Missing product data in webhook', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-				$logger->error( sprintf( 'Odoo product %d arrived without any details to import.', $template_id ), 'product-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Odoo product %d arrived without any details to import.' ), $template_id ), 'product-import' );
 				$logger->debug( sprintf( 'Odoo product %1$d: connector job %2$s', $template_id, $job_id ), 'product-import' );
 				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 					erp7sync_append_realtime_sync_log(
@@ -1196,7 +1196,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 				erp7sync_decrement_product_import_remaining();
 				erp7sync_maybe_finalize_product_import_run();
 			} elseif ( $api_queue->mark_webhook_received( $row['id'], $product_data ) ) {
-				$logger->info( sprintf( 'Odoo product %d received — importing it into WooCommerce.', $template_id ), 'product-import' );
+				$logger->info( sprintf( erp7sync_log_text( 'Odoo product %d received — importing it into WooCommerce.' ), $template_id ), 'product-import' );
 				$logger->debug( sprintf( 'Odoo product %1$d: connector job %2$s', $template_id, $job_id ), 'product-import' );
 				if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 					erp7sync_append_realtime_sync_log(
@@ -1224,7 +1224,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			// item away permanently and made a throttled run look like a
 			// catastrophic one. release_for_retry() still gives up for good once
 			// max_attempts is reached.
-			$logger->warning( sprintf( 'Odoo product %1$d: Odoo was busy (%2$s) — it will be tried again.', $template_id, $message ), 'product-import' );
+			$logger->warning( sprintf( erp7sync_log_text( 'Odoo product %1$d: Odoo was busy (%2$s) — it will be tried again.' ), $template_id, $message ), 'product-import' );
 			$logger->debug( sprintf( 'Odoo product %1$d retry: connector job %2$s', $template_id, $job_id ), 'product-import' );
 			if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 				erp7sync_append_realtime_sync_log(
@@ -1242,7 +1242,7 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			}
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-			$logger->error( sprintf( 'Odoo product %1$d could not be imported — %2$s', $template_id, $message ), 'product-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Odoo product %1$d could not be imported — %2$s' ), $template_id, $message ), 'product-import' );
 			$logger->debug( sprintf( 'Odoo product %1$d failed: connector job %2$s', $template_id, $job_id ), 'product-import' );
 			if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
 				erp7sync_append_realtime_sync_log(
@@ -1357,11 +1357,11 @@ function erp7sync_pro_dispatch_catalog_webhook( $row, $success, $data, $message,
 			if ( ! empty( $data['odoo_customer_id'] ) ) {
 				update_user_meta( $customer_id, '_odoo_customer_id', absint( $data['odoo_customer_id'] ) );
 			}
-			$logger->info( sprintf( 'Customer #%d saved in Odoo.', $customer_id ), 'customer-export' );
+			$logger->info( sprintf( erp7sync_log_text( 'Customer #%d saved in Odoo.' ), $customer_id ), 'customer-export' );
 			$logger->debug( sprintf( 'Customer #%1$d: connector job %2$s', $customer_id, $job_id ), 'customer-export' );
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-			$logger->error( sprintf( 'Customer #%1$d could not be saved in Odoo — %2$s', $customer_id, $message ), 'customer-export' );
+			$logger->error( sprintf( erp7sync_log_text( 'Customer #%1$d could not be saved in Odoo — %2$s' ), $customer_id, $message ), 'customer-export' );
 			$logger->debug( sprintf( 'Customer #%1$d failed: connector job %2$s', $customer_id, $job_id ), 'customer-export' );
 		}
 		$remaining = (int) get_option( 'erp7sync_customer_export_remaining', 0 );

@@ -49,14 +49,14 @@ class ERP7Sync_Subscription_Sync {
 		// still waiting on its webhook is not swept away.
 		$not_found = is_wp_error( $response ) && $this->subscription_manager->is_subscription_not_found_error( $response );
 		if ( is_wp_error( $response ) && ! $not_found ) {
-			$this->logger->warning( 'Subscription sync failed: ' . $response->get_error_message(), 'billing' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Subscription sync failed: %s' ), $response->get_error_message() ), 'billing' );
 			return;
 		}
 
 		$data = $not_found ? array() : $this->subscription_manager->normalize_subscription_data( $response );
 		if ( empty( $data ) ) {
 			$this->subscription_manager->purge_local_subscription_state( $domain, get_current_user_id() );
-			$this->logger->info( 'Connector reports no subscription for this store; cleared local subscription state.', 'billing' );
+			$this->logger->info( erp7sync_log_text( 'Connector reports no subscription for this store; cleared local subscription state.' ), 'billing' );
 		} else {
 			$this->update_local_subscription( $data );
 		}

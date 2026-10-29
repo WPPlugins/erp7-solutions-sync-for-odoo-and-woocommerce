@@ -237,6 +237,12 @@ class ERP7Sync_Subscription_Callback {
 		$plan_name      = ! empty( $response['plan_name'] ) ? sanitize_text_field( (string) $response['plan_name'] ) : __( 'OdooConnector plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 		$price          = isset( $response['price'] ) ? (float) $response['price'] : 0;
 		$billing_period = ! empty( $response['billing_period'] ) ? sanitize_text_field( (string) $response['billing_period'] ) : 'month';
+		// The service names the period in English; say the ones it uses in the site's language.
+		$billing_periods = array(
+			'month' => __( 'month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'year'  => __( 'year', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		);
+		$billing_period  = isset( $billing_periods[ strtolower( $billing_period ) ] ) ? $billing_periods[ strtolower( $billing_period ) ] : $billing_period;
 		$features_url   = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
 
 		/* translators: %s: site name */

@@ -114,7 +114,8 @@ class ERP7Sync_Connection_Validator {
 
 		$last_test = '';
 		if ( $last_test_time ) {
-			$last_test = human_time_diff( $last_test_time, current_time( 'timestamp' ) ) . ' ' . __( 'ago', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			/* translators: %s: a time span, e.g. 5 mins */
+			$last_test = sprintf( __( '%s ago', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), human_time_diff( $last_test_time, current_time( 'timestamp' ) ) );
 		}
 
 		return array(

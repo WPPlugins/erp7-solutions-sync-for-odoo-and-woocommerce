@@ -390,7 +390,7 @@ class ERP7Sync_Order_Sync {
 			// Basic validation.
 			$order = wc_get_order( $order_id );
 			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
-				$this->logger->error( "Invalid order ID: {$order_id}", 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Invalid order ID: %s' ), $order_id ), 'order' );
 				unset( self::$queuing_orders[ $order_id ] );
 				return;
 			}
@@ -501,7 +501,7 @@ class ERP7Sync_Order_Sync {
 			
 			// Validate email before queueing
 			if ( empty( $email ) || ! is_email( $email ) ) {
-				$this->logger->warning( "Order {$order_id} has invalid or missing email, skipping queue. Email: " . ( $email ? $email : 'empty' ), 'order' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %s has invalid or missing email, skipping queue. Email: %s' ), $order_id, ( $email ? $email : 'empty' ) ), 'order' );
 				unset( self::$queuing_orders[ $order_id ] );
 				return;
 			}
@@ -521,7 +521,7 @@ class ERP7Sync_Order_Sync {
 
 			// Queue for background processing.
 			if ( ! class_exists( 'ERP7Sync_Order_Export' ) ) {
-				$this->logger->error( 'Order export background processor not found', 'order' );
+				$this->logger->error( erp7sync_log_text( 'Order export background processor not found' ), 'order' );
 				unset( self::$queuing_orders[ $order_id ] );
 				return;
 			}
@@ -543,7 +543,7 @@ class ERP7Sync_Order_Sync {
 		} catch ( Throwable $e ) {
 			// Throwable (not just Exception): this runs inside the customer's
 			// checkout request — a TypeError here must never break a purchase.
-			$this->logger->error( "Failed to queue order {$order_id} for sync: " . $e->getMessage(), 'order' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to queue order %s for sync: %s' ), $order_id, $e->getMessage() ), 'order' );
 			// Remove from queuing tracking on error
 			unset( self::$queuing_orders[ $order_id ] );
 		}
@@ -607,7 +607,7 @@ class ERP7Sync_Order_Sync {
 
 		// Validate order ID.
 		if ( empty( $order_id ) || ! is_numeric( $order_id ) ) {
-			$this->logger->error( 'Invalid order ID provided for sync', 'order' );
+			$this->logger->error( erp7sync_log_text( 'Invalid order ID provided for sync' ), 'order' );
 			return false;
 		}
 
@@ -619,7 +619,7 @@ class ERP7Sync_Order_Sync {
 		if ( function_exists( 'erp7sync_order_export_blocked_reason' ) ) {
 			$erp7sync_blocked = erp7sync_order_export_blocked_reason( $order_id );
 			if ( '' !== $erp7sync_blocked ) {
-				$this->logger->info( "Order {$order_id} not exported: {$erp7sync_blocked}", 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %s not exported: %s' ), $order_id, $erp7sync_blocked ), 'order' );
 				return true;
 			}
 		}
@@ -647,7 +647,7 @@ class ERP7Sync_Order_Sync {
 		if ( $erp7sync_this_order
 			&& ! erp7sync_get_order_meta( $erp7sync_this_order, '_erp7sync_order_id', true )
 			&& ( new ERP7Sync_Api_Queue() )->find_active_duplicate( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, array( 'order_id' => $order_id ) ) ) {
-			$this->logger->info( "Order {$order_id}: a queued export is already sending it to Odoo; skipping the direct export", 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %s: a queued export is already sending it to Odoo; skipping the direct export' ), $order_id ), 'order' );
 			delete_transient( $sync_lock_key );
 			return true;
 		}
@@ -730,7 +730,7 @@ class ERP7Sync_Order_Sync {
 					}
 				} catch ( Exception $e ) {
 					// If reflection fails, log warning but continue with original email
-					$this->logger->warning( sprintf( 'Order %d: Could not access backend for email mapping: %s', $order_id, $e->getMessage() ), 'order' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Could not access backend for email mapping: %s' ), $order_id, $e->getMessage() ), 'order' );
 				}
 			}
 			
@@ -784,11 +784,11 @@ class ERP7Sync_Order_Sync {
 								if ( $customer_result ) {
 									$this->logger->debug( "Customer {$customer_id} synced successfully for order {$order_id}", 'order' );
 								} else {
-									$this->logger->warning( "Customer {$customer_id} sync returned false for order {$order_id}", 'order' );
+									$this->logger->warning( sprintf( erp7sync_log_text( 'Customer %s sync returned false for order %s' ), $customer_id, $order_id ), 'order' );
 								}
 							}
 						} catch ( Exception $e ) {
-							$this->logger->warning( "Failed to sync customer {$customer_id} for order {$order_id}: " . $e->getMessage(), 'order' );
+							$this->logger->warning( sprintf( erp7sync_log_text( 'Failed to sync customer %s for order %s: %s' ), $customer_id, $order_id, $e->getMessage() ), 'order' );
 							// Continue with order sync even if customer sync fails.
 						}
 					} else {
@@ -806,7 +806,7 @@ class ERP7Sync_Order_Sync {
 
 			if ( is_wp_error( $result ) ) {
 				$error_msg = $result->get_error_message();
-				$this->logger->error( "API error for order {$order_id}: {$error_msg}", 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'API error for order %s: %s' ), $order_id, $error_msg ), 'order' );
 				throw new Exception( $error_msg );
 			}
 
@@ -857,16 +857,16 @@ class ERP7Sync_Order_Sync {
 					erp7sync_invoice_exported_order( $order );
 				}
 
-				$this->logger->info( "Order {$order_id} synced successfully to Odoo (Odoo Order ID: {$odoo_order_id})", 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %s synced successfully to Odoo (Odoo Order ID: %s)' ), $order_id, $odoo_order_id ), 'order' );
 				delete_transient( $sync_lock_key );
 				return true;
 			} else {
 				$error_msg = isset( $result['message'] ) ? $result['message'] : 'Unknown error';
-				$this->logger->error( "Order sync failed for {$order_id}: {$error_msg}", 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order sync failed for %s: %s' ), $order_id, $error_msg ), 'order' );
 				throw new Exception( 'Sync failed: ' . $error_msg );
 			}
 		} catch ( Exception $e ) {
-			$this->logger->error( "Order sync failed for {$order_id}: " . $e->getMessage(), 'order' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order sync failed for %s: %s' ), $order_id, $e->getMessage() ), 'order' );
 			if ( isset( $order ) && is_a( $order, 'WC_Order' ) ) {
 				// Use update_meta_data directly to avoid infinite loops
 				$order->update_meta_data( '_erp7sync_sync_error', sanitize_text_field( $e->getMessage() ) );
@@ -904,8 +904,8 @@ class ERP7Sync_Order_Sync {
 		$this->debug_log( sprintf( '[ERP7 Sync] Hook fired at: %s', current_time( 'mysql' ) ) );
 		
 		
-		$this->logger->info( "========== ORDER STATUS CHANGE HOOK FIRED ==========", 'order' );
-		$this->logger->info( "Order status changed for order {$order_id}: {$old_status} -> {$new_status}", 'order' );
+		$this->logger->info( erp7sync_log_text( "========== ORDER STATUS CHANGE HOOK FIRED ==========" ), 'order' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order status changed for order %s: %s -> %s' ), $order_id, $old_status, $new_status ), 'order' );
 
 		// Store previous status for next time (for save_post fallback)
 		// Note: We don't save here to avoid infinite loops - the status will be saved by the hooks that detect changes
@@ -936,7 +936,7 @@ class ERP7Sync_Order_Sync {
 			$order_auto_sync ? 'yes' : 'no',
 			$auto_sync_orders ? 'yes' : 'no'
 		) );
-		$this->logger->info( sprintf( 'Settings check - order_sync_enabled: %s, order_wc_to_odoo_enabled: %s, order_auto_sync: %s, auto_sync_orders: %s', 
+		$this->logger->info( sprintf( erp7sync_log_text( 'Settings check - order_sync_enabled: %s, order_wc_to_odoo_enabled: %s, order_auto_sync: %s, auto_sync_orders: %s' ), 
 			$order_sync_enabled ? 'yes' : 'no',
 			$order_wc_to_odoo_enabled ? 'yes' : 'no',
 			$order_auto_sync ? 'yes' : 'no',
@@ -945,7 +945,7 @@ class ERP7Sync_Order_Sync {
 
 		if ( ! $order_sync_enabled || ! $order_wc_to_odoo_enabled || ! $order_auto_sync || ! $auto_sync_orders ) {
 			$this->debug_log( sprintf( '[ERP7 Sync] Order sync is disabled, skipping status change sync for order %d', $order_id ) );
-			$this->logger->info( "Order sync is disabled, skipping status change sync for order {$order_id}", 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order sync is disabled, skipping status change sync for order %s' ), $order_id ), 'order' );
 			return;
 		}
 
@@ -972,7 +972,7 @@ class ERP7Sync_Order_Sync {
 			$erp7sync_order_now = wc_get_order( $order_id );
 			if ( $erp7sync_order_now && absint( erp7sync_get_order_meta( $erp7sync_order_now, '_erp7sync_invoice_id', true ) ) > 0 ) {
 				$erp7sync_paid = erp7sync_pay_existing_invoice_for_status( $erp7sync_order_now, $new_status );
-				$this->logger->info( sprintf( 'Order %1$d → %2$s: invoice payment: %3$s', $order_id, $new_status, $erp7sync_paid['reason'] ), 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %1$d → %2$s: invoice payment: %3$s' ), $order_id, $new_status, $erp7sync_paid['reason'] ), 'order' );
 			}
 		}
 
@@ -982,12 +982,12 @@ class ERP7Sync_Order_Sync {
 			$allowed_statuses = array( 'processing', 'completed' );
 		}
 		$this->debug_log( sprintf( '[ERP7 Sync] Allowed export statuses: %s', implode( ', ', $allowed_statuses ) ) );
-		$this->logger->info( sprintf( 'Allowed export statuses: %s', implode( ', ', $allowed_statuses ) ), 'order' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Allowed export statuses: %s' ), implode( ', ', $allowed_statuses ) ), 'order' );
 
 		// Only sync when status changes to an allowed status.
 		if ( ! in_array( $new_status, $allowed_statuses, true ) ) {
 			$this->debug_log( sprintf( '[ERP7 Sync] Order %d status "%s" is not in allowed export statuses, skipping sync', $order_id, $new_status ) );
-			$this->logger->info( "Order {$order_id} status '{$new_status}' is not in allowed export statuses, skipping sync", 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %s status \'%s\' is not in allowed export statuses, skipping sync' ), $order_id, $new_status ), 'order' );
 			return;
 		}
 
@@ -996,7 +996,7 @@ class ERP7Sync_Order_Sync {
 			$order = wc_get_order( $order_id );
 			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
 				$this->debug_log( sprintf( '[ERP7 Sync] ERROR: Could not load order %d', $order_id ) );
-				$this->logger->error( sprintf( 'Could not load order %d', $order_id ), 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Could not load order %d' ), $order_id ), 'order' );
 				return;
 			}
 
@@ -1006,14 +1006,14 @@ class ERP7Sync_Order_Sync {
 			if ( ! empty( $existing_odoo_order_id ) ) {
 				// Order already in Odoo: skip full sync, only check invoice creation for this status.
 				$this->debug_log( sprintf( '[ERP7 Sync] Skipping order %d full sync - status change between allowed statuses: %s -> %s', $order_id, $old_status, $new_status ) );
-				$this->logger->info( "Skipping order {$order_id} full sync - status change between allowed statuses: {$old_status} -> {$new_status}", 'order' );
-				$this->logger->info( "Order {$order_id} exists in Odoo (ID: {$existing_odoo_order_id}), checking if invoice should be created for status '{$new_status}'", 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Skipping order %s full sync - status change between allowed statuses: %s -> %s' ), $order_id, $old_status, $new_status ), 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %s exists in Odoo (ID: %s), checking if invoice should be created for status \'%s\'' ), $order_id, $existing_odoo_order_id, $new_status ), 'order' );
 				$this->maybe_create_invoice_for_status_change( $order, $new_status );
 				return;
 			}
 
 			// Order has allowed status (e.g. completed) but is not in Odoo yet — queue so it syncs.
-			$this->logger->info( "Order {$order_id} has allowed status '{$new_status}' but is not in Odoo yet. Queuing for export.", 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %s has allowed status \'%s\' but is not in Odoo yet. Queuing for export.' ), $order_id, $new_status ), 'order' );
 			$this->queue_order_for_sync( $order_id );
 			return;
 		}
@@ -1046,14 +1046,14 @@ class ERP7Sync_Order_Sync {
 		$order_id = $order->get_id();
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== CHECKING INVOICE CREATION FOR STATUS CHANGE ==========' ) );
 		$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Checking invoice creation for status "%s"', $order_id, $new_status ) );
-		$this->logger->info( sprintf( '========== CHECKING INVOICE CREATION FOR STATUS CHANGE ==========' ), 'order' );
-		$this->logger->info( sprintf( 'Order %d: Checking invoice creation for status "%s"', $order_id, $new_status ), 'order' );
+		$this->logger->info( sprintf( erp7sync_log_text( '========== CHECKING INVOICE CREATION FOR STATUS CHANGE ==========' ) ), 'order' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Checking invoice creation for status "%s"' ), $order_id, $new_status ), 'order' );
 		
 		// Skip invoice creation for orders imported from Odoo (they already exist in Odoo with invoices)
 		$odoo_imported = erp7sync_get_order_meta( $order, '_erp7sync_imported', true );
 		if ( 'yes' === $odoo_imported ) {
 			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Skipping invoice creation - order was imported from Odoo', $order_id ) );
-			$this->logger->info( sprintf( 'Order %d: Skipping invoice creation - order was imported from Odoo', $order_id ), 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Skipping invoice creation - order was imported from Odoo' ), $order_id ), 'order' );
 			return;
 		}
 
@@ -1061,7 +1061,7 @@ class ERP7Sync_Order_Sync {
 		// decided by "mark invoice paid", not by the statuses that create one.
 		if ( absint( erp7sync_get_order_meta( $order, '_erp7sync_invoice_id', true ) ) > 0 && function_exists( 'erp7sync_pay_existing_invoice_for_status' ) ) {
 			$erp7sync_paid = erp7sync_pay_existing_invoice_for_status( $order, $new_status );
-			$this->logger->info( sprintf( 'Order %1$d: invoice already in Odoo; payment for "%2$s": %3$s', $order_id, $new_status, $erp7sync_paid['reason'] ), 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %1$d: invoice already in Odoo; payment for "%2$s": %3$s' ), $order_id, $new_status, $erp7sync_paid['reason'] ), 'order' );
 			return;
 		}
 		
@@ -1072,22 +1072,22 @@ class ERP7Sync_Order_Sync {
 			// Check if invoice creation is enabled
 			$order_export_invoice = ( $unified_settings['order_export_invoice'] ?? 'no' ) === 'yes';
 			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice creation enabled setting: %s', $order_id, $order_export_invoice ? 'yes' : 'no' ) );
-			$this->logger->info( sprintf( 'Order %d: Invoice creation enabled setting: %s', $order_id, $order_export_invoice ? 'yes' : 'no' ), 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice creation enabled setting: %s' ), $order_id, $order_export_invoice ? 'yes' : 'no' ), 'order' );
 			
 			if ( ! $order_export_invoice ) {
 				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice creation is disabled in settings', $order_id ) );
-				$this->logger->info( sprintf( 'Order %d: Invoice creation is disabled in settings', $order_id ), 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice creation is disabled in settings' ), $order_id ), 'order' );
 				return;
 			}
 			
 			// Check if invoice should be created for this status
 			$order_invoice_create_for = $unified_settings['order_invoice_create_for'] ?? array();
 			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice create for statuses: %s', $order_id, is_array( $order_invoice_create_for ) ? implode( ', ', $order_invoice_create_for ) : 'NOT ARRAY' ) );
-			$this->logger->info( sprintf( 'Order %d: Invoice create for statuses: %s', $order_id, is_array( $order_invoice_create_for ) ? implode( ', ', $order_invoice_create_for ) : 'NOT ARRAY' ), 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice create for statuses: %s' ), $order_id, is_array( $order_invoice_create_for ) ? implode( ', ', $order_invoice_create_for ) : 'NOT ARRAY' ), 'order' );
 			
 			if ( empty( $order_invoice_create_for ) ) {
 				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: No statuses selected for invoice creation', $order_id ) );
-				$this->logger->info( sprintf( 'Order %d: No statuses selected for invoice creation', $order_id ), 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: No statuses selected for invoice creation' ), $order_id ), 'order' );
 				return;
 			}
 			
@@ -1109,10 +1109,10 @@ class ERP7Sync_Order_Sync {
 			
 			if ( $should_create_invoice ) {
 				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice creation enabled for status "%s"', $order_id, $new_status ) );
-				$this->logger->info( sprintf( 'Order %d: Invoice creation enabled for status "%s"', $order_id, $new_status ), 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice creation enabled for status "%s"' ), $order_id, $new_status ), 'order' );
 			} else {
 				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Status "%s" is not selected for invoice creation', $order_id, $new_status ) );
-				$this->logger->info( sprintf( 'Order %d: Status "%s" is not selected for invoice creation', $order_id, $new_status ), 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Status "%s" is not selected for invoice creation' ), $order_id, $new_status ), 'order' );
 				return;
 			}
 			
@@ -1122,7 +1122,7 @@ class ERP7Sync_Order_Sync {
 			
 			if ( ! empty( $existing_invoice_id ) ) {
 				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Invoice already exists in Odoo (Invoice ID: %d), skipping creation', $order_id, $existing_invoice_id ) );
-				$this->logger->info( sprintf( 'Order %d: Invoice already exists in Odoo (Invoice ID: %d), skipping creation', $order_id, $existing_invoice_id ), 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice already exists in Odoo (Invoice ID: %d), skipping creation' ), $order_id, $existing_invoice_id ), 'order' );
 				return;
 			}
 			
@@ -1132,13 +1132,13 @@ class ERP7Sync_Order_Sync {
 			
 			if ( empty( $odoo_order_id ) ) {
 				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Cannot create invoice - order does not exist in Odoo', $order_id ) );
-				$this->logger->warning( sprintf( 'Order %d: Cannot create invoice - order does not exist in Odoo', $order_id ), 'order' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Cannot create invoice - order does not exist in Odoo' ), $order_id ), 'order' );
 				return;
 			}
 			
 			// Use API to create invoice
 			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Creating invoice in Odoo for status change to "%s"...', $order_id, $new_status ) );
-			$this->logger->info( sprintf( 'Order %d: Creating invoice in Odoo for status change to "%s"...', $order_id, $new_status ), 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Creating invoice in Odoo for status change to "%s"...' ), $order_id, $new_status ), 'order' );
 			
 			// Get the API backend instance (JSON2) - use reflection to access private method
 			try {
@@ -1156,22 +1156,22 @@ class ERP7Sync_Order_Sync {
 					
 					if ( is_wp_error( $result ) ) {
 						$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Failed to create invoice: %s', $order_id, $result->get_error_message() ) );
-						$this->logger->error( sprintf( 'Order %d: Failed to create invoice: %s', $order_id, $result->get_error_message() ), 'order' );
+						$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Failed to create invoice: %s' ), $order_id, $result->get_error_message() ), 'order' );
 					} else {
 						$this->debug_log( sprintf( '[ERP7 Sync] Order %d: ✓ Invoice created successfully via status change', $order_id ) );
-						$this->logger->info( sprintf( 'Order %d: ✓ Invoice created successfully via status change', $order_id ), 'order' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: ✓ Invoice created successfully via status change' ), $order_id ), 'order' );
 					}
 				} else {
 					$this->debug_log( sprintf( '[ERP7 Sync] Order %d: API backend does not support create_invoice_for_order method. Backend: %s', $order_id, $api_backend ? get_class( $api_backend ) : 'NULL' ) );
-					$this->logger->error( sprintf( 'Order %d: API backend does not support create_invoice_for_order method', $order_id ), 'order' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: API backend does not support create_invoice_for_order method' ), $order_id ), 'order' );
 				}
 			} catch ( Exception $e ) {
 				$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Exception while accessing API backend: %s', $order_id, $e->getMessage() ) );
-				$this->logger->error( sprintf( 'Order %d: Failed to access API backend: %s', $order_id, $e->getMessage() ), 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Failed to access API backend: %s' ), $order_id, $e->getMessage() ), 'order' );
 			}
 		} catch ( Exception $e ) {
 			$this->debug_log( sprintf( '[ERP7 Sync] Order %d: Exception while creating invoice for status change: %s', $order_id, $e->getMessage() ) );
-			$this->logger->error( sprintf( 'Order %d: Exception while creating invoice for status change: %s', $order_id, $e->getMessage() ), 'order' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Exception while creating invoice for status change: %s' ), $order_id, $e->getMessage() ), 'order' );
 		}
 		
 		$this->debug_log( sprintf( '[ERP7 Sync] ========== INVOICE CREATION CHECK COMPLETED ==========' ) );
@@ -1639,7 +1639,7 @@ class ERP7Sync_Order_Sync {
 						}
 
 						if ( in_array( $new_status, $allowed_statuses, true ) ) {
-							$this->logger->info( sprintf( 'Order %d: First save detected in check_status_change_after_save with allowed status "%s" and not yet synced. Queuing for export once the request has finished building it.', $order_id, $new_status ), 'order' );
+							$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: First save detected in check_status_change_after_save with allowed status "%s" and not yet synced. Queuing for export once the request has finished building it.' ), $order_id, $new_status ), 'order' );
 							$this->queue_order_after_request( $order_id );
 						}
 					}
@@ -1836,18 +1836,18 @@ class ERP7Sync_Order_Sync {
 		}
 		$erp7sync_refund = wc_get_order( $refund_id );
 		if ( $erp7sync_refund && 'yes' === (string) $erp7sync_refund->get_meta( '_erp7sync_refund_imported' ) ) {
-			$this->logger->info( "Refund {$refund_id} was imported from Odoo, skipping export back to Odoo", 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Refund %s was imported from Odoo, skipping export back to Odoo' ), $refund_id ), 'order' );
 			return;
 		}
 
-		$this->logger->info( "Order refund created for order {$order_id}, refund {$refund_id}", 'order' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order refund created for order %s, refund %s' ), $order_id, $refund_id ), 'order' );
 
 		// Check if refund sync is enabled.
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$order_refund_sync_enabled = ( $unified_settings['order_refund_sync_enabled'] ?? 'no' ) === 'yes';
 
 		if ( ! $order_refund_sync_enabled ) {
-			$this->logger->info( "Refund sync is disabled, skipping refund {$refund_id} for order {$order_id}", 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Refund sync is disabled, skipping refund %s for order %s' ), $refund_id, $order_id ), 'order' );
 			return;
 		}
 
@@ -1856,19 +1856,19 @@ class ERP7Sync_Order_Sync {
 			$refund = wc_get_order( $refund_id );
 
 			if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
-				$this->logger->error( "Invalid order ID: {$order_id}", 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Invalid order ID: %s' ), $order_id ), 'order' );
 				return;
 			}
 
 			if ( ! $refund || ! is_a( $refund, 'WC_Order_Refund' ) ) {
-				$this->logger->error( "Invalid refund ID: {$refund_id}", 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Invalid refund ID: %s' ), $refund_id ), 'order' );
 				return;
 			}
 
 			// Check if order is synced to Odoo.
 			$odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
 			if ( empty( $odoo_order_id ) ) {
-				$this->logger->info( "Order {$order_id} not synced to Odoo yet, skipping refund sync", 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %s not synced to Odoo yet, skipping refund sync' ), $order_id ), 'order' );
 				return;
 			}
 
@@ -1906,21 +1906,21 @@ class ERP7Sync_Order_Sync {
 
 			if ( is_wp_error( $result ) ) {
 				$error_msg = $result->get_error_message();
-				$this->logger->error( "Refund {$refund_id} sync failed for order {$order_id}: {$error_msg}", 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Refund %s sync failed for order %s: %s' ), $refund_id, $order_id, $error_msg ), 'order' );
 				erp7sync_update_order_meta( $refund, '_erp7sync_refund_sync_error', sanitize_text_field( $error_msg ) );
 			} elseif ( isset( $result['success'] ) && $result['success'] ) {
 				$odoo_refund_id = isset( $result['data']['odoo_refund_id'] ) ? $result['data']['odoo_refund_id'] : 'unknown';
 				erp7sync_update_order_meta( $refund, '_erp7sync_refund_id', sanitize_text_field( $odoo_refund_id ) );
 				erp7sync_update_order_meta( $refund, '_erp7sync_refund_synced', 'yes' );
 				erp7sync_update_order_meta( $refund, '_erp7sync_refund_synced_date', current_time( 'mysql' ) );
-				$this->logger->info( "Refund {$refund_id} synced successfully to Odoo (Odoo Refund ID: {$odoo_refund_id})", 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Refund %s synced successfully to Odoo (Odoo Refund ID: %s)' ), $refund_id, $odoo_refund_id ), 'order' );
 			} else {
 				$error_msg = isset( $result['message'] ) ? $result['message'] : 'Unknown error';
-				$this->logger->error( "Refund {$refund_id} sync failed for order {$order_id}: {$error_msg}", 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Refund %s sync failed for order %s: %s' ), $refund_id, $order_id, $error_msg ), 'order' );
 				erp7sync_update_order_meta( $refund, '_erp7sync_refund_sync_error', sanitize_text_field( $error_msg ) );
 			}
 		} catch ( Exception $e ) {
-			$this->logger->error( "Exception syncing refund {$refund_id} for order {$order_id}: " . $e->getMessage(), 'order' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Exception syncing refund %s for order %s: %s' ), $refund_id, $order_id, $e->getMessage() ), 'order' );
 		}
 	}
 
@@ -1945,7 +1945,7 @@ class ERP7Sync_Order_Sync {
 	 */
 	public function batch_sync_orders( $order_ids ) {
 		if ( empty( $order_ids ) || ! is_array( $order_ids ) ) {
-			$this->logger->error( 'Invalid order IDs provided for batch sync', 'order' );
+			$this->logger->error( erp7sync_log_text( 'Invalid order IDs provided for batch sync' ), 'order' );
 			return array(
 				'success' => 0,
 				'failed' => 0,
@@ -1964,7 +1964,7 @@ class ERP7Sync_Order_Sync {
 		foreach ( $order_ids as $order_id ) {
 			if ( ! is_numeric( $order_id ) || $order_id <= 0 ) {
 				$results['skipped']++;
-				$this->logger->warning( "Skipped invalid order ID: {$order_id}", 'order' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Skipped invalid order ID: %s' ), $order_id ), 'order' );
 				continue;
 			}
 
@@ -1988,7 +1988,7 @@ class ERP7Sync_Order_Sync {
 
 		$this->logger->info(
 			sprintf(
-				'Batch sync completed: %d success, %d failed, %d skipped',
+				erp7sync_log_text( 'Batch sync completed: %d success, %d failed, %d skipped' ),
 				$results['success'],
 				$results['failed'],
 				$results['skipped']
@@ -2022,6 +2022,9 @@ class ERP7Sync_Order_Sync {
 					array(
 						'limit'        => $per_page,
 						'page'         => $page,
+						// Refunds are orders to an untyped lookup; sending one
+						// as a sale order can only fail.
+						'type'         => 'shop_order',
 						'date_created' => '>' . ( time() - ( $days * DAY_IN_SECONDS ) ),
 						'return'       => 'ids',
 					)
@@ -2032,7 +2035,7 @@ class ERP7Sync_Order_Sync {
 			} while ( count( $batch_ids ) === $per_page );
 
 			if ( empty( $order_ids ) ) {
-				$this->logger->info( sprintf( 'No orders found in the last %d days', $days ), 'order' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'No orders found in the last %d days' ), $days ), 'order' );
 				/* translators: %d: Number of days */
 				return array(
 					'success' => 0,
@@ -2047,11 +2050,11 @@ class ERP7Sync_Order_Sync {
 				);
 			}
 
-			$this->logger->info( sprintf( 'Starting sync of %d orders from last %d days', count( $order_ids ), $days ), 'order' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Starting sync of %d orders from last %d days' ), count( $order_ids ), $days ), 'order' );
 
 			return $this->batch_sync_orders( $order_ids );
 		} catch ( Exception $e ) {
-			$this->logger->error( 'Failed to sync recent orders: ' . $e->getMessage(), 'order' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to sync recent orders: %s' ), $e->getMessage() ), 'order' );
 			return array(
 				'success' => 0,
 				'failed' => 0,
@@ -2209,7 +2212,7 @@ class ERP7Sync_Order_Sync {
 
 		if ( is_wp_error( $response ) ) {
 			$this->logger->warning(
-				sprintf( 'Order %1$d: could not cancel Odoo sale order %2$d — %3$s', $order_id, $odoo_order_id, $response->get_error_message() ),
+				sprintf( erp7sync_log_text( 'Order %1$d: could not cancel Odoo sale order %2$d — %3$s' ), $order_id, $odoo_order_id, $response->get_error_message() ),
 				'order'
 			);
 			$order->add_order_note(
@@ -2234,7 +2237,7 @@ class ERP7Sync_Order_Sync {
 		$erp7sync_code = isset( $response['code'] ) ? (int) $response['code'] : 0;
 		if ( 200 !== $erp7sync_code ) {
 			$this->logger->warning(
-				sprintf( 'Order %1$d: Odoo refused to cancel sale order %2$d — %3$s', $order_id, $odoo_order_id, $message ),
+				sprintf( erp7sync_log_text( 'Order %1$d: Odoo refused to cancel sale order %2$d — %3$s' ), $order_id, $odoo_order_id, $message ),
 				'order'
 			);
 			$order->add_order_note(
@@ -2249,7 +2252,7 @@ class ERP7Sync_Order_Sync {
 
 		erp7sync_update_order_meta( $order, '_erp7sync_cancelled_in_odoo', 'yes' );
 		$this->logger->success(
-			sprintf( 'Order %1$d: Odoo sale order %2$d cancelled.', $order_id, $odoo_order_id ),
+			sprintf( erp7sync_log_text( 'Order %1$d: Odoo sale order %2$d cancelled.' ), $order_id, $odoo_order_id ),
 			'order'
 		);
 		$erp7sync_data = isset( $response['data'] ) && is_array( $response['data'] ) ? $response['data'] : array();

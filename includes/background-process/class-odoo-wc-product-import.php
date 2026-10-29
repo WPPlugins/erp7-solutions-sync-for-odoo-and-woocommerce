@@ -150,7 +150,7 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 		$template_id = absint( $item );
 
 		if ( ! $template_id ) {
-			$this->logger->warning( 'Invalid product template ID in import queue', 'product-import' );
+			$this->logger->warning( erp7sync_log_text( 'Invalid product template ID in import queue' ), 'product-import' );
 			return false;
 		}
 
@@ -172,17 +172,17 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 			if ( is_wp_error( $product_data ) ) {
 				$error_msg = $product_data->get_error_message();
 				$this->logger->error(
-					sprintf( 'Failed to fetch product data for template %d: %s', $template_id, $error_msg ),
+					sprintf( erp7sync_log_text( 'Failed to fetch product data for template %d: %s' ), $template_id, $error_msg ),
 					'product-import'
 				);
 
 				// Check for common error types and provide more actionable messages.
 				if ( false !== strpos( $error_msg, '401' ) || false !== strpos( $error_msg, 'authentication' ) ) {
-					$this->logger->error( 'Authentication failed - please check API credentials', 'product-import' );
+					$this->logger->error( erp7sync_log_text( 'Authentication failed - please check API credentials' ), 'product-import' );
 				} elseif ( false !== strpos( $error_msg, '404' ) ) {
-					$this->logger->error( 'Product not found in Odoo - template may have been deleted', 'product-import' );
+					$this->logger->error( erp7sync_log_text( 'Product not found in Odoo - template may have been deleted' ), 'product-import' );
 				} elseif ( false !== strpos( $error_msg, 'timeout' ) ) {
-					$this->logger->error( 'Request timeout - Odoo server may be slow or unresponsive', 'product-import' );
+					$this->logger->error( erp7sync_log_text( 'Request timeout - Odoo server may be slow or unresponsive' ), 'product-import' );
 				}
 
 				return false;
@@ -194,17 +194,17 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 				// Provide more specific error messages based on the response.
 				if ( false !== strpos( $message, 'not found' ) ) {
 					$this->logger->error(
-						sprintf( 'Product template %d not found in Odoo: %s', $template_id, $message ),
+						sprintf( erp7sync_log_text( 'Product template %d not found in Odoo: %s' ), $template_id, $message ),
 						'product-import'
 					);
 				} elseif ( false !== strpos( $message, 'permission' ) || false !== strpos( $message, 'access' ) ) {
 					$this->logger->error(
-						sprintf( 'Permission denied accessing product %d: %s', $template_id, $message ),
+						sprintf( erp7sync_log_text( 'Permission denied accessing product %d: %s' ), $template_id, $message ),
 						'product-import'
 					);
 				} else {
 					$this->logger->error(
-						sprintf( 'Product import failed for template %d: %s', $template_id, $message ),
+						sprintf( erp7sync_log_text( 'Product import failed for template %d: %s' ), $template_id, $message ),
 						'product-import'
 					);
 				}
@@ -214,7 +214,7 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 
 			if ( ! isset( $product_data['data'] ) ) {
 				$this->logger->error(
-					sprintf( 'Product data missing for template ID %d', $template_id ),
+					sprintf( erp7sync_log_text( 'Product data missing for template ID %d' ), $template_id ),
 					'product-import'
 				);
 				return false;
@@ -229,7 +229,7 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 			if ( is_wp_error( $result ) ) {
 				$this->logger->error(
 					sprintf(
-						'Failed to create WooCommerce product for Odoo ID %d: %s',
+						erp7sync_log_text( 'Failed to create WooCommerce product for Odoo ID %d: %s' ),
 						$template_id,
 						$result->get_error_message()
 					),
@@ -248,7 +248,7 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 		} catch ( Exception $e ) {
 			$this->logger->error(
 				sprintf(
-					'Exception importing product %d: %s. Stack trace: %s',
+					erp7sync_log_text( 'Exception importing product %d: %s. Stack trace: %s' ),
 					$template_id,
 					$e->getMessage(),
 					$e->getTraceAsString()
@@ -282,7 +282,7 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 
 		$this->logger->info(
 			sprintf(
-				'[Product Import] Completed: %d products imported successfully out of %d total',
+				erp7sync_log_text( '[Product Import] Completed: %d products imported successfully out of %d total' ),
 				$success,
 				$total
 			),
@@ -355,7 +355,7 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 
 			foreach ( $batch->data as $key => $value ) {
 				if ( $this->should_stop() ) {
-					$this->logger->info( 'Process stopped during batch processing', 'product-import' );
+					$this->logger->info( erp7sync_log_text( 'Process stopped during batch processing' ), 'product-import' );
 					break;
 				}
 
@@ -369,29 +369,29 @@ class ERP7Sync_Product_Import extends WP_Background_Process {
 				}
 
 				if ( $this->time_exceeded() || $this->memory_exceeded() ) {
-					$this->logger->info( 'Time or memory limit exceeded, stopping batch', 'product-import' );
+					$this->logger->info( erp7sync_log_text( 'Time or memory limit exceeded, stopping batch' ), 'product-import' );
 					break;
 				}
 			}
 
 			if ( ! empty( $batch->data ) ) {
 				$this->update( $batch->key, $batch->data );
-				$this->logger->info( sprintf( 'Updated batch, %d items remaining', count( $batch->data ) ), 'product-import' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Updated batch, %d items remaining' ), count( $batch->data ) ), 'product-import' );
 			} else {
 				$this->delete( $batch->key );
-				$this->logger->info( 'Batch completed and deleted', 'product-import' );
+				$this->logger->info( erp7sync_log_text( 'Batch completed and deleted' ), 'product-import' );
 			}
 		} while ( ! $this->time_exceeded() && ! $this->memory_exceeded() && ! $this->is_queue_empty() );
 
 		$this->unlock_process();
 
-		$this->logger->info( sprintf( 'Processed %d items in this batch', $processed_count ), 'product-import' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Processed %d items in this batch' ), $processed_count ), 'product-import' );
 
 		if ( ! $this->is_queue_empty() && ! $this->should_stop() ) {
-			$this->logger->info( 'Queue not empty, dispatching next batch', 'product-import' );
+			$this->logger->info( erp7sync_log_text( 'Queue not empty, dispatching next batch' ), 'product-import' );
 			$this->dispatch();
 		} else {
-			$this->logger->info( 'Queue empty or stopped, completing process', 'product-import' );
+			$this->logger->info( erp7sync_log_text( 'Queue empty or stopped, completing process' ), 'product-import' );
 			$this->complete();
 		}
 

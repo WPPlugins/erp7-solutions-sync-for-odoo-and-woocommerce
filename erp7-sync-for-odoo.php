@@ -3,9 +3,10 @@
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
- * Version: 2.3.5
+ * Version: 2.3.6
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
+ * Domain Path: /languages
  * Requires at least: 5.8
  * Tested up to: 7.1
  * WC requires at least: 7.0
@@ -23,7 +24,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.3.5' );
+define( 'ERP7SYNC_VERSION', '2.3.6' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -462,7 +463,7 @@ class ERP7Sync_Integration {
 			} elseif ( defined( 'WP_DEBUG' ) && WP_DEBUG && ( ! $this->api || ! $this->logger ) && $this->logger ) {
 				$this->logger->warning(
 					sprintf(
-						'[ERP7 Sync] WARNING: API or Logger missing - API: %s, Logger: %s',
+						erp7sync_log_text( '[ERP7 Sync] WARNING: API or Logger missing - API: %s, Logger: %s' ),
 						$this->api ? 'exists' : 'missing',
 						$this->logger ? 'exists' : 'missing'
 					),
@@ -471,7 +472,7 @@ class ERP7Sync_Integration {
 			}
 		} catch ( Exception $e ) {
 			if ( $this->logger ) {
-				$this->logger->error( 'ERP7 Sync: Error initializing classes: ' . $e->getMessage(), 'bootstrap' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'ERP7 Sync: Error initializing classes: %s' ), $e->getMessage() ), 'bootstrap' );
 			}
 		}
 	}
@@ -503,12 +504,12 @@ class ERP7Sync_Integration {
 			}
 		} catch ( Exception $e ) {
 			if ( $this->logger ) {
-				$this->logger->error( 'ERP7 Sync: Error initializing sync classes: ' . $e->getMessage(), 'bootstrap' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'ERP7 Sync: Error initializing sync classes: %s' ), $e->getMessage() ), 'bootstrap' );
 				$this->logger->debug( 'ERP7 Sync: Stack trace: ' . $e->getTraceAsString(), 'bootstrap' );
 			}
 		} catch ( Error $e ) {
 			if ( $this->logger ) {
-				$this->logger->error( 'ERP7 Sync: Fatal error initializing sync classes: ' . $e->getMessage(), 'bootstrap' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'ERP7 Sync: Fatal error initializing sync classes: %s' ), $e->getMessage() ), 'bootstrap' );
 				$this->logger->debug( 'ERP7 Sync: Stack trace: ' . $e->getTraceAsString(), 'bootstrap' );
 			}
 		}
@@ -580,12 +581,17 @@ class ERP7Sync_Integration {
 	/**
 	 * Load plugin textdomain.
 	 *
-	 * Translations are loaded automatically by WordPress.org since WP 4.6;
-	 * no manual load_plugin_textdomain() call is needed.
+	 * A WordPress.org language pack, once one exists for the site's language,
+	 * is what WordPress loads, and load_plugin_textdomain() looks there first.
+	 * The translations shipped in languages/ are the fallback for a language
+	 * with no pack yet, so a French, Spanish or German store is translated
+	 * from the day it updates.
 	 *
 	 * @since  1.0.0
 	 */
-	public function load_textdomain() {}
+	public function load_textdomain() {
+		load_plugin_textdomain( 'erp7-solutions-sync-for-odoo-and-woocommerce', false, dirname( ERP7SYNC_PLUGIN_BASENAME ) . '/languages' );
+	}
 
 	/**
 	 * Enqueue admin scripts and styles

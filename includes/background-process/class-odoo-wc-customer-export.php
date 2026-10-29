@@ -85,7 +85,7 @@ class ERP7Sync_Customer_Export extends WP_Background_Process {
 		$customer_id = absint( $item );
 
 		if ( ! $customer_id ) {
-			$this->logger->warning( 'Invalid customer ID in export queue', 'customer-export' );
+			$this->logger->warning( erp7sync_log_text( 'Invalid customer ID in export queue' ), 'customer-export' );
 			return false;
 		}
 
@@ -122,7 +122,7 @@ class ERP7Sync_Customer_Export extends WP_Background_Process {
 
 			if ( true === $result ) {
 				$this->logger->info(
-					sprintf( 'Successfully exported customer %d to Odoo', $customer_id ),
+					sprintf( erp7sync_log_text( 'Successfully exported customer %d to Odoo' ), $customer_id ),
 					'customer-export'
 				);
 				erp7sync_log_item(
@@ -144,7 +144,7 @@ class ERP7Sync_Customer_Export extends WP_Background_Process {
 
 		} catch ( Exception $e ) {
 			$this->logger->error(
-				sprintf( 'Exception exporting customer %d: %s', $customer_id, $e->getMessage() ),
+				sprintf( erp7sync_log_text( 'Exception exporting customer %d: %s' ), $customer_id, $e->getMessage() ),
 				'customer-export'
 			);
 			return false;
@@ -167,7 +167,7 @@ class ERP7Sync_Customer_Export extends WP_Background_Process {
 
 		$this->logger->info(
 			sprintf(
-				'[Customer Export] Completed: %d customers exported successfully out of %d total',
+				erp7sync_log_text( '[Customer Export] Completed: %d customers exported successfully out of %d total' ),
 				$success,
 				$total
 			),

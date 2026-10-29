@@ -89,7 +89,7 @@ class ERP7Sync_Cron {
 			return;
 		}
 
-		$this->logger->info( 'Queue worker started', 'queue' );
+		$this->logger->info( erp7sync_log_text( 'Queue worker started' ), 'queue' );
 
 		$worker = new ERP7Sync_Worker();
 		
@@ -110,7 +110,7 @@ class ERP7Sync_Cron {
 
 		if ( $processed_orders > 0 || $processed_default > 0 ) {
 			$this->logger->info( 
-				sprintf( 'Queue worker processed %d order jobs and %d default jobs (remaining: %d orders, %d default)', 
+				sprintf( erp7sync_log_text( 'Queue worker processed %d order jobs and %d default jobs (remaining: %d orders, %d default)' ), 
 					$processed_orders, 
 					$processed_default,
 					$orders_queue_size,
@@ -203,7 +203,7 @@ class ERP7Sync_Cron {
 				$used_as = true;
 				wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
 				$this->logger->info(
-					'API queue dispatcher: recurring via Action Scheduler (every ' . $interval . 's, group ' . $group . ')',
+					sprintf( erp7sync_log_text( 'API queue dispatcher: recurring via Action Scheduler (every %ss, group %s)' ), $interval, $group ),
 					'queue'
 				);
 			}
@@ -212,7 +212,7 @@ class ERP7Sync_Cron {
 		if ( ! $used_as ) {
 			wp_schedule_event( time() + $interval, 'erp7sync_api_queue_dispatcher', 'erp7sync_process_api_queue_all' );
 			$this->logger->info(
-				sprintf( 'API queue dispatcher: recurring via WP-Cron (every %ds)', $interval ),
+				sprintf( erp7sync_log_text( 'API queue dispatcher: recurring via WP-Cron (every %ds)' ), $interval ),
 				'queue'
 			);
 		}
@@ -284,7 +284,7 @@ class ERP7Sync_Cron {
 			}
 			wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
 			$this->logger->info(
-				sprintf( 'API queue dispatcher: interval %ds -> %ds, re-registering', $scheduled, $wanted ),
+				sprintf( erp7sync_log_text( 'API queue dispatcher: interval %ds -> %ds, re-registering' ), $scheduled, $wanted ),
 				'queue'
 			);
 		}
@@ -866,7 +866,7 @@ class ERP7Sync_Cron {
 					erp7sync_set_order_export_running( false );
 					update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 					$success = (int) get_option( 'erp7sync_order_export_successful', 0 );
-					$this->logger->info( sprintf( '[Order Export] API queue empty. Completed: %d successful', $success ), 'order-export' );
+					$this->logger->info( sprintf( erp7sync_log_text( '[Order Export] API queue empty. Completed: %d successful' ), $success ), 'order-export' );
 				}
 			}
 			return false;
@@ -874,7 +874,7 @@ class ERP7Sync_Cron {
 
 		// Unified middleware API (same path for all Odoo versions).
 		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
-			$this->logger->error( 'Order export API queue: ERP7Sync_API_JSON2 not loaded', 'order-export' );
+			$this->logger->error( erp7sync_log_text( 'Order export API queue: ERP7Sync_API_JSON2 not loaded' ), 'order-export' );
 			return false;
 		}
 		// The run is working: keep its flag alive, or a run longer than the flag's
@@ -917,7 +917,7 @@ class ERP7Sync_Cron {
 			if ( ! empty( $erp7sync_statuses ) && ! in_array( $order->get_status(), $erp7sync_statuses, true ) ) {
 				$api_queue->mark_completed( $row['id'] );
 				$this->decrement_order_export_remaining();
-				$this->logger->info( sprintf( 'Order export queue: order %1$d skipped — status "%2$s" is not in Export order statuses', $order_id, $order->get_status() ), 'order-export' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order export queue: order %1$d skipped — status "%2$s" is not in Export order statuses' ), $order_id, $order->get_status() ), 'order-export' );
 				continue;
 			}
 
@@ -929,7 +929,7 @@ class ERP7Sync_Cron {
 			if ( $erp7sync_ts && function_exists( 'erp7sync_order_within_sync_window' ) && ! erp7sync_order_within_sync_window( $erp7sync_ts, 'export' ) ) {
 				$api_queue->mark_completed( $row['id'] );
 				$this->decrement_order_export_remaining();
-				$this->logger->info( sprintf( 'Order export queue: order %1$d skipped — dated %2$s, outside the export date range', $order_id, gmdate( 'Y-m-d', $erp7sync_ts ) ), 'order-export' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order export queue: order %1$d skipped — dated %2$s, outside the export date range' ), $order_id, gmdate( 'Y-m-d', $erp7sync_ts ) ), 'order-export' );
 				continue;
 			}
 
@@ -941,12 +941,12 @@ class ERP7Sync_Cron {
 			if ( get_transient( 'erp7sync_order_sync_' . $order_id )
 				&& ! erp7sync_get_order_meta( $order, '_erp7sync_order_id', true )
 				&& $api_queue->release_for_retry( $row['id'], 45, __( 'Waiting for a direct export of this order to finish', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), false ) ) {
-				$this->logger->info( sprintf( 'Order export queue: order %d is being exported directly; trying again in 45s', $order_id ), 'order-export' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order export queue: order %d is being exported directly; trying again in 45s' ), $order_id ), 'order-export' );
 				continue;
 			}
 
 			// Send order to middleware: POST /orders/sync with X-Queue: 1 (job_id + webhook), not JSON-RPC sync_order_json2.
-			$this->logger->info( sprintf( 'Sending order #%d to Odoo…', $order_id ), 'order-export' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Sending order #%d to Odoo…' ), $order_id ), 'order-export' );
 			erp7sync_log_item(
 				'order-export',
 				/* translators: %d: WooCommerce order number */
@@ -987,7 +987,7 @@ class ERP7Sync_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Order #%d sent to Odoo — waiting for Odoo to answer.', $order_id ), 'order-export' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order #%d sent to Odoo — waiting for Odoo to answer.' ), $order_id ), 'order-export' );
 					$this->logger->debug( sprintf( 'Order #%1$d: connector job %2$s', $order_id, $job_id ), 'order-export' );
 				} else {
 					$final_attempt = ( (int) $row['attempts'] + 1 ) >= (int) $row['max_attempts'];
@@ -1117,7 +1117,7 @@ class ERP7Sync_Cron {
 				$api_queue->mark_completed( $row['id'] );
 				update_option( 'erp7sync_order_import_last_sync_date', current_time( 'mysql' ) );
 				update_option( 'erp7sync_order_import_last_sync_order_id', $odoo_order_id );
-				$this->logger->info( sprintf( 'Order import deferred apply: order %d imported', $odoo_order_id ), 'order-import' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order import deferred apply: order %d imported' ), $odoo_order_id ), 'order-import' );
 				// The importer returns the WooCommerce order id; use it rather than
 				// re-querying, which finds nothing this soon after the write.
 				$erp7sync_wc_id = ( is_array( $apply_result ) && ! empty( $apply_result['wc_order_id'] ) )
@@ -1200,7 +1200,7 @@ class ERP7Sync_Cron {
 		}
 
 		if ( ! class_exists( 'ERP7Sync_API_JSON2' ) ) {
-			$this->logger->error( 'Order import API queue: ERP7Sync_API_JSON2 not loaded', 'order-import' );
+			$this->logger->error( erp7sync_log_text( 'Order import API queue: ERP7Sync_API_JSON2 not loaded' ), 'order-import' );
 			return false;
 		}
 		$middleware_api = erp7sync_make_api_json2();
@@ -1218,7 +1218,7 @@ class ERP7Sync_Cron {
 				continue;
 			}
 
-			$this->logger->info( sprintf( 'Order import queue: queueing sale.order.read for %d (X-Queue:1)', $odoo_order_id ), 'order-import' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order import queue: queueing sale.order.read for %d (X-Queue:1)' ), $odoo_order_id ), 'order-import' );
 			erp7sync_log_item(
 				'order-import',
 				/* translators: %d: Odoo sale order id */
@@ -1231,7 +1231,7 @@ class ERP7Sync_Cron {
 
 			if ( is_wp_error( $result ) ) {
 				$err_msg = $result->get_error_message();
-				$this->logger->error( sprintf( 'Order import API queue: order %d - %s', $odoo_order_id, $err_msg ), 'order-import' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order import API queue: order %d - %s' ), $odoo_order_id, $err_msg ), 'order-import' );
 				$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
 				continue;
 			}
@@ -1240,7 +1240,7 @@ class ERP7Sync_Cron {
 			$job_id = $this->get_queued_job_id( $result );
 			if ( $job_id ) {
 				if ( $api_queue->mark_awaiting_webhook( $row['id'], $job_id ) ) {
-					$this->logger->info( sprintf( 'Asked Odoo for sale order %d — waiting for its answer.', $odoo_order_id ), 'order-import' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Asked Odoo for sale order %d — waiting for its answer.' ), $odoo_order_id ), 'order-import' );
 					$this->logger->debug( sprintf( 'Odoo sale order %1$d: connector job %2$s', $odoo_order_id, $job_id ), 'order-import' );
 				} else {
 					$api_queue->release_for_retry( $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) );
@@ -1260,7 +1260,7 @@ class ERP7Sync_Cron {
 				$api_queue->mark_failed( $row['id'], $sync_result->get_error_message() );
 				$this->logger->error(
 					sprintf(
-						'Order import API queue: order %1$d - %2$s',
+						erp7sync_log_text( 'Order import API queue: order %1$d - %2$s' ),
 						$odoo_order_id,
 						$sync_result->get_error_message()
 					),
@@ -1276,7 +1276,7 @@ class ERP7Sync_Cron {
 					$api_queue->mark_failed( $row['id'], $apply_error->get_error_message() );
 					$this->logger->error(
 						sprintf(
-							'Order import API queue: order %d apply failed - %s',
+							erp7sync_log_text( 'Order import API queue: order %d apply failed - %s' ),
 							$odoo_order_id,
 							$apply_error->get_error_message()
 						),
@@ -1286,13 +1286,13 @@ class ERP7Sync_Cron {
 					$api_queue->mark_completed( $row['id'] );
 					update_option( 'erp7sync_order_import_last_sync_date', current_time( 'mysql' ) );
 					update_option( 'erp7sync_order_import_last_sync_order_id', $odoo_order_id );
-					$this->logger->info( sprintf( 'Order import queue: order %d imported', $odoo_order_id ), 'order-import' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order import queue: order %d imported' ), $odoo_order_id ), 'order-import' );
 				}
 				$this->decrement_order_import_remaining();
 			} else {
 				$err_msg = isset( $sync_result['message'] ) ? (string) $sync_result['message'] : __( 'Failed to fetch order from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				$api_queue->mark_failed( $row['id'], sanitize_text_field( $err_msg ) );
-				$this->logger->error( sprintf( 'Order import API queue: order %d - %s', $odoo_order_id, $err_msg ), 'order-import' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order import API queue: order %d - %s' ), $odoo_order_id, $err_msg ), 'order-import' );
 				$this->decrement_order_import_remaining();
 			}
 		}
@@ -1414,7 +1414,7 @@ class ERP7Sync_Cron {
 					// A connector from before the bulk read: one order per request, and
 					// do not ask again for a while.
 					set_transient( 'erp7sync_order_import_bulk_unsupported', 1, HOUR_IN_SECONDS );
-					$this->logger->info( 'Order import: the connector has no bulk order read; sending one order per request.', 'order-import' );
+					$this->logger->info( erp7sync_log_text( 'Order import: the connector has no bulk order read; sending one order per request.' ), 'order-import' );
 					foreach ( array_slice( $chunks, $index ) as $rest ) {
 						foreach ( $rest as $entry ) {
 							$left_over[] = $entry['row'];
@@ -1425,7 +1425,7 @@ class ERP7Sync_Cron {
 				foreach ( $chunk as $entry ) {
 					$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ), $result->get_error_message() );
 				}
-				$this->logger->error( sprintf( 'Order import: request for %1$d order(s) failed - %2$s', count( $ids ), $result->get_error_message() ), 'order-import' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order import: request for %1$d order(s) failed - %2$s' ), count( $ids ), $result->get_error_message() ), 'order-import' );
 				continue;
 			}
 
@@ -1451,7 +1451,7 @@ class ERP7Sync_Cron {
 					'started'
 				);
 			}
-			$this->logger->info( sprintf( 'Asked Odoo for %d orders — waiting for their details.', count( $ids ) ), 'order-import' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Asked Odoo for %d orders — waiting for their details.' ), count( $ids ) ), 'order-import' );
 			$this->logger->debug( sprintf( 'Order import batch of %1$d: connector job %2$s', count( $ids ), $job_id ), 'order-import' );
 		}
 
@@ -1538,7 +1538,7 @@ class ERP7Sync_Cron {
 				$error_data = $result->get_error_data();
 				if ( is_array( $error_data ) && isset( $error_data['status'] ) && 404 === (int) $error_data['status'] ) {
 					set_transient( 'erp7sync_order_export_bulk_unsupported', 1, HOUR_IN_SECONDS );
-					$this->logger->info( 'Order export: the connector has no batch route; sending one order per request.', 'order-export' );
+					$this->logger->info( erp7sync_log_text( 'Order export: the connector has no batch route; sending one order per request.' ), 'order-export' );
 					foreach ( array_slice( $chunks, $index ) as $rest ) {
 						foreach ( $rest as $entry ) {
 							$left_over[] = $entry['row'];
@@ -1549,7 +1549,7 @@ class ERP7Sync_Cron {
 				foreach ( $chunk as $entry ) {
 					$api_queue->release_for_retry( (int) $entry['row']['id'], (int) pow( 2, (int) $entry['row']['attempts'] + 1 ), $result->get_error_message() );
 				}
-				$this->logger->error( sprintf( 'Order export: batch of %1$d failed - %2$s', count( $ids ), $result->get_error_message() ), 'order-export' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order export: batch of %1$d failed - %2$s' ), count( $ids ), $result->get_error_message() ), 'order-export' );
 				continue;
 			}
 
@@ -1604,7 +1604,7 @@ class ERP7Sync_Cron {
 					'started'
 				);
 			}
-			$this->logger->info( sprintf( 'Sent %d orders to Odoo — waiting for Odoo to answer.', count( $ids ) ), 'order-export' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Sent %d orders to Odoo — waiting for Odoo to answer.' ), count( $ids ) ), 'order-export' );
 			$this->logger->debug( sprintf( 'Order export batch of %1$d: connector job %2$s', count( $ids ), $job_id ), 'order-export' );
 		}
 
@@ -1751,7 +1751,7 @@ class ERP7Sync_Cron {
 			if ( ! $export_next || $export_schedule !== $order_export_frequency ) {
 				wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
 				wp_schedule_event( erp7sync_next_schedule_start( $order_export_frequency ), $order_export_frequency, 'erp7sync_sync_orders' );
-				$this->logger->info( sprintf( 'Scheduled order export cron with frequency: %s', $order_export_frequency ), 'cron' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Scheduled order export cron with frequency: %s' ), $order_export_frequency ), 'cron' );
 			}
 		} else {
 			wp_clear_scheduled_hook( 'erp7sync_sync_orders' );
@@ -1785,7 +1785,7 @@ class ERP7Sync_Cron {
 			if ( ! $next_scheduled || $current_schedule !== $order_import_frequency ) {
 				wp_clear_scheduled_hook( 'erp7sync_import_orders' );
 				wp_schedule_event( erp7sync_next_schedule_start( $order_import_frequency ), $order_import_frequency, 'erp7sync_import_orders' );
-				$this->logger->info( sprintf( 'Scheduled order import cron with frequency: %s', $order_import_frequency ), 'cron' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Scheduled order import cron with frequency: %s' ), $order_import_frequency ), 'cron' );
 			}
 		} else {
 			// Unschedule if disabled
@@ -1798,7 +1798,7 @@ class ERP7Sync_Cron {
 		// cleared here, so a site that upgrades stops running it twice.
 		if ( wp_next_scheduled( 'erp7sync_import_refunds' ) ) {
 			wp_clear_scheduled_hook( 'erp7sync_import_refunds' );
-			$this->logger->info( 'Refund import now runs with the order import; its separate schedule has been removed.', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Refund import now runs with the order import; its separate schedule has been removed.' ), 'cron' );
 		}
 
 		// DISABLED: the legacy job worker has no producers left — wp_odoo_wc_jobs,
@@ -1808,7 +1808,7 @@ class ERP7Sync_Cron {
 		// Handler and classes are left in place so this is a one-line revert.
 		// if ( ! wp_next_scheduled( 'erp7sync_process_queue' ) ) {
 		// 	wp_schedule_event( time(), 'every_minute', 'erp7sync_process_queue' );
-		// 	$this->logger->info( 'Queue worker cron scheduled (every minute)', 'queue' );
+		// 	$this->logger->info( erp7sync_log_text( 'Queue worker cron scheduled (every minute)' ), 'queue' );
 		// }
 		wp_clear_scheduled_hook( 'erp7sync_process_queue' );
 
@@ -1818,19 +1818,19 @@ class ERP7Sync_Cron {
 		// Schedule queue cleanup (every 2 hours) - always on; deletes records older than 2 hours
 		if ( ! wp_next_scheduled( 'erp7sync_cleanup_queue' ) ) {
 			wp_schedule_event( time(), 'every_2_hours', 'erp7sync_cleanup_queue' );
-			$this->logger->info( 'Queue cleanup cron scheduled (every 2 hours)', 'queue' );
+			$this->logger->info( erp7sync_log_text( 'Queue cleanup cron scheduled (every 2 hours)' ), 'queue' );
 		}
 
 		// Schedule API queue cleanup (every 2 hours) - deletes completed/failed API queue rows older than 2 hours
 		if ( ! wp_next_scheduled( 'erp7sync_cleanup_api_queue' ) ) {
 			wp_schedule_event( time(), 'every_2_hours', 'erp7sync_cleanup_api_queue' );
-			$this->logger->info( 'API queue cleanup cron scheduled (every 2 hours)', 'queue' );
+			$this->logger->info( erp7sync_log_text( 'API queue cleanup cron scheduled (every 2 hours)' ), 'queue' );
 		}
 
 		// Schedule log pruning (daily) — default keep 7 days.
 		if ( ! wp_next_scheduled( 'erp7sync_cleanup_logs' ) ) {
 			wp_schedule_event( time(), 'daily', 'erp7sync_cleanup_logs' );
-			$this->logger->info( 'Log pruning cron scheduled (daily)', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Log pruning cron scheduled (daily)' ), 'cron' );
 		}
 
 		// Auto-recovery: Check if cron has failed (only if queue classes exist)
@@ -1861,7 +1861,7 @@ class ERP7Sync_Cron {
 		
 		// Log unscheduling (create logger instance since this is static)
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Queue worker cron unscheduled', 'queue' );
+		$logger->info( erp7sync_log_text( 'Queue worker cron unscheduled' ), 'queue' );
 	}
 
 	/**
@@ -1896,7 +1896,7 @@ class ERP7Sync_Cron {
 				// Log warning
 				$this->logger->warning(
 					sprintf(
-						'Queue worker has not run for %d minutes. Last run: %s. Auto-recovering...',
+						erp7sync_log_text( 'Queue worker has not run for %d minutes. Last run: %s. Auto-recovering...' ),
 						round( $time_since_last_run / 60 ),
 						gmdate( 'Y-m-d H:i:s', $last_run )
 					),
@@ -1907,13 +1907,13 @@ class ERP7Sync_Cron {
 				// DISABLED with the queue-worker cron.
 				// if ( ! $cron_scheduled ) {
 				// 	wp_schedule_event( time() + 10, 'every_minute', 'erp7sync_process_queue' );
-				// 	$this->logger->info( 'Queue worker cron re-scheduled due to auto-recovery', 'queue' );
+				// 	$this->logger->info( erp7sync_log_text( 'Queue worker cron re-scheduled due to auto-recovery' ), 'queue' );
 				// }
 
 				// Trigger cron immediately
 				if ( ! defined( 'DOING_CRON' ) && ! defined( 'WP_INSTALLING' ) ) {
 					spawn_cron();
-					$this->logger->info( 'Queue worker cron triggered immediately via auto-recovery', 'queue' );
+					$this->logger->info( erp7sync_log_text( 'Queue worker cron triggered immediately via auto-recovery' ), 'queue' );
 				}
 			}
 		}
@@ -1938,18 +1938,18 @@ class ERP7Sync_Cron {
 
 		// Check if process is already running.
 		if ( erp7sync_order_export_running() ) {
-			$this->logger->info( 'Order export already running, skipping', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Order export already running, skipping' ), 'cron' );
 			return;
 		}
 
 		// And wait for the other direction: both use the same Odoo request budget,
 		// and an order import mid-flight can create the very orders this is sending.
 		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT ) ) {
-			$this->logger->info( 'Order export postponed: an order import is still running; it will start when that finishes.', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Order export postponed: an order import is still running; it will start when that finishes.' ), 'cron' );
 			return;
 		}
 
-		$this->logger->info( 'Starting scheduled order export to Odoo', 'cron' );
+		$this->logger->info( erp7sync_log_text( 'Starting scheduled order export to Odoo' ), 'cron' );
 
 		// Get orders to export (not yet synced under either marker family —
 		// legacy-synced orders must not be re-exported as duplicates).
@@ -2008,7 +2008,7 @@ class ERP7Sync_Cron {
 		);
 
 		if ( empty( $order_ids ) ) {
-			$this->logger->info( 'No orders found to export to Odoo', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'No orders found to export to Odoo' ), 'cron' );
 			return;
 		}
 
@@ -2020,12 +2020,12 @@ class ERP7Sync_Cron {
 		$quota_cap     = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'orders' ) : null;
 		if ( null !== $quota_cap && $batch_total > $quota_cap ) {
 			if ( 0 === $quota_cap ) {
-				$this->logger->warning( sprintf( 'Scheduled order export skipped: monthly free order sync limit reached (%d orders waiting).', $batch_total ), 'cron' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Scheduled order export skipped: monthly free order sync limit reached (%d orders waiting).' ), $batch_total ), 'cron' );
 				return;
 			}
 			$order_ids     = array_slice( $order_ids, 0, $quota_cap );
 			$quota_skipped = $batch_total - $quota_cap;
-			$this->logger->warning( sprintf( 'Scheduled order export capped at %1$d of %2$d orders (free plan limit; %3$d skipped).', count( $order_ids ), $batch_total, $quota_skipped ), 'cron' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Scheduled order export capped at %1$d of %2$d orders (free plan limit; %3$d skipped).' ), count( $order_ids ), $batch_total, $quota_skipped ), 'cron' );
 		}
 
 		// Queue orders for background export.
@@ -2050,7 +2050,7 @@ class ERP7Sync_Cron {
 		update_option( 'erp7sync_order_export_quota_skipped', $quota_skipped );
 
 		$this->logger->info(
-			sprintf( 'Queued %d orders for export to Odoo', count( $order_ids ) ),
+			sprintf( erp7sync_log_text( 'Queued %d orders for export to Odoo' ), count( $order_ids ) ),
 			'cron'
 		);
 	}
@@ -2063,27 +2063,27 @@ class ERP7Sync_Cron {
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$order_odoo_to_wc_enabled = ( $unified_settings['order_odoo_to_wc_enabled'] ?? 'no' ) === 'yes';
 		if ( ! $order_odoo_to_wc_enabled ) {
-			$this->logger->info( 'Order import is disabled (Odoo → WooCommerce master setting is off)', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Order import is disabled (Odoo → WooCommerce master setting is off)' ), 'cron' );
 			return;
 		}
 		$order_import_enabled = ( $unified_settings['order_import_enabled'] ?? 'no' ) === 'yes';
 		
 		if ( ! $order_import_enabled ) {
-			$this->logger->info( 'Order import is disabled, skipping cron', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Order import is disabled, skipping cron' ), 'cron' );
 			return;
 		}
 
 		// Check if process is already running.
 		$lock_key = 'erp7sync_order_import_cron_running';
 		if ( get_transient( $lock_key ) ) {
-			$this->logger->info( 'Order import cron already running, skipping', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Order import cron already running, skipping' ), 'cron' );
 			return;
 		}
 
 		// And wait for the other direction. Switching the import on while an
 		// export was running started 8,730 imports beside it, and both crawled.
 		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT ) ) {
-			$this->logger->info( 'Order import postponed: an order export is still running; it will start when that finishes.', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Order import postponed: an order export is still running; it will start when that finishes.' ), 'cron' );
 			return;
 		}
 
@@ -2106,12 +2106,12 @@ class ERP7Sync_Cron {
 		set_transient( $lock_key, true, 30 * MINUTE_IN_SECONDS );
 
 		try {
-			$this->logger->info( 'Starting scheduled order import from Odoo', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Starting scheduled order import from Odoo' ), 'cron' );
 
 			// Check API URL is configured
 			$api_url = erp7sync_get_setting( 'api_url', '' );
 			if ( empty( $api_url ) ) {
-				$this->logger->error( 'Order import cron: API URL is not configured', 'cron' );
+				$this->logger->error( erp7sync_log_text( 'Order import cron: API URL is not configured' ), 'cron' );
 				delete_transient( $lock_key );
 				return;
 			}
@@ -2144,7 +2144,7 @@ class ERP7Sync_Cron {
 				$conditions[] = array( 'date_order', '>=', $last_sync_datetime );
 				$conditions[] = array( 'write_date', '>=', $last_sync_datetime );
 				
-				$this->logger->info( sprintf( 'Order import cron: Fetching orders after %s', $last_sync_datetime ), 'cron' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order import cron: Fetching orders after %s' ), $last_sync_datetime ), 'cron' );
 			} else {
 				// First run: fetch orders from last 7 days to avoid importing too many at once
 				$seven_days_ago = gmdate( 'Y-m-d H:i:s', strtotime( '-7 days' ) );
@@ -2152,7 +2152,7 @@ class ERP7Sync_Cron {
 				$conditions[] = array( 'date_order', '>=', $seven_days_ago );
 				$conditions[] = array( 'write_date', '>=', $seven_days_ago );
 				
-				$this->logger->info( sprintf( 'Order import cron: First run - fetching orders from last 7 days (after %s)', $seven_days_ago ), 'cron' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order import cron: First run - fetching orders from last 7 days (after %s)' ), $seven_days_ago ), 'cron' );
 			}
 
 			// Constrain to the configured sync window.
@@ -2177,7 +2177,7 @@ class ERP7Sync_Cron {
 			}
 			if ( ! empty( $erp7sync_window['from'] ) || ! empty( $erp7sync_window['to'] ) ) {
 				$this->logger->info( sprintf(
-					'Order import: restricted to the configured window (%s .. %s)',
+					erp7sync_log_text( 'Order import: restricted to the configured window (%s .. %s)' ),
 					$erp7sync_window['from'] ? $erp7sync_window['from'] : 'any',
 					$erp7sync_window['to'] ? $erp7sync_window['to'] : 'any'
 				), 'cron' );
@@ -2211,13 +2211,13 @@ class ERP7Sync_Cron {
 			}
 
 			if ( is_wp_error( $order_ids ) ) {
-				$this->logger->error( 'Order import cron: Failed to fetch order IDs: ' . $order_ids->get_error_message(), 'cron' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order import cron: Failed to fetch order IDs: %s' ), $order_ids->get_error_message() ), 'cron' );
 				delete_transient( $lock_key );
 				return;
 			}
 
 			if ( empty( $order_ids ) || ! is_array( $order_ids ) ) {
-				$this->logger->info( 'Order import cron: No new orders found to import', 'cron' );
+				$this->logger->info( erp7sync_log_text( 'Order import cron: No new orders found to import' ), 'cron' );
 				delete_transient( $lock_key );
 				return;
 			}
@@ -2236,7 +2236,7 @@ class ERP7Sync_Cron {
 			}
 
 			if ( empty( $extracted_order_ids ) ) {
-				$this->logger->info( 'Order import cron: No valid order IDs found', 'cron' );
+				$this->logger->info( erp7sync_log_text( 'Order import cron: No valid order IDs found' ), 'cron' );
 				delete_transient( $lock_key );
 				return;
 			}
@@ -2246,21 +2246,21 @@ class ERP7Sync_Cron {
 			$erp7sync_oi_cron_cap   = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'orders' ) : null;
 			if ( null !== $erp7sync_oi_cron_cap && $erp7sync_oi_cron_total > $erp7sync_oi_cron_cap ) {
 				if ( 0 === $erp7sync_oi_cron_cap ) {
-					$this->logger->warning( sprintf( 'Order import cron skipped: monthly free order sync limit reached (%d orders waiting).', $erp7sync_oi_cron_total ), 'cron' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Order import cron skipped: monthly free order sync limit reached (%d orders waiting).' ), $erp7sync_oi_cron_total ), 'cron' );
 					delete_transient( $lock_key );
 					return;
 				}
 				$extracted_order_ids = array_slice( $extracted_order_ids, 0, $erp7sync_oi_cron_cap );
-				$this->logger->warning( sprintf( 'Order import cron capped at %1$d of %2$d orders (free plan limit).', count( $extracted_order_ids ), $erp7sync_oi_cron_total ), 'cron' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order import cron capped at %1$d of %2$d orders (free plan limit).' ), count( $extracted_order_ids ), $erp7sync_oi_cron_total ), 'cron' );
 			}
 			update_option( 'erp7sync_order_import_batch_total', $erp7sync_oi_cron_total );
 			update_option( 'erp7sync_order_import_quota_skipped', max( 0, $erp7sync_oi_cron_total - count( $extracted_order_ids ) ) );
 
-			$this->logger->info( sprintf( 'Order import cron: Found %d orders to queue', count( $extracted_order_ids ) ), 'cron' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order import cron: Found %d orders to queue' ), count( $extracted_order_ids ) ), 'cron' );
 
 			// Current approach: enqueue into API queue (wp_odoo_api_queue) so middleware_job_id/webhook flow works.
 			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
-				$this->logger->error( 'Order import cron: ERP7Sync_Api_Queue class not found', 'cron' );
+				$this->logger->error( erp7sync_log_text( 'Order import cron: ERP7Sync_Api_Queue class not found' ), 'cron' );
 				delete_transient( $lock_key );
 				return;
 			}
@@ -2271,7 +2271,7 @@ class ERP7Sync_Cron {
 				if ( $cleared ) {
 					$this->logger->info(
 						sprintf(
-							'Order import cron: removed %d completed/failed queue row(s) before new batch.',
+							erp7sync_log_text( 'Order import cron: removed %d completed/failed queue row(s) before new batch.' ),
 							(int) $cleared
 						),
 						'cron'
@@ -2294,13 +2294,13 @@ class ERP7Sync_Cron {
 				$this->schedule_api_queue_all( 5 );
 			}
 
-			$this->logger->info( sprintf( 'Order import cron: Enqueued %d orders into API queue. Dispatcher will process them.', $enqueued ), 'cron' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order import cron: Enqueued %d orders into API queue. Dispatcher will process them.' ), $enqueued ), 'cron' );
 
 		} catch ( Throwable $e ) {
 			// Throwable: an Error here (a class the context never loaded, a
 			// WP_Error read as an array) used to leave the run with no log line at
 			// all, which is the one thing that makes these reports unanswerable.
-			$this->logger->error( sprintf( 'Order import cron: Exception - %s (File: %s, Line: %d)', $e->getMessage(), $e->getFile(), $e->getLine() ), 'cron' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order import cron: Exception - %s (File: %s, Line: %d)' ), $e->getMessage(), $e->getFile(), $e->getLine() ), 'cron' );
 		} finally {
 			// Always remove lock
 			delete_transient( $lock_key );
@@ -2321,7 +2321,7 @@ class ERP7Sync_Cron {
 			if ( ! empty( $requeued['requeued'] ) || ! empty( $requeued['failed'] ) ) {
 				$this->logger->warning(
 					sprintf(
-						'API queue recovery: requeued %d stale processing rows, marked %d as failed (cutoff: 15 minutes)',
+						erp7sync_log_text( 'API queue recovery: requeued %d stale processing rows, marked %d as failed (cutoff: 15 minutes)' ),
 						(int) ( $requeued['requeued'] ?? 0 ),
 						(int) ( $requeued['failed'] ?? 0 )
 					),
@@ -2407,7 +2407,7 @@ class ERP7Sync_Cron {
 
 		if ( $released > 0 || $dead_lettered > 0 ) {
 			$this->logger->warning(
-				sprintf( 'Queue recovery: released %d stale reserved jobs for retry, dead-lettered %d to failed jobs', $released, $dead_lettered ),
+				sprintf( erp7sync_log_text( 'Queue recovery: released %d stale reserved jobs for retry, dead-lettered %d to failed jobs' ), $released, $dead_lettered ),
 				'queue'
 			);
 		}
@@ -2442,7 +2442,7 @@ class ERP7Sync_Cron {
 		if ( $deleted_count > 0 ) {
 			$this->logger->info(
 				sprintf(
-					'Queue cleanup: Deleted %d old records (pending/stuck jobs: %d, failed: %d, batches: %d) older than %d hours',
+					erp7sync_log_text( 'Queue cleanup: Deleted %d old records (pending/stuck jobs: %d, failed: %d, batches: %d) older than %d hours' ),
 					$deleted_count,
 					$deleted_jobs !== false ? $deleted_jobs : 0,
 					$deleted_failed !== false ? $deleted_failed : 0,
@@ -2474,7 +2474,7 @@ class ERP7Sync_Cron {
 		$deleted = $this->logger->clear_old_logs( $days );
 		if ( $deleted ) {
 			$this->logger->info(
-				sprintf( 'Log pruning: deleted %d log entries older than %d days', (int) $deleted, $days ),
+				sprintf( erp7sync_log_text( 'Log pruning: deleted %d log entries older than %d days' ), (int) $deleted, $days ),
 				'cron'
 			);
 		}
@@ -2516,7 +2516,7 @@ class ERP7Sync_Cron {
 			? ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT
 			: '';
 		if ( function_exists( 'erp7sync_order_flow_busy' ) && '' !== erp7sync_order_flow_busy( $erp7sync_except ) ) {
-			$this->logger->info( 'Refund import postponed: another order sync is running.', 'cron' );
+			$this->logger->info( erp7sync_log_text( 'Refund import postponed: another order sync is running.' ), 'cron' );
 			return;
 		}
 
@@ -2533,12 +2533,12 @@ class ERP7Sync_Cron {
 			// site where the cron is working perfectly well.
 			update_option( 'erp7sync_import_refunds_last_run', time(), false );
 			if ( ! empty( $result['imported'] ) || ! empty( $result['failed'] ) ) {
-				$this->logger->info( 'Refund import: ' . $result['message'], 'cron' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Refund import: %s' ), $result['message'] ), 'cron' );
 			}
 		} catch ( Throwable $e ) {
 			// Also releases the lock below: an Error escaping here skipped the
 			// delete_transient() and wedged refund import until it expired.
-			$this->logger->error( 'Refund import failed: ' . $e->getMessage(), 'cron' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Refund import failed: %s' ), $e->getMessage() ), 'cron' );
 		}
 
 		delete_transient( $lock );
@@ -2560,7 +2560,7 @@ class ERP7Sync_Cron {
 		$running   = function_exists( 'erp7sync_running_queue_types' ) ? erp7sync_running_queue_types() : array();
 		$deleted   = $api_queue->delete_old_processed( 2, $running );
 		if ( $deleted > 0 ) {
-			$this->logger->info( sprintf( 'API queue cleanup: deleted %d completed/failed rows older than 2 hours', $deleted ), 'queue' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'API queue cleanup: deleted %d completed/failed rows older than 2 hours' ), $deleted ), 'queue' );
 		}
 	}
 
@@ -2643,6 +2643,7 @@ class ERP7Sync_Cron {
 
 		$rows = $api_queue->stale_awaiting_webhook( 5 * MINUTE_IN_SECONDS, max( 1, $erp7sync_limit ) );
 		if ( empty( $rows ) ) {
+			delete_option( 'erp7sync_connector_stalled' );
 			return;
 		}
 
@@ -2654,6 +2655,15 @@ class ERP7Sync_Cron {
 		if ( ! $backend || ! method_exists( $backend, 'get_middleware_job' ) ) {
 			return;
 		}
+
+		// Jobs the connector accepted but has not started. A short wait is a
+		// queue doing its job; half an hour means nothing is taking jobs off it
+		// (QA, 23 Oct: the connector's worker was not running, and Import
+		// Products sat at 0% with nothing in the log).
+		$erp7sync_stall_after = (int) apply_filters( 'erp7sync_connector_stall_after', 30 * MINUTE_IN_SECONDS );
+		$erp7sync_now         = strtotime( current_time( 'mysql' ) );
+		$erp7sync_stalled     = array();
+		$erp7sync_checked     = 0;
 
 		foreach ( $rows as $row ) {
 			$row_id = (int) $row['id'];
@@ -2680,9 +2690,21 @@ class ERP7Sync_Cron {
 			}
 
 			$state = isset( $status['state'] ) ? $status['state'] : '';
+			++$erp7sync_checked;
 
 			if ( in_array( $state, array( 'active', 'waiting', 'delayed', 'paused', 'prioritized', 'waiting-children' ), true ) ) {
-				continue; // Genuinely still running; not stale after all.
+				// Still queued or running, so the row stays as it is: re-sending a
+				// job that is only waiting would queue it twice. One that has
+				// waited too long without starting is said out loud below.
+				$erp7sync_since = isset( $row['reserved_at'] ) ? strtotime( (string) $row['reserved_at'] ) : false;
+				if ( 'active' !== $state && $erp7sync_since && ( $erp7sync_now - $erp7sync_since ) >= $erp7sync_stall_after ) {
+					$erp7sync_stalled[] = array(
+						'type'  => (string) $row['type'],
+						'since' => (int) $erp7sync_since,
+						'state' => $state,
+					);
+				}
+				continue;
 			}
 
 			if ( 'failed' === $state ) {
@@ -2691,7 +2713,7 @@ class ERP7Sync_Cron {
 					: __( 'The connector reported this job as failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				$api_queue->mark_failed( $row_id, sanitize_text_field( $reason ) );
 				$this->logger->warning(
-					sprintf( 'Awaiting sweep: job %s failed on the connector — %s (row %d)', $job_id, $reason, $row_id ),
+					sprintf( erp7sync_log_text( 'Awaiting sweep: job %s failed on the connector — %s (row %d)' ), $job_id, $reason, $row_id ),
 					'queue'
 				);
 				continue;
@@ -2706,10 +2728,63 @@ class ERP7Sync_Cron {
 				sprintf( 'callback never arrived (connector state: %s)', '' !== $state ? $state : 'unknown' )
 			);
 			$this->logger->info(
-				sprintf( 'Awaiting sweep: job %s ended as "%s" but its callback never arrived; row %d re-queued', $job_id, $state, $row_id ),
+				sprintf( erp7sync_log_text( 'Awaiting sweep: job %s ended as "%s" but its callback never arrived; row %d re-queued' ), $job_id, $state, $row_id ),
 				'queue'
 			);
 		}
+
+		$this->record_connector_stall( $erp7sync_stalled, $erp7sync_checked, $erp7sync_now );
+	}
+
+	/**
+	 * Remember, and say once an hour, that the connector is not starting jobs.
+	 *
+	 * The widget reads the option to explain a run that is not moving; the log
+	 * line is what support and the store owner see. A pass that checked jobs
+	 * and found none stalled clears it. A pass that could not ask the connector
+	 * at all leaves it as it was, since that says nothing either way.
+	 *
+	 * @param array $stalled Rows found stalled: type, since (timestamp), state.
+	 * @param int   $checked How many jobs the connector answered for.
+	 * @param int   $now     Site-local timestamp of this pass.
+	 * @return void
+	 */
+	private function record_connector_stall( array $stalled, $checked, $now ) {
+		if ( empty( $stalled ) ) {
+			if ( $checked > 0 ) {
+				delete_option( 'erp7sync_connector_stalled' );
+			}
+			return;
+		}
+
+		$oldest  = min( array_column( $stalled, 'since' ) );
+		$minutes = max( 1, (int) floor( ( $now - $oldest ) / MINUTE_IN_SECONDS ) );
+		update_option(
+			'erp7sync_connector_stalled',
+			array(
+				'count'      => count( $stalled ),
+				'types'      => array_values( array_unique( array_column( $stalled, 'type' ) ) ),
+				'oldest'     => (int) $oldest,
+				'minutes'    => $minutes,
+				'checked_at' => time(),
+			),
+			false
+		);
+
+		if ( get_transient( 'erp7sync_connector_stall_warned' ) ) {
+			return;
+		}
+		set_transient( 'erp7sync_connector_stall_warned', 1, HOUR_IN_SECONDS );
+		$this->logger->warning(
+			sprintf(
+				/* translators: 1: number of jobs, 2: minutes, 3: comma-separated sync types */
+				__( '%1$d sync job(s) have waited over %2$d minutes for the OdooConnector service to start them (%3$s). Nothing is lost: they run as soon as the service picks them up. If this lasts, contact support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				count( $stalled ),
+				$minutes,
+				implode( ', ', array_unique( array_column( $stalled, 'type' ) ) )
+			),
+			'queue'
+		);
 	}
 
 }

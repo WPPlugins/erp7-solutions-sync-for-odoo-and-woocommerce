@@ -1646,6 +1646,24 @@ class ERP7Sync_Pro_Settings {
 
 		<?php ob_start(); ?>
 		jQuery(document).ready(function($) {
+			// Texts the scripts below build messages from, translated in PHP.
+			var erp7ProductsI18n = <?php echo wp_json_encode( array(
+				'export_finished' => __( 'Export finished', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'sent_to_odoo' => /* translators: %d: number of products */ __( 'Sent to Odoo: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'unchanged' => /* translators: %d: number of products */ __( 'Unchanged: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'left_out' => /* translators: %d: number of products */ __( 'Left out: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'failed' => /* translators: %d: number of products */ __( 'Failed: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'of_total' => /* translators: %d: number of products */ __( '(of %d)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'sync_completed' => __( 'Sync Completed!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'total_from_odoo' => /* translators: %d: number of products */ __( 'Total Products from Odoo: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'created' => /* translators: %d: number of products */ __( 'Created: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'updated' => /* translators: %d: number of products */ __( 'Updated: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'processed' => /* translators: %d: number of products */ __( 'Processed: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'variants_created' => /* translators: %d: number of products */ __( 'Total Variants Created: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'skipped_failed' => /* translators: %d: number of products */ __( 'Products Skipped/Failed: %d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'error_prefix' => __( 'ERROR:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			) ); ?>;
+			function erp7Count(text, n) { return String(text).replace('%d', n); }
 			// Manual Operations visible when Product Sync master OR (Inventory Sync master + stock/price) is enabled (saved values)
 			var showManualOperations = <?php echo $show_manual_operations ? 'true' : 'false'; ?>;
 			// Which sub-tab this page is. The master toggles below re-show their own
@@ -2164,11 +2182,11 @@ class ERP7Sync_Pro_Settings {
 											var unchangedCount = parseInt(exportCounts.unchanged, 10) || 0;
 											var leftOutCount = parseInt(exportCounts.left_out, 10) || 0;
 											var sentCount = Math.max(0, completed - unchangedCount - leftOutCount);
-											completionMsg += '<strong>[' + new Date().toLocaleTimeString() + '] Export finished</strong><br>';
-											completionMsg += 'Sent to Odoo: ' + sentCount + ' | Unchanged: ' + unchangedCount;
-											if (leftOutCount > 0) { completionMsg += ' | Left out: ' + leftOutCount; }
-											if (failed > 0) { completionMsg += ' | Failed: ' + failed; }
-											completionMsg += ' (of ' + total + ')</div>';
+											completionMsg += '<strong>[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.export_finished) + '</strong><br>';
+											completionMsg += erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.sent_to_odoo, sentCount)) + ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.unchanged, unchangedCount));
+											if (leftOutCount > 0) { completionMsg += ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.left_out, leftOutCount)); }
+											if (failed > 0) { completionMsg += ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.failed, failed)); }
+											completionMsg += ' ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.of_total, total)) + '</div>';
 											erp7LastCompletion = completionMsg;
 											$('#wc-odoo-realtime-sync-logs').append(completionMsg);
 											var exportLogs = $('#wc-odoo-realtime-sync-logs')[0];
@@ -2177,22 +2195,22 @@ class ERP7Sync_Pro_Settings {
 											}
 											return;
 										}
-										completionMsg += '<strong>[' + new Date().toLocaleTimeString() + '] Sync Completed!</strong><br>';
-										completionMsg += 'Total Products from Odoo: ' + total;
+										completionMsg += '<strong>[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.sync_completed) + '</strong><br>';
+										completionMsg += erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.total_from_odoo, total));
 										if (productsCreated !== undefined) {
-											completionMsg += ' | Created: ' + productsCreated;
-											if (productsUpdated) { completionMsg += ' | Updated: ' + productsUpdated; }
-											if (productsSkipped) { completionMsg += ' | Unchanged: ' + productsSkipped; }
+											completionMsg += ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.created, productsCreated));
+											if (productsUpdated) { completionMsg += ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.updated, productsUpdated)); }
+											if (productsSkipped) { completionMsg += ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.unchanged, productsSkipped)); }
 										} else {
 											// No outcome tally — say what this number IS rather than
 											// labelling it as something it is not.
-											completionMsg += ' | Processed: ' + completed;
+											completionMsg += ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.processed, completed));
 										}
 										if (variantsCreated > 0) {
-											completionMsg += ' | Total Variants Created: ' + variantsCreated;
+											completionMsg += ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.variants_created, variantsCreated));
 										}
 										if (productsFailed > 0) {
-											completionMsg += ' | Products Skipped/Failed: ' + productsFailed;
+											completionMsg += ' | ' + erp7syncEscapeHtml(erp7Count(erp7ProductsI18n.skipped_failed, productsFailed));
 										}
 										completionMsg += '</div>';
 										erp7LastCompletion = completionMsg;
@@ -2238,7 +2256,7 @@ class ERP7Sync_Pro_Settings {
 				$progressDiv.slideDown();
 				$('#wc-odoo-realtime-progress-bar').css('width', '0%');
 				$('#wc-odoo-realtime-progress-text').text('0%');
-				$logsDiv.html('<div style="color: #858585;"><?php esc_html_e( 'Starting product sync...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></div>');
+				$logsDiv.html('<div style="color: #858585;"><?php echo esc_js( __( 'Starting product sync...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></div>');
 				
 				$.ajax({
 					url: erp7sync_ajax.ajax_url,
@@ -2253,7 +2271,7 @@ class ERP7Sync_Pro_Settings {
 					complete: function() { erp7AwaitingRunStart = false; },
 					success: function(response) {
 						if (response.success) {
-							var message = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Sync started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+							var message = response.data && response.data.message ? response.data.message : '<?php echo esc_js( __( 'Sync started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 							erp7syncClearActionNotice();
 							$logsDiv.html('<div style="color: #4ec9b0;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(message) + '</div>');
 							// Start polling for progress
@@ -2267,12 +2285,12 @@ class ERP7Sync_Pro_Settings {
 								startRealtimeSyncPolling();
 								return;
 							}
-							var errorMsg = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Failed to start sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+							var errorMsg = response.data && response.data.message ? response.data.message : '<?php echo esc_js( __( 'Failed to start sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 							// Free-plan quota: the upgrade modal is the primary message.
 							if (response.data && response.data.code === 'quota_exceeded' && typeof window.erp7syncShowLimitModal === 'function') {
 								window.erp7syncShowLimitModal('products');
 							}
-							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.error_prefix) + ' ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							erp7syncShowActionNotice(errorMsg, 'error');
 							$stopBtn.hide();
 							// Hide sync progress section when sync fails
@@ -2282,7 +2300,7 @@ class ERP7Sync_Pro_Settings {
 						}
 					},
 					error: function(xhr, status, error) {
-						var errorMsg = '<?php esc_html_e( 'Error starting sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+						var errorMsg = '<?php echo esc_js( __( 'Error starting sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 						console.error('Real-time sync AJAX error:', {xhr: xhr, status: status, error: error, response: xhr.responseText});
 						
 						if (xhr.responseJSON) {
@@ -2308,7 +2326,7 @@ class ERP7Sync_Pro_Settings {
 							errorMsg += ' (HTTP ' + xhr.status + ': ' + status + ')';
 						}
 						
-						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.error_prefix) + ' ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							erp7syncShowActionNotice(errorMsg, 'error');
 						$stopBtn.hide();
 						// Hide sync progress section when sync fails
@@ -2338,7 +2356,7 @@ class ERP7Sync_Pro_Settings {
 				$('#wc-odoo-realtime-progress-bar').css('width', '0%');
 				$('#wc-odoo-realtime-progress-text').text('0%');
 				// Clear old logs when starting new sync
-				$logsDiv.html('<div style="color: #858585;"><?php esc_html_e( 'Starting inventory sync...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></div>');
+				$logsDiv.html('<div style="color: #858585;"><?php echo esc_js( __( 'Starting inventory sync...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></div>');
 				
 				$.ajax({
 					url: erp7sync_ajax.ajax_url,
@@ -2351,7 +2369,7 @@ class ERP7Sync_Pro_Settings {
 					complete: function() { erp7AwaitingRunStart = false; },
 					success: function(response) {
 						if (response.success) {
-							var message = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Inventory sync started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+							var message = response.data && response.data.message ? response.data.message : '<?php echo esc_js( __( 'Inventory sync started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 							erp7syncClearActionNotice();
 							$logsDiv.html('<div style="color: #4ec9b0;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(message) + '</div>');
 							// Start polling for progress
@@ -2365,8 +2383,8 @@ class ERP7Sync_Pro_Settings {
 								startRealtimeSyncPolling();
 								return;
 							}
-							var errorMsg = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Failed to start inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
-							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+							var errorMsg = response.data && response.data.message ? response.data.message : '<?php echo esc_js( __( 'Failed to start inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
+							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.error_prefix) + ' ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							erp7syncShowActionNotice(errorMsg, 'error');
 							$stopBtn.hide();
 							// Hide sync progress section when sync fails
@@ -2376,7 +2394,7 @@ class ERP7Sync_Pro_Settings {
 						}
 					},
 					error: function(xhr, status, error) {
-						var errorMsg = '<?php esc_html_e( 'Error starting inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+						var errorMsg = '<?php echo esc_js( __( 'Error starting inventory sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 						console.error('Real-time inventory sync AJAX error:', {xhr: xhr, status: status, error: error, response: xhr.responseText});
 						
 						if (xhr.responseJSON) {
@@ -2400,7 +2418,7 @@ class ERP7Sync_Pro_Settings {
 							errorMsg += ' (HTTP ' + xhr.status + ': ' + status + ')';
 						}
 						
-						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.error_prefix) + ' ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							erp7syncShowActionNotice(errorMsg, 'error');
 						$btn.prop('disabled', false);
 						$productsBtn.prop('disabled', false);
@@ -2447,7 +2465,7 @@ class ERP7Sync_Pro_Settings {
 				$progressDiv.slideDown();
 				$('#wc-odoo-realtime-progress-bar').css('width', '0%');
 				$('#wc-odoo-realtime-progress-text').text('0%');
-				$logsDiv.html('<div style="color: #858585;"><?php esc_html_e( 'Starting image import...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></div>');
+				$logsDiv.html('<div style="color: #858585;"><?php echo esc_js( __( 'Starting image import...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></div>');
 
 				$.ajax({
 					url: erp7sync_ajax.ajax_url,
@@ -2460,7 +2478,7 @@ class ERP7Sync_Pro_Settings {
 					complete: function() { erp7AwaitingRunStart = false; },
 					success: function(response) {
 						if (response.success) {
-							var message = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Image import started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+							var message = response.data && response.data.message ? response.data.message : '<?php echo esc_js( __( 'Image import started successfully', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 							erp7syncClearActionNotice();
 							$logsDiv.html('<div style="color: #4ec9b0;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(message) + '</div>');
 							startRealtimeSyncPolling();
@@ -2471,8 +2489,8 @@ class ERP7Sync_Pro_Settings {
 								startRealtimeSyncPolling();
 								return;
 							}
-							var errorMsg = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Failed to start image import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
-							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+							var errorMsg = response.data && response.data.message ? response.data.message : '<?php echo esc_js( __( 'Failed to start image import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
+							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.error_prefix) + ' ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							erp7syncShowActionNotice(errorMsg, 'error');
 							$stopBtn.hide();
 							$progressDiv.slideUp();
@@ -2480,13 +2498,13 @@ class ERP7Sync_Pro_Settings {
 						}
 					},
 					error: function(xhr, status, error) {
-						var errorMsg = '<?php esc_html_e( 'Error starting image import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+						var errorMsg = '<?php echo esc_js( __( 'Error starting image import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 						if (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
 							errorMsg = xhr.responseJSON.data.message;
 						} else {
 							errorMsg += ' (HTTP ' + xhr.status + ': ' + status + ')';
 						}
-						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.error_prefix) + ' ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							erp7syncShowActionNotice(errorMsg, 'error');
 						$stopBtn.hide();
 						$progressDiv.slideUp();
@@ -2498,7 +2516,7 @@ class ERP7Sync_Pro_Settings {
 			// Stop Real-Time Sync
 			$('#wc-odoo-stop-realtime-sync-btn').on('click', function() {
 				var $btn = $(this);
-				$btn.prop('disabled', true).text('<?php esc_html_e( 'Stopping...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+				$btn.prop('disabled', true).text('<?php echo esc_js( __( 'Stopping...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 				
 				$.ajax({
 					url: erp7sync_ajax.ajax_url,
@@ -2520,18 +2538,18 @@ class ERP7Sync_Pro_Settings {
 							}
 							location.reload();
 						} else {
-							var errorMsg = response.data && response.data.message ? response.data.message : '<?php esc_html_e( 'Failed to stop sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+							var errorMsg = response.data && response.data.message ? response.data.message : '<?php echo esc_js( __( 'Failed to stop sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 							alert(errorMsg);
-							$btn.prop('disabled', false).text('<?php esc_html_e( 'Stop Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+							$btn.prop('disabled', false).text('<?php echo esc_js( __( 'Stop Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 						}
 					},
 					error: function(xhr) {
-						var errorMsg = '<?php esc_html_e( 'Error stopping sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+						var errorMsg = '<?php echo esc_js( __( 'Error stopping sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 						if (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
 							errorMsg = xhr.responseJSON.data.message;
 						}
 						alert(errorMsg);
-						$btn.prop('disabled', false).text('<?php esc_html_e( 'Stop Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+						$btn.prop('disabled', false).text('<?php echo esc_js( __( 'Stop Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 					}
 				});
 			});
@@ -2545,7 +2563,7 @@ class ERP7Sync_Pro_Settings {
 				var $progressDiv = $('#wc-odoo-realtime-sync-progress');
 				var $logsDiv = $('#wc-odoo-realtime-sync-logs');
 				
-				if (!confirm('<?php esc_html_e( 'Are you sure you want to export all products to Odoo?', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>')) {
+				if (!confirm('<?php echo esc_js( __( 'Are you sure you want to export all products to Odoo?', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>')) {
 					return;
 				}
 				
@@ -2554,7 +2572,7 @@ class ERP7Sync_Pro_Settings {
 				$inventoryBtn.prop('disabled', true);
 				$imagesBtn.prop('disabled', true);
 				$progressDiv.slideDown();
-				$logsDiv.html('<div style="color: #858585;"><?php esc_html_e( 'Starting product export...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></div>');
+				$logsDiv.html('<div style="color: #858585;"><?php echo esc_js( __( 'Starting product export...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?></div>');
 				
 				// Start polling for progress updates
 				startRealtimeSyncPolling();
@@ -2584,7 +2602,7 @@ class ERP7Sync_Pro_Settings {
 							}
 							var errorMsg = (response.data && response.data.message)
 								? response.data.message
-								: '<?php esc_html_e( 'Error exporting products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+								: '<?php echo esc_js( __( 'Error exporting products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 							// Free-plan quota: the upgrade modal is the primary message.
 							if (response.data && response.data.code === 'quota_exceeded' && typeof window.erp7syncShowLimitModal === 'function') {
 								window.erp7syncShowLimitModal('products');
@@ -2595,11 +2613,11 @@ class ERP7Sync_Pro_Settings {
 						}
 					},
 					error: function(xhr) {
-						var errorMsg = '<?php esc_html_e( 'Error exporting products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+						var errorMsg = '<?php echo esc_js( __( 'Error exporting products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 						if (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
 							errorMsg = xhr.responseJSON.data.message;
 						}
-						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ERROR: ' + erp7syncEscapeHtml(errorMsg) + '</div>');
+						$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(erp7ProductsI18n.error_prefix) + ' ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							erp7syncShowActionNotice(errorMsg, 'error');
 						// Update button states based on settings
 						updateButtonStates();
@@ -2678,7 +2696,7 @@ class ERP7Sync_Pro_Settings {
 			$('#wc-odoo-import-products-btn').on('click', function() {
 				var $btn = $(this);
 				var $stopBtn = $('#wc-odoo-stop-import-btn');
-				$btn.prop('disabled', true).text('<?php esc_html_e( 'Starting...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+				$btn.prop('disabled', true).text('<?php echo esc_js( __( 'Starting...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 				$stopBtn.show();
 
 				var handleSuccess = function(response) {
@@ -2686,19 +2704,19 @@ class ERP7Sync_Pro_Settings {
 						// Check if import is already running - don't show alert or reload
 						if (response.data && response.data.already_running) {
 							// Import is already running, just update UI silently
-							$btn.text('<?php esc_html_e( 'Import Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+							$btn.text('<?php echo esc_js( __( 'Import Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 							// Don't reload, just show status
 							return;
 						}
 						
-						$btn.text('<?php esc_html_e( 'Import Started', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+						$btn.text('<?php echo esc_js( __( 'Import Started', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 						setTimeout(function() {
 							location.reload();
 						}, 1000);
 					} else {
 						var errorMsg = response && response.data && response.data.message 
 							? response.data.message 
-							: '<?php esc_html_e( 'Failed to start import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+							: '<?php echo esc_js( __( 'Failed to start import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 						if (response && response.data && response.data.error) {
 							errorMsg += '\n\nError: ' + response.data.error;
 						}
@@ -2709,14 +2727,14 @@ class ERP7Sync_Pro_Settings {
 							// Only show alert for actual errors, not "already running"
 							alert(errorMsg);
 						}
-						$btn.prop('disabled', false).text('<?php esc_html_e( 'Start Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+						$btn.prop('disabled', false).text('<?php echo esc_js( __( 'Start Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 						$stopBtn.hide();
 						console.error('Product import error:', response);
 					}
 				};
 
 				var handleError = function(xhr, status, error, isFallback) {
-					var errorMsg = '<?php esc_html_e( 'Error starting import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+					var errorMsg = '<?php echo esc_js( __( 'Error starting import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 					if (xhr && xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
 						errorMsg = xhr.responseJSON.data.message;
 					} else if (error) {
@@ -2740,7 +2758,7 @@ class ERP7Sync_Pro_Settings {
 					}
 
 					alert(errorMsg);
-					$btn.prop('disabled', false).text('<?php esc_html_e( 'Start Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+					$btn.prop('disabled', false).text('<?php echo esc_js( __( 'Start Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 					$stopBtn.hide();
 					console.error('Product import AJAX error:', {xhr: xhr, status: status, error: error});
 				};
@@ -2764,7 +2782,7 @@ class ERP7Sync_Pro_Settings {
 
 			$('#wc-odoo-stop-import-btn').on('click', function() {
 				var $btn = $(this);
-				$btn.prop('disabled', true).text('<?php esc_html_e( 'Stopping...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+				$btn.prop('disabled', true).text('<?php echo esc_js( __( 'Stopping...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 				$('#wc-odoo-import-products-btn').prop('disabled', true);
 				
 				$.ajax({
@@ -2783,21 +2801,21 @@ class ERP7Sync_Pro_Settings {
 						} else {
 							var errorMsg = response.data && response.data.message 
 								? response.data.message 
-								: '<?php esc_html_e( 'Failed to stop import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+								: '<?php echo esc_js( __( 'Failed to stop import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 							alert(errorMsg);
-							$btn.prop('disabled', false).text('<?php esc_html_e( 'Stop Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+							$btn.prop('disabled', false).text('<?php echo esc_js( __( 'Stop Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 							$('#wc-odoo-import-products-btn').prop('disabled', false);
 						}
 					},
 					error: function(xhr, status, error) {
-						var errorMsg = '<?php esc_html_e( 'Error stopping import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+						var errorMsg = '<?php echo esc_js( __( 'Error stopping import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 						if (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
 							errorMsg = xhr.responseJSON.data.message;
 						} else if (error) {
 							errorMsg += ': ' + error;
 						}
 						alert(errorMsg);
-						$btn.prop('disabled', false).text('<?php esc_html_e( 'Stop Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+						$btn.prop('disabled', false).text('<?php echo esc_js( __( 'Stop Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 						$('#wc-odoo-import-products-btn').prop('disabled', false);
 						console.error('Product import stop AJAX error:', {xhr: xhr, status: status, error: error});
 					}
@@ -3318,7 +3336,7 @@ class ERP7Sync_Pro_Settings {
 
 			$('#wc-odoo-export-customers-btn').on('click', function() {
 				var $btn = $(this);
-				$btn.prop('disabled', true).text('<?php esc_html_e( 'Starting...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+				$btn.prop('disabled', true).text('<?php echo esc_js( __( 'Starting...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 				
 				$.ajax({
 					url: erp7sync_ajax.ajax_url,
@@ -3329,13 +3347,13 @@ class ERP7Sync_Pro_Settings {
 					},
 					success: function(response) {
 						if (response.success) {
-							$btn.text('<?php esc_html_e( 'Export Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+							$btn.text('<?php echo esc_js( __( 'Export Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 							var total = (response.data && response.data.count) ? parseInt(response.data.count, 10) : 0;
 							if (total > 0 && $('#wc-odoo-customer-export-progress').length) {
 								$('#wc-odoo-customer-export-count').text(0);
 								$('#wc-odoo-customer-export-total').text(total);
 								$('#wc-odoo-customer-export-progress').closest('.wc-odoo-settings-section').find('#wc-odoo-customer-export-progress').show();
-								$('#wc-odoo-customer-export-status').text('<?php esc_html_e( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+								$('#wc-odoo-customer-export-status').text('<?php echo esc_js( __( 'Running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 								$('#wc-odoo-customer-export-fill').css('width', '0%');
 								$('#wc-odoo-customer-export-percent').text(0);
 							}
@@ -3343,24 +3361,24 @@ class ERP7Sync_Pro_Settings {
 						} else {
 							var errorMsg = response.data && response.data.message 
 								? response.data.message 
-								: '<?php esc_html_e( 'Failed to start export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+								: '<?php echo esc_js( __( 'Failed to start export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 							if (response.data && response.data.error) {
 								errorMsg += '\n\nError: ' + response.data.error;
 							}
 							alert(errorMsg);
-							$btn.prop('disabled', false).text('<?php esc_html_e( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+							$btn.prop('disabled', false).text('<?php echo esc_js( __( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 							console.error('Customer export error:', response);
 						}
 					},
 					error: function(xhr, status, error) {
-						var errorMsg = '<?php esc_html_e( 'Error starting export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>';
+						var errorMsg = '<?php echo esc_js( __( 'Error starting export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
 						if (xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) {
 							errorMsg = xhr.responseJSON.data.message;
 						} else if (error) {
 							errorMsg += ': ' + error;
 						}
 						alert(errorMsg);
-						$btn.prop('disabled', false).text('<?php esc_html_e( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>');
+						$btn.prop('disabled', false).text('<?php echo esc_js( __( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 						console.error('Customer export AJAX error:', {xhr: xhr, status: status, error: error});
 					}
 				});
@@ -3641,13 +3659,13 @@ class ERP7Sync_Pro_Settings {
 			// Verify nonce.
 			$nonce = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
 			if ( ! wp_verify_nonce( $nonce, 'erp7sync_nonce' ) ) {
-				$logger->error( 'Customer export: Invalid nonce', 'customer-export' );
+				$logger->error( erp7sync_log_text( 'Customer export: Invalid nonce' ), 'customer-export' );
 				wp_send_json_error( array( 'message' => __( 'Security check failed. Please refresh the page and try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 
 			// Check permissions.
 			if ( ! current_user_can( 'manage_options' ) ) {
-				$logger->error( 'Customer export: Permission denied for user ' . get_current_user_id(), 'customer-export' );
+				$logger->error( sprintf( erp7sync_log_text( 'Customer export: Permission denied for user %s' ), get_current_user_id() ), 'customer-export' );
 				wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 
@@ -3655,17 +3673,17 @@ class ERP7Sync_Pro_Settings {
 
 			// Check if already running.
 			if ( get_option( 'erp7sync_customer_export_running', false ) ) {
-				$logger->warning( 'Customer export: Already running', 'customer-export' );
+				$logger->warning( erp7sync_log_text( 'Customer export: Already running' ), 'customer-export' );
 				wp_send_json_error( array( 'message' => __( 'Export is already running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 
-			$logger->info( 'Customer export: Starting export process', 'customer-export' );
+			$logger->info( erp7sync_log_text( 'Customer export: Starting export process' ), 'customer-export' );
 
 			// Check API URL is configured.
 			$api_url = erp7sync_get_setting( 'api_url', '' );
 			if ( empty( $api_url ) ) {
 				$error_msg = __( 'API URL is not configured. Please configure it in the API Settings tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-				$logger->error( 'Customer export: ' . $error_msg, 'customer-export' );
+				$logger->error( sprintf( erp7sync_log_text( 'Customer export: %s' ), $error_msg ), 'customer-export' );
 				wp_send_json_error( array( 'message' => $error_msg ) );
 			}
 
@@ -3679,11 +3697,11 @@ class ERP7Sync_Pro_Settings {
 			// If no roles selected, show error.
 			if ( empty( $export_roles ) ) {
 				$error_msg = __( 'No user roles selected. Please select at least one user role in Customer Export settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-				$logger->error( 'Customer export: ' . $error_msg, 'customer-export' );
+				$logger->error( sprintf( erp7sync_log_text( 'Customer export: %s' ), $error_msg ), 'customer-export' );
 				wp_send_json_error( array( 'message' => $error_msg ) );
 			}
 
-			$logger->info( 'Customer export: Exporting users with roles: ' . implode( ', ', $export_roles ), 'customer-export' );
+			$logger->info( sprintf( erp7sync_log_text( 'Customer export: Exporting users with roles: %s' ), implode( ', ', $export_roles ) ), 'customer-export' );
 
 			// Get users with selected roles who are not yet synced.
 			$users = array();
@@ -3760,7 +3778,7 @@ class ERP7Sync_Pro_Settings {
 				}
 
 				$logger->info(
-					'Customer export: Diagnostics - ' . implode( ', ', $role_info ),
+					sprintf( erp7sync_log_text( 'Customer export: Diagnostics - %s' ), implode( ', ', $role_info ) ),
 					'customer-export'
 				);
 
@@ -3781,7 +3799,7 @@ class ERP7Sync_Pro_Settings {
 				);
 			}
 
-			$logger->info( 'Customer export: Found ' . count( $users ) . ' customers to export', 'customer-export' );
+			$logger->info( sprintf( erp7sync_log_text( 'Customer export: Found %s customers to export' ), count( $users ) ), 'customer-export' );
 
 			// Free plan: cap at the remaining customer allowance — the overflow
 			// would only be rejected by the service (fail open when unknown).
@@ -3801,14 +3819,14 @@ class ERP7Sync_Pro_Settings {
 				}
 				$users                       = array_slice( $users, 0, $erp7sync_cust_quota_cap );
 				$erp7sync_cust_quota_skipped = $erp7sync_cust_batch_total - $erp7sync_cust_quota_cap;
-				$logger->warning( sprintf( 'Customer export capped at %1$d of %2$d customers (free plan limit; %3$d skipped).', count( $users ), $erp7sync_cust_batch_total, $erp7sync_cust_quota_skipped ), 'customer-export' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Customer export capped at %1$d of %2$d customers (free plan limit; %3$d skipped).' ), count( $users ), $erp7sync_cust_batch_total, $erp7sync_cust_quota_skipped ), 'customer-export' );
 			}
 			update_option( 'erp7sync_customer_export_batch_total', $erp7sync_cust_batch_total );
 			update_option( 'erp7sync_customer_export_quota_skipped', $erp7sync_cust_quota_skipped );
 
 			// Enqueue customers to API queue (processed by cron; middleware may respond sync or queued + webhook).
 			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
-				$logger->error( 'Customer export: ERP7Sync_Api_Queue class not found', 'customer-export' );
+				$logger->error( erp7sync_log_text( 'Customer export: ERP7Sync_Api_Queue class not found' ), 'customer-export' );
 				wp_send_json_error( array( 'message' => __( 'Queue not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 
@@ -3830,7 +3848,7 @@ class ERP7Sync_Pro_Settings {
 			}
 
 			if ( 0 === count( $customer_ids ) ) {
-				$logger->warning( 'Customer export: No valid customer IDs found', 'customer-export' );
+				$logger->warning( erp7sync_log_text( 'Customer export: No valid customer IDs found' ), 'customer-export' );
 				wp_send_json_error( array( 'message' => __( 'No valid customers to export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 
@@ -3847,7 +3865,7 @@ class ERP7Sync_Pro_Settings {
 				}
 			}
 
-			$logger->info( 'Customer export: Queued ' . count( $customer_ids ) . ' customers for export', 'customer-export' );
+			$logger->info( sprintf( erp7sync_log_text( 'Customer export: Queued %s customers for export' ), count( $customer_ids ) ), 'customer-export' );
 
 			$erp7sync_cust_message = $erp7sync_cust_quota_skipped > 0
 				? sprintf(
@@ -3871,7 +3889,7 @@ class ERP7Sync_Pro_Settings {
 
 		} catch ( Exception $e ) {
 			$error_msg = $e->getMessage();
-			$logger->error( 'Customer export: Exception - ' . $error_msg . ' | Trace: ' . $e->getTraceAsString(), 'customer-export' );
+			$logger->error( sprintf( erp7sync_log_text( 'Customer export: Exception - %s | Trace: %s' ), $error_msg, $e->getTraceAsString() ), 'customer-export' );
 			wp_send_json_error(
 				array(
 					/* translators: %s: Error message */
@@ -3928,7 +3946,7 @@ class ERP7Sync_Pro_Settings {
 						}
 						return rest_ensure_response( $result );
 					} catch ( Exception $e ) {
-						$logger->error( 'Product import REST callback exception: ' . $e->getMessage(), 'product-import' );
+						$logger->error( sprintf( erp7sync_log_text( 'Product import REST callback exception: %s' ), $e->getMessage() ), 'product-import' );
 						return new WP_REST_Response(
 							array(
 								'success' => false,
@@ -3957,15 +3975,15 @@ class ERP7Sync_Pro_Settings {
 		$erp7sync_marked_preparing = false;
 
 		try {
-			$logger->info( 'Product import: start_product_import_process invoked', 'product-import' );
+			$logger->info( erp7sync_log_text( 'Product import: start_product_import_process invoked' ), 'product-import' );
 			// Verify nonce directly in conditional statement.
 			if ( empty( $nonce ) || ( ! wp_verify_nonce( $nonce, 'erp7sync_nonce' ) && ! wp_verify_nonce( $nonce, 'wp_rest' ) ) ) {
-				$logger->warning( 'Product import: Nonce failed validation', 'product-import' );
+				$logger->warning( erp7sync_log_text( 'Product import: Nonce failed validation' ), 'product-import' );
 				return new WP_Error( 'security_check_failed', __( 'Security check failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
 			if ( ! current_user_can( 'manage_options' ) ) {
-				$logger->error( 'Product import: Permission denied for user ' . get_current_user_id(), 'product-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Product import: Permission denied for user %s' ), get_current_user_id() ), 'product-import' );
 				return new WP_Error( 'permission_denied', __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -4000,7 +4018,7 @@ class ERP7Sync_Pro_Settings {
 				if ( $active_jobs > 0 && ! $stalled ) {
 					// Import is genuinely running - return current status
 					$remaining = (int) get_option( 'erp7sync_product_import_remaining', 0 );
-					$logger->info( sprintf( 'Product import: Already running with %d pending, %d processing, %d awaiting webhook, %d webhook received', $queue_size, $processing_size, $awaiting_webhook, $webhook_received ), 'product-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Product import: Already running with %d pending, %d processing, %d awaiting webhook, %d webhook received' ), $queue_size, $processing_size, $awaiting_webhook, $webhook_received ), 'product-import' );
 
 					// Ensure worker continues
 					if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
@@ -4022,9 +4040,9 @@ class ERP7Sync_Pro_Settings {
 				// rows stalled with no progress. Reset so a fresh start is possible.
 				if ( $active_jobs > 0 && isset( $api_queue ) ) {
 					$purged = $api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
-					$logger->warning( sprintf( 'Product import: stalled run detected (no queue activity for 10+ minutes); purged %d stuck row(s) and restarting.', (int) $purged ), 'product-import' );
+					$logger->warning( sprintf( erp7sync_log_text( 'Product import: stalled run detected (no queue activity for 10+ minutes); purged %d stuck row(s) and restarting.' ), (int) $purged ), 'product-import' );
 				} else {
-					$logger->warning( 'Product import: Marked as running but no jobs in queue, cleaning up', 'product-import' );
+					$logger->warning( erp7sync_log_text( 'Product import: Marked as running but no jobs in queue, cleaning up' ), 'product-import' );
 				}
 				update_option( 'erp7sync_product_import_running', false );
 				update_option( 'erp7sync_product_import_remaining', 0 );
@@ -4062,7 +4080,7 @@ class ERP7Sync_Pro_Settings {
 				erp7sync_set_sync_blocked_reason( 'product_import', '' );
 			}
 
-			$logger->info( 'Product import: Starting import process', 'product-import' );
+			$logger->info( erp7sync_log_text( 'Product import: Starting import process' ), 'product-import' );
 
 			$api = new ERP7Sync_API();
 			$product_sync = new ERP7Sync_Product_Sync();
@@ -4086,11 +4104,11 @@ class ERP7Sync_Pro_Settings {
 			$api_url = erp7sync_get_setting( 'api_url', '' );
 			if ( empty( $api_url ) ) {
 				$error_msg = __( 'API URL is not configured. Please configure it in the API Settings tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-				$logger->error( 'Product import: ' . $error_msg, 'product-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Product import: %s' ), $error_msg ), 'product-import' );
 				return new WP_Error( 'missing_api_url', $error_msg );
 			}
 
-			$logger->info( 'Product import: Fetching product template IDs from Odoo API', 'product-import' );
+			$logger->info( erp7sync_log_text( 'Product import: Fetching product template IDs from Odoo API' ), 'product-import' );
 
 			// Read the option directly: $unified_settings is not in scope here, and
 			// `??` on an undefined variable would quietly settle on the default.
@@ -4100,13 +4118,13 @@ class ERP7Sync_Pro_Settings {
 
 			if ( is_wp_error( $product_ids ) ) {
 				$error_msg = $product_ids->get_error_message();
-				$logger->error( 'Product import: API request failed - ' . $error_msg, 'product-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Product import: API request failed - %s' ), $error_msg ), 'product-import' );
 				/* translators: %s: Error message */
 				return new WP_Error( 'odoo_fetch_failed', sprintf( __( 'Failed to fetch products from Odoo: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $error_msg ) );
 			}
 
 			if ( empty( $product_ids ) || ! is_array( $product_ids ) ) {
-				$logger->info( 'Product import: No products found in Odoo', 'product-import' );
+				$logger->info( erp7sync_log_text( 'Product import: No products found in Odoo' ), 'product-import' );
 				return new WP_Error( 'no_products', __( 'No products found in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -4118,7 +4136,7 @@ class ERP7Sync_Pro_Settings {
 			$erp7sync_import_quota_cap     = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'products' ) : null;
 			if ( null !== $erp7sync_import_quota_cap && $erp7sync_import_batch_total > $erp7sync_import_quota_cap ) {
 				if ( 0 === $erp7sync_import_quota_cap ) {
-					$logger->warning( sprintf( 'Product import blocked: monthly free product sync limit reached (%d products found).', $erp7sync_import_batch_total ), 'product-import' );
+					$logger->warning( sprintf( erp7sync_log_text( 'Product import blocked: monthly free product sync limit reached (%d products found).' ), $erp7sync_import_batch_total ), 'product-import' );
 					return new WP_Error(
 						'quota_exceeded',
 						function_exists( 'erp7sync_service_quota_exceeded_message' )
@@ -4128,7 +4146,7 @@ class ERP7Sync_Pro_Settings {
 				}
 				$product_ids                   = array_slice( $product_ids, 0, $erp7sync_import_quota_cap );
 				$erp7sync_import_quota_skipped = $erp7sync_import_batch_total - $erp7sync_import_quota_cap;
-				$logger->warning( sprintf( 'Product import capped at %1$d of %2$d products (free plan limit; %3$d skipped).', count( $product_ids ), $erp7sync_import_batch_total, $erp7sync_import_quota_skipped ), 'product-import' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Product import capped at %1$d of %2$d products (free plan limit; %3$d skipped).' ), count( $product_ids ), $erp7sync_import_batch_total, $erp7sync_import_quota_skipped ), 'product-import' );
 			}
 			update_option( 'erp7sync_product_import_batch_total', $erp7sync_import_batch_total );
 			update_option( 'erp7sync_product_import_quota_skipped', $erp7sync_import_quota_skipped );
@@ -4151,7 +4169,7 @@ class ERP7Sync_Pro_Settings {
 			$erp7sync_import_found = count( $product_ids );
 
 			$total = count( $product_ids );
-			$logger->info( sprintf( 'Product import: Found %d product template IDs to import (queue mode)', $total ), 'product-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Product import: Found %d product template IDs to import (queue mode)' ), $total ), 'product-import' );
 
 			// Name the trigger. The scheduled run says "Scheduled import"; without a
 			// counterpart here, the absence of a label is the only thing telling the
@@ -4178,7 +4196,7 @@ class ERP7Sync_Pro_Settings {
 
 			// API queue mode (middleware may queue job_id + webhook returns final product data)
 			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
-				$logger->error( 'Product import: ERP7Sync_Api_Queue class not found', 'product-import' );
+				$logger->error( erp7sync_log_text( 'Product import: ERP7Sync_Api_Queue class not found' ), 'product-import' );
 				return new WP_Error( 'queue_unavailable', __( 'Queue system not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -4187,7 +4205,7 @@ class ERP7Sync_Pro_Settings {
 			if ( method_exists( $api_queue, 'delete_completed_and_failed_for_type' ) ) {
 				$cleared = $api_queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
 				if ( $cleared ) {
-					$logger->info( sprintf( 'Product import: removed %d completed/failed queue row(s) from previous run(s).', (int) $cleared ), 'product-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Product import: removed %d completed/failed queue row(s) from previous run(s).' ), (int) $cleared ), 'product-import' );
 				}
 			}
 			// One lookup for rows already queued and one insert per chunk, rather than
@@ -4197,7 +4215,7 @@ class ERP7Sync_Pro_Settings {
 			foreach ( $product_ids as $template_id ) {
 				$template_id = absint( $template_id );
 				if ( $template_id <= 0 ) {
-					$logger->warning( 'Product import: Skipping invalid template ID', 'product-import' );
+					$logger->warning( erp7sync_log_text( 'Product import: Skipping invalid template ID' ), 'product-import' );
 					continue;
 				}
 				$erp7sync_payloads[] = array( 'template_id' => $template_id );
@@ -4211,7 +4229,7 @@ class ERP7Sync_Pro_Settings {
 					+ $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_PROCESSING )
 					+ $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT, ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK );
 				if ( $active_remaining > 0 || $skipped_duplicates > 0 ) {
-					$logger->info( sprintf( 'Product import: skipped %d duplicate rows; existing queue continues (%d active).', $skipped_duplicates, $active_remaining ), 'product-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Product import: skipped %d duplicate rows; existing queue continues (%d active).' ), $skipped_duplicates, $active_remaining ), 'product-import' );
 					if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
 						wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
 					}
@@ -4225,7 +4243,7 @@ class ERP7Sync_Pro_Settings {
 						'already_running' => true,
 					);
 				}
-				$logger->warning( 'Product import: No valid product template IDs to import', 'product-import' );
+				$logger->warning( erp7sync_log_text( 'Product import: No valid product template IDs to import' ), 'product-import' );
 				return new WP_Error( 'no_valid_products', __( 'No valid products to import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -4265,7 +4283,7 @@ class ERP7Sync_Pro_Settings {
 			);
 		} catch ( Exception $e ) {
 			$error_msg = $e->getMessage();
-			$logger->error( 'Product import: Exception - ' . $error_msg . ' | Trace: ' . $e->getTraceAsString(), 'product-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Product import: Exception - %s | Trace: %s' ), $error_msg, $e->getTraceAsString() ), 'product-import' );
 			/* translators: %s: Error message */
 			return new WP_Error( 'import_exception', sprintf( __( 'Import failed: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $error_msg ) );
 		} finally {
@@ -4288,7 +4306,7 @@ class ERP7Sync_Pro_Settings {
 	 */
 	public function process_single_product_template( $template_id, $api, $product_sync, $logger ) {
 		try {
-			$logger->info( sprintf( 'Product import: Fetching template %d', $template_id ), 'product-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Product import: Fetching template %d' ), $template_id ), 'product-import' );
 			$backend = $api->get_backend();
 			$product_data = $backend->import_product( $template_id );
 
@@ -4296,7 +4314,7 @@ class ERP7Sync_Pro_Settings {
 				$error_code = $product_data->get_error_code();
 				$error_message = $product_data->get_error_message();
 				$logger->error(
-					sprintf( 'Product import failed for template %d: [%s] %s', $template_id, $error_code, $error_message ),
+					sprintf( erp7sync_log_text( 'Product import failed for template %d: [%s] %s' ), $template_id, $error_code, $error_message ),
 					'product-import'
 				);
 				return false;
@@ -4312,7 +4330,7 @@ class ERP7Sync_Pro_Settings {
 					$reason = 'Missing success flag';
 				}
 				$logger->error(
-					sprintf( 'Product import response incomplete for template %d: %s', $template_id, $reason ),
+					sprintf( erp7sync_log_text( 'Product import response incomplete for template %d: %s' ), $template_id, $reason ),
 					'product-import'
 				);
 				return false;
@@ -4324,7 +4342,7 @@ class ERP7Sync_Pro_Settings {
 				$error_message = $result->get_error_message();
 				$product_name = isset( $product_data['data']['name'] ) ? $product_data['data']['name'] : 'Unknown';
 				$logger->error(
-					sprintf( 'Product import could not create Woo product for template %d (%s): [%s] %s', $template_id, $product_name, $error_code, $error_message ),
+					sprintf( erp7sync_log_text( 'Product import could not create Woo product for template %d (%s): [%s] %s' ), $template_id, $product_name, $error_code, $error_message ),
 					'product-import'
 				);
 				return false;
@@ -4338,12 +4356,12 @@ class ERP7Sync_Pro_Settings {
 
 			if ( $variants_count > 0 ) {
 				$logger->info(
-					sprintf( 'Product import completed for template %d -> Woo ID %d with %d variant(s)', $template_id, $result, $variants_count ),
+					sprintf( erp7sync_log_text( 'Product import completed for template %d -> Woo ID %d with %d variant(s)' ), $template_id, $result, $variants_count ),
 					'product-import'
 				);
 			} else {
 				$logger->info(
-					sprintf( 'Product import completed for template %d -> Woo ID %d', $template_id, $result ),
+					sprintf( erp7sync_log_text( 'Product import completed for template %d -> Woo ID %d' ), $template_id, $result ),
 					'product-import'
 				);
 			}
@@ -4351,7 +4369,7 @@ class ERP7Sync_Pro_Settings {
 			return true;
 		} catch ( Exception $e ) {
 			$logger->error(
-				sprintf( 'Product import exception for template %d: %s | Trace: %s', $template_id, $e->getMessage(), $e->getTraceAsString() ),
+				sprintf( erp7sync_log_text( 'Product import exception for template %d: %s | Trace: %s' ), $template_id, $e->getMessage(), $e->getTraceAsString() ),
 				'product-import'
 			);
 			return false;
@@ -4441,6 +4459,20 @@ class ERP7Sync_Pro_Settings {
 
 		erp7sync_ajax_deny_unless_feature( 'products' );
 
+		// Refuse before asking Odoo for anything. The queue declines every
+		// product while the switch is off, so the button searched Odoo, queued
+		// nothing and answered "No products to sync", which read as a bug in
+		// the import rather than a switch to turn on.
+		if ( function_exists( 'erp7sync_flow_enabled' ) && ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT ) ) {
+			wp_send_json_error(
+				array(
+					'message' => __( 'Product import is switched off. Turn on "Enable Product Import" on this tab, save, then try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'code'    => 'flow_disabled',
+				)
+			);
+			return;
+		}
+
 		// Same guard as inventory path — otherwise a second click can double-queue and the progress bar had no "running" state.
 		// Flag OR real queue contents. The running flag is a single option shared
 		// by the products, inventory and export variants and has proven easy to
@@ -4480,7 +4512,7 @@ class ERP7Sync_Pro_Settings {
 		);
 
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Starting real-time product sync', 'product' );
+		$logger->info( erp7sync_log_text( 'Starting real-time product sync' ), 'product' );
 
 		try {
 			// Get all product templates from Odoo (NOT product.product/variants).
@@ -4499,12 +4531,12 @@ class ERP7Sync_Pro_Settings {
 			// filter, and "Update existing products" then rewrote products they
 			// had deliberately excluded.
 			$conditions = array_merge( $conditions, erp7sync_product_import_exclude_conditions() );
-			$logger->info( 'Fetching product template IDs from Odoo (saleable and active templates only)', 'product' );
+			$logger->info( erp7sync_log_text( 'Fetching product template IDs from Odoo (saleable and active templates only)' ), 'product' );
 			$erp7sync_page        = absint( ( get_option( 'erp7sync_integration_settings', array() )['product_import_batch_size'] ?? 100 ) );
 			$product_template_ids = $api->get_product_template_ids_for_import( $conditions, $erp7sync_page );
 
 			if ( is_wp_error( $product_template_ids ) ) {
-				$logger->error( 'Failed to fetch product templates for real-time sync: ' . $product_template_ids->get_error_message(), 'product' );
+				$logger->error( sprintf( erp7sync_log_text( 'Failed to fetch product templates for real-time sync: %s' ), $product_template_ids->get_error_message() ), 'product' );
 				wp_send_json_error( array( 'message' => __( 'Failed to fetch product templates from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 
@@ -4527,12 +4559,12 @@ class ERP7Sync_Pro_Settings {
 					);
 				}
 				$product_template_ids = array_slice( $product_template_ids, 0, $erp7sync_rt_quota_cap );
-				$logger->warning( sprintf( 'Real-time product import capped at %1$d of %2$d products (free plan limit).', count( $product_template_ids ), $erp7sync_rt_batch_total ), 'product' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Real-time product import capped at %1$d of %2$d products (free plan limit).' ), count( $product_template_ids ), $erp7sync_rt_batch_total ), 'product' );
 			}
 			update_option( 'erp7sync_product_import_batch_total', $erp7sync_rt_batch_total );
 			update_option( 'erp7sync_product_import_quota_skipped', max( 0, $erp7sync_rt_batch_total - count( $product_template_ids ) ) );
 
-			$logger->info( sprintf( 'Found %d product template IDs from Odoo', count( $product_template_ids ) ), 'product' );
+			$logger->info( sprintf( erp7sync_log_text( 'Found %d product template IDs from Odoo' ), count( $product_template_ids ) ), 'product' );
 
 			// Enqueue product imports into the API queue (same path as scheduled import).
 			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
@@ -4544,7 +4576,7 @@ class ERP7Sync_Pro_Settings {
 			if ( method_exists( $queue, 'delete_completed_and_failed_for_type' ) ) {
 				$cleared = $queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
 				if ( $cleared ) {
-					$logger->info( sprintf( 'Real-time product import: removed %d completed/failed queue row(s) so progress matches this run.', (int) $cleared ), 'product-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Real-time product import: removed %d completed/failed queue row(s) so progress matches this run.' ), (int) $cleared ), 'product-import' );
 				}
 			}
 
@@ -4603,7 +4635,7 @@ class ERP7Sync_Pro_Settings {
 					spawn_cron();
 				}
 
-				$logger->info( sprintf( 'Queued %d products for API queue import', $enqueued ), 'product-import' );
+				$logger->info( sprintf( erp7sync_log_text( 'Queued %d products for API queue import' ), $enqueued ), 'product-import' );
 
 				wp_send_json_success(
 					array(
@@ -4616,7 +4648,7 @@ class ERP7Sync_Pro_Settings {
 				wp_send_json_error( array( 'message' => __( 'No products to sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 		} catch ( Exception $e ) {
-			$logger->error( 'Exception in real-time product sync: ' . $e->getMessage(), 'product' );
+			$logger->error( sprintf( erp7sync_log_text( 'Exception in real-time product sync: %s' ), $e->getMessage() ), 'product' );
 			/* translators: %s: error message */
 			wp_send_json_error( array( 'message' => sprintf( __( 'Error: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $e->getMessage() ) ) );
 		}
@@ -4794,7 +4826,7 @@ class ERP7Sync_Pro_Settings {
 		);
 
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Starting images-only import', 'product' );
+		$logger->info( erp7sync_log_text( 'Starting images-only import' ), 'product' );
 
 		try {
 			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
@@ -4843,7 +4875,7 @@ class ERP7Sync_Pro_Settings {
 				$erp7sync_with = $erp7sync_api->templates_with_images( wp_list_pluck( $payloads, 'template_id' ) );
 				if ( is_wp_error( $erp7sync_with ) ) {
 					$logger->warning(
-						'Images-only import: could not ask Odoo which products have images, queueing all linked products — ' . $erp7sync_with->get_error_message(),
+						sprintf( erp7sync_log_text( 'Images-only import: could not ask Odoo which products have images, queueing all linked products — %s' ), $erp7sync_with->get_error_message() ),
 						'product-import'
 					);
 				} else {
@@ -4859,7 +4891,7 @@ class ERP7Sync_Pro_Settings {
 					);
 					$erp7sync_skipped_no_image = $erp7sync_total - count( $payloads );
 					$logger->info(
-						sprintf( 'Images-only import: %1$d of %2$d linked products have an image in Odoo.', count( $payloads ), $erp7sync_total ),
+						sprintf( erp7sync_log_text( 'Images-only import: %1$d of %2$d linked products have an image in Odoo.' ), count( $payloads ), $erp7sync_total ),
 						'product-import'
 					);
 				}
@@ -4918,7 +4950,7 @@ class ERP7Sync_Pro_Settings {
 				spawn_cron();
 			}
 
-			$logger->info( sprintf( 'Queued %d products for images-only import', $enqueued ), 'product-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Queued %d products for images-only import' ), $enqueued ), 'product-import' );
 
 			wp_send_json_success(
 				array(
@@ -4937,7 +4969,7 @@ class ERP7Sync_Pro_Settings {
 			);
 		} catch ( Exception $e ) {
 			delete_option( 'erp7sync_image_import_run' );
-			$logger->error( 'Exception in image import: ' . $e->getMessage(), 'product' );
+			$logger->error( sprintf( erp7sync_log_text( 'Exception in image import: %s' ), $e->getMessage() ), 'product' );
 			/* translators: %s: error message */
 			wp_send_json_error( array( 'message' => sprintf( __( 'Error: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $e->getMessage() ) ) );
 		}
@@ -5026,7 +5058,7 @@ class ERP7Sync_Pro_Settings {
 		);
 
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Starting real-time inventory sync', 'product' );
+		$logger->info( erp7sync_log_text( 'Starting real-time inventory sync' ), 'product' );
 
 		try {
 
@@ -5214,7 +5246,7 @@ class ERP7Sync_Pro_Settings {
 			$this->add_realtime_log( $logs, 'Background process started. Processing queue...', 'info' );
 			update_option( 'erp7sync_realtime_sync_logs', $logs );
 
-			$logger->info( sprintf( 'Queued %d products for real-time inventory sync', count( $product_ids ) ), 'product' );
+			$logger->info( sprintf( erp7sync_log_text( 'Queued %d products for real-time inventory sync' ), count( $product_ids ) ), 'product' );
 
 			wp_send_json_success(
 				array(
@@ -5232,7 +5264,7 @@ class ERP7Sync_Pro_Settings {
 			wp_send_json_error( array( 'message' => $message ) );
 		}
 		} catch ( Exception $e ) {
-			$logger->error( 'Exception in real-time inventory sync: ' . $e->getMessage(), 'product' );
+			$logger->error( sprintf( erp7sync_log_text( 'Exception in real-time inventory sync: %s' ), $e->getMessage() ), 'product' );
 			/* translators: %s: error message */
 			wp_send_json_error( array( 'message' => sprintf( __( 'Error: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $e->getMessage() ) ) );
 		}
@@ -5616,7 +5648,7 @@ class ERP7Sync_Pro_Settings {
 		delete_option( 'erp7sync_realtime_sync_stop' );
 
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Real-time sync stopped by user', 'product' );
+		$logger->info( erp7sync_log_text( 'Real-time sync stopped by user' ), 'product' );
 
 		wp_send_json_success(
 			array(
@@ -5642,7 +5674,7 @@ class ERP7Sync_Pro_Settings {
 		update_option( 'erp7sync_realtime_sync_logs', array() );
 
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Real-time sync logs cleared by user', 'product' );
+		$logger->info( erp7sync_log_text( 'Real-time sync logs cleared by user' ), 'product' );
 
 		wp_send_json_success(
 			array(
@@ -5666,12 +5698,12 @@ class ERP7Sync_Pro_Settings {
 		// Run connection test on export (updates cache; only explicit actions run the test).
 		if ( class_exists( 'ERP7Sync_Connection_Validator' ) && ! ERP7Sync_Connection_Validator::run_connection_test_and_update_cache() ) {
 			$logger = new ERP7Sync_Logger();
-			$logger->error( 'Product export aborted: Connection to Odoo failed. Check API settings and use Test Connection.', 'product' );
+			$logger->error( erp7sync_log_text( 'Product export aborted: Connection to Odoo failed. Check API settings and use Test Connection.' ), 'product' );
 			wp_send_json_error( array( 'message' => __( 'Connection to Odoo failed. Please check settings and try Test Connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 		}
 
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Starting product export to Odoo', 'product' );
+		$logger->info( erp7sync_log_text( 'Starting product export to Odoo' ), 'product' );
 
 		// Prevent starting a second realtime/export while one is running.
 		// Flag OR real queue contents. The running flag is a single option shared
@@ -5707,7 +5739,7 @@ class ERP7Sync_Pro_Settings {
 		}
 
 		if ( empty( $product_ids ) ) {
-			$logger->warning( 'Product export: No products to export (all may be excluded or none published).', 'product' );
+			$logger->warning( erp7sync_log_text( 'Product export: No products to export (all may be excluded or none published).' ), 'product' );
 			wp_send_json_error( array( 'message' => __( 'No products to export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 		}
 
@@ -5718,7 +5750,7 @@ class ERP7Sync_Pro_Settings {
 		$erp7sync_pe_quota_cap     = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'products' ) : null;
 		if ( null !== $erp7sync_pe_quota_cap && $erp7sync_pe_batch_total > $erp7sync_pe_quota_cap ) {
 			if ( 0 === $erp7sync_pe_quota_cap ) {
-				$logger->warning( sprintf( 'Product export blocked: monthly free product sync limit reached (%d products waiting).', $erp7sync_pe_batch_total ), 'product' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Product export blocked: monthly free product sync limit reached (%d products waiting).' ), $erp7sync_pe_batch_total ), 'product' );
 				wp_send_json_error(
 					array(
 						'message' => function_exists( 'erp7sync_service_quota_exceeded_message' )
@@ -5730,7 +5762,7 @@ class ERP7Sync_Pro_Settings {
 			}
 			$product_ids               = array_slice( $product_ids, 0, $erp7sync_pe_quota_cap );
 			$erp7sync_pe_quota_skipped = $erp7sync_pe_batch_total - count( $product_ids );
-			$logger->warning( sprintf( 'Product export capped at %1$d of %2$d products (free plan limit).', count( $product_ids ), $erp7sync_pe_batch_total ), 'product' );
+			$logger->warning( sprintf( erp7sync_log_text( 'Product export capped at %1$d of %2$d products (free plan limit).' ), count( $product_ids ), $erp7sync_pe_batch_total ), 'product' );
 		}
 		update_option( 'erp7sync_product_export_batch_total', $erp7sync_pe_batch_total );
 		update_option( 'erp7sync_product_export_quota_skipped', $erp7sync_pe_quota_skipped );
@@ -5879,65 +5911,65 @@ class ERP7Sync_Pro_Settings {
 			'post_status'    => 'any', // Include all statuses (draft, publish, etc.)
 		);
 		
-		$logger->info( sprintf( 'Order import: Searching for product with meta_query: %s', wp_json_encode( $meta_query ) ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: Searching for product with meta_query: %s' ), wp_json_encode( $meta_query ) ), 'order-import' );
 		$wc_products = get_posts( $args );
 		
 		if ( empty( $wc_products ) && ( $odoo_product_id > 0 || $odoo_template_id > 0 ) ) {
 			// Try a broader search - check all meta keys that might contain these IDs
-			$logger->info( sprintf( 'Order import: Initial search failed, trying broader search for variant: %d, template: %d', $odoo_product_id, $odoo_template_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: Initial search failed, trying broader search for variant: %d, template: %d' ), $odoo_product_id, $odoo_template_id ), 'order-import' );
 			
 			// Search by SKU if we can get it from Odoo (as fallback)
 			// But for now, just log what we're looking for
-			$logger->info( sprintf( 'Order import: No products found with meta_query. Searched for variant ID: %d, template ID: %d', $odoo_product_id, $odoo_template_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: No products found with meta_query. Searched for variant ID: %d, template ID: %d' ), $odoo_product_id, $odoo_template_id ), 'order-import' );
 		}
 		
 		if ( ! empty( $wc_products ) ) {
 			$wc_product_id = absint( $wc_products[0] );
 			$product = wc_get_product( $wc_product_id );
 			if ( $product ) {
-				$logger->info( sprintf( 'Order import: Found existing WC product %d (%s) for Odoo product/template %d', $wc_product_id, $product->get_name(), $odoo_product_id > 0 ? $odoo_product_id : $odoo_template_id ), 'order-import' );
+				$logger->info( sprintf( erp7sync_log_text( 'Order import: Found existing WC product %d (%s) for Odoo product/template %d' ), $wc_product_id, $product->get_name(), $odoo_product_id > 0 ? $odoo_product_id : $odoo_template_id ), 'order-import' );
 				return $product;
 			}
 		}
 
 		// 2. Not found, attempting to import from Odoo
-		$logger->info( sprintf( 'Order import: Product (variant: %d, template: %d) not found in WC, attempting to fetch from Odoo', $odoo_product_id, $odoo_template_id ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: Product (variant: %d, template: %d) not found in WC, attempting to fetch from Odoo' ), $odoo_product_id, $odoo_template_id ), 'order-import' );
 		
 		// If template ID is missing, try to fetch it from Odoo using product ID
 		if ( $odoo_template_id <= 0 && $odoo_product_id > 0 ) {
-			$logger->info( sprintf( 'Order import: Template ID missing, fetching from variant %d', $odoo_product_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: Template ID missing, fetching from variant %d' ), $odoo_product_id ), 'order-import' );
 			$result = $api->search_read( 'product.product', array( array( 'id', '=', $odoo_product_id ) ), array( 'product_tmpl_id' ), 1 );
 			if ( ! is_wp_error( $result ) && ! empty( $result ) && isset( $result[0]['product_tmpl_id'] ) ) {
 				$tmpl_val = $result[0]['product_tmpl_id'];
 				$odoo_template_id = is_array( $tmpl_val ) ? absint( $tmpl_val[0] ) : absint( $tmpl_val );
-				$logger->info( sprintf( 'Order import: Fetched missing template ID %d from product %d', $odoo_template_id, $odoo_product_id ), 'order-import' );
+				$logger->info( sprintf( erp7sync_log_text( 'Order import: Fetched missing template ID %d from product %d' ), $odoo_template_id, $odoo_product_id ), 'order-import' );
 			} else {
-				$logger->warning( sprintf( 'Order import: Failed to fetch template ID for variant %d', $odoo_product_id ), 'order-import' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Order import: Failed to fetch template ID for variant %d' ), $odoo_product_id ), 'order-import' );
 			}
 		}
 		
 		// Determine which ID to use for import (prefer template ID)
 		$import_id = $odoo_template_id > 0 ? $odoo_template_id : $odoo_product_id;
 		if ( $import_id <= 0 ) {
-			$logger->error( sprintf( 'Order import: No valid ID to import product (variant: %d, template: %d)', $odoo_product_id, $odoo_template_id ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: No valid ID to import product (variant: %d, template: %d)' ), $odoo_product_id, $odoo_template_id ), 'order-import' );
 			return false;
 		}
 
-		$logger->info( sprintf( 'Order import: Importing product using ID %d (template: %d, variant: %d)', $import_id, $odoo_template_id, $odoo_product_id ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: Importing product using ID %d (template: %d, variant: %d)' ), $import_id, $odoo_template_id, $odoo_product_id ), 'order-import' );
 
 		// Fetch product data (import_product handles both template and variant IDs)
 		$backend = $api->get_backend();
 		$product_data = $backend->import_product( $import_id );
 		
 		if ( is_wp_error( $product_data ) ) {
-			$logger->error( sprintf( 'Order import: Failed to fetch product data for ID %d: %s', $import_id, $product_data->get_error_message() ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: Failed to fetch product data for ID %d: %s' ), $import_id, $product_data->get_error_message() ), 'order-import' );
 			return false;
 		}
 
 		if ( ! isset( $product_data['success'] ) || ! $product_data['success'] || ! isset( $product_data['data'] ) ) {
-			$logger->error( sprintf( 'Order import: Invalid product data response for ID %d. Success: %s, Has data: %s', $import_id, isset( $product_data['success'] ) ? ( $product_data['success'] ? 'yes' : 'no' ) : 'unknown', isset( $product_data['data'] ) ? 'yes' : 'no' ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: Invalid product data response for ID %d. Success: %s, Has data: %s' ), $import_id, isset( $product_data['success'] ) ? ( $product_data['success'] ? 'yes' : 'no' ) : 'unknown', isset( $product_data['data'] ) ? 'yes' : 'no' ), 'order-import' );
 			if ( isset( $product_data['message'] ) ) {
-				$logger->error( sprintf( 'Order import: API Error Message: %s', $product_data['message'] ), 'order-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order import: API Error Message: %s' ), $product_data['message'] ), 'order-import' );
 			}
 			return false;
 		}
@@ -5947,13 +5979,13 @@ class ERP7Sync_Pro_Settings {
 		$has_sku = isset( $product_data_info['default_code'] ) && ! empty( $product_data_info['default_code'] );
 		$has_name = isset( $product_data_info['name'] ) && ! empty( $product_data_info['name'] );
 		$has_id = isset( $product_data_info['id'] ) && ! empty( $product_data_info['id'] );
-		$logger->info( sprintf( 'Order import: Product data received for ID %d - Has ID: %s, Has Name: %s, Has SKU: %s, SKU Value: %s', $import_id, $has_id ? 'yes' : 'no', $has_name ? 'yes' : 'no', $has_sku ? 'yes' : 'no', $has_sku ? $product_data_info['default_code'] : 'N/A' ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: Product data received for ID %d - Has ID: %s, Has Name: %s, Has SKU: %s, SKU Value: %s' ), $import_id, $has_id ? 'yes' : 'no', $has_name ? 'yes' : 'no', $has_sku ? 'yes' : 'no', $has_sku ? $product_data_info['default_code'] : 'N/A' ), 'order-import' );
 
 		// Lite / missing Product_Sync: stub only — do not load product-sync.php.
 		$pro_active = ( defined( 'ERP7SYNC_PRO_ACTIVE' ) && ERP7SYNC_PRO_ACTIVE )
 			|| ( function_exists( 'erp7sync_is_pro_active' ) && erp7sync_is_pro_active() );
 		if ( ! $pro_active || ! class_exists( 'ERP7Sync_Product_Sync' ) ) {
-			$logger->info( sprintf( 'Order import: Creating stub product for Odoo ID %d (Product_Sync unavailable in Lite)', $import_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: Creating stub product for Odoo ID %d (Product_Sync unavailable in Lite)' ), $import_id ), 'order-import' );
 			$line = array(
 				'name'         => isset( $product_data_info['name'] ) ? $product_data_info['name'] : '',
 				'price_unit'   => isset( $product_data_info['list_price'] ) ? floatval( $product_data_info['list_price'] ) : 0,
@@ -5964,58 +5996,58 @@ class ERP7Sync_Pro_Settings {
 
 		// Import to WooCommerce (pass 'order_import' context to allow auto-generation of SKU if missing)
 		$product_sync = new ERP7Sync_Product_Sync();
-		$logger->info( sprintf( 'Order import: Calling import_from_odoo for product %d (template: %d, variant: %d)', $import_id, $odoo_template_id, $odoo_product_id ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: Calling import_from_odoo for product %d (template: %d, variant: %d)' ), $import_id, $odoo_template_id, $odoo_product_id ), 'order-import' );
 		$created_product_id = $product_sync->import_from_odoo( $product_data['data'], 'order_import' );
 		
 		if ( is_wp_error( $created_product_id ) ) {
 			$error_code = $created_product_id->get_error_code();
 			$error_message = $created_product_id->get_error_message();
-			$logger->error( sprintf( 'Order import: ❌ FAILED to create product %d - Error Code: %s, Message: %s', $import_id, $error_code, $error_message ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: ❌ FAILED to create product %d - Error Code: %s, Message: %s' ), $import_id, $error_code, $error_message ), 'order-import' );
 			
 			// Provide specific guidance based on error code
 			switch ( $error_code ) {
 				case 'missing_sku':
-					$logger->error( sprintf( 'Order import: ⚠️ CRITICAL: Product %d missing SKU. Product needs default_code or barcode in Odoo. Order import will skip this product.', $import_id ), 'order-import' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order import: ⚠️ CRITICAL: Product %d missing SKU. Product needs default_code or barcode in Odoo. Order import will skip this product.' ), $import_id ), 'order-import' );
 					break;
 				case 'missing_variation_sku':
-					$logger->error( sprintf( 'Order import: ⚠️ CRITICAL: Variable product %d has variations missing SKU. All variations need default_code or barcode in Odoo.', $import_id ), 'order-import' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order import: ⚠️ CRITICAL: Variable product %d has variations missing SKU. All variations need default_code or barcode in Odoo.' ), $import_id ), 'order-import' );
 					break;
 				case 'excluded_category':
-					$logger->warning( sprintf( 'Order import: Product %d excluded by category setting. This is intentional based on configuration.', $import_id ), 'order-import' );
+					$logger->warning( sprintf( erp7sync_log_text( 'Order import: Product %d excluded by category setting. This is intentional based on configuration.' ), $import_id ), 'order-import' );
 					break;
 				case 'save_failed':
-					$logger->error( sprintf( 'Order import: ⚠️ CRITICAL: Product %d save failed. Check database permissions, WooCommerce hooks, or plugin conflicts.', $import_id ), 'order-import' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order import: ⚠️ CRITICAL: Product %d save failed. Check database permissions, WooCommerce hooks, or plugin conflicts.' ), $import_id ), 'order-import' );
 					break;
 				case 'invalid_data':
-					$logger->error( sprintf( 'Order import: ⚠️ Product %d has invalid data structure from Odoo. Check API response format.', $import_id ), 'order-import' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order import: ⚠️ Product %d has invalid data structure from Odoo. Check API response format.' ), $import_id ), 'order-import' );
 					break;
 				case 'missing_name':
-					$logger->error( sprintf( 'Order import: ⚠️ Product %d missing name. Product must have a name in Odoo.', $import_id ), 'order-import' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order import: ⚠️ Product %d missing name. Product must have a name in Odoo.' ), $import_id ), 'order-import' );
 					break;
 				default:
-					$logger->error( sprintf( 'Order import: ⚠️ Product %d creation failed with error: %s', $import_id, $error_message ), 'order-import' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order import: ⚠️ Product %d creation failed with error: %s' ), $import_id, $error_message ), 'order-import' );
 			}
 			return false;
 		}
 		
 		if ( ! $created_product_id || $created_product_id <= 0 ) {
-			$logger->error( sprintf( 'Order import: ❌ Product import returned no ID for Odoo ID %d. Returned: %s (Type: %s). This indicates product->save() failed.', $import_id, wp_json_encode( $created_product_id ), gettype( $created_product_id ) ), 'order-import' );
-			$logger->error( sprintf( 'Order import: ⚠️ CRITICAL: Product %d save failed. Possible causes: database error, permission issue, WooCommerce hook blocking save, or invalid product data.', $import_id ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: ❌ Product import returned no ID for Odoo ID %d. Returned: %s (Type: %s). This indicates product->save() failed.' ), $import_id, wp_json_encode( $created_product_id ), gettype( $created_product_id ) ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: ⚠️ CRITICAL: Product %d save failed. Possible causes: database error, permission issue, WooCommerce hook blocking save, or invalid product data.' ), $import_id ), 'order-import' );
 			return false;
 		}
 		
-		$logger->info( sprintf( 'Order import: ✓ Product %d created successfully, WC Product ID: %d', $import_id, $created_product_id ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: ✓ Product %d created successfully, WC Product ID: %d' ), $import_id, $created_product_id ), 'order-import' );
 		
 		$created_product = wc_get_product( $created_product_id );
 		if ( ! $created_product ) {
-			$logger->error( sprintf( 'Order import: Created product ID %d but could not retrieve product object', $created_product_id ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: Created product ID %d but could not retrieve product object' ), $created_product_id ), 'order-import' );
 			return false;
 		}
 		
 		// Ensure product is published (not draft) so it can be added to orders
 		$product_post = get_post( $created_product_id );
 		if ( $product_post && $product_post->post_status !== 'publish' ) {
-			$logger->info( sprintf( 'Order import: Product %d status is %s, changing to publish', $created_product_id, $product_post->post_status ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: Product %d status is %s, changing to publish' ), $created_product_id, $product_post->post_status ), 'order-import' );
 			wp_update_post( array(
 				'ID' => $created_product_id,
 				'post_status' => 'publish',
@@ -6031,9 +6063,9 @@ class ERP7Sync_Pro_Settings {
 		// import_from_odoo should have saved _odoo_product_id (template ID), but verify it
 		if ( empty( $saved_odoo_product_id ) && $odoo_template_id > 0 ) {
 			update_post_meta( $created_product_id, '_odoo_product_id', $odoo_template_id );
-			$logger->info( sprintf( 'Order import: Set _odoo_product_id = %d (template ID) for product %d', $odoo_template_id, $created_product_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: Set _odoo_product_id = %d (template ID) for product %d' ), $odoo_template_id, $created_product_id ), 'order-import' );
 		} elseif ( ! empty( $saved_odoo_product_id ) ) {
-			$logger->info( sprintf( 'Order import: Verified _odoo_product_id = %d (template ID) is saved for product %d', $saved_odoo_product_id, $created_product_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: Verified _odoo_product_id = %d (template ID) is saved for product %d' ), $saved_odoo_product_id, $created_product_id ), 'order-import' );
 		}
 		
 		// For simple products, also set _odoo_variation_id if we have a variant ID
@@ -6041,27 +6073,27 @@ class ERP7Sync_Pro_Settings {
 			if ( $created_product && $created_product->is_type( 'simple' ) ) {
 				if ( empty( $saved_odoo_variation_id ) || $saved_odoo_variation_id != $odoo_product_id ) {
 					update_post_meta( $created_product_id, '_odoo_variation_id', $odoo_product_id );
-					$logger->info( sprintf( 'Order import: Set _odoo_variation_id = %d for simple product %d', $odoo_product_id, $created_product_id ), 'order-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Order import: Set _odoo_variation_id = %d for simple product %d' ), $odoo_product_id, $created_product_id ), 'order-import' );
 				} else {
-					$logger->info( sprintf( 'Order import: Verified _odoo_variation_id = %d is saved for simple product %d', $odoo_product_id, $created_product_id ), 'order-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Order import: Verified _odoo_variation_id = %d is saved for simple product %d' ), $odoo_product_id, $created_product_id ), 'order-import' );
 				}
 			}
 		}
 		
 		// Verify product is valid and can be purchased
 		if ( ! $created_product->is_purchasable() ) {
-			$logger->warning( sprintf( 'Order import: Product %d is not purchasable (status: %s, catalog_visibility: %s)', $created_product_id, $created_product->get_status(), $created_product->get_catalog_visibility() ), 'order-import' );
+			$logger->warning( sprintf( erp7sync_log_text( 'Order import: Product %d is not purchasable (status: %s, catalog_visibility: %s)' ), $created_product_id, $created_product->get_status(), $created_product->get_catalog_visibility() ), 'order-import' );
 			// Try to make it purchasable by ensuring it's published and visible
 			$created_product->set_status( 'publish' );
 			$created_product->set_catalog_visibility( 'visible' );
 			$created_product->save();
-			$logger->info( sprintf( 'Order import: Updated product %d to be purchasable', $created_product_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: Updated product %d to be purchasable' ), $created_product_id ), 'order-import' );
 		}
 		
 		// Final verification of meta fields
 		$final_odoo_product_id = get_post_meta( $created_product_id, '_odoo_product_id', true );
 		$final_odoo_variation_id = get_post_meta( $created_product_id, '_odoo_variation_id', true );
-		$logger->info( sprintf( 'Order import: Successfully created product WC ID %d (%s, status: %s, purchasable: %s, _odoo_product_id: %s, _odoo_variation_id: %s)', $created_product_id, $created_product->get_name(), $created_product->get_status(), $created_product->is_purchasable() ? 'yes' : 'no', $final_odoo_product_id ? $final_odoo_product_id : 'not set', $final_odoo_variation_id ? $final_odoo_variation_id : 'not set' ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: Successfully created product WC ID %d (%s, status: %s, purchasable: %s, _odoo_product_id: %s, _odoo_variation_id: %s)' ), $created_product_id, $created_product->get_name(), $created_product->get_status(), $created_product->is_purchasable() ? 'yes' : 'no', $final_odoo_product_id ? $final_odoo_product_id : 'not set', $final_odoo_variation_id ? $final_odoo_variation_id : 'not set' ), 'order-import' );
 		return $created_product;
 	}
 

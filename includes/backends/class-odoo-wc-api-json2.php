@@ -25,6 +25,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	private $_odoo_states_map_cache = array();
 
 	/**
+	 * Request-level Odoo country ids by ISO code: "GB" => 233, or false for a
+	 * code this Odoo has no country for.
+	 *
+	 * @var array<string,int|false>
+	 */
+	private $erp7sync_country_ids_by_code = array();
+
+	/**
 	 * Request-level Odoo product.category index: id => row.
 	 *
 	 * @var array<int,array>
@@ -255,7 +263,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		// Endpoint not mapped - return error
-		$this->logger->error( sprintf( 'JSON-2 endpoint mapping not found for: %s', $endpoint ), 'api' );
+		$this->logger->error( sprintf( erp7sync_log_text( 'JSON-2 endpoint mapping not found for: %s' ), $endpoint ), 'api' );
 		/* translators: %s: API endpoint name */
 		return new WP_Error( 'endpoint_not_mapped', sprintf( __( 'Endpoint %s is not supported in JSON-2 mode. Please use direct JSON-2 methods.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $endpoint ) );
 	}
@@ -283,7 +291,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		);
 
 		if ( is_wp_error( $response ) ) {
-			$this->logger->error( 'Failed to fetch Odoo version: ' . $response->get_error_message(), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to fetch Odoo version: %s' ), $response->get_error_message() ), 'api' );
 			return $response;
 		}
 
@@ -334,7 +342,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		if ( empty( $raw_version ) ) {
 			// Unable to parse version from response
-			$this->logger->error( 'Unable to extract version from Odoo /web/version response. Response structure may be unexpected. Response: ' . substr( wp_json_encode( $body ), 0, 500 ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Unable to extract version from Odoo /web/version response. Response structure may be unexpected. Response: %s' ), substr( wp_json_encode( $body ), 0, 500 ) ), 'api' );
 			// Don't fall back to configured - user wants version from Odoo directly
 			return new WP_Error( 'odoo_version_invalid', __( 'Unable to parse Odoo version from /web/version response. Please verify your Odoo installation and that the endpoint returns the expected format.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
@@ -342,7 +350,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$normalized = $this->normalize_version( $raw_version );
 		if ( empty( $normalized['normalized'] ) || $normalized['major'] < 8 || $normalized['major'] > 25 ) {
 			// Invalid or out-of-range version detected
-			$this->logger->error( sprintf( 'Detected invalid version from Odoo: %s (normalized: %s, major: %d). Version must be between 8 and 25.', $raw_version, $normalized['normalized'] ?? 'empty', $normalized['major'] ?? 0 ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Detected invalid version from Odoo: %s (normalized: %s, major: %d). Version must be between 8 and 25.' ), $raw_version, $normalized['normalized'] ?? 'empty', $normalized['major'] ?? 0 ), 'api' );
 			// Don't fall back to configured - user wants version from Odoo directly
 			return new WP_Error( 'odoo_version_invalid', __( 'Invalid Odoo version detected from /web/version endpoint. Please verify your Odoo installation.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
@@ -444,7 +452,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	private function json2_request( $model, $method, $payload = array(), $retry_count = 0, $queue = 0, $request_context = '' ) {
 		// Same retry limit as Legacy.
 		if ( $retry_count > 3 ) {
-			$this->logger->error( 'JSON-2 request failed after max retries', 'api' );
+			$this->logger->error( erp7sync_log_text( 'JSON-2 request failed after max retries' ), 'api' );
 			return new WP_Error( 'max_retries_exceeded', __( 'API request failed after maximum retries', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
@@ -459,7 +467,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		if ( empty( $this->token ) || $this->is_token_expired( $this->token ) ) {
 			if ( $this->is_token_expired( $this->token ) ) {
-				$this->logger->info( 'Token expired, clearing and re-authenticating', 'api' );
+				$this->logger->info( erp7sync_log_text( 'Token expired, clearing and re-authenticating' ), 'api' );
 				$this->token = '';
 				delete_option( 'erp7sync_api_token' );
 			}
@@ -472,7 +480,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 		if ( empty( $this->token ) ) {
-			$this->logger->error( 'No token available for API request', 'api' );
+			$this->logger->error( erp7sync_log_text( 'No token available for API request' ), 'api' );
 			return new WP_Error( 'no_token', __( 'Authentication token is missing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
@@ -520,7 +528,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$delay = min( 2 ** $retry_count, 8 );
 				$this->logger->warning(
 					sprintf(
-						'JSON-2 request failed for %s/%s (%s). Retrying in %ds (attempt %d/3)',
+						erp7sync_log_text( 'JSON-2 request failed for %s/%s (%s). Retrying in %ds (attempt %d/3)' ),
 						$model,
 						$method,
 						$error_message,
@@ -534,7 +542,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
 			}
 
-			$this->logger->error( 'JSON-2 request failed: ' . $error_message, 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'JSON-2 request failed: %s' ), $error_message ), 'api' );
 			return $response;
 		}
 
@@ -544,7 +552,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// Same as Legacy: on 401, clear token and retry with re-auth.
 		if ( 401 === $status_code ) {
-			$this->logger->info( 'Token expired, attempting re-authentication (attempt ' . ( $retry_count + 1 ) . '/4)', 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Token expired, attempting re-authentication (attempt %s/4)' ), ( $retry_count + 1 ) ), 'api' );
 			delete_option( 'erp7sync_api_token' );
 			$this->token = '';
 			if ( $retry_count > 0 ) {
@@ -575,7 +583,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( 403 === $status_code ) {
 			$detail = is_array( $body ) && isset( $body['message'] ) ? $body['message'] : '';
 			$this->logger->warning(
-				sprintf( 'API refused %s/%s with 403%s — not retrying; this is a permissions answer, not an expired session.', $model, $method, $detail ? ': ' . $detail : '' ),
+				sprintf( erp7sync_log_text( 'API refused %s/%s with 403%s — not retrying; this is a permissions answer, not an expired session.' ), $model, $method, $detail ? ': ' . $detail : '' ),
 				'api'
 			);
 
@@ -607,7 +615,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$max_inline = max( 0, (int) apply_filters( 'erp7sync_api_max_inline_retry_sleep', 8 ) );
 			if ( $delay > $max_inline ) {
 				$this->logger->warning(
-					sprintf( 'JSON-2 rate limited (429) for %s/%s. Deferring to the queue for %ds instead of blocking.', $model, $method, $delay ),
+					sprintf( erp7sync_log_text( 'JSON-2 rate limited (429) for %s/%s. Deferring to the queue for %ds instead of blocking.' ), $model, $method, $delay ),
 					'api'
 				);
 				return new WP_Error(
@@ -622,7 +630,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 
 			$this->logger->warning(
-				sprintf( 'JSON-2 rate limited (429) for %s/%s. Waiting %ds before retry (attempt %d/4).', $model, $method, $delay, $retry_count + 1 ),
+				sprintf( erp7sync_log_text( 'JSON-2 rate limited (429) for %s/%s. Waiting %ds before retry (attempt %d/4).' ), $model, $method, $delay, $retry_count + 1 ),
 				'api'
 			);
 			sleep( $delay );
@@ -647,7 +655,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( ! $is_invalid_field ) {
 				$delay = min( 2 ** $retry_count, 8 );
 				$this->logger->warning(
-					sprintf( 'JSON-2 got %d for %s/%s. Retrying in %ds (attempt %d/3)', $status_code, $model, $method, $delay, $retry_count + 1 ),
+					sprintf( erp7sync_log_text( 'JSON-2 got %d for %s/%s. Retrying in %ds (attempt %d/3)' ), $status_code, $model, $method, $delay, $retry_count + 1 ),
 					'api'
 				);
 				sleep( $delay );
@@ -692,7 +700,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( $detail && false === strpos( $message, $detail ) ) {
 				$message .= ' (' . $detail . ')';
 			}
-			$this->logger->error( sprintf( 'JSON-2 error %d for %s/%s: %s', $status_code, $model, $method, $message ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'JSON-2 error %d for %s/%s: %s' ), $status_code, $model, $method, $message ), 'api' );
 			return new WP_Error( $code, $message, array( 'status' => $status_code ) );
 		}
 
@@ -714,16 +722,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( ! empty( trim( $body_raw ) ) ) {
 				$is_html = ( false !== strpos( $body_raw, '<html' ) || false !== strpos( $body_raw, '<!DOCTYPE' ) );
 				if ( $is_html ) {
-					$this->logger->warning( sprintf( 'JSON-2 response for %s/%s is HTML (likely error page). Status: %d', $model, $method, $status_code ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'JSON-2 response for %s/%s is HTML (likely error page). Status: %d' ), $model, $method, $status_code ), 'api' );
 					return new WP_Error( 'json_decode_error', __( 'Odoo returned an HTML error page instead of JSON. Please verify the endpoint URL and that JSON-2 API is enabled.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 				}
-				$this->logger->warning( sprintf( 'JSON-2 response for %s/%s is not valid JSON. Status: %d, Response preview: %s', $model, $method, $status_code, substr( $body_raw, 0, 200 ) ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'JSON-2 response for %s/%s is not valid JSON. Status: %d, Response preview: %s' ), $model, $method, $status_code, substr( $body_raw, 0, 200 ) ), 'api' );
 				return new WP_Error( 'json_decode_error', __( 'Unexpected response format from Odoo. Please verify your API settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 			if ( $status_code >= 400 ) {
 				return new WP_Error( 'odoo_json2_error', __( 'Odoo request failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), array( 'status' => $status_code ) );
 			}
-			$this->logger->warning( sprintf( 'JSON-2 %s/%s empty response. Status: %d', $model, $method, $status_code ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'JSON-2 %s/%s empty response. Status: %d' ), $model, $method, $status_code ), 'api' );
 			return new WP_Error( 'json_decode_error', __( 'Unexpected response format from Odoo. Please verify your API settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
@@ -877,7 +885,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$product = wc_get_product( $product );
 			}
 			if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
-				$this->logger->warning( 'Invalid product object encountered during queued bulk sync', 'api' );
+				$this->logger->warning( erp7sync_log_text( 'Invalid product object encountered during queued bulk sync' ), 'api' );
 				// Report it so the caller can fail that queue row rather than
 				// leave it reserved with nothing explaining the silence.
 				$skipped[ $requested_id ] = __( 'Invalid product', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
@@ -897,7 +905,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			try {
 				$prepared = $this->prepare_product_data( $product );
 			} catch ( Exception $e ) {
-				$this->logger->error( 'Error preparing product data for bulk queued sync: ' . $e->getMessage(), 'api' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Error preparing product data for bulk queued sync: %s' ), $e->getMessage() ), 'api' );
 				$skipped[ $product_id ] = $e->getMessage();
 				continue;
 			}
@@ -985,7 +993,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		$json = erp7sync_json_encode( $payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 		if ( ! is_string( $json ) ) {
-			$this->logger->warning( 'Pre-export log: could not JSON-encode payload — ' . $label, 'product' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Pre-export log: could not JSON-encode payload — %s' ), $label ), 'product' );
 			return;
 		}
 		$max   = max( 5000, (int) apply_filters( 'erp7sync_log_product_export_payload_max_chars', 100000 ) );
@@ -995,7 +1003,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$json   = substr( $json, 0, $max );
 			$suffix = sprintf( ' …[truncated, original %d bytes]', $len );
 		}
-		$this->logger->info( 'Pre-export ' . $label . ' (' . $len . ' bytes)' . $suffix . ': ' . $json, 'product' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Pre-export %s (%s bytes)%s: %s' ), $label, $len, $suffix, $json ), 'product' );
 	}
 
 	/**
@@ -1029,7 +1037,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 
 			if ( ! $product || ! is_a( $product, 'WC_Product' ) ) {
-				$this->logger->warning( 'Invalid product object encountered during sync', 'api' );
+				$this->logger->warning( erp7sync_log_text( 'Invalid product object encountered during sync' ), 'api' );
 				continue;
 			}
 
@@ -1041,7 +1049,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$parent = wc_get_product( $parent_id );
 					if ( $parent && $parent->is_type( 'variable' ) ) {
 						$product = $parent;
-						$this->logger->info( sprintf( '[Sync] Variation save: syncing parent variable product %d for correct variant price/stock', $product->get_id() ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Sync] Variation save: syncing parent variable product %d for correct variant price/stock' ), $product->get_id() ), 'api' );
 					}
 				}
 			}
@@ -1060,7 +1068,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					// this method never sets, so the reason reached nobody.
 					$this->logger->error(
 						sprintf(
-							'Product export failed for WC #%d: [%s] %s',
+							erp7sync_log_text( 'Product export failed for WC #%d: [%s] %s' ),
 							$product->get_id(),
 							$result->get_error_code(),
 							$result->get_error_message()
@@ -1133,7 +1141,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 				$results['data'][] = $result;
 			} catch ( Exception $e ) {
-				$this->logger->error( 'Error preparing product data: ' . $e->getMessage(), 'api' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Error preparing product data: %s' ), $e->getMessage() ), 'api' );
 				$results['errors'][] = $e->getMessage();
 				$results['success']  = false;
 				continue;
@@ -1189,7 +1197,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$order_data = $this->prepare_order_data( $order );
 			} catch ( Exception $e ) {
 				// Reported per order: the caller must not mark this one as sent.
-				$this->logger->error( sprintf( 'Order %d: prepare_order_data failed: %s', $order->get_id(), $e->getMessage() ), 'order' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: prepare_order_data failed: %s' ), $order->get_id(), $e->getMessage() ), 'order' );
 				$rejected[ $order->get_id() ] = $e->getMessage();
 				continue;
 			}
@@ -1204,7 +1212,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return new WP_Error( 'no_orders', __( 'No orders could be prepared for export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		$this->logger->info( sprintf( 'Preparing %d orders to send to Odoo…', count( $payloads ) ), 'order' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Preparing %d orders to send to Odoo…' ), count( $payloads ) ), 'order' );
 		return $this->middleware_request( 'POST', '/orders/sync/bulk', array( 'orders' => $payloads ), 1 );
 	}
 
@@ -1218,12 +1226,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$order_id = $order->get_id();
-		$this->logger->info( sprintf( 'Preparing order #%d to send to Odoo…', $order_id ), 'order' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Preparing order #%d to send to Odoo…' ), $order_id ), 'order' );
 
 		try {
 			$order_data = $this->prepare_order_data( $order );
 		} catch ( Exception $e ) {
-			$this->logger->error( sprintf( 'Order %d: prepare_order_data failed: %s', $order_id, $e->getMessage() ), 'order' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: prepare_order_data failed: %s' ), $order_id, $e->getMessage() ), 'order' );
 			return new WP_Error( 'prepare_order_failed', $e->getMessage() );
 		}
 
@@ -1342,7 +1350,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$existing = $this->search_records( 'res.partner', $domain, 1 );
 		if ( ! is_wp_error( $existing ) && ! empty( $existing ) ) {
-			$this->logger->info( sprintf( 'Order address: Using existing %s contact ID %d for parent %d (address matches)', $type, (int) $existing[0], $parent_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Using existing %s contact ID %d for parent %d (address matches)' ), $type, (int) $existing[0], $parent_id ), 'api' );
 			return absint( $existing[0] );
 		}
 
@@ -1373,7 +1381,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$existing_no_state = $this->search_records( 'res.partner', $domain_without_state, 1 );
 			if ( ! is_wp_error( $existing_no_state ) && ! empty( $existing_no_state ) ) {
 				$this->update_record( 'res.partner', $existing_no_state[0], array( 'state_id' => (int) $state_id ) );
-				$this->logger->info( sprintf( 'Order address: Backfilled state_id on existing %s contact ID %d for parent %d', $type, (int) $existing_no_state[0], $parent_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Backfilled state_id on existing %s contact ID %d for parent %d' ), $type, (int) $existing_no_state[0], $parent_id ), 'api' );
 				return absint( $existing_no_state[0] );
 			}
 		}
@@ -1412,7 +1420,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $partner_id ) ) {
 			return $partner_id;
 		}
-		$this->logger->info( sprintf( 'Order address: Created %s contact ID %d for parent %d', $type, $partner_id, $parent_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Created %s contact ID %d for parent %d' ), $type, $partner_id, $parent_id ), 'api' );
 		return absint( $partner_id );
 	}
 
@@ -1518,14 +1526,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					return $erp7sync_done;
 				}
 				$this->logger->info(
-					sprintf( 'Customer address: updated the %1$s contact %2$d for parent %3$d in place (no order or invoice uses it)', $type, $erp7sync_id, $parent_id ),
+					sprintf( erp7sync_log_text( 'Customer address: updated the %1$s contact %2$d for parent %3$d in place (no order or invoice uses it)' ), $type, $erp7sync_id, $parent_id ),
 					'api'
 				);
 				return $erp7sync_id;
 			}
 
 			$this->logger->info(
-				sprintf( 'Customer address: every %1$s contact of parent %2$d is used by an order or invoice, so the new address gets a contact of its own', $type, $parent_id ),
+				sprintf( erp7sync_log_text( 'Customer address: every %1$s contact of parent %2$d is used by an order or invoice, so the new address gets a contact of its own' ), $type, $parent_id ),
 				'api'
 			);
 		}
@@ -1545,7 +1553,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $erp7sync_new ) ) {
 			return $erp7sync_new;
 		}
-		$this->logger->info( sprintf( 'Customer address: created the %1$s contact %2$d for parent %3$d', $type, $erp7sync_new, $parent_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Customer address: created the %1$s contact %2$d for parent %3$d' ), $type, $erp7sync_new, $parent_id ), 'api' );
 		return absint( $erp7sync_new );
 	}
 
@@ -1665,17 +1673,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( $skip_name_update && ! empty( $existing_ids ) && ! empty( $existing_name ) ) {
 			// For mapped customers, preserve existing name from Odoo
 			$vals['name'] = $existing_name;
-			$this->logger->info( sprintf( 'Customer %s: Preserving existing name "%s" (mapped customer, skipping name update)', $email, $existing_name ), 'customer' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: Preserving existing name "%s" (mapped customer, skipping name update)' ), $email, $existing_name ), 'customer' );
 		} elseif ( ! empty( $customer_name ) ) {
 			$vals['name'] = $customer_name;
 		} elseif ( ! empty( $existing_name ) ) {
 			// Preserve existing name if order doesn't have one
 			$vals['name'] = $existing_name;
-			$this->logger->info( sprintf( 'Customer %s: Preserving existing name "%s" (order has no name)', $email, $existing_name ), 'customer' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: Preserving existing name "%s" (order has no name)' ), $email, $existing_name ), 'customer' );
 		} else {
 			// New customer with no name - use email as fallback
 			$vals['name'] = $email;
-			$this->logger->info( sprintf( 'Customer %s: Using email as name (no name provided)', $email ), 'customer' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: Using email as name (no name provided)' ), $email ), 'customer' );
 		}
 
 		// Add company_id if multi-company enabled (OPMC pattern)
@@ -1703,7 +1711,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$vals['country_id'] = $country_id;
 				} else {
 					// If country lookup fails, log warning but don't fail the sync.
-					$this->logger->warning( sprintf( 'Could not find Odoo country ID for code: %s', $country_code ), 'customer' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Could not find Odoo country ID for code: %s' ), $country_code ), 'customer' );
 				}
 			}
 
@@ -1734,7 +1742,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 			if ( $erp7sync_applied ) {
 				$this->logger->info(
-					sprintf( 'Customer %s: applying %d custom mapped field(s) to res.partner', $email, $erp7sync_applied ),
+					sprintf( erp7sync_log_text( 'Customer %s: applying %d custom mapped field(s) to res.partner' ), $email, $erp7sync_applied ),
 					'customer'
 				);
 			}
@@ -1745,7 +1753,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			
 			// If skip_name_update is true, don't update the customer - but still sync invoice/delivery addresses and return IDs.
 			if ( $skip_name_update ) {
-				$this->logger->info( sprintf( 'Customer %s: Skipping customer update (mapped customer, using existing ID: %d)', $email, $partner_id ), 'customer' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: Skipping customer update (mapped customer, using existing ID: %d)' ), $email, $partner_id ), 'customer' );
 				$address_result = $this->sync_customer_invoice_delivery_contacts( $partner_id, $customer_data );
 				return array_merge(
 					array(
@@ -1761,7 +1769,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$existing_partner = $this->call_method( 'res.partner', 'read', array( array( $partner_id ), array( 'name' ) ) );
 				if ( ! is_wp_error( $existing_partner ) && ! empty( $existing_partner[0]['name'] ) ) {
 					$vals['name'] = $existing_partner[0]['name'];
-					$this->logger->info( sprintf( 'Customer %s: Preserving existing name "%s" (order has no name)', $email, $vals['name'] ), 'customer' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: Preserving existing name "%s" (order has no name)' ), $email, $vals['name'] ), 'customer' );
 				}
 			}
 			
@@ -1773,7 +1781,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// For new customers, if no name provided, use email as fallback
 			if ( empty( $vals['name'] ) ) {
 				$vals['name'] = $email;
-				$this->logger->info( sprintf( 'Customer %s: Using email as name (no name provided for new customer)', $email ), 'customer' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: Using email as name (no name provided for new customer)' ), $email ), 'customer' );
 			}
 			
 			$partner_id = $this->create_record( 'res.partner', $vals );
@@ -1882,7 +1890,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				try {
 					$customer = new WC_Customer( $customer );
 				} catch ( Exception $e ) {
-					$this->logger->error( 'Error loading customer: ' . $e->getMessage(), 'api' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Error loading customer: %s' ), $e->getMessage() ), 'api' );
 					$results['errors'][] = $e->getMessage();
 					$results['success']  = false;
 					continue;
@@ -1965,7 +1973,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$customer_email = $is_mapped_customer ? $mapped_customer_email : $order->get_billing_email();
 		
 		if ( $is_mapped_customer ) {
-			$this->logger->info( sprintf( 'Order %d: Using mapped customer email: %s (original: %s)', 
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Using mapped customer email: %s (original: %s)' ), 
 				$order_id, 
 				$mapped_customer_email,
 				$order->get_billing_email()
@@ -1992,7 +2000,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				);
 				$partner = $this->sync_single_customer_json2( $customer_data, true ); // Pass flag to skip name update
 			} else {
-				$this->logger->info( sprintf( 'Order %d: Using existing mapped customer ID %d (name will be preserved from Odoo)', 
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Using existing mapped customer ID %d (name will be preserved from Odoo)' ), 
 					$order_id, 
 					$partner['odoo_id']
 				), 'api' );
@@ -2076,7 +2084,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( ! is_wp_error( $invoice_contact ) ) {
 				$partner_invoice_id = $invoice_contact;
 			} else {
-				$this->logger->warning( sprintf( 'Order %d: Could not create invoice contact: %s', $order_id, $invoice_contact->get_error_message() ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Could not create invoice contact: %s' ), $order_id, $invoice_contact->get_error_message() ), 'api' );
 			}
 		}
 
@@ -2096,7 +2104,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( ! is_wp_error( $delivery_contact ) ) {
 				$partner_shipping_id = $delivery_contact;
 			} else {
-				$this->logger->warning( sprintf( 'Order %d: Could not create delivery contact: %s', $order_id, $delivery_contact->get_error_message() ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Could not create delivery contact: %s' ), $order_id, $delivery_contact->get_error_message() ), 'api' );
 			}
 		}
 
@@ -2130,9 +2138,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		
 		// Log discount mapping setting
 		if ( $order_map_discount_to_product_line ) {
-			$this->logger->info( sprintf( 'Order %d: "Map Discount to Product Line Item" is ENABLED - discounts will be applied directly to product line prices', $order->get_id() ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: "Map Discount to Product Line Item" is ENABLED - discounts will be applied directly to product line prices' ), $order->get_id() ), 'api' );
 		} else {
-			$this->logger->info( sprintf( 'Order %d: "Map Discount to Product Line Item" is DISABLED - discounts will be added as separate line items', $order->get_id() ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: "Map Discount to Product Line Item" is DISABLED - discounts will be added as separate line items' ), $order->get_id() ), 'api' );
 		}
 		
 		// A tax that has been deleted in Odoo stops the whole export, and Odoo's
@@ -2169,9 +2177,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// Log tax settings for debugging
 		if ( ! empty( $default_tax_id ) ) {
-			$this->logger->info( sprintf( 'Order %d: Using configured default tax ID: %s', $order->get_id(), $default_tax_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Using configured default tax ID: %s' ), $order->get_id(), $default_tax_id ), 'api' );
 		} else {
-			$this->logger->warning( sprintf( 'Order %d: No default tax configured in settings. Taxes will be mapped from WooCommerce or use product defaults.', $order->get_id() ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: No default tax configured in settings. Taxes will be mapped from WooCommerce or use product defaults.' ), $order->get_id() ), 'api' );
 		}
 		
 		// Determine Odoo state based on setting
@@ -2190,7 +2198,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$status_key = 'wc-' . $order_status;
 			if ( in_array( $status_key, $order_invoice_create_for, true ) || in_array( $order_status, $order_invoice_create_for, true ) ) {
 				$should_create_invoice = true;
-				$this->logger->info( sprintf( 'Order %d: Invoice creation enabled for status "%s"', $order->get_id(), $order_status ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice creation enabled for status "%s"' ), $order->get_id(), $order_status ), 'api' );
 			}
 		}
 		
@@ -2242,10 +2250,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Set order name (number) if using WooCommerce order number
 		if ( $order_use_wc_order_number && ! empty( $order_number ) ) {
 			$order_vals['name'] = $order_number;
-			$this->logger->info( sprintf( 'Order %d: Using WooCommerce order number "%s" as Odoo order name', $order->get_id(), $order_number ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Using WooCommerce order number "%s" as Odoo order name' ), $order->get_id(), $order_number ), 'api' );
 		}
 		
-		$this->logger->info( sprintf( 'Order %d: Creating order with state "%s" (creation_state setting: %s)', $order_id, $odoo_state, $order_creation_state ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Creating order with state "%s" (creation_state setting: %s)' ), $order_id, $odoo_state, $order_creation_state ), 'api' );
 
 		// Add company_id if multi-company enabled (OPMC pattern)
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
@@ -2290,7 +2298,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( ! empty( $erp7sync_custom ) ) {
 				$order_vals = array_merge( $order_vals, $erp7sync_custom );
 				$this->logger->info(
-					sprintf( 'Order %d: applying %d custom mapped field(s)', $order->get_id(), count( $erp7sync_custom ) ),
+					sprintf( erp7sync_log_text( 'Order %d: applying %d custom mapped field(s)' ), $order->get_id(), count( $erp7sync_custom ) ),
 					'api'
 				);
 			}
@@ -2308,7 +2316,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( ! empty( $erp7sync_fm_custom ) ) {
 				$order_vals = array_merge( $order_vals, $erp7sync_fm_custom );
 				$this->logger->info(
-					sprintf( 'Order %d: applying %d mapped field(s)', $order->get_id(), count( $erp7sync_fm_custom ) ),
+					sprintf( erp7sync_log_text( 'Order %d: applying %d mapped field(s)' ), $order->get_id(), count( $erp7sync_fm_custom ) ),
 					'api'
 				);
 			}
@@ -2317,11 +2325,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$order_line_values = array();
 		$all_items = $order->get_items();
 		$total_items_count = count( $all_items );
-		$this->logger->info( sprintf( 'Order %d has %d total items to process (JSON2)', $order_id, $total_items_count ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d has %d total items to process (JSON2)' ), $order_id, $total_items_count ), 'api' );
 
 		foreach ( $all_items as $item ) {
 			if ( ! is_a( $item, 'WC_Order_Item_Product' ) ) {
-				$this->logger->info( sprintf( 'Order %d: Skipping non-product item (type: %s)', $order_id, get_class( $item ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Skipping non-product item (type: %s)' ), $order_id, get_class( $item ) ), 'api' );
 				continue;
 			}
 
@@ -2331,10 +2339,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$woo_variation_id = absint( $item->get_variation_id() );
 			$item_name = $item->get_name();
 			
-			$this->logger->info( sprintf( 'Order %d: Processing item "%s" (product_id: %d, variation_id: %d, quantity: %s)', $order_id, $item_name, $woo_product_id, $woo_variation_id, $quantity ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Processing item "%s" (product_id: %d, variation_id: %d, quantity: %s)' ), $order_id, $item_name, $woo_product_id, $woo_variation_id, $quantity ), 'api' );
 			
 			if ( $quantity <= 0 ) {
-				$this->logger->warning( sprintf( 'Order %d: Item "%s" has invalid quantity (%s), skipping', $order_id, $item_name, $quantity ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" has invalid quantity (%s), skipping' ), $order_id, $item_name, $quantity ), 'api' );
 				continue;
 			}
 
@@ -2353,7 +2361,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			
 			// If product not found via find_odoo_product_id_for_item, try to find it in Odoo by SKU or stored Odoo ID.
 			if ( ! $product_id ) {
-				$this->logger->warning( sprintf( 'Order %d: Item "%s" - Product not found in WooCommerce (product_id: %d). Attempting to find in Odoo...', $order_id, $item_name, $woo_product_id ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Product not found in WooCommerce (product_id: %d). Attempting to find in Odoo...' ), $order_id, $item_name, $woo_product_id ), 'api' );
 				
 				// Try stored Odoo IDs first.
 				$stored_odoo_variant_id = function_exists( 'erp7sync_get_product_meta' ) ? erp7sync_get_product_meta( $woo_product_id, '_erp7sync_variation_id', true ) : get_post_meta( $woo_product_id, '_erp7sync_variation_id', true );
@@ -2362,23 +2370,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				// Try to find product in Odoo by SKU.
 				$odoo_product_id = null;
 				if ( ! empty( $item_sku ) ) {
-					$this->logger->info( sprintf( 'Order %d: Searching for product in Odoo by SKU "%s"...', $order_id, $item_sku ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Searching for product in Odoo by SKU "%s"...' ), $order_id, $item_sku ), 'api' );
 					$odoo_product_id = $this->find_product_in_odoo_by_sku( $item_sku );
 					if ( $odoo_product_id && $odoo_product_id > 0 ) {
-						$this->logger->info( sprintf( 'Order %d: ✓ Found product in Odoo by SKU "%s" (Odoo ID: %d)', $order_id, $item_sku, $odoo_product_id ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: ✓ Found product in Odoo by SKU "%s" (Odoo ID: %d)' ), $order_id, $item_sku, $odoo_product_id ), 'api' );
 						$product_id = $odoo_product_id;
 					} else {
-						$this->logger->warning( sprintf( 'Order %d: ✗ Product not found in Odoo by SKU "%s"', $order_id, $item_sku ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: ✗ Product not found in Odoo by SKU "%s"' ), $order_id, $item_sku ), 'api' );
 					}
 				}
 				
 				// If not found by SKU, try stored Odoo ID.
 				if ( ! $product_id && ! empty( $stored_odoo_variant_id ) ) {
 					$product_id = absint( $stored_odoo_variant_id );
-					$this->logger->info( sprintf( 'Order %d: Using stored Odoo variant ID: %d', $order_id, $product_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Using stored Odoo variant ID: %d' ), $order_id, $product_id ), 'api' );
 				} elseif ( ! $product_id && ! empty( $stored_odoo_id ) ) {
 					$product_id = absint( $stored_odoo_id );
-					$this->logger->info( sprintf( 'Order %d: Using stored Odoo template ID: %d', $order_id, $product_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Using stored Odoo template ID: %d' ), $order_id, $product_id ), 'api' );
 				}
 			}
 
@@ -2389,7 +2397,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 
 			if ( ! $product_id ) {
-				$this->logger->error( sprintf( 'Order %d: Item "%s" - Could not find or create product in Odoo (product_id: %d, SKU: %s). Skipping item.', $order_id, $item_name, $woo_product_id, $item_sku ? $item_sku : 'N/A' ), 'api' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Could not find or create product in Odoo (product_id: %d, SKU: %s). Skipping item.' ), $order_id, $item_name, $woo_product_id, $item_sku ? $item_sku : 'N/A' ), 'api' );
 				continue;
 			}
 
@@ -2415,7 +2423,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( $product_regular_price > 0 ) {
 					$line_subtotal = $product_regular_price * $quantity;
 					$line_discount = $line_subtotal - $line_total;
-					$this->logger->warning( sprintf( 'Order %d: Item "%s" - get_subtotal() may be incorrect. Using product regular price: %s', 
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - get_subtotal() may be incorrect. Using product regular price: %s' ), 
 						$order_id, 
 						$item_name,
 						$product_regular_price
@@ -2432,7 +2440,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 			
 			// Log raw values for debugging
-			$this->logger->info( sprintf( 'Order %d: Item "%s" - Raw WC values: get_subtotal()=%s, get_total()=%s, product_regular_price=%s, discount_amount=%s, discount_percentage=%.2f%%', 
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Raw WC values: get_subtotal()=%s, get_total()=%s, product_regular_price=%s, discount_amount=%s, discount_percentage=%.2f%%' ), 
 				$order_id, 
 				$item_name,
 				$line_subtotal,
@@ -2464,7 +2472,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$line_discount = $line_subtotal - $line_total;
 						// Recalculate discount percentage with corrected values
 						$discount_percentage = ( $line_discount / $line_subtotal ) * 100;
-						$this->logger->warning( sprintf( 'Order %d: Item "%s" - get_subtotal() returned discounted price. Recalculated original: %s, discount_percentage: %.2f%%', 
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - get_subtotal() returned discounted price. Recalculated original: %s, discount_percentage: %.2f%%' ), 
 							$order_id, 
 							$item_name,
 							erp7sync_format_price( $line_subtotal ),
@@ -2478,7 +2486,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$difference = abs( $calculated_total - $line_total );
 				
 				if ( $line_discount > 0 ) {
-					$this->logger->info( sprintf( 'Order %d: Item "%s" - Adding discount to line item. Original Subtotal: %s, Discount Amount: %s, Discount %%: %.2f%%, Final Total: %s, Unit Price (original): %s, Calculated Total: %s, Difference: %s', 
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Adding discount to line item. Original Subtotal: %s, Discount Amount: %s, Discount %%: %.2f%%, Final Total: %s, Unit Price (original): %s, Calculated Total: %s, Difference: %s' ), 
 						$order_id, 
 						$item_name, 
 						erp7sync_format_price( $line_subtotal ),
@@ -2492,7 +2500,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					
 					// Warn if there's a significant difference (more than 0.01)
 					if ( $difference > 0.01 ) {
-						$this->logger->warning( sprintf( 'Order %d: Item "%s" - Price calculation mismatch! Expected: %s, Calculated: %s, Difference: %s', 
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Price calculation mismatch! Expected: %s, Calculated: %s, Difference: %s' ), 
 							$order_id, 
 							$item_name,
 							erp7sync_format_price( $line_total ),
@@ -2501,7 +2509,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						), 'api' );
 					}
 				} else {
-					$this->logger->info( sprintf( 'Order %d: Item "%s" - No discount, using price: %s (unit: %s)', 
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - No discount, using price: %s (unit: %s)' ), 
 						$order_id, 
 						$item_name,
 						erp7sync_format_price( $line_total ),
@@ -2528,7 +2536,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						: 0;
 					$this->logger->info(
 						sprintf(
-							'Order %1$d: Item "%2$s" — no discount product configured, so the %3$s discount is applied to the line itself (%4$s%%).',
+							erp7sync_log_text( 'Order %1$d: Item "%2$s" — no discount product configured, so the %3$s discount is applied to the line itself (%4$s%%).' ),
 							$order_id,
 							$item_name,
 							erp7sync_format_price( $line_discount ),
@@ -2538,7 +2546,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					);
 				}
 				if ( $line_discount > 0 ) {
-					$this->logger->info( sprintf( 'Order %d: Item "%s" will have discount of %s added as separate line (using original price: %s, unit price: %s)', 
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" will have discount of %s added as separate line (using original price: %s, unit price: %s)' ), 
 						$order_id, 
 						$item_name, 
 						erp7sync_format_price( $line_discount ), 
@@ -2558,20 +2566,20 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					// Verify tax exists in Odoo before using it
 					$tax_check = $this->call_method( 'account.tax', 'read', array( array( $tax_id_int ), array( 'id', 'name', 'amount', 'active' ) ) );
 					if ( is_wp_error( $tax_check ) || empty( $tax_check ) ) {
-						$this->logger->warning( sprintf( 'Order %d: Item "%s" - Tax ID %d does not exist in Odoo or is invalid. Falling back to WooCommerce tax mapping.', $order_id, $item_name, $tax_id_int ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Tax ID %d does not exist in Odoo or is invalid. Falling back to WooCommerce tax mapping.' ), $order_id, $item_name, $tax_id_int ), 'api' );
 						$tax_ids = $this->get_odoo_tax_ids_for_item( $item, $order_id );
 						if ( ! empty( $tax_ids ) ) {
-							$this->logger->info( sprintf( 'Order %d: Item "%s" - Mapped taxes from WooCommerce: %s', $order_id, $item_name, implode( ', ', $tax_ids ) ), 'api' );
+							$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Mapped taxes from WooCommerce: %s' ), $order_id, $item_name, implode( ', ', $tax_ids ) ), 'api' );
 						}
 					} else {
 						$tax_name = isset( $tax_check[0]['name'] ) ? $tax_check[0]['name'] : 'Unknown';
 						$tax_amount = isset( $tax_check[0]['amount'] ) ? $tax_check[0]['amount'] : 0;
 						$tax_active = isset( $tax_check[0]['active'] ) ? $tax_check[0]['active'] : false;
 						if ( ! $tax_active ) {
-							$this->logger->warning( sprintf( 'Order %d: Item "%s" - Tax ID %d ("%s") is INACTIVE in Odoo. Tax may not calculate.', $order_id, $item_name, $tax_id_int, $tax_name ), 'api' );
+							$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Tax ID %d ("%s") is INACTIVE in Odoo. Tax may not calculate.' ), $order_id, $item_name, $tax_id_int, $tax_name ), 'api' );
 						}
 						$tax_ids[] = $tax_id_int;
-						$this->logger->info( sprintf( 'Order %d: Item "%s" - Using configured default tax ID: %d ("%s", %.2f%%, active: %s)', 
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Using configured default tax ID: %d ("%s", %.2f%%, active: %s)' ), 
 							$order_id, 
 							$item_name, 
 							$tax_id_int,
@@ -2585,18 +2593,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						), 'api' );
 					}
 				} else {
-					$this->logger->warning( sprintf( 'Order %d: Item "%s" - Invalid default tax ID in settings: "%s". Falling back to WooCommerce tax mapping.', $order_id, $item_name, $default_tax_id ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Invalid default tax ID in settings: "%s". Falling back to WooCommerce tax mapping.' ), $order_id, $item_name, $default_tax_id ), 'api' );
 					// Fallback: try to map from WooCommerce tax rates
 					$tax_ids = $this->get_odoo_tax_ids_for_item( $item, $order_id );
 					if ( ! empty( $tax_ids ) ) {
-						$this->logger->info( sprintf( 'Order %d: Item "%s" - Mapped taxes from WooCommerce: %s', $order_id, $item_name, implode( ', ', $tax_ids ) ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Mapped taxes from WooCommerce: %s' ), $order_id, $item_name, implode( ', ', $tax_ids ) ), 'api' );
 					}
 				}
 			} else {
 				// Fallback: try to map from WooCommerce tax rates
 				$tax_ids = $this->get_odoo_tax_ids_for_item( $item, $order_id );
 				if ( ! empty( $tax_ids ) ) {
-					$this->logger->info( sprintf( 'Order %d: Item "%s" - Mapped taxes from WooCommerce: %s', $order_id, $item_name, implode( ', ', $tax_ids ) ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Mapped taxes from WooCommerce: %s' ), $order_id, $item_name, implode( ', ', $tax_ids ) ), 'api' );
 				}
 			}
 			
@@ -2615,7 +2623,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					if ( count( $erp7sync_from_wc ) === count( $erp7sync_rates ) ) {
 						$tax_ids = $erp7sync_from_wc;
 					} else {
-						$this->logger->warning( sprintf( 'Order %1$d: Item "%2$s" — no Odoo sales tax matches WooCommerce\'s %3$s%%; keeping the tax chosen without it.', $order_id, $item_name, implode( ' + ', $erp7sync_rates ) ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: Item "%2$s" — no Odoo sales tax matches WooCommerce\'s %3$s%%; keeping the tax chosen without it.' ), $order_id, $item_name, implode( ' + ', $erp7sync_rates ) ), 'api' );
 					}
 				}
 			}
@@ -2629,7 +2637,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 			
 			// Log the price_unit being sent to Odoo for debugging
-			$this->logger->info( sprintf( 'Order %d: Item "%s" - Sending to Odoo: price_unit=%s (original), quantity=%s, discount_percentage=%s, expected_final=%s', 
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Sending to Odoo: price_unit=%s (original), quantity=%s, discount_percentage=%s, expected_final=%s' ), 
 				$order_id, 
 				$item_name,
 				erp7sync_format_price( $price_unit ),
@@ -2645,7 +2653,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				// Add standard Odoo discount field (percentage)
 				$line_data['discount'] = (float) round( $discount_percentage, 2 );
 				
-				$this->logger->info( sprintf( 'Order %d: Item "%s" - Added discount to line item. Percentage: %.2f%%, Discount Amount: %s', 
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Added discount to line item. Percentage: %.2f%%, Discount Amount: %s' ), 
 					$order_id, 
 					$item_name, 
 					$discount_percentage,
@@ -2661,10 +2669,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( $tax_field_name ) {
 					// Format: [6, 0, [ids]] - replace all taxes with these IDs
 					$line_data[ $tax_field_name ] = array( array( 6, 0, $tax_ids ) );
-					$this->logger->info( sprintf( 'Order %d: Item "%s" - Added %d tax(es) to line using field "%s": %s', $order_id, $item_name, count( $tax_ids ), $tax_field_name, implode( ', ', $tax_ids ) ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Added %d tax(es) to line using field "%s": %s' ), $order_id, $item_name, count( $tax_ids ), $tax_field_name, implode( ', ', $tax_ids ) ), 'api' );
 				} else {
 					// Fallback: Based on earlier error "Invalid field 'tax_id'", default to tax_ids (Odoo 19+)
-					$this->logger->warning( sprintf( 'Order %d: Item "%s" - Could not determine tax field name, using tax_ids (Odoo 19+) as fallback', $order_id, $item_name ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Could not determine tax field name, using tax_ids (Odoo 19+) as fallback' ), $order_id, $item_name ), 'api' );
 					$line_data['tax_ids'] = array( array( 6, 0, $tax_ids ) );
 				}
 			} elseif ( $erp7sync_line_untaxed ) {
@@ -2673,7 +2681,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$line_data[ $tax_field_name ? $tax_field_name : 'tax_ids' ] = array( array( 6, 0, array() ) );
 			} else {
 				// If no taxes configured or found, let Odoo use product's default taxes automatically
-				$this->logger->warning( sprintf( 'Order %d: Item "%s" - No taxes configured or found! Check settings for "Select Tax Type". Odoo will use product default taxes if available.', $order_id, $item_name ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - No taxes configured or found! Check settings for "Select Tax Type". Odoo will use product default taxes if available.' ), $order_id, $item_name ), 'api' );
 			}
 			
 			$order_line_values[] = array(
@@ -2695,14 +2703,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 			// If not found, create the discount product
 			if ( ! $discount_product_id ) {
-				$this->logger->info( sprintf( 'Order %d: Discount product with SKU "%s" not found. Creating discount product in Odoo...', $order_id, $order_default_discount_product ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Discount product with SKU "%s" not found. Creating discount product in Odoo...' ), $order_id, $order_default_discount_product ), 'api' );
 				$discount_product_id = $this->create_or_get_discount_product( $erp7sync_discount_sku );
 				
 				if ( is_wp_error( $discount_product_id ) ) {
 					// Carrying on without the line would export an order whose
 					// total is higher than the customer paid, and nothing
 					// downstream would notice. Stop instead — the queue retries.
-					$this->logger->error( sprintf( 'Order %d: Failed to create discount product: %s', $order_id, $discount_product_id->get_error_message() ), 'api' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Failed to create discount product: %s' ), $order_id, $discount_product_id->get_error_message() ), 'api' );
 					return new WP_Error(
 						'discount_product_failed',
 						sprintf(
@@ -2730,7 +2738,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$erp7sync_tax = $this->find_odoo_tax_by_rate( $erp7sync_rate, $order_id );
 						if ( ! $erp7sync_tax ) {
 							$erp7sync_discount_lines = array();
-							$this->logger->warning( sprintf( 'Order %1$d: no Odoo sales tax matches %2$s%% for the discount; sending it as one line instead.', $order_id, $erp7sync_rate ), 'api' );
+							$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: no Odoo sales tax matches %2$s%% for the discount; sending it as one line instead.' ), $order_id, $erp7sync_rate ), 'api' );
 							break 2;
 						}
 						$erp7sync_group_taxes[] = $erp7sync_tax;
@@ -2751,9 +2759,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				foreach ( $erp7sync_discount_lines as $erp7sync_discount_line ) {
 					$order_line_values[] = array( 0, 0, $erp7sync_discount_line );
 				}
-				$this->logger->info( sprintf( 'Order %1$d: discount sent as %2$d line(s), one per VAT rate.', $order_id, count( $erp7sync_discount_lines ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %1$d: discount sent as %2$d line(s), one per VAT rate.' ), $order_id, count( $erp7sync_discount_lines ) ), 'api' );
 			} elseif ( $discount_product_id ) {
-				$this->logger->info( sprintf( 'Order %d: Adding discount line using product SKU "%s" (Odoo ID: %d)', $order_id, $order_default_discount_product, $discount_product_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Adding discount line using product SKU "%s" (Odoo ID: %d)' ), $order_id, $order_default_discount_product, $discount_product_id ), 'api' );
 				
 				$discount_line_data = array(
 					'product_id'     => $discount_product_id,
@@ -2767,7 +2775,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$tax_field_name = $this->get_tax_field_name_for_sale_order_line();
 					if ( $tax_field_name ) {
 						$discount_line_data[ $tax_field_name ] = array( array( 6, 0, array( absint( $default_tax_id ) ) ) );
-						$this->logger->info( sprintf( 'Order %d: Added default tax to discount line', $order_id ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Added default tax to discount line' ), $order_id ), 'api' );
 					}
 				}
 				
@@ -2777,10 +2785,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$discount_line_data,
 				);
 			} else {
-				$this->logger->warning( sprintf( 'Order %d: Could not find or create discount product with SKU "%s". Discount will not be added as separate line.', $order_id, $order_default_discount_product ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Could not find or create discount product with SKU "%s". Discount will not be added as separate line.' ), $order_id, $order_default_discount_product ), 'api' );
 			}
 		} elseif ( $discount_total > 0 && empty( $order_default_discount_product ) && ! $order_map_discount_to_product_line ) {
-			$this->logger->info( sprintf( 'Order %d: Order has discount of %s but default discount product is not configured. Discount will not be added as separate line.', $order_id, erp7sync_format_price( $discount_total ) ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Order has discount of %s but default discount product is not configured. Discount will not be added as separate line.' ), $order_id, erp7sync_format_price( $discount_total ) ), 'api' );
 		}
 
 		// Add shipping as line item: use Default Shipping Product Mapping if set; otherwise create a service product named after the shipping method.
@@ -2811,14 +2819,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$shipping_method_name = sanitize_text_field( $shipping_method_name );
 
 			if ( ! empty( $order_default_shipping_product ) ) {
-				$this->logger->info( sprintf( 'Order %d: Adding shipping line using configured product SKU "%s" (shipping total: %s)', $order_id, $order_default_shipping_product, erp7sync_format_price( $shipping_total ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Adding shipping line using configured product SKU "%s" (shipping total: %s)' ), $order_id, $order_default_shipping_product, erp7sync_format_price( $shipping_total ) ), 'api' );
 				$shipping_product_id = $this->find_product_in_odoo_by_sku( $order_default_shipping_product );
 				if ( ! $shipping_product_id ) {
 					$shipping_product_id = $this->create_or_get_shipping_product( $order_default_shipping_product );
 				}
 				if ( is_wp_error( $shipping_product_id ) ) {
 					// Dropping the shipping line understates the Odoo total.
-					$this->logger->error( sprintf( 'Order %d: Failed to create shipping product: %s', $order_id, $shipping_product_id->get_error_message() ), 'api' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Failed to create shipping product: %s' ), $order_id, $shipping_product_id->get_error_message() ), 'api' );
 					return new WP_Error(
 						'shipping_product_failed',
 						sprintf(
@@ -2832,11 +2840,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			} else {
 				// Default Shipping Product Mapping is empty: create a service product with the name of the shipping method and attach to order.
 				$shipping_info = $this->get_order_shipping_method_name_and_sku( $order );
-				$this->logger->info( sprintf( 'Order %d: Default shipping product not set; creating/finding service product for "%s" (SKU: %s)', $order_id, $shipping_info['name'], $shipping_info['sku'] ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Default shipping product not set; creating/finding service product for "%s" (SKU: %s)' ), $order_id, $shipping_info['name'], $shipping_info['sku'] ), 'api' );
 				$shipping_product_id = $this->create_or_get_shipping_product_by_name( $shipping_info['sku'], $shipping_info['name'] );
 				if ( is_wp_error( $shipping_product_id ) ) {
 					// Dropping the shipping line understates the Odoo total.
-					$this->logger->error( sprintf( 'Order %d: Failed to create shipping product by name: %s', $order_id, $shipping_product_id->get_error_message() ), 'api' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Failed to create shipping product by name: %s' ), $order_id, $shipping_product_id->get_error_message() ), 'api' );
 					return new WP_Error(
 						'shipping_product_failed',
 						sprintf(
@@ -2877,15 +2885,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$tax_field_name = $this->get_tax_field_name_for_sale_order_line();
 					if ( $tax_field_name ) {
 						$shipping_line_data[ $tax_field_name ] = array( array( 6, 0, array( absint( $shipping_tax_id ) ) ) );
-						$this->logger->info( sprintf( 'Order %d: Added shipping tax ID %s to shipping line', $order_id, $shipping_tax_id ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Added shipping tax ID %s to shipping line' ), $order_id, $shipping_tax_id ), 'api' );
 					}
 				} else {
-					$this->logger->info( sprintf( 'Order %d: Shipping tax not configured. Shipping line created without tax.', $order_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Shipping tax not configured. Shipping line created without tax.' ), $order_id ), 'api' );
 				}
 				$order_line_values[] = array( 0, 0, $shipping_line_data );
-				$this->logger->info( sprintf( 'Order %d: Shipping line added (Odoo product ID: %d)', $order_id, $shipping_product_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Shipping line added (Odoo product ID: %d)' ), $order_id, $shipping_product_id ), 'api' );
 			} else {
-				$this->logger->warning( sprintf( 'Order %d: Could not find or create shipping product. Shipping will not be added as separate line.', $order_id ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Could not find or create shipping product. Shipping will not be added as separate line.' ), $order_id ), 'api' );
 			}
 		}
 
@@ -2915,7 +2923,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( is_wp_error( $erp7sync_fee_product ) || ! $erp7sync_fee_product ) {
 					// Skipping the fee understates the Odoo total by its amount.
 					$this->logger->error(
-						sprintf( 'Order %1$d: could not create a product for fee "%2$s".', $order_id, $erp7sync_fee_name ),
+						sprintf( erp7sync_log_text( 'Order %1$d: could not create a product for fee "%2$s".' ), $order_id, $erp7sync_fee_name ),
 						'api'
 					);
 					return new WP_Error(
@@ -2945,7 +2953,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 				$order_line_values[] = array( 0, 0, $erp7sync_fee_line );
 				$this->logger->info(
-					sprintf( 'Order %1$d: exported fee "%2$s" (%3$s) as an order line.', $order_id, $erp7sync_fee_name, erp7sync_format_price( $erp7sync_fee_total ) ),
+					sprintf( erp7sync_log_text( 'Order %1$d: exported fee "%2$s" (%3$s) as an order line.' ), $order_id, $erp7sync_fee_name, erp7sync_format_price( $erp7sync_fee_total ) ),
 					'api'
 				);
 			}
@@ -2958,9 +2966,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$order_vals['order_line'] = $order_line_values;
 
 		// Log complete order data before sending to Odoo API
-		$this->logger->info( sprintf( 'Order %d: ========== COMPLETE ORDER DATA BEFORE SENDING TO ODOO API ==========', $order_id ), 'api' );
-		$this->logger->info( sprintf( 'Order %d: %s', $order_id, wp_json_encode( $order_vals, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) ), 'api' );
-		$this->logger->info( sprintf( 'Order %d: ========== END ORDER DATA ==========', $order_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: ========== COMPLETE ORDER DATA BEFORE SENDING TO ODOO API ==========' ), $order_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: %s' ), $order_id, wp_json_encode( $order_vals, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: ========== END ORDER DATA ==========' ), $order_id ), 'api' );
 
 		// Check if order already exists in Odoo
 		$existing_odoo_order_id = erp7sync_get_order_meta( $order, '_erp7sync_order_id', true );
@@ -2969,14 +2977,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( ! empty( $existing_odoo_order_id ) ) {
 			// Order already exists in Odoo, use existing ID and update invoice/shipping contacts if needed
 			$created_order_id = absint( $existing_odoo_order_id );
-			$this->logger->info( sprintf( 'Order %d: Order already exists in Odoo (ID: %d), updating invoice/shipping contacts', $order->get_id(), $created_order_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Order already exists in Odoo (ID: %d), updating invoice/shipping contacts' ), $order->get_id(), $created_order_id ), 'api' );
 			$update_vals = array(
 				'partner_invoice_id'  => $order_invoice_id,
 				'partner_shipping_id' => $order_shipping_id,
 			);
 			$write = $this->update_record( 'sale.order', $created_order_id, $update_vals );
 			if ( is_wp_error( $write ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Failed to update invoice/shipping on existing Odoo order: %s', $order_id, $write->get_error_message() ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Failed to update invoice/shipping on existing Odoo order: %s' ), $order_id, $write->get_error_message() ), 'api' );
 			}
 		} else {
 			// The local meta is not proof the order was never exported: a create
@@ -2990,7 +2998,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$erp7sync_adopted = $this->find_existing_odoo_order_by_origin( $order_id, $order_number );
 			if ( $erp7sync_adopted > 0 ) {
 				$created_order_id = $erp7sync_adopted;
-				$this->logger->warning( sprintf( 'Order %d: An Odoo order with origin "Woo #%d" already exists (ID: %d) — adopting it instead of creating a duplicate. The previous export likely succeeded without its confirmation reaching WordPress.', $order_id, $order_id, $created_order_id ), 'order' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: An Odoo order with origin "Woo #%d" already exists (ID: %d) — adopting it instead of creating a duplicate. The previous export likely succeeded without its confirmation reaching WordPress.' ), $order_id, $order_id, $created_order_id ), 'order' );
 			} else {
 				// Create new order in Odoo
 				$created_order_id = $this->create_record( 'sale.order', $order_vals );
@@ -3011,20 +3019,20 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$actual_state = $check_order[0]['state'];
 				if ( 'sale' !== $actual_state ) {
 					// State wasn't set to 'sale', so confirm it
-					$this->logger->info( sprintf( 'Order %d: State is "%s" instead of "sale", confirming order...', $order_id, $actual_state ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: State is "%s" instead of "sale", confirming order...' ), $order_id, $actual_state ), 'api' );
 					$confirm_result = $this->call_method( 'sale.order', 'action_confirm', array( array( $created_order_id ) ) );
 					if ( is_wp_error( $confirm_result ) ) {
-						$this->logger->warning( sprintf( 'Order %d: Failed to confirm order in Odoo: %s', $order_id, $confirm_result->get_error_message() ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Failed to confirm order in Odoo: %s' ), $order_id, $confirm_result->get_error_message() ), 'api' );
 					} else {
-						$this->logger->info( sprintf( 'Order %d: Confirmed in Odoo (state changed to sale)', $order_id ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Confirmed in Odoo (state changed to sale)' ), $order_id ), 'api' );
 					}
 				} else {
-					$this->logger->info( sprintf( 'Order %d: Created with state "sale" as requested', $order_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Created with state "sale" as requested' ), $order_id ), 'api' );
 				}
 			}
 		} else {
 			// Created as draft/quotation
-			$this->logger->info( sprintf( 'Order %d: Created as quotation in Odoo (state: draft)', $order_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Created as quotation in Odoo (state: draft)' ), $order_id ), 'api' );
 		}
 
 		// CRITICAL: In Odoo, taxes are computed fields that recalculate when:
@@ -3054,7 +3062,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( ! is_wp_error( $order_state_check ) && ! empty( $order_state_check ) && isset( $order_state_check[0]['state'] ) ) {
 			$original_state = $order_state_check[0]['state'];
 			$current_tax = isset( $order_state_check[0]['amount_tax'] ) ? (float) $order_state_check[0]['amount_tax'] : 0;
-			$this->logger->info( sprintf( 'Order %d: Order state: %s, Current tax amount: %s', $order_id, $original_state, erp7sync_format_price( $current_tax ) ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Order state: %s, Current tax amount: %s' ), $order_id, $original_state, erp7sync_format_price( $current_tax ) ), 'api' );
 			
 			// Confirm order if it's in draft/sent state to trigger tax calculation.
 			//
@@ -3070,37 +3078,37 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// taxes, so the confirmation was never what produced the figure.
 			$erp7sync_may_confirm = ( 'sale' === $order_creation_state ) || $should_create_invoice;
 			if ( ! $erp7sync_may_confirm && ( 'draft' === $original_state || 'sent' === $original_state ) ) {
-				$this->logger->info( sprintf( 'Order %d: Left as a quotation in Odoo, as configured. Taxes are computed on the draft from the order lines.', $order_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Left as a quotation in Odoo, as configured. Taxes are computed on the draft from the order lines.' ), $order_id ), 'api' );
 			}
 			if ( $erp7sync_may_confirm && 'sale' !== $order_creation_state && $should_create_invoice ) {
-				$this->logger->info( sprintf( 'Order %d: "Quotation" is set, but an invoice was requested for this status and Odoo cannot invoice a quotation — confirming the order.', $order_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: "Quotation" is set, but an invoice was requested for this status and Odoo cannot invoice a quotation — confirming the order.' ), $order_id ), 'api' );
 			}
 			if ( $erp7sync_may_confirm && ( 'draft' === $original_state || 'sent' === $original_state ) ) {
 				$needs_confirmation = true;
-				$this->logger->info( sprintf( 'Order %d: Order is in "%s" state, confirming to trigger tax calculation', $order_id, $original_state ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Order is in "%s" state, confirming to trigger tax calculation' ), $order_id, $original_state ), 'api' );
 				$confirm_result = $this->call_method( 'sale.order', 'action_confirm', array( array( $created_order_id ) ) );
 				if ( is_wp_error( $confirm_result ) ) {
-					$this->logger->warning( sprintf( 'Order %d: Failed to confirm order for tax calculation: %s', $order_id, $confirm_result->get_error_message() ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Failed to confirm order for tax calculation: %s' ), $order_id, $confirm_result->get_error_message() ), 'api' );
 				} else {
-					$this->logger->info( sprintf( 'Order %d: Order confirmed to trigger tax calculation', $order_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Order confirmed to trigger tax calculation' ), $order_id ), 'api' );
 					// Re-read to check if tax was calculated
 					$order_after_confirm = $this->call_method( 'sale.order', 'read', array( array( $created_order_id ), array( 'amount_tax', 'amount_total', 'state' ) ) );
 					if ( ! is_wp_error( $order_after_confirm ) && ! empty( $order_after_confirm ) ) {
 						$tax_after = isset( $order_after_confirm[0]['amount_tax'] ) ? (float) $order_after_confirm[0]['amount_tax'] : 0;
 						$total_after = isset( $order_after_confirm[0]['amount_total'] ) ? (float) $order_after_confirm[0]['amount_total'] : 0;
-						$this->logger->info( sprintf( 'Order %d: After confirmation - Tax: %s, Total: %s', $order_id, erp7sync_format_price( $tax_after ), erp7sync_format_price( $total_after ) ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: After confirmation - Tax: %s, Total: %s' ), $order_id, erp7sync_format_price( $tax_after ), erp7sync_format_price( $total_after ) ), 'api' );
 					}
 				}
 			} elseif ( 'sale' === $original_state && $current_tax <= 0 ) {
 				// Order is already confirmed but tax is 0 - this means tax_ids might not be triggering calculation
-				$this->logger->warning( sprintf( 'Order %d: Order is confirmed but tax is 0. Tax IDs may not be set correctly or taxes may not be configured properly in Odoo.', $order_id ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Order is confirmed but tax is 0. Tax IDs may not be set correctly or taxes may not be configured properly in Odoo.' ), $order_id ), 'api' );
 			}
 		}
 
 		// Trigger tax recalculation in Odoo after creating/updating order lines
 		// Odoo may not automatically recalculate taxes when order is created via API, so we explicitly trigger it
 		// The most reliable way is to update order lines with price_unit, which triggers tax recalculation
-		$this->logger->info( sprintf( 'Order %d: Triggering tax recalculation for Odoo order %d', $order_id, $created_order_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Triggering tax recalculation for Odoo order %d' ), $order_id, $created_order_id ), 'api' );
 		
 		// Read all order lines to get their IDs and values.
 		// One tax field name, detected — not both. Requesting tax_id and tax_ids
@@ -3117,7 +3125,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// Log what tax_ids are currently on each line
 			foreach ( $order_lines_read as $line ) {
 				$line_tax_ids = isset( $line['tax_ids'] ) ? $line['tax_ids'] : ( isset( $line['tax_id'] ) ? array( $line['tax_id'] ) : array() );
-				$this->logger->info( sprintf( 'Order %d: Line %d (product_id: %s) - Current tax_ids: %s', 
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Line %d (product_id: %s) - Current tax_ids: %s' ), 
 					$order_id, 
 					$line['id'],
 					isset( $line['product_id'] ) ? $line['product_id'][0] : 'N/A',
@@ -3135,16 +3143,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				// This ensures Odoo recalculates taxes
 				if ( isset( $line['tax_ids'] ) && ! empty( $line['tax_ids'] ) && is_array( $line['tax_ids'] ) ) {
 					$update_vals['tax_ids'] = array( array( 6, 0, $line['tax_ids'] ) );
-					$this->logger->info( sprintf( 'Order %d: Line %d - Writing tax_ids: %s', $order_id, $line_id, implode( ', ', $line['tax_ids'] ) ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Line %d - Writing tax_ids: %s' ), $order_id, $line_id, implode( ', ', $line['tax_ids'] ) ), 'api' );
 				} elseif ( isset( $line['tax_id'] ) && ! empty( $line['tax_id'] ) ) {
 					// Odoo < 19 uses tax_id (single)
 					$update_vals['tax_id'] = array( array( 6, 0, array( $line['tax_id'] ) ) );
-					$this->logger->info( sprintf( 'Order %d: Line %d - Writing tax_id: %s', $order_id, $line_id, $line['tax_id'] ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Line %d - Writing tax_id: %s' ), $order_id, $line_id, $line['tax_id'] ), 'api' );
 				} else {
 					// Often deliberate — a line WooCommerce did not tax, a 0% product —
 					// so it is noted, not raised as a fault. The totals check above
 					// warns when the order's tax actually differs from WooCommerce's.
-					$this->logger->info( sprintf( 'Order %d: Line %d has no tax in Odoo (expected when WooCommerce charged none on it).', $order_id, $line_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Line %d has no tax in Odoo (expected when WooCommerce charged none on it).' ), $order_id, $line_id ), 'api' );
 				}
 				
 				// Write back price_unit to trigger tax recalculation
@@ -3159,13 +3167,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$update_vals
 					) );
 					if ( is_wp_error( $line_update ) ) {
-						$this->logger->warning( sprintf( 'Order %d: Failed to update line %d for tax recalculation: %s', $order_id, $line_id, $line_update->get_error_message() ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Failed to update line %d for tax recalculation: %s' ), $order_id, $line_id, $line_update->get_error_message() ), 'api' );
 					} else {
-						$this->logger->info( sprintf( 'Order %d: Updated line %d with tax_ids to trigger tax recalculation', $order_id, $line_id ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Updated line %d with tax_ids to trigger tax recalculation' ), $order_id, $line_id ), 'api' );
 					}
 				}
 			}
-			$this->logger->info( sprintf( 'Order %d: Updated %d order line(s) to trigger tax recalculation', $order_id, count( $order_lines_read ) ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Updated %d order line(s) to trigger tax recalculation' ), $order_id, count( $order_lines_read ) ), 'api' );
 			
 			// Also update the order itself to trigger final tax total recalculation
 			// Writing to the order after updating lines ensures tax totals are recalculated
@@ -3174,9 +3182,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				array( 'date_order' => $date_order ) // Write back date_order to trigger order-level tax recalculation
 			) );
 			if ( is_wp_error( $order_update ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Failed to update order for tax recalculation: %s', $order_id, $order_update->get_error_message() ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Failed to update order for tax recalculation: %s' ), $order_id, $order_update->get_error_message() ), 'api' );
 			} else {
-				$this->logger->info( sprintf( 'Order %d: Order updated to trigger final tax recalculation', $order_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Order updated to trigger final tax recalculation' ), $order_id ), 'api' );
 			}
 			
 			// Verify tax calculation worked by reading order totals
@@ -3190,7 +3198,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$amount_total = isset( $order_final_check[0]['amount_total'] ) ? (float) $order_final_check[0]['amount_total'] : 0;
 				$final_state = isset( $order_final_check[0]['state'] ) ? $order_final_check[0]['state'] : 'unknown';
 				
-				$this->logger->info( sprintf( 'Order %d: Final tax check - Untaxed: %s, Tax: %s, Total: %s, State: %s', 
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Final tax check - Untaxed: %s, Tax: %s, Total: %s, State: %s' ), 
 					$order_id,
 					erp7sync_format_price( $amount_untaxed ),
 					erp7sync_format_price( $amount_tax ),
@@ -3202,7 +3210,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					// Tax is still 0, log warning with tax IDs from lines
 					foreach ( $order_lines_read as $line ) {
 						$line_tax_ids = isset( $line['tax_ids'] ) ? $line['tax_ids'] : ( isset( $line['tax_id'] ) ? array( $line['tax_id'] ) : array() );
-						$this->logger->warning( sprintf( 'Order %d: Line %d has tax_ids %s but tax amount is 0. Check if tax IDs are valid in Odoo.', 
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Line %d has tax_ids %s but tax amount is 0. Check if tax IDs are valid in Odoo.' ), 
 							$order_id, 
 							$line['id'],
 							implode( ', ', $line_tax_ids )
@@ -3211,7 +3219,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 			}
 		} else {
-			$this->logger->warning( sprintf( 'Order %d: Could not read order lines to trigger tax recalculation', $order_id ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Could not read order lines to trigger tax recalculation' ), $order_id ), 'api' );
 		}
 
 		// Create invoice if enabled and order status matches
@@ -3228,7 +3236,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// regardless of which path (checkout, status change, manual, scheduled)
 		// triggered the sync.
 		$this->logger->success(
-			sprintf( 'Order #%s exported to Odoo as sale order %s.', $order->get_order_number(), $created_order_id ),
+			sprintf( erp7sync_log_text( 'Order #%s exported to Odoo as sale order %s.' ), $order->get_order_number(), $created_order_id ),
 			'order-export'
 		);
 
@@ -3275,7 +3283,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$data = isset( $response['data'] ) && is_array( $response['data'] ) ? $response['data'] : array();
 		$this->logger->info(
 			sprintf(
-				'Order %1$d: payment registered on existing invoice %2$s; Odoo reports payment_state "%3$s"',
+				erp7sync_log_text( 'Order %1$d: payment registered on existing invoice %2$s; Odoo reports payment_state "%3$s"' ),
 				$order ? $order->get_id() : 0,
 				isset( $data['name'] ) ? (string) $data['name'] : '?',
 				isset( $data['payment_state'] ) ? (string) $data['payment_state'] : '?'
@@ -3313,19 +3321,19 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$shipping_tax_id = $unified_settings['shipping_tax'] ?? '';
 		
 		if ( ! empty( $default_tax_id ) ) {
-			$this->logger->info( sprintf( 'Order %d: Invoice creation - Using configured default tax ID: %s', $order_id, $default_tax_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice creation - Using configured default tax ID: %s' ), $order_id, $default_tax_id ), 'api' );
 		}
 		
 		// Ensure Odoo order ID is an integer
 		$odoo_order_id = absint( $odoo_order_id );
 		if ( empty( $odoo_order_id ) ) {
 			$this->logger->debug( sprintf( '[ERP7 Sync] Order %d: Invalid Odoo order ID provided: %s', $order_id, $odoo_order_id ), 'api' );
-			$this->logger->error( sprintf( 'Order %d: Invalid Odoo order ID provided', $order_id ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Invalid Odoo order ID provided' ), $order_id ), 'api' );
 			return new WP_Error( 'invalid_odoo_order_id', __( 'Invalid Odoo order ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 		
 		$this->logger->debug( sprintf( '[ERP7 Sync] Order %d: create_invoice_for_order called with Odoo order ID: %d', $order_id, $odoo_order_id ), 'api' );
-		$this->logger->info( sprintf( 'Order %d: create_invoice_for_order called with Odoo order ID: %d', $order_id, $odoo_order_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: create_invoice_for_order called with Odoo order ID: %d' ), $order_id, $odoo_order_id ), 'api' );
 		
 		if ( null === $order_status ) {
 			$order_status = $order->get_status();
@@ -3338,14 +3346,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Check if invoice creation is enabled
 		$order_export_invoice = ( $unified_settings['order_export_invoice'] ?? 'no' ) === 'yes';
 		if ( ! $order_export_invoice ) {
-			$this->logger->info( sprintf( 'Order %d: Invoice creation is disabled in settings', $order_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice creation is disabled in settings' ), $order_id ), 'api' );
 			return new WP_Error( 'invoice_disabled', __( 'Invoice creation is disabled', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
 		// Check if invoice should be created for this status
 		$order_invoice_create_for = $unified_settings['order_invoice_create_for'] ?? array();
 		if ( empty( $order_invoice_create_for ) ) {
-			$this->logger->info( sprintf( 'Order %d: No statuses selected for invoice creation', $order_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: No statuses selected for invoice creation' ), $order_id ), 'api' );
 			return new WP_Error( 'no_statuses_selected', __( 'No statuses selected for invoice creation', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
@@ -3353,9 +3361,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$should_create_invoice = false;
 		if ( in_array( $status_key, $order_invoice_create_for, true ) || in_array( $order_status, $order_invoice_create_for, true ) ) {
 			$should_create_invoice = true;
-			$this->logger->info( sprintf( 'Order %d: Invoice creation enabled for status "%s"', $order_id, $order_status ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice creation enabled for status "%s"' ), $order_id, $order_status ), 'api' );
 		} else {
-			$this->logger->info( sprintf( 'Order %d: Status "%s" is not selected for invoice creation', $order_id, $order_status ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Status "%s" is not selected for invoice creation' ), $order_id, $order_status ), 'api' );
 			/* translators: %s: WooCommerce order status */
 			return new WP_Error( 'status_not_selected', sprintf( __( 'Status "%s" is not selected for invoice creation', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_status ) );
 		}
@@ -3368,22 +3376,22 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$existing_invoice_id = erp7sync_get_order_meta( $order, '_erp7sync_invoice_id', true );
 		
 		if ( ! empty( $existing_invoice_id ) ) {
-			$this->logger->info( sprintf( 'Order %d: Invoice already exists in Odoo (Invoice ID: %d), skipping creation', $order_id, $existing_invoice_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice already exists in Odoo (Invoice ID: %d), skipping creation' ), $order_id, $existing_invoice_id ), 'api' );
 			return true; // Return true since invoice already exists
 		}
 
 		// First, verify the order exists by reading it directly (more efficient than search)
-		$this->logger->info( sprintf( 'Order %d: Verifying Odoo order %d exists...', $order_id, $odoo_order_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Verifying Odoo order %d exists...' ), $order_id, $odoo_order_id ), 'api' );
 		$order_check = $this->call_method( 'sale.order', 'read', array( array( $odoo_order_id ), array( 'id' ) ) );
 		
 		if ( is_wp_error( $order_check ) ) {
-			$this->logger->error( sprintf( 'Order %d: Failed to verify Odoo order %d: %s', $order_id, $odoo_order_id, $order_check->get_error_message() ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Failed to verify Odoo order %d: %s' ), $order_id, $odoo_order_id, $order_check->get_error_message() ), 'api' );
 			/* translators: %s: error message */
 			return new WP_Error( 'order_verification_failed', sprintf( __( 'Failed to verify Odoo order: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_check->get_error_message() ) );
 		}
 		
 		if ( empty( $order_check ) || ! isset( $order_check[0] ) || ! isset( $order_check[0]['id'] ) ) {
-			$this->logger->error( sprintf( 'Order %d: Odoo order %d not found in Odoo. Response: %s', $order_id, $odoo_order_id, wp_json_encode( $order_check ) ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Odoo order %d not found in Odoo. Response: %s' ), $order_id, $odoo_order_id, wp_json_encode( $order_check ) ), 'api' );
 			/* translators: %d: Odoo sale order ID */
 			return new WP_Error( 'order_not_found', sprintf( __( 'Odoo order %d not found in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_order_id ) );
 		}
@@ -3457,11 +3465,21 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$erp7sync_invoice_payload['register_payment'] = true;
 		}
 
+		// A Completed order has been delivered. Odoo cannot know that for a
+		// virtual product: a service has no delivery order, so its delivered
+		// quantity stays 0 and a product invoiced on delivered quantities is
+		// never invoiceable ("nothing to invoice yet"). The connector then sets
+		// it on those lines only; stocked products still wait for their
+		// delivery. An older connector ignores the field.
+		if ( 'completed' === $erp7sync_status_raw ) {
+			$erp7sync_invoice_payload['mark_delivered'] = true;
+		}
+
 		$erp7sync_invoice_response = $this->middleware_request( 'POST', '/orders/' . $odoo_order_id . '/invoice', $erp7sync_invoice_payload );
 
 		if ( is_wp_error( $erp7sync_invoice_response ) ) {
 			$this->logger->error(
-				sprintf( 'Order %d: invoice creation failed — %s', $order_id, $erp7sync_invoice_response->get_error_message() ),
+				sprintf( erp7sync_log_text( 'Order %d: invoice creation failed — %s' ), $order_id, $erp7sync_invoice_response->get_error_message() ),
 				'api'
 			);
 			return $erp7sync_invoice_response;
@@ -3474,13 +3492,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		if ( ! $invoice_id ) {
 			$erp7sync_reason = isset( $erp7sync_invoice_response['message'] ) ? (string) $erp7sync_invoice_response['message'] : __( 'Odoo created no invoice', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-			$this->logger->error( sprintf( 'Order %d: %s', $order_id, $erp7sync_reason ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: %s' ), $order_id, $erp7sync_reason ), 'api' );
 			return new WP_Error( 'invoice_not_created', $erp7sync_reason );
 		}
 
 		$this->logger->info(
 			sprintf(
-				'Order %1$d: Odoo invoice %2$s created (id %3$d, %4$s); sale order is now "%5$s"',
+				erp7sync_log_text( 'Order %1$d: Odoo invoice %2$s created (id %3$d, %4$s); sale order is now "%5$s"' ),
 				$order_id,
 				isset( $erp7sync_invoice_data['name'] ) ? (string) $erp7sync_invoice_data['name'] : '?',
 				$invoice_id,
@@ -3493,7 +3511,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( $erp7sync_should_pay ) {
 			$this->logger->info(
 				sprintf(
-					'Order %1$d: payment registered on invoice %2$d; Odoo reports payment_state "%3$s"',
+					erp7sync_log_text( 'Order %1$d: payment registered on invoice %2$d; Odoo reports payment_state "%3$s"' ),
 					$order_id,
 					$invoice_id,
 					isset( $erp7sync_invoice_data['payment_state'] ) ? (string) $erp7sync_invoice_data['payment_state'] : '?'
@@ -3504,7 +3522,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// Store invoice ID in WooCommerce order meta (for tracking and future reference)
 		erp7sync_update_order_meta( $order, '_erp7sync_invoice_id', $invoice_id );
-		$this->logger->info( sprintf( 'Order %d: Invoice ID %d stored in WooCommerce order meta', $order_id, $invoice_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Invoice ID %d stored in WooCommerce order meta' ), $order_id, $invoice_id ), 'api' );
 		
 		// No action_post here: the service posts it as part of creating it, and
 		// posting an already-posted move is an error in Odoo.
@@ -3533,13 +3551,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( ! empty( $payment_gateway_mapping[ $payment_gateway_id ] ) ) {
 			$journal_id = absint( $payment_gateway_mapping[ $payment_gateway_id ] );
 			if ( $journal_id > 0 ) {
-				$this->logger->info( sprintf( 'Using mapped journal ID %d for payment gateway %s', $journal_id, $payment_gateway_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Using mapped journal ID %d for payment gateway %s' ), $journal_id, $payment_gateway_id ), 'api' );
 				return $journal_id;
 			}
 		}
 		
 		// Fallback: Try to find a default bank/cash journal
-		$this->logger->info( sprintf( 'No mapping found for payment gateway %s, searching for default bank journal...', $payment_gateway_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'No mapping found for payment gateway %s, searching for default bank journal...' ), $payment_gateway_id ), 'api' );
 		
 		$journal_conditions = array(
 			array( 'type', 'in', array( 'bank', 'cash' ) ),
@@ -3550,12 +3568,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		
 		if ( ! is_wp_error( $journals ) && ! empty( $journals ) ) {
 			$journal_id = is_array( $journals[0]['id'] ) ? $journals[0]['id'][0] : $journals[0]['id'];
-			$this->logger->info( sprintf( 'Found default journal ID %d (%s) for payment gateway %s', $journal_id, $journals[0]['name'], $payment_gateway_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Found default journal ID %d (%s) for payment gateway %s' ), $journal_id, $journals[0]['name'], $payment_gateway_id ), 'api' );
 			return $journal_id;
 		}
 		
 		// Last resort: use company default journal (usually ID 1)
-		$this->logger->warning( sprintf( 'Could not find bank/cash journal, using default journal ID 1 for payment gateway %s', $payment_gateway_id ), 'api' );
+		$this->logger->warning( sprintf( erp7sync_log_text( 'Could not find bank/cash journal, using default journal ID 1 for payment gateway %s' ), $payment_gateway_id ), 'api' );
 		return 1;
 	}
 
@@ -3568,7 +3586,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 */
 	public function sync_refund( $refund_data ) {
 		if ( empty( $refund_data ) || ! is_array( $refund_data ) ) {
-			$this->logger->error( 'Invalid refund data provided to sync_refund', 'order' );
+			$this->logger->error( erp7sync_log_text( 'Invalid refund data provided to sync_refund' ), 'order' );
 			return new WP_Error( 'invalid_refund_data', __( 'Invalid refund data', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
@@ -3581,11 +3599,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$order_id = isset( $refund_data['woo_order_id'] ) ? absint( $refund_data['woo_order_id'] ) : 0;
 		$odoo_order_id = isset( $refund_data['odoo_order_id'] ) ? absint( $refund_data['odoo_order_id'] ) : 0;
 
-		$this->logger->info( sprintf( 'Order %d: Creating credit note for refund %d (Odoo Order ID: %d)...', $order_id, $refund_id, $odoo_order_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Creating credit note for refund %d (Odoo Order ID: %d)...' ), $order_id, $refund_id, $odoo_order_id ), 'api' );
 
 		// Check if WooCommerce is available
 		if ( ! function_exists( 'wc_get_order' ) ) {
-			$this->logger->error( 'WooCommerce functions not available', 'api' );
+			$this->logger->error( erp7sync_log_text( 'WooCommerce functions not available' ), 'api' );
 			return new WP_Error( 'woocommerce_not_available', __( 'WooCommerce is not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
@@ -3606,14 +3624,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Check if invoice exists in Odoo
 		$odoo_invoice_id = erp7sync_get_order_meta( $order, '_erp7sync_invoice_id', true );
 		if ( empty( $odoo_invoice_id ) ) {
-			$this->logger->warning( sprintf( 'Order %d: No invoice found in Odoo for refund %d, cannot create credit note', $order_id, $refund_id ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: No invoice found in Odoo for refund %d, cannot create credit note' ), $order_id, $refund_id ), 'api' );
 			return new WP_Error( 'no_invoice', __( 'No invoice found in Odoo for this order. Please create an invoice first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
 		// Check if credit note already exists
 		$existing_credit_note_id = erp7sync_get_order_meta( $refund, '_erp7sync_refund_id', true );
 		if ( ! empty( $existing_credit_note_id ) ) {
-			$this->logger->info( sprintf( 'Order %d: Credit note already exists for refund %d (Credit Note ID: %d)', $order_id, $refund_id, $existing_credit_note_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Credit note already exists for refund %d (Credit Note ID: %d)' ), $order_id, $refund_id, $existing_credit_note_id ), 'api' );
 			return array(
 				'success' => true,
 				'data' => array(
@@ -3681,7 +3699,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$erp7sync_response = $this->middleware_request( 'POST', '/orders/' . $order_id . '/refund', $erp7sync_payload );
 		if ( is_wp_error( $erp7sync_response ) ) {
 			$this->logger->error(
-				sprintf( 'Order %1$d: credit note for refund %2$d failed — %3$s', $order_id, $refund_id, $erp7sync_response->get_error_message() ),
+				sprintf( erp7sync_log_text( 'Order %1$d: credit note for refund %2$d failed — %3$s' ), $order_id, $refund_id, $erp7sync_response->get_error_message() ),
 				'api'
 			);
 			return $erp7sync_response;
@@ -3694,7 +3712,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$credit_note_id = isset( $erp7sync_result['credit_note_id'] ) ? absint( $erp7sync_result['credit_note_id'] ) : 0;
 		if ( $credit_note_id <= 0 ) {
 			$this->logger->error(
-				sprintf( 'Order %1$d: the connector returned no credit note id for refund %2$d', $order_id, $refund_id ),
+				sprintf( erp7sync_log_text( 'Order %1$d: the connector returned no credit note id for refund %2$d' ), $order_id, $refund_id ),
 				'api'
 			);
 			return new WP_Error( 'no_credit_note_id', __( 'Failed to create the credit note in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -3705,7 +3723,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$this->logger->success(
 			sprintf(
-				'Order %1$d: credit note %2$d created for refund %3$d%4$s.',
+				erp7sync_log_text( 'Order %1$d: credit note %2$d created for refund %3$d%4$s.' ),
 				$order_id,
 				$credit_note_id,
 				$refund_id,
@@ -3735,15 +3753,37 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return false;
 		}
 
+		$code = strtoupper( $country_code );
+
+		// Exporting one customer writes three partner records — the customer,
+		// its invoice contact and its delivery contact — and each of them used
+		// to resolve the same country again. On a 1,000-customer export that
+		// was 3,000 identical searches, a third of every Odoo call the run
+		// made. A tick of the export works through one instance of this class,
+		// so caching here covers every customer in the tick.
+		if ( array_key_exists( $code, $this->erp7sync_country_ids_by_code ) ) {
+			return $this->erp7sync_country_ids_by_code[ $code ];
+		}
+
 		// Search for country by code in Odoo.
-		$conditions = array( array( 'code', '=', strtoupper( $country_code ) ) );
+		$conditions = array( array( 'code', '=', $code ) );
 		$country_ids = $this->search_records( 'res.country', $conditions, 1 );
 
 		if ( is_wp_error( $country_ids ) || empty( $country_ids ) || ! is_array( $country_ids ) ) {
+			// Odoo answering "no such country" is remembered, so a store with a
+			// code Odoo does not have stops paying for three failed searches
+			// per customer. A call that failed to complete is not: a timeout or
+			// a refused call has to be retried, not turned into a standing
+			// answer that this Odoo has no such country.
+			if ( ! is_wp_error( $country_ids ) ) {
+				$this->erp7sync_country_ids_by_code[ $code ] = false;
+			}
 			return false;
 		}
 
-		return absint( $country_ids[0] );
+		$this->erp7sync_country_ids_by_code[ $code ] = absint( $country_ids[0] );
+
+		return $this->erp7sync_country_ids_by_code[ $code ];
 	}
 
 	/**
@@ -3962,7 +4002,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$new_id = $this->create_record( 'product.product', $vals );
 		if ( is_wp_error( $new_id ) || ! is_numeric( $new_id ) || (int) $new_id <= 0 ) {
 			$this->logger->error( sprintf(
-				'Order %d: Failed to auto-create Odoo product for "%s"%s: %s',
+				erp7sync_log_text( 'Order %d: Failed to auto-create Odoo product for "%s"%s: %s' ),
 				$order_id,
 				$item_name,
 				$sku ? ' (SKU ' . $sku . ')' : '',
@@ -4004,7 +4044,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$this->logger->info( sprintf(
-			'Order %d: Auto-created Odoo product %d for "%s"%s (no inventory tracking). Pro product sync can enrich it later.',
+			erp7sync_log_text( 'Order %d: Auto-created Odoo product %d for "%s"%s (no inventory tracking). Pro product sync can enrich it later.' ),
 			$order_id,
 			$new_id,
 			$item_name,
@@ -4114,7 +4154,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// Stale mapping (template deleted, or a leftover from another Odoo
 			// database). Let the caller fall through to the SKU search.
 			$this->logger->warning(
-				sprintf( 'Odoo template %d has no variants — the stored mapping is stale. Falling back to a SKU lookup.', $template_id ),
+				sprintf( erp7sync_log_text( 'Odoo template %d has no variants — the stored mapping is stale. Falling back to a SKU lookup.' ), $template_id ),
 				'api'
 			);
 			return 0;
@@ -4122,7 +4162,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		if ( count( $variants ) > 1 ) {
 			$this->logger->warning(
-				sprintf( 'Odoo template %d has multiple variants and the item has no SKU to pick one; using variant %d.', $template_id, absint( $variants[0]['id'] ) ),
+				sprintf( erp7sync_log_text( 'Odoo template %d has multiple variants and the item has no SKU to pick one; using variant %d.' ), $template_id, absint( $variants[0]['id'] ) ),
 				'api'
 			);
 		}
@@ -4285,7 +4325,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$erp7sync_variant = $this->resolve_variant_id_from_template( absint( $erp7sync_templates[0] ) );
 			if ( $erp7sync_variant ) {
 				$this->logger->info(
-					sprintf( 'Product with SKU "%s" found on template %d (its variant carries no reference)', $erp7sync_sku, absint( $erp7sync_templates[0] ) ),
+					sprintf( erp7sync_log_text( 'Product with SKU "%s" found on template %d (its variant carries no reference)' ), $erp7sync_sku, absint( $erp7sync_templates[0] ) ),
 					'api'
 				);
 				return absint( $erp7sync_variant );
@@ -4297,7 +4337,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( count( $conditions ) > 1 ) {
 			$erp7sync_any_company = $this->search_records( 'product.product', array( array( $sku_field, '=', $erp7sync_sku ) ), 1 );
 			if ( ! is_wp_error( $erp7sync_any_company ) && ! empty( $erp7sync_any_company ) && is_array( $erp7sync_any_company ) ) {
-				$this->logger->info( sprintf( 'Product with SKU "%s" found in another company (ID: %d)', $erp7sync_sku, absint( $erp7sync_any_company[0] ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Product with SKU "%s" found in another company (ID: %d)' ), $erp7sync_sku, absint( $erp7sync_any_company[0] ) ), 'api' );
 				return absint( $erp7sync_any_company[0] );
 			}
 		}
@@ -4324,7 +4364,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		if ( $existing_product_id ) {
 			$this->remember_service_product_id( $sku, $existing_product_id );
-			$this->logger->info( sprintf( 'Discount product with SKU "%s" already exists (ID: %d)', $sku, $existing_product_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Discount product with SKU "%s" already exists (ID: %d)' ), $sku, $existing_product_id ), 'api' );
 			return $existing_product_id;
 		}
 
@@ -4356,15 +4396,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		// Create product template
-		$this->logger->info( sprintf( 'Creating discount product template with SKU "%s"...', $sku ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Creating discount product template with SKU "%s"...' ), $sku ), 'api' );
 		$template_id = $this->create_record( 'product.template', $vals );
 		
 		if ( is_wp_error( $template_id ) ) {
-			$this->logger->error( sprintf( 'Failed to create discount product template: %s', $template_id->get_error_message() ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to create discount product template: %s' ), $template_id->get_error_message() ), 'api' );
 			return $template_id;
 		}
 
-		$this->logger->info( sprintf( 'Created discount product template %d with SKU "%s"', $template_id, $sku ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Created discount product template %d with SKU "%s"' ), $template_id, $sku ), 'api' );
 
 		// Get the product.product ID (variant) from the template
 		// In Odoo, product.template creates a product.product automatically
@@ -4406,7 +4446,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$this->remember_service_product_id( $sku, $product_id );
-		$this->logger->info( sprintf( 'Discount product created successfully: template=%d, variant=%d, SKU="%s"', $template_id, $product_id, $sku ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Discount product created successfully: template=%d, variant=%d, SKU="%s"' ), $template_id, $product_id, $sku ), 'api' );
 		
 		return $product_id;
 	}
@@ -4431,7 +4471,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		if ( $existing_product_id ) {
 			$this->remember_service_product_id( $sku, $existing_product_id );
-			$this->logger->info( sprintf( 'Shipping product with SKU "%s" already exists (ID: %d)', $sku, $existing_product_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Shipping product with SKU "%s" already exists (ID: %d)' ), $sku, $existing_product_id ), 'api' );
 			return $existing_product_id;
 		}
 
@@ -4463,15 +4503,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		// Create product template
-		$this->logger->info( sprintf( 'Creating shipping product template with SKU "%s"...', $sku ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Creating shipping product template with SKU "%s"...' ), $sku ), 'api' );
 		$template_id = $this->create_record( 'product.template', $vals );
 		
 		if ( is_wp_error( $template_id ) ) {
-			$this->logger->error( sprintf( 'Failed to create shipping product template: %s', $template_id->get_error_message() ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to create shipping product template: %s' ), $template_id->get_error_message() ), 'api' );
 			return $template_id;
 		}
 
-		$this->logger->info( sprintf( 'Created shipping product template %d with SKU "%s"', $template_id, $sku ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Created shipping product template %d with SKU "%s"' ), $template_id, $sku ), 'api' );
 
 		// Get the product.product ID (variant) from the template
 		// In Odoo, product.template creates a product.product automatically
@@ -4512,7 +4552,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$this->remember_service_product_id( $sku, $product_id );
-		$this->logger->info( sprintf( 'Shipping product created successfully: template=%d, variant=%d, SKU="%s"', $template_id, $product_id, $sku ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Shipping product created successfully: template=%d, variant=%d, SKU="%s"' ), $template_id, $product_id, $sku ), 'api' );
 		
 		return $product_id;
 	}
@@ -4537,7 +4577,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		if ( $existing_product_id ) {
 			$this->remember_service_product_id( $sku, $existing_product_id );
-			$this->logger->info( sprintf( 'Shipping product with SKU "%s" already exists (ID: %d)', $sku, $existing_product_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Shipping product with SKU "%s" already exists (ID: %d)' ), $sku, $existing_product_id ), 'api' );
 			return $existing_product_id;
 		}
 
@@ -4564,11 +4604,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 
-		$this->logger->info( sprintf( 'Creating shipping service product "%s" with SKU "%s"...', $product_name, $sku ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Creating shipping service product "%s" with SKU "%s"...' ), $product_name, $sku ), 'api' );
 		$template_id = $this->create_record( 'product.template', $vals );
 
 		if ( is_wp_error( $template_id ) ) {
-			$this->logger->error( sprintf( 'Failed to create shipping product template: %s', $template_id->get_error_message() ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to create shipping product template: %s' ), $template_id->get_error_message() ), 'api' );
 			return $template_id;
 		}
 
@@ -4605,7 +4645,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$this->remember_service_product_id( $sku, $product_id );
-		$this->logger->info( sprintf( 'Shipping service product created: variant=%d, name="%s", SKU="%s"', $product_id, $product_name, $sku ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Shipping service product created: variant=%d, name="%s", SKU="%s"' ), $product_id, $product_name, $sku ), 'api' );
 		return $product_id;
 	}
 
@@ -4694,7 +4734,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$erp7sync_map = function_exists( 'erp7sync_tax_rate_map' ) ? erp7sync_tax_rate_map() : array();
 			if ( isset( $erp7sync_map[ $clean_tax_rate_id ] ) ) {
 				$tax_ids[] = $erp7sync_map[ $clean_tax_rate_id ];
-				$this->logger->info( sprintf( 'Order %1$d: WooCommerce tax rate %2$d is mapped to Odoo tax ID %3$d', $order_id, $clean_tax_rate_id, $erp7sync_map[ $clean_tax_rate_id ] ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %1$d: WooCommerce tax rate %2$d is mapped to Odoo tax ID %3$d' ), $order_id, $clean_tax_rate_id, $erp7sync_map[ $clean_tax_rate_id ] ), 'api' );
 				continue;
 			}
 			
@@ -4719,7 +4759,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 			
 			if ( ! $tax_rate || ! isset( $tax_rate['rate'] ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Could not find tax rate details for tax rate ID %d', $order_id, $clean_tax_rate_id ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Could not find tax rate details for tax rate ID %d' ), $order_id, $clean_tax_rate_id ), 'api' );
 				continue;
 			}
 			
@@ -4731,9 +4771,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			
 			if ( $odoo_tax_id ) {
 				$tax_ids[] = $odoo_tax_id;
-				$this->logger->info( sprintf( 'Order %d: Mapped WooCommerce tax "%s" (%.2f%%) to Odoo tax ID %d', $order_id, $tax_rate_name, $tax_rate_percentage, $odoo_tax_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Mapped WooCommerce tax "%s" (%.2f%%) to Odoo tax ID %d' ), $order_id, $tax_rate_name, $tax_rate_percentage, $odoo_tax_id ), 'api' );
 			} else {
-				$this->logger->warning( sprintf( 'Order %d: Could not find Odoo tax matching WooCommerce tax "%s" (%.2f%%)', $order_id, $tax_rate_name, $tax_rate_percentage ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Could not find Odoo tax matching WooCommerce tax "%s" (%.2f%%)' ), $order_id, $tax_rate_name, $tax_rate_percentage ), 'api' );
 			}
 		}
 		
@@ -4770,7 +4810,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		$tolerance = min( 1.0, max( 0.02, round( 0.01 + $units * 0.005, 2 ) ) );
 		if ( abs( $gap ) > $tolerance + 1e-9 ) {
-			$this->logger->warning( sprintf( 'Order %1$d: Odoo total %2$s differs from WooCommerce %3$s by %4$s — more than rounding, so it is left as it is.', $order->get_id(), erp7sync_format_price( $odoo_total ), erp7sync_format_price( $expected ), erp7sync_format_price( $gap ) ), 'order' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: Odoo total %2$s differs from WooCommerce %3$s by %4$s — more than rounding, so it is left as it is.' ), $order->get_id(), erp7sync_format_price( $odoo_total ), erp7sync_format_price( $expected ), erp7sync_format_price( $gap ) ), 'order' );
 			return 0.0;
 		}
 		$product_id = $this->create_or_get_discount_product( 'wc-rounding', __( 'Rounding (WooCommerce total)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -4790,10 +4830,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			)
 		);
 		if ( is_wp_error( $created ) ) {
-			$this->logger->warning( sprintf( 'Order %1$d: could not add the rounding line (%2$s); the totals differ by %3$s.', $order->get_id(), $created->get_error_message(), erp7sync_format_price( $gap ) ), 'order' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: could not add the rounding line (%2$s); the totals differ by %3$s.' ), $order->get_id(), $created->get_error_message(), erp7sync_format_price( $gap ) ), 'order' );
 			return 0.0;
 		}
-		$this->logger->info( sprintf( 'Order %1$d: covered a rounding gap of %2$s so the Odoo total matches WooCommerce.', $order->get_id(), erp7sync_format_price( $gap ) ), 'order' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %1$d: covered a rounding gap of %2$s so the Odoo total matches WooCommerce.' ), $order->get_id(), erp7sync_format_price( $gap ) ), 'order' );
 		return $gap;
 	}
 
@@ -4959,7 +4999,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $fields ) ) {
 			// If fields_get still fails, try tax_ids first (Odoo 19+), then tax_id
 			// Based on the earlier error "Invalid field 'tax_id'", it's likely Odoo 19+
-			$this->logger->warning( sprintf( 'Could not determine tax field name via fields_get: %s. Will try tax_ids (Odoo 19+) first.', $fields->get_error_message() ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Could not determine tax field name via fields_get: %s. Will try tax_ids (Odoo 19+) first.' ), $fields->get_error_message() ), 'api' );
 			$cached_field_name = 'tax_ids'; // Default to Odoo 19+ format
 			return 'tax_ids';
 		}
@@ -4969,18 +5009,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( isset( $fields['tax_ids'] ) ) {
 				$cached_field_name = 'tax_ids'; // Odoo 19+
 				set_transient( $erp7sync_probe_key, 'tax_ids', WEEK_IN_SECONDS );
-				$this->logger->info( 'Detected Odoo 19+ format: using tax_ids field for sale.order.line', 'api' );
+				$this->logger->info( erp7sync_log_text( 'Detected Odoo 19+ format: using tax_ids field for sale.order.line' ), 'api' );
 				return 'tax_ids';
 			} elseif ( isset( $fields['tax_id'] ) ) {
 				$cached_field_name = 'tax_id'; // Odoo < 19
 				set_transient( $erp7sync_probe_key, 'tax_id', WEEK_IN_SECONDS );
-				$this->logger->info( 'Detected Odoo < 19 format: using tax_id field for sale.order.line', 'api' );
+				$this->logger->info( erp7sync_log_text( 'Detected Odoo < 19 format: using tax_id field for sale.order.line' ), 'api' );
 				return 'tax_id';
 			}
 		}
 		
 		// Fallback: Based on earlier error, default to tax_ids (Odoo 19+)
-		$this->logger->warning( 'Could not detect tax field name from fields_get. Defaulting to tax_ids (Odoo 19+ format).', 'api' );
+		$this->logger->warning( erp7sync_log_text( 'Could not detect tax field name from fields_get. Defaulting to tax_ids (Odoo 19+ format).' ), 'api' );
 		$cached_field_name = 'tax_ids';
 		return 'tax_ids';
 	}
@@ -5419,7 +5459,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( 'product.template' === $model ) {
 			$this->logger->info(
 				sprintf(
-					'search_records called for model=%s, domain=%s, limit=%d, offset=%d',
+					erp7sync_log_text( 'search_records called for model=%s, domain=%s, limit=%d, offset=%d' ),
 					$model,
 					json_encode( $domain ),
 					$limit,
@@ -5445,7 +5485,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $result ) ) {
 			if ( 'product.template' === $model ) {
 				$this->logger->error(
-					sprintf( 'search_records failed for %s: %s', $model, $result->get_error_message() ),
+					sprintf( erp7sync_log_text( 'search_records failed for %s: %s' ), $model, $result->get_error_message() ),
 					'api'
 				);
 			}
@@ -5458,7 +5498,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( 'product.template' === $model ) {
 			$this->logger->info(
 				sprintf(
-					'search_records returned %d IDs for %s: %s',
+					erp7sync_log_text( 'search_records returned %d IDs for %s: %s' ),
 					count( $result_array ),
 					$model,
 					json_encode( $result_array )
@@ -5697,6 +5737,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	/** @var array<string,int>|null Lowercase Odoo product.tag name => id, read once per request. */
 	protected $erp7sync_tag_map = null;
 
+	/** @var array<string,bool> Lowercase tag names Odoo would not create and that the re-read did not find. */
+	protected $erp7sync_tag_failed = array();
+
 	/**
 	 * Odoo sales taxes read for find_odoo_tax_by_rate(), once per request.
 	 *
@@ -5793,7 +5836,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 			if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
 				$this->logger->warning(
-					sprintf( 'Variant prefetch failed for %d ids; falling back to per-template reads.', count( $chunk ) ),
+					sprintf( erp7sync_log_text( 'Variant prefetch failed for %d ids; falling back to per-template reads.' ), count( $chunk ) ),
 					'api'
 				);
 				continue;
@@ -5806,7 +5849,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 		if ( $stored > 0 ) {
-			$this->logger->info( sprintf( 'Variant prefetch: %d variants for the batch.', $stored ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Variant prefetch: %d variants for the batch.' ), $stored ), 'api' );
 		}
 		return $stored;
 	}
@@ -5896,7 +5939,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
 			$this->logger->warning(
 				sprintf(
-					'Template prefetch failed for %d ids (%s); falling back to per-product reads.',
+					erp7sync_log_text( 'Template prefetch failed for %d ids (%s); falling back to per-product reads.' ),
 					count( $ids ),
 					is_wp_error( $rows ) ? $rows->get_error_message() : 'unexpected response'
 				),
@@ -5937,7 +5980,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$this->logger->info(
-			sprintf( 'Template prefetch: %d of %d templates in 2 calls instead of %d.', $stored, count( $ids ), count( $ids ) * ( $include_images ? 2 : 1 ) ),
+			sprintf( erp7sync_log_text( 'Template prefetch: %d of %d templates in 2 calls instead of %d.' ), $stored, count( $ids ), count( $ids ) * ( $include_images ? 2 : 1 ) ),
 			'api'
 		);
 		return $stored;
@@ -6096,7 +6139,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				1
 			);
 			if ( is_wp_error( $result ) ) {
-				$this->logger->warning( sprintf( 'Order %d: Pre-create duplicate check failed (%s); proceeding with create.', $order_id, $result->get_error_message() ), 'order' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Pre-create duplicate check failed (%s); proceeding with create.' ), $order_id, $result->get_error_message() ), 'order' );
 				return 0;
 			}
 			if ( is_array( $result ) && ! empty( $result[0] ) ) {
@@ -6184,7 +6227,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Bounded at one re-auth: if a fresh token is refused as well, the problem
 		// is the credentials, and retrying would only spin.
 		if ( 401 === $status_code && $retry_count < 1 ) {
-			$this->logger->info( 'The connector asked this site to sign in again; retrying once.', 'api' );
+			$this->logger->info( erp7sync_log_text( 'The connector asked this site to sign in again; retrying once.' ), 'api' );
 			$this->token = '';
 			delete_option( 'erp7sync_api_token' );
 			return $this->middleware_request( $method, $endpoint, $data, $queue, $retry_count + 1 );
@@ -6240,7 +6283,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					);
 				} else {
 					$this->logger->warning(
-						'Multi-company is enabled but no company ID is configured. Product SKUs may be missing.',
+						erp7sync_log_text( 'Multi-company is enabled but no company ID is configured. Product SKUs may be missing.' ),
 						'api'
 					);
 				}
@@ -6270,6 +6313,34 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				'name'           => isset( $record['name'] ) ? sanitize_text_field( $record['name'] ) : '',
 				'currency'       => $this->format_many2one_value( isset( $record['currency_id'] ) ? $record['currency_id'] : null ),
 				'parent_company' => $this->format_many2one_value( isset( $record['parent_id'] ) ? $record['parent_id'] : null ),
+			);
+		}
+
+		return $this->prepare_success_response( $items );
+	}
+
+	/**
+	 * Fetch the languages installed (active) in Odoo.
+	 *
+	 * @return array|WP_Error Array of languages or WP_Error on failure.
+	 */
+	public function get_languages() {
+		$records = $this->search_read( 'res.lang', array( array( 'active', '=', true ) ), array( 'id', 'code', 'name' ), 100 );
+
+		if ( is_wp_error( $records ) ) {
+			return $records;
+		}
+
+		$items = array();
+		foreach ( (array) $records as $record ) {
+			$code = erp7sync_odoo_lang_code( isset( $record['code'] ) ? $record['code'] : '' );
+			if ( '' === $code ) {
+				continue;
+			}
+			$items[] = array(
+				'id'   => isset( $record['id'] ) ? absint( $record['id'] ) : 0,
+				'code' => $code,
+				'name' => isset( $record['name'] ) ? sanitize_text_field( $record['name'] ) : $code,
 			);
 		}
 
@@ -6842,7 +6913,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$this->logger->info(
 			sprintf(
-				'import_product called with ID: %d, warehouses: %s, quantity_type: %s',
+				erp7sync_log_text( 'import_product called with ID: %d, warehouses: %s, quantity_type: %s' ),
 				$template_id,
 				! empty( $warehouses ) ? implode( ',', array_map( 'absint', $warehouses ) ) : 'none',
 				$quantity_type
@@ -6856,7 +6927,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		if ( ! in_array( $quantity_type, array( 'on_hand', 'available' ), true ) ) {
 			$quantity_type = 'available';
-			$this->logger->warning( sprintf( 'Invalid quantity_type "%s", defaulting to "available"', $quantity_type ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Invalid quantity_type "%s", defaulting to "available"' ), $quantity_type ), 'api' );
 		}
 
 		// CRITICAL: Check product.template FIRST (prioritize template over variant).
@@ -6937,7 +7008,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( $erp7sync_read_error ) {
 					$this->logger->warning(
 						sprintf(
-							'Could not read Odoo product %d: %s. Treating as a temporary failure, not an invalid id.',
+							erp7sync_log_text( 'Could not read Odoo product %d: %s. Treating as a temporary failure, not an invalid id.' ),
 							$template_id,
 							$erp7sync_read_error->get_error_message()
 						),
@@ -6947,7 +7018,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 
 				$this->logger->error(
-					sprintf( 'ID %d is neither a valid product.template nor product.product ID', $template_id ),
+					sprintf( erp7sync_log_text( 'ID %d is neither a valid product.template nor product.product ID' ), $template_id ),
 					'api'
 				);
 				return new WP_Error(
@@ -6971,7 +7042,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 */
 	private function import_product_via_callmethod( $template_id, $warehouses = array(), $quantity_type = 'available', $queue = 0 ) {
 		$this->logger->info( 
-			sprintf( 'Importing product template ID via callmethod: %d (warehouses: %s, qty_type: %s)', 
+			sprintf( erp7sync_log_text( 'Importing product template ID via callmethod: %d (warehouses: %s, qty_type: %s)' ), 
 				$template_id,
 				! empty( $warehouses ) ? implode( ',', array_map( 'absint', $warehouses ) ) : 'none',
 				$quantity_type
@@ -7038,18 +7109,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		if ( is_wp_error( $template_result ) ) {
-			$this->logger->error( 'Failed to read product template: ' . $template_result->get_error_message(), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to read product template: %s' ), $template_result->get_error_message() ), 'api' );
 			return $template_result;
 		}
 
 		if ( empty( $template_result ) || ! is_array( $template_result ) || ! isset( $template_result[0] ) ) {
-			$this->logger->error( 'Product template not found: ' . $template_id, 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Product template not found: %s' ), $template_id ), 'api' );
 			return new WP_Error( 'product_not_found', __( 'Product template not found in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
 		$product_template = $template_result[0];
 		$this->logger->info(
-			sprintf( 'Fetched template %d via callmethod: %s', $template_id, isset( $product_template['name'] ) ? $product_template['name'] : '' ),
+			sprintf( erp7sync_log_text( 'Fetched template %d via callmethod: %s' ), $template_id, isset( $product_template['name'] ) ? $product_template['name'] : '' ),
 			'api'
 		);
 
@@ -7121,7 +7192,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						}
 					}
 				} catch ( \Exception $e ) {
-					$this->logger->warning( sprintf( 'Failed to fetch template pricelist price: %s', $e->getMessage() ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Failed to fetch template pricelist price: %s' ), $e->getMessage() ), 'api' );
 				}
 			}
 		}
@@ -7197,7 +7268,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$should_fetch_variants   = $variant_ids_count > 1 || ( 1 === $variant_ids_count && ( $has_attribute_lines || $template_sku_missing ) );
 
 		if ( $should_fetch_variants ) {
-			$this->logger->info( 'Fetching variants for template ' . $template_id, 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Fetching variants for template %s' ), $template_id ), 'api' );
 
 				// Determine which fields to fetch based on quantity type and warehouse settings
 				$variant_fields = array(
@@ -7264,11 +7335,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						if ( ! empty( $location_ids ) ) {
 							$variant_quantities = $this->get_variant_quantities_from_quants( $variant_ids_for_pricing, $location_ids, $variant_call_options );
 							if ( is_wp_error( $variant_quantities ) ) {
-								$this->logger->warning( 'Failed to fetch variant quantities: ' . $variant_quantities->get_error_message(), 'api' );
+								$this->logger->warning( sprintf( erp7sync_log_text( 'Failed to fetch variant quantities: %s' ), $variant_quantities->get_error_message() ), 'api' );
 								$variant_quantities = array();
 							}
 						} else {
-							$this->logger->warning( 'No valid stock locations found for warehouses', 'api' );
+							$this->logger->warning( erp7sync_log_text( 'No valid stock locations found for warehouses' ), 'api' );
 						}
 					}
 
@@ -7294,9 +7365,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					unset( $variant ); // Break reference.
 
 					$product_template['product_variants'] = $variants_result;
-					$this->logger->info( 'Found ' . count( $variants_result ) . ' variants.', 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Found %s variants.' ), count( $variants_result ) ), 'api' );
 				} else {
-					$this->logger->warning( 'Failed to fetch variants: ' . ( is_wp_error( $variants_result ) ? $variants_result->get_error_message() : 'Unknown error' ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Failed to fetch variants: %s' ), ( is_wp_error( $variants_result ) ? $variants_result->get_error_message() : 'Unknown error' ) ), 'api' );
 				}
 		}
 
@@ -7307,7 +7378,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( ! empty( $warehouses ) && is_array( $warehouses ) ) {
 				// WITH LOCATION MAPPING: Use stock.quant (Shopify-Odoo approach)
 				$this->logger->info( 
-					sprintf( 'Fetching stock from warehouses: %s for variant %d (qty_type: %s)', 
+					sprintf( erp7sync_log_text( 'Fetching stock from warehouses: %s for variant %d (qty_type: %s)' ), 
 						implode( ', ', array_map( 'absint', $warehouses ) ), 
 						$first_variant_id,
 						$quantity_type
@@ -7326,7 +7397,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 					if ( is_wp_error( $variant_quantities ) ) {
 						$this->logger->warning( 
-							sprintf( 'Failed to fetch stock.quant for variant %d: %s', 
+							sprintf( erp7sync_log_text( 'Failed to fetch stock.quant for variant %d: %s' ), 
 								$first_variant_id,
 								$variant_quantities->get_error_message()
 							), 
@@ -7343,7 +7414,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						if ( $use_on_hand ) {
 							$product_template['qty_available'] = $variant_totals['on_hand'];
 							$this->logger->info( 
-								sprintf( 'Stock (On Hand) from warehouses: %s (locations: %s)', 
+								sprintf( erp7sync_log_text( 'Stock (On Hand) from warehouses: %s (locations: %s)' ), 
 									$product_template['qty_available'],
 									implode( ', ', $location_ids )
 								), 
@@ -7352,7 +7423,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						} else {
 							$product_template['qty_available'] = $variant_totals['available'];
 							$this->logger->info( 
-								sprintf( 'Stock (Available) from warehouses: %s (On Hand: %s, Reserved: %s, locations: %s)', 
+								sprintf( erp7sync_log_text( 'Stock (Available) from warehouses: %s (On Hand: %s, Reserved: %s, locations: %s)' ), 
 									$product_template['qty_available'], 
 									$variant_totals['on_hand'],
 									$variant_totals['reserved'],
@@ -7363,13 +7434,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						}
 					}
 				} else {
-					$this->logger->warning( 'No valid stock locations found for warehouses', 'api' );
+					$this->logger->warning( erp7sync_log_text( 'No valid stock locations found for warehouses' ), 'api' );
 					$product_template['qty_available'] = 0;
 				}
 			} else {
 				// WITHOUT LOCATION MAPPING: Use product.product fields (Shopify-Odoo approach)
 				$this->logger->info( 
-					sprintf( 'Fetching stock from product.product (no warehouse filter, qty_type: %s)', $quantity_type ), 
+					sprintf( erp7sync_log_text( 'Fetching stock from product.product (no warehouse filter, qty_type: %s)' ), $quantity_type ), 
 					'api' 
 				);
 				
@@ -7401,7 +7472,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							? floatval( $variant_data['qty_available'] ) 
 							: 0;
 						$this->logger->info( 
-							sprintf( 'Stock (On Hand) from product.product: %s', $product_template['qty_available'] ), 
+							sprintf( erp7sync_log_text( 'Stock (On Hand) from product.product: %s' ), $product_template['qty_available'] ), 
 							'api' 
 						);
 					} else {
@@ -7410,7 +7481,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							? floatval( $variant_data['virtual_available'] ) 
 							: 0;
 						$this->logger->info( 
-							sprintf( 'Stock (Available) from product.product: %s', $product_template['qty_available'] ), 
+							sprintf( erp7sync_log_text( 'Stock (Available) from product.product: %s' ), $product_template['qty_available'] ), 
 							'api' 
 						);
 					}
@@ -7419,7 +7490,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$product_template['qty_available'] = max( 0, $product_template['qty_available'] );
 				} else {
 					$this->logger->warning( 
-						sprintf( 'Failed to fetch variant stock: %s', 
+						sprintf( erp7sync_log_text( 'Failed to fetch variant stock: %s' ), 
 							is_wp_error( $variant_result ) ? $variant_result->get_error_message() : 'Unknown error' 
 						), 
 						'api' 
@@ -7429,7 +7500,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 
-		$this->logger->info( 'Successfully fetched product template: ' . $product_template['name'], 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Successfully fetched product template: %s' ), $product_template['name'] ), 'api' );
 
 		return array(
 			'success' => true,
@@ -7460,7 +7531,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		);
 
 		if ( is_wp_error( $warehouse_data ) ) {
-			$this->logger->warning( 'Failed to read warehouses: ' . $warehouse_data->get_error_message(), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Failed to read warehouses: %s' ), $warehouse_data->get_error_message() ), 'api' );
 			return array();
 		}
 
@@ -7484,7 +7555,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$location_ids[] = $location_id;
 			} else {
 				$this->logger->warning(
-					sprintf( 'Warehouse %d has no lot_stock_id', $warehouse_id ),
+					sprintf( erp7sync_log_text( 'Warehouse %d has no lot_stock_id' ), $warehouse_id ),
 					'api'
 				);
 			}
@@ -7493,7 +7564,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$missing_ids = array_diff( $warehouse_ids, $found_ids );
 		foreach ( $missing_ids as $missing_id ) {
 			$this->logger->warning(
-				sprintf( 'Warehouse %d not found in Odoo', $missing_id ),
+				sprintf( erp7sync_log_text( 'Warehouse %d not found in Odoo' ), $missing_id ),
 				'api'
 			);
 		}
@@ -7627,7 +7698,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			array( 'fields' => array( 'id', 'fixed_price', 'pricelist_id', 'product_id' ) ),
 		) );
 		if ( is_wp_error( $search ) || ! is_array( $search ) ) {
-			$this->logger->warning( sprintf( '[Pricelist] Could not search pricelist items for variant %d: %s', $variant_id, is_wp_error( $search ) ? $search->get_error_message() : 'invalid response' ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Pricelist] Could not search pricelist items for variant %d: %s' ), $variant_id, is_wp_error( $search ) ? $search->get_error_message() : 'invalid response' ), 'api' );
 			return;
 		}
 		$price = (float) $price;
@@ -7664,7 +7735,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( ! is_wp_error( $create ) && ! empty( $create ) ) {
 			$this->logger->debug( sprintf( '[Pricelist] Created pricelist item for variant %d, price %.2f, pricelist %d', $variant_id, $price, $pricelist_id ), 'api' );
 		} else {
-			$this->logger->warning( sprintf( '[Pricelist] Failed to create pricelist item for variant %d: %s', $variant_id, is_wp_error( $create ) ? $create->get_error_message() : 'unknown' ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Pricelist] Failed to create pricelist item for variant %d: %s' ), $variant_id, is_wp_error( $create ) ? $create->get_error_message() : 'unknown' ), 'api' );
 		}
 	}
 
@@ -7697,7 +7768,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$pricelist_id = absint( $selected_pricelist );
 		if ( ! $pricelist_id ) {
-			$this->logger->warning( sprintf( 'Invalid pricelist ID in settings: %s', $selected_pricelist ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Invalid pricelist ID in settings: %s' ), $selected_pricelist ), 'api' );
 			return array();
 		}
 
@@ -7718,7 +7789,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 
 			if ( is_wp_error( $search_result ) ) {
-				$this->logger->warning( sprintf( 'Failed to fetch pricelist prices for pricelist %d: %s', $pricelist_id, $search_result->get_error_message() ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Failed to fetch pricelist prices for pricelist %d: %s' ), $pricelist_id, $search_result->get_error_message() ), 'api' );
 				return array();
 			}
 
@@ -7750,7 +7821,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$this->logger->debug( sprintf( 'Fetched %d pricelist prices for %d variants from pricelist %d', count( $prices ), count( $variant_ids ), $pricelist_id ), 'api' );
 			return $prices;
 		} catch ( \Exception $e ) {
-			$this->logger->warning( sprintf( 'Failed to fetch pricelist prices: %s', $e->getMessage() ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Failed to fetch pricelist prices: %s' ), $e->getMessage() ), 'api' );
 		}
 
 		return array();
@@ -7811,7 +7882,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return array|WP_Error
 	 */
 	private function import_order_metered( $order_id ) {
-		$this->logger->info( 'Importing order ID via JSON-2: ' . $order_id, 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Importing order ID via JSON-2: %s' ), $order_id ), 'api' );
 
 		// Get company context for multi-company support.
 		$company_context = $this->get_company_context_for_read();
@@ -7848,7 +7919,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$order_data = $this->call_method( 'sale.order', 'read', array( array( $order_id ), $read_options['fields'] ), $call_options, 0, 'order_import' );
 
 		if ( is_wp_error( $order_data ) ) {
-			$this->logger->error( 'Failed to read sale.order ' . $order_id . ': ' . $order_data->get_error_message(), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to read sale.order %s: %s' ), $order_id, $order_data->get_error_message() ), 'api' );
 			return $order_data;
 		}
 
@@ -7919,12 +7990,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$order_lines = $line_data;
 					} else {
 						$this->logger->warning( 
-							sprintf( 'Failed to read order lines: %s', is_wp_error( $line_data ) ? $line_data->get_error_message() : 'Empty response' ),
+							sprintf( erp7sync_log_text( 'Failed to read order lines: %s' ), is_wp_error( $line_data ) ? $line_data->get_error_message() : 'Empty response' ),
 							'api'
 						);
 					}
 				} else {
-					$this->logger->warning( 'Could not extract line IDs from order_line data', 'api' );
+					$this->logger->warning( erp7sync_log_text( 'Could not extract line IDs from order_line data' ), 'api' );
 				}
 			}
 		}
@@ -8028,7 +8099,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return new WP_Error( 'invalid_order_id', __( 'Invalid order ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		$this->logger->info( 'Queueing sale.order.read for order ID via JSON-2: ' . $order_id, 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Queueing sale.order.read for order ID via JSON-2: %s' ), $order_id ), 'api' );
 
 		// Get company context for multi-company support.
 		$company_context = $this->get_company_context_for_read();
@@ -8095,7 +8166,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return new WP_Error( 'invalid_order_id', __( 'Invalid order ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		$this->logger->info( 'Importing minimal order data for ID: ' . $order_id, 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Importing minimal order data for ID: %s' ), $order_id ), 'api' );
 
 		// Get company context for multi-company support.
 		$company_context = $this->get_company_context_for_read();
@@ -8120,7 +8191,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$order_data = $this->call_method( 'sale.order', 'read', array( array( $order_id ), $read_options['fields'] ), $call_options );
 
 		if ( is_wp_error( $order_data ) ) {
-			$this->logger->error( 'Failed to read minimal sale.order ' . $order_id . ': ' . $order_data->get_error_message(), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to read minimal sale.order %s: %s' ), $order_id, $order_data->get_error_message() ), 'api' );
 			return $order_data;
 		}
 
@@ -8248,7 +8319,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				// Remove duplicates and normalize
 				$order_tags = array_unique( array_map( 'trim', $order_tags ) );
 				
-				$this->logger->info( sprintf( 'Order %d: Found order tags: %s', 
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Found order tags: %s' ), 
 					$order_id, 
 					! empty( $order_tags ) ? implode( ', ', $order_tags ) : 'none'
 				), 'api' );
@@ -8263,7 +8334,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					foreach ( $order_tags as $order_tag ) {
 						$order_tag_lower = strtolower( trim( $order_tag ) );
 						if ( $mapping_tag === $order_tag_lower ) {
-							$this->logger->info( sprintf( 'Order %d: Matched tag "%s" to customer email: %s', 
+							$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Matched tag "%s" to customer email: %s' ), 
 								$order_id, 
 								$mapping['tag'],
 								$mapping['email']
@@ -8288,7 +8359,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( 'all' === $order_single_customer_type ) {
 					// Map all orders
 					$should_map = true;
-					$this->logger->info( sprintf( 'Order %d: Mapping all orders to single customer: %s', 
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Mapping all orders to single customer: %s' ), 
 						$order_id, 
 						$order_single_customer_email
 					), 'api' );
@@ -8297,12 +8368,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$customer_id = $order->get_customer_id();
 					if ( empty( $customer_id ) || $customer_id === 0 ) {
 						$should_map = true;
-						$this->logger->info( sprintf( 'Order %d: Mapping guest order to single customer: %s', 
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Mapping guest order to single customer: %s' ), 
 							$order_id, 
 							$order_single_customer_email
 						), 'api' );
 					} else {
-						$this->logger->info( sprintf( 'Order %d: Skipping single customer mapping (order has registered customer ID: %d)', 
+						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Skipping single customer mapping (order has registered customer ID: %d)' ), 
 							$order_id, 
 							$customer_id
 						), 'api' );
@@ -8313,7 +8384,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					return sanitize_email( $order_single_customer_email );
 				}
 			} else {
-				$this->logger->warning( sprintf( 'Order %d: Single customer mapping enabled but no customer email configured', $order_id ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Single customer mapping enabled but no customer email configured' ), $order_id ), 'api' );
 			}
 		}
 		
@@ -8355,7 +8426,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		if ( $applied && $this->logger ) {
 			$this->logger->info(
-				sprintf( 'WooCommerce #%d: applying %d custom mapped field(s) to product.product', absint( $woo_id ), $applied ),
+				sprintf( erp7sync_log_text( 'WooCommerce #%d: applying %d custom mapped field(s) to product.product' ), absint( $woo_id ), $applied ),
 				'api'
 			);
 		}
@@ -8380,14 +8451,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$attr_options = isset( $attr['options'] ) && is_array( $attr['options'] ) ? $attr['options'] : array();
 
 			if ( empty( $attr_name ) || empty( $attr_options ) ) {
-				$this->logger->warning( sprintf( 'Skipping invalid attribute: name=%s, options=%d', $attr_name, count( $attr_options ) ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Skipping invalid attribute: name=%s, options=%d' ), $attr_name, count( $attr_options ) ), 'api' );
 				continue;
 			}
 
 			// Find or create attribute.
 			$attribute_id = $this->find_or_create_attribute( $attr_name );
 			if ( is_wp_error( $attribute_id ) ) {
-				$this->logger->error( sprintf( 'Failed to find/create attribute "%s": %s', $attr_name, $attribute_id->get_error_message() ), 'api' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Failed to find/create attribute "%s": %s' ), $attr_name, $attribute_id->get_error_message() ), 'api' );
 				continue;
 			}
 
@@ -8401,7 +8472,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 				$value_id = $this->find_or_create_attribute_value( $attribute_id, $option_name );
 				if ( is_wp_error( $value_id ) ) {
-					$this->logger->error( sprintf( 'Failed to find/create attribute value "%s" for attribute "%s": %s', $option_name, $attr_name, $value_id->get_error_message() ), 'api' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Failed to find/create attribute value "%s" for attribute "%s": %s' ), $option_name, $attr_name, $value_id->get_error_message() ), 'api' );
 					continue;
 				}
 
@@ -8418,7 +8489,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						'value_ids'    => array( array( 6, 0, $value_ids ) ),
 					),
 				);
-				$this->logger->info( sprintf( 'Created attribute line for "%s" (ID: %d) with %d values', $attr_name, $attribute_id, count( $value_ids ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Created attribute line for "%s" (ID: %d) with %d values' ), $attr_name, $attribute_id, count( $value_ids ) ), 'api' );
 			}
 		}
 
@@ -8457,7 +8528,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $attribute_id;
 		}
 
-		$this->logger->info( sprintf( 'Created new attribute "%s" (ID: %d)', $attribute_name, $attribute_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Created new attribute "%s" (ID: %d)' ), $attribute_name, $attribute_id ), 'api' );
 		return absint( $attribute_id );
 	}
 
@@ -8502,7 +8573,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $value_id;
 		}
 
-		$this->logger->info( sprintf( 'Created new attribute value "%s" (ID: %d) for attribute %d', $value_name, $value_id, $attribute_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Created new attribute value "%s" (ID: %d) for attribute %d' ), $value_name, $value_id, $attribute_id ), 'api' );
 		return absint( $value_id );
 	}
 
@@ -8601,11 +8672,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 */
 	private function find_variant_by_attributes( $template_id, $variation_attributes, $product_attributes ) {
 		if ( empty( $template_id ) || empty( $variation_attributes ) || empty( $product_attributes ) ) {
-			$this->logger->warning( sprintf( '[Variant] Missing data for attribute matching: template=%d, var_attrs=%d, prod_attrs=%d', $template_id, count( $variation_attributes ), count( $product_attributes ) ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Missing data for attribute matching: template=%d, var_attrs=%d, prod_attrs=%d' ), $template_id, count( $variation_attributes ), count( $product_attributes ) ), 'api' );
 			return null;
 		}
 
-		$this->logger->info( sprintf( '[Variant] Starting attribute matching for template %d. WC attributes: %s', $template_id, json_encode( $variation_attributes ) ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Starting attribute matching for template %d. WC attributes: %s' ), $template_id, json_encode( $variation_attributes ) ), 'api' );
 
 		// Get all variants for this template.
 		$domain = array( array( 'product_tmpl_id', '=', absint( $template_id ) ) );
@@ -8629,23 +8700,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// After creating a new template, Odoo may not yet expose variants via search; get them from the template.
 		if ( ( is_wp_error( $all_variant_ids ) || empty( $all_variant_ids ) ) && ! empty( $template_id ) ) {
-			$this->logger->info( sprintf( '[Variant] No variants from search for template %d, reading template product_variant_ids', $template_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Variant] No variants from search for template %d, reading template product_variant_ids' ), $template_id ), 'api' );
 			$template_read = $this->call_method( 'product.template', 'read', array(
 				array( absint( $template_id ) ),
 				array( 'fields' => array( 'product_variant_ids' ) ),
 			) );
 			if ( ! is_wp_error( $template_read ) && ! empty( $template_read[0]['product_variant_ids'] ) ) {
 				$all_variant_ids = $template_read[0]['product_variant_ids'];
-				$this->logger->info( sprintf( '[Variant] Got %d variant ID(s) from template %d', count( $all_variant_ids ), $template_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Got %d variant ID(s) from template %d' ), count( $all_variant_ids ), $template_id ), 'api' );
 			}
 		}
 
 		if ( is_wp_error( $all_variant_ids ) || empty( $all_variant_ids ) ) {
-			$this->logger->warning( sprintf( '[Variant] No variants found for template %d', $template_id ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] No variants found for template %d' ), $template_id ), 'api' );
 			return null;
 		}
 
-		$this->logger->info( sprintf( '[Variant] Found %d variants for template %d', count( $all_variant_ids ), $template_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Found %d variants for template %d' ), count( $all_variant_ids ), $template_id ), 'api' );
 
 		// Read variants with their attribute value IDs.
 		$variants = $this->search_read(
@@ -8656,7 +8727,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		);
 
 		if ( is_wp_error( $variants ) || empty( $variants ) ) {
-			$this->logger->warning( sprintf( '[Variant] Failed to read variants for template %d', $template_id ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Failed to read variants for template %d' ), $template_id ), 'api' );
 			return null;
 		}
 
@@ -8672,7 +8743,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// array_values(): a gapped array JSON-encodes as an object, which Odoo rejects.
 		$all_template_value_ids = array_values( array_unique( $all_template_value_ids ) );
 		
-		$this->logger->info( sprintf( '[Variant] Collected %d unique product.template.attribute.value IDs: %s', count( $all_template_value_ids ), implode( ', ', $all_template_value_ids ) ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Collected %d unique product.template.attribute.value IDs: %s' ), count( $all_template_value_ids ), implode( ', ', $all_template_value_ids ) ), 'api' );
 
 		// Read product.template.attribute.value records to get their names.
 		$template_value_map = array(); // Maps template value ID => name (lowercase).
@@ -8694,11 +8765,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$tv_name = trim( $tv['name'] );
 						$template_value_map[ $tv_id ] = strtolower( $tv_name );
 						$template_value_names[ $tv_id ] = $tv_name;
-						$this->logger->info( sprintf( '[Variant] Template value ID %d = "%s"', $tv_id, $tv_name ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Template value ID %d = "%s"' ), $tv_id, $tv_name ), 'api' );
 					}
 				}
 			} else {
-				$this->logger->warning( sprintf( '[Variant] Failed to read product.template.attribute.value records. Error: %s', is_wp_error( $template_values ) ? $template_values->get_error_message() : 'Unknown' ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Failed to read product.template.attribute.value records. Error: %s' ), is_wp_error( $template_values ) ? $template_values->get_error_message() : 'Unknown' ), 'api' );
 			}
 		}
 
@@ -8710,7 +8781,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$wc_attr_value_clean = is_string( $wc_attr_value ) ? strtolower( trim( $wc_attr_value ) ) : '';
 			$wc_attr_value_original = is_string( $wc_attr_value ) ? trim( $wc_attr_value ) : '';
 
-			$this->logger->info( sprintf( '[Variant] Mapping WC attr: name="%s" (clean="%s"), value="%s" (clean="%s")', $wc_attr_name, $wc_attr_name_clean, $wc_attr_value_original, $wc_attr_value_clean ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Mapping WC attr: name="%s" (clean="%s"), value="%s" (clean="%s")' ), $wc_attr_name, $wc_attr_name_clean, $wc_attr_value_original, $wc_attr_value_clean ), 'api' );
 
 			// Try to get term name from slug if it's a term slug.
 			$term_name = null;
@@ -8723,7 +8794,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$term = get_term_by( 'slug', $wc_attr_value_original, $attr_slug );
 					if ( $term && ! is_wp_error( $term ) ) {
 						$term_name = $term->name;
-						$this->logger->info( sprintf( '[Variant] Found term name "%s" for slug "%s"', $term_name, $wc_attr_value_original ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Found term name "%s" for slug "%s"' ), $term_name, $wc_attr_value_original ), 'api' );
 					}
 					break;
 				}
@@ -8745,7 +8816,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					if ( strtolower( $search_value ) === $template_value_name ) {
 						$matched_template_value_id = $template_value_id;
 						$original_name = isset( $template_value_names[ $template_value_id ] ) ? $template_value_names[ $template_value_id ] : $template_value_name;
-						$this->logger->info( sprintf( '[Variant] ✓ Matched template value ID %d (name="%s") to WC value "%s"', $template_value_id, $original_name, $search_value ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] ✓ Matched template value ID %d (name="%s") to WC value "%s"' ), $template_value_id, $original_name, $search_value ), 'api' );
 						break 2;
 					}
 				}
@@ -8758,16 +8829,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				foreach ( $template_value_names as $id => $name ) {
 					$available_names[] = sprintf( '%d:"%s"', $id, $name );
 				}
-				$this->logger->warning( sprintf( '[Variant] Could not match WC attr "%s" = "%s" to any template value. Searched: %s. Available template values: %s', $wc_attr_name_clean, $wc_attr_value_original, implode( ', ', $search_values ), implode( ', ', $available_names ) ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Could not match WC attr "%s" = "%s" to any template value. Searched: %s. Available template values: %s' ), $wc_attr_name_clean, $wc_attr_value_original, implode( ', ', $search_values ), implode( ', ', $available_names ) ), 'api' );
 			}
 		}
 
 		if ( empty( $expected_value_ids ) ) {
-			$this->logger->warning( sprintf( '[Variant] Could not map WooCommerce attributes to Odoo value IDs for template %d. WC attrs: %s', $template_id, json_encode( $variation_attributes ) ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Could not map WooCommerce attributes to Odoo value IDs for template %d. WC attrs: %s' ), $template_id, json_encode( $variation_attributes ) ), 'api' );
 			return null;
 		}
 
-		$this->logger->info( sprintf( '[Variant] Expected value IDs: %s', implode( ', ', $expected_value_ids ) ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Expected value IDs: %s' ), implode( ', ', $expected_value_ids ) ), 'api' );
 
 		// Sort for comparison (case-insensitive matching).
 		sort( $expected_value_ids );
@@ -8781,7 +8852,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				: array();
 
 			if ( empty( $variant_value_ids ) ) {
-				$this->logger->info( sprintf( '[Variant] Variant %d (%s) has no attribute value IDs', $variant_id, $variant_display_name ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Variant %d (%s) has no attribute value IDs' ), $variant_id, $variant_display_name ), 'api' );
 				continue;
 			}
 
@@ -8789,7 +8860,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$variant_value_ids_sorted = array_map( 'absint', $variant_value_ids );
 			sort( $variant_value_ids_sorted );
 
-			$this->logger->info( sprintf( '[Variant] Checking variant %d (%s): value IDs=%s', $variant_id, $variant_display_name, implode( ', ', $variant_value_ids_sorted ) ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Checking variant %d (%s): value IDs=%s' ), $variant_id, $variant_display_name, implode( ', ', $variant_value_ids_sorted ) ), 'api' );
 
 			// Compare arrays (both should have same length and same values).
 			if ( count( $expected_value_ids ) === count( $variant_value_ids_sorted ) ) {
@@ -8803,13 +8874,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 				if ( $match ) {
 					$matched_id = absint( $variant['id'] );
-					$this->logger->info( sprintf( '[Variant] ✓ Matched variant %d (%s) by attributes (value IDs: %s)', $matched_id, $variant_display_name, implode( ',', $expected_value_ids ) ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( '[Variant] ✓ Matched variant %d (%s) by attributes (value IDs: %s)' ), $matched_id, $variant_display_name, implode( ',', $expected_value_ids ) ), 'api' );
 					return $matched_id;
 				}
 			}
 		}
 
-		$this->logger->warning( sprintf( '[Variant] No matching variant found. Expected IDs: %s. Checked %d variants.', implode( ', ', $expected_value_ids ), count( $variants ) ), 'api' );
+		$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] No matching variant found. Expected IDs: %s. Checked %d variants.' ), implode( ', ', $expected_value_ids ), count( $variants ) ), 'api' );
 		return null;
 	}
 
@@ -8825,12 +8896,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$warehouse_id = $unified_settings['warehouse'] ?? '';
 		
 		$this->logger->info( 
-			sprintf( '[Warehouse] Setting value: %s', $warehouse_id ? $warehouse_id : 'not set' ), 
+			sprintf( erp7sync_log_text( '[Warehouse] Setting value: %s' ), $warehouse_id ? $warehouse_id : 'not set' ), 
 			'product' 
 		);
 		
 		if ( empty( $warehouse_id ) ) {
-			$this->logger->info( '[Warehouse] No warehouse setting found, trying to get default warehouse', 'product' );
+			$this->logger->info( erp7sync_log_text( '[Warehouse] No warehouse setting found, trying to get default warehouse' ), 'product' );
 			
 			// Try to get first available warehouse.
 			$warehouses_result = $this->get_warehouses();
@@ -8839,17 +8910,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( isset( $first_warehouse['stock_location'] ) && isset( $first_warehouse['stock_location']['id'] ) ) {
 					$location_id = absint( $first_warehouse['stock_location']['id'] );
 					$this->logger->info( 
-						sprintf( '[Warehouse] Using default warehouse location ID: %d', $location_id ), 
+						sprintf( erp7sync_log_text( '[Warehouse] Using default warehouse location ID: %d' ), $location_id ), 
 						'product' 
 					);
 					return $location_id;
 				}
 			}
-			$this->logger->warning( '[Warehouse] Could not find default warehouse location', 'product' );
+			$this->logger->warning( erp7sync_log_text( '[Warehouse] Could not find default warehouse location' ), 'product' );
 			return false;
 		}
 
-		$this->logger->info( sprintf( '[Warehouse] Fetching location for warehouse ID: %s', $warehouse_id ), 'product' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Warehouse] Fetching location for warehouse ID: %s' ), $warehouse_id ), 'product' );
 
 		// Get warehouse details to extract stock location.
 		$warehouse_data = $this->search_read( 
@@ -8861,14 +8932,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		if ( is_wp_error( $warehouse_data ) ) {
 			$this->logger->error( 
-				sprintf( '[Warehouse] Error fetching warehouse %d: %s', $warehouse_id, $warehouse_data->get_error_message() ), 
+				sprintf( erp7sync_log_text( '[Warehouse] Error fetching warehouse %d: %s' ), $warehouse_id, $warehouse_data->get_error_message() ), 
 				'product' 
 			);
 			return false;
 		}
 
 		if ( empty( $warehouse_data ) ) {
-			$this->logger->warning( sprintf( '[Warehouse] Warehouse %d not found in Odoo', $warehouse_id ), 'product' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Warehouse] Warehouse %d not found in Odoo' ), $warehouse_id ), 'product' );
 			return false;
 		}
 
@@ -8878,13 +8949,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				: absint( $warehouse_data[0]['lot_stock_id'] );
 			
 			$this->logger->info( 
-				sprintf( '[Warehouse] Found location ID %d from warehouse %d', $location_id, $warehouse_id ), 
+				sprintf( erp7sync_log_text( '[Warehouse] Found location ID %d from warehouse %d' ), $location_id, $warehouse_id ), 
 				'product' 
 			);
 			return $location_id;
 		}
 
-		$this->logger->warning( sprintf( '[Warehouse] Warehouse %d has no lot_stock_id', $warehouse_id ), 'product' );
+		$this->logger->warning( sprintf( erp7sync_log_text( '[Warehouse] Warehouse %d has no lot_stock_id' ), $warehouse_id ), 'product' );
 		return false;
 	}
 
@@ -9006,7 +9077,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		$known = function_exists( 'erp7sync_get_odoo_fields' ) ? erp7sync_get_odoo_fields( $model ) : array();
 		if ( empty( $known ) ) {
-			$this->logger->warning( sprintf( 'Field mapping: the %s field list is unavailable, so mapped fields are not read on this import.', $model ), 'product-import' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Field mapping: the %s field list is unavailable, so mapped fields are not read on this import.' ), $model ), 'product-import' );
 			return array();
 		}
 		return array_values( array_intersect( $wanted, array_keys( $known ) ) );
@@ -9146,7 +9217,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 		if ( empty( $data ) ) {
-			$this->logger->warning( sprintf( '[Image] Could not read featured image (attachment %d) for product %d; skipping image export.', $attachment_id, $product->get_id() ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Image] Could not read featured image (attachment %d) for product %d; skipping image export.' ), $attachment_id, $product->get_id() ), 'api' );
 			return new WP_Error(
 				'image_unreadable',
 				sprintf( 'Could not read featured image (attachment %d) for product %d', $attachment_id, $product->get_id() )
@@ -9157,7 +9228,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$max  = max( 1024, (int) apply_filters( 'erp7sync_product_export_image_max_bytes', 4 * 1024 * 1024 ) );
 		if ( strlen( $data ) > $max ) {
 			$this->logger->warning(
-				sprintf( '[Image] Featured image (attachment %d) for product %d is still too large after resize (%d bytes); skipping.', $attachment_id, $product->get_id(), strlen( $data ) ),
+				sprintf( erp7sync_log_text( '[Image] Featured image (attachment %d) for product %d is still too large after resize (%d bytes); skipping.' ), $attachment_id, $product->get_id(), strlen( $data ) ),
 				'api'
 			);
 			return true;
@@ -9165,11 +9236,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$write = $this->update_record( 'product.template', $template_id, array( 'image_1920' => base64_encode( $data ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Odoo expects base64 image payloads.
 		if ( is_wp_error( $write ) ) {
-			$this->logger->warning( sprintf( '[Image] Failed to set image on template %d: %s', $template_id, $write->get_error_message() ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Image] Failed to set image on template %d: %s' ), $template_id, $write->get_error_message() ), 'api' );
 			return $write;
 		}
 		update_post_meta( $product->get_id(), $exported_meta_key, $attachment_id );
-		$this->logger->info( sprintf( '[Image] Exported featured image (attachment %d) to template %d.', $attachment_id, $template_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Image] Exported featured image (attachment %d) to template %d.' ), $attachment_id, $template_id ), 'api' );
 		return true;
 	}
 
@@ -9196,7 +9267,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$exists = $this->search_records( 'product.template', array( array( 'id', '=', $stored_template_id ) ), 1 );
 			if ( ! is_wp_error( $exists ) && ! empty( $exists ) ) {
 				$template_id = $stored_template_id;
-				$this->logger->info( sprintf( 'Using existing Odoo template ID %d (from _odoo_product_id) for product %d', $template_id, $product->get_id() ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Using existing Odoo template ID %d (from _odoo_product_id) for product %d' ), $template_id, $product->get_id() ), 'api' );
 			}
 		}
 		if ( ! $template_id && ! empty( $sku ) ) {
@@ -9264,7 +9335,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Add is_storable flag for Odoo 19+ when product manages stock
 		if ( $manage_stock && $product_type === 'consu' ) {
 			$vals['is_storable'] = true;
-			$this->logger->info( sprintf( '[Stock] Product %d manages stock - setting is_storable=true', $product->get_id() ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Product %d manages stock - setting is_storable=true' ), $product->get_id() ), 'api' );
 		}
 
 		if ( ! empty( $product_data['description'] ) ) {
@@ -9278,17 +9349,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( isset( $product_data['is_variable'] ) && $product_data['is_variable'] && ! empty( $product_data['attributes'] ) ) {
 			$attribute_line_ids = $this->build_attribute_line_ids( $product_data['attributes'] );
 			if ( is_wp_error( $attribute_line_ids ) ) {
-				$this->logger->error( sprintf( 'Failed to build attribute_line_ids: %s', $attribute_line_ids->get_error_message() ), 'api' );
+				$this->logger->error( sprintf( erp7sync_log_text( 'Failed to build attribute_line_ids: %s' ), $attribute_line_ids->get_error_message() ), 'api' );
 			} elseif ( ! empty( $attribute_line_ids ) ) {
 				$vals['attribute_line_ids'] = $attribute_line_ids;
-				$this->logger->info( sprintf( 'Adding %d attribute line(s) to template', count( $attribute_line_ids ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Adding %d attribute line(s) to template' ), count( $attribute_line_ids ) ), 'api' );
 				
 				// Add is_storable for variable products so stock can be managed.
 				if ( $manage_stock ) {
 					$vals['is_storable'] = true;
 				}
 			} else {
-				$this->logger->warning( 'No attribute_line_ids built from attributes data', 'api' );
+				$this->logger->warning( erp7sync_log_text( 'No attribute_line_ids built from attributes data' ), 'api' );
 			}
 		}
 
@@ -9299,10 +9370,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( isset( $product_data['is_variable'] ) && $product_data['is_variable'] && ! empty( $product_data['variations'] ) ) {
 			if ( $template_id ) {
 				unset( $vals['list_price'] );
-				$this->logger->info( sprintf( '[Template] Variable product %d: existing template %d — leaving template list_price untouched to preserve unmatched variant prices', $product->get_id(), $template_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Template] Variable product %d: existing template %d — leaving template list_price untouched to preserve unmatched variant prices' ), $product->get_id(), $template_id ), 'api' );
 			} else {
 				$vals['list_price'] = 1.0;
-				$this->logger->info( sprintf( '[Template] Variable product %d: template list_price set to 1.0; variant prices will be set on product.product', $product->get_id() ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Template] Variable product %d: template list_price set to 1.0; variant prices will be set on product.product' ), $product->get_id() ), 'api' );
 			}
 		}
 
@@ -9321,7 +9392,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 			if ( $erp7sync_applied ) {
 				$this->logger->info(
-					sprintf( 'Product %d: applying %d custom mapped field(s) to product.template', $product->get_id(), $erp7sync_applied ),
+					sprintf( erp7sync_log_text( 'Product %d: applying %d custom mapped field(s) to product.template' ), $product->get_id(), $erp7sync_applied ),
 					'api'
 				);
 			}
@@ -9334,7 +9405,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// Only new templates get attribute_line_ids; existing templates keep their current attributes.
 			if ( isset( $vals['attribute_line_ids'] ) ) {
 				unset( $vals['attribute_line_ids'] );
-				$this->logger->info( sprintf( 'Template %d: skipping attribute_line_ids on update to avoid duplicate variants', $template_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Template %d: skipping attribute_line_ids on update to avoid duplicate variants' ), $template_id ), 'api' );
 			}
 			// The price of a product Odoo already has is only changed when the
 			// shop has asked for that. Creation is unaffected: a product being
@@ -9343,7 +9414,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				&& function_exists( 'erp7sync_export_updates_existing_price' )
 				&& ! erp7sync_export_updates_existing_price() ) {
 				unset( $vals['list_price'] );
-				$this->logger->info( sprintf( 'Template %d: price left as Odoo has it — "Update price on existing products" is off', $template_id ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Template %d: price left as Odoo has it — "Update price on existing products" is off' ), $template_id ), 'api' );
 			}
 			$write = $this->update_record( 'product.template', $template_id, $vals );
 			if ( is_wp_error( $write ) ) {
@@ -9355,7 +9426,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				return $template_id;
 			}
 			$template_was_created = true;
-			$this->logger->info( sprintf( 'Created template %d with %d attribute line(s)', $template_id, isset( $vals['attribute_line_ids'] ) ? count( $vals['attribute_line_ids'] ) : 0 ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Created template %d with %d attribute line(s)' ), $template_id, isset( $vals['attribute_line_ids'] ) ? count( $vals['attribute_line_ids'] ) : 0 ), 'api' );
 		}
 
 		$result = array(
@@ -9375,7 +9446,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Handle variable products with variations.
 		if ( isset( $product_data['is_variable'] ) && $product_data['is_variable'] && ! empty( $product_data['variations'] ) ) {
 			$variation_results = array();
-			$this->logger->info( sprintf( '[Variant] Processing %d variations for template %d', count( $product_data['variations'] ), $template_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Processing %d variations for template %d' ), count( $product_data['variations'] ), $template_id ), 'api' );
 
 			// Get product attributes for attribute-based matching.
 			$product_attributes = isset( $product_data['attributes'] ) && is_array( $product_data['attributes'] ) ? $product_data['attributes'] : array();
@@ -9386,11 +9457,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$variation_attributes = isset( $variation_data['attributes'] ) && is_array( $variation_data['attributes'] ) ? $variation_data['attributes'] : array();
 				
 				if ( empty( $variation_sku ) ) {
-					$this->logger->warning( sprintf( '[Variant] Skipping variation %d - no SKU', $woo_variation_id ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Skipping variation %d - no SKU' ), $woo_variation_id ), 'api' );
 					continue;
 				}
 
-				$this->logger->info( sprintf( '[Variant] Looking for variant: template=%d, SKU="%s"', $template_id, $variation_sku ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Looking for variant: template=%d, SKU="%s"' ), $template_id, $variation_sku ), 'api' );
 				
 				$variation_id = null;
 
@@ -9402,7 +9473,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$actual_tmpl = is_array( $variant_check[0]['product_tmpl_id'] ) ? absint( $variant_check[0]['product_tmpl_id'][0] ) : absint( $variant_check[0]['product_tmpl_id'] );
 						if ( $actual_tmpl === $template_id ) {
 							$variation_id = $stored_variant_id;
-							$this->logger->info( sprintf( '[Variant] Using existing Odoo variant ID %d (from _odoo_variation_id)', $variation_id ), 'api' );
+							$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Using existing Odoo variant ID %d (from _odoo_variation_id)' ), $variation_id ), 'api' );
 						}
 					}
 				}
@@ -9410,24 +9481,24 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					// Step 1: Try to find variant by SKU first (for existing variants that already have SKU).
 					$variation_id = $this->find_product_variant_id_by_template_and_sku( $template_id, $variation_sku );
 					if ( $variation_id ) {
-						$this->logger->info( sprintf( '[Variant] Found variant %d by SKU', $variation_id ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Found variant %d by SKU' ), $variation_id ), 'api' );
 					}
 				}
 				if ( ! $variation_id ) {
 					// Step 2: Variants are auto-generated by Odoo from attributes.
 					// Match by attribute combinations instead of SKU.
-					$this->logger->info( sprintf( '[Variant] Not found by SKU, matching by attributes for template %d', $template_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Not found by SKU, matching by attributes for template %d' ), $template_id ), 'api' );
 					
 					if ( ! empty( $variation_attributes ) && ! empty( $product_attributes ) ) {
 						$variation_id = $this->find_variant_by_attributes( $template_id, $variation_attributes, $product_attributes );
 						
 						if ( $variation_id ) {
-							$this->logger->info( sprintf( '[Variant] Matched variant %d by attributes', $variation_id ), 'api' );
+							$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Matched variant %d by attributes' ), $variation_id ), 'api' );
 						} else {
-							$this->logger->warning( sprintf( '[Variant] Could not match variant by attributes for SKU %s (woo_id: %d)', $variation_sku, $woo_variation_id ), 'api' );
+							$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Could not match variant by attributes for SKU %s (woo_id: %d)' ), $variation_sku, $woo_variation_id ), 'api' );
 						}
 					} else {
-						$this->logger->warning( sprintf( '[Variant] Missing attributes for variation %d - cannot match by attributes', $woo_variation_id ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Missing attributes for variation %d - cannot match by attributes' ), $woo_variation_id ), 'api' );
 					}
 				}
 				
@@ -9472,15 +9543,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					// Apply SKU to the configured mapping field (default_code or barcode).
 					$variant_update_data[ $sku_field ] = $variation_sku;
 					
-					$this->logger->info( sprintf( '[Variant] Updating variant %d: SKU "%s", lst_price %.2f (from WC variation %d)', $variation_id, $variation_sku, $variant_price, $woo_variation_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Updating variant %d: SKU "%s", lst_price %.2f (from WC variation %d)' ), $variation_id, $variation_sku, $variant_price, $woo_variation_id ), 'api' );
 					
 					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					
 					if ( is_wp_error( $update_result ) ) {
-						$this->logger->warning( sprintf( '[Variant] Failed to update variant %d: %s', $variation_id, $update_result->get_error_message() ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Failed to update variant %d: %s' ), $variation_id, $update_result->get_error_message() ), 'api' );
 					} else {
-						$this->logger->info( sprintf( '[Variant] Updated variant %d with SKU (woo_id: %d, field: %s)', $variation_id, $woo_variation_id, $sku_field ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Updated variant %d with SKU (woo_id: %d, field: %s)' ), $variation_id, $woo_variation_id, $sku_field ), 'api' );
 						// The pricelist price is the one Odoo charges, so it is held back
 						// whenever lst_price is: "Update price on existing products" off.
 						if ( $erp7sync_variation_has_price && $variant_price > 0 ) {
@@ -9493,15 +9564,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						'variant_id' => absint( $variation_id ),
 					);
 				} else {
-					$this->logger->warning( sprintf( '[Variant] Could not find or match variant for SKU %s (woo_id: %d)', $variation_sku, $woo_variation_id ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Could not find or match variant for SKU %s (woo_id: %d)' ), $variation_sku, $woo_variation_id ), 'api' );
 				}
 			}
 
-			$this->logger->info( sprintf( '[Variant] Found %d/%d variants for template %d', count( $variation_results ), count( $product_data['variations'] ), $template_id ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Found %d/%d variants for template %d' ), count( $variation_results ), count( $product_data['variations'] ), $template_id ), 'api' );
 
 			// When we just created the template, Odoo variants may not have been findable in the first pass; retry so SKU/price/stock are synced.
 			if ( $template_was_created && count( $variation_results ) < count( $product_data['variations'] ) ) {
-				$this->logger->info( sprintf( '[Variant] New template: retrying variant match for %d unmatched variation(s)', count( $product_data['variations'] ) - count( $variation_results ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Variant] New template: retrying variant match for %d unmatched variation(s)' ), count( $product_data['variations'] ) - count( $variation_results ) ), 'api' );
 				$matched_woo_ids = array();
 				foreach ( $variation_results as $vr ) {
 					if ( isset( $vr['woo_id'] ) ) {
@@ -9557,7 +9628,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					if ( ! is_wp_error( $update_result ) ) {
-						$this->logger->info( sprintf( '[Variant] Retry: updated variant %d with SKU "%s" and lst_price %.2f', $variation_id, $variation_sku, $variant_price ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Retry: updated variant %d with SKU "%s" and lst_price %.2f' ), $variation_id, $variation_sku, $variant_price ), 'api' );
 						// The pricelist price is the one Odoo charges, so it is held back
 						// whenever lst_price is: "Update price on existing products" off.
 						if ( $erp7sync_variation_has_price && $variant_price > 0 ) {
@@ -9572,7 +9643,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// When we have no or only partial variant matches (e.g. attribute matching failed), sync by index so Internal Reference, Sales Price, and stock are set.
 			$need_by_index = $template_was_created && count( $variation_results ) < count( $product_data['variations'] ) && ! empty( $product_data['variations'] );
 			if ( $need_by_index ) {
-				$this->logger->info( sprintf( '[Variant] New template: %d/%d matched; syncing remaining by index', count( $variation_results ), count( $product_data['variations'] ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Variant] New template: %d/%d matched; syncing remaining by index' ), count( $variation_results ), count( $product_data['variations'] ) ), 'api' );
 				$template_read = $this->call_method( 'product.template', 'read', array(
 					array( absint( $template_id ) ),
 					array( 'fields' => array( 'product_variant_ids' ) ),
@@ -9648,7 +9719,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
-								$this->logger->info( sprintf( '[Variant] By-index: variant %d → SKU "%s", lst_price %s (woo_id %d)', $odoo_variant_id, $variation_sku, $variation_price, $woo_variation_id ), 'api' );
+								$this->logger->info( sprintf( erp7sync_log_text( '[Variant] By-index: variant %d → SKU "%s", lst_price %s (woo_id %d)' ), $odoo_variant_id, $variation_sku, $variation_price, $woo_variation_id ), 'api' );
 								// The pricelist price is the one Odoo charges, so it is held back
 								// whenever lst_price is: "Update price on existing products" off.
 								if ( $erp7sync_variation_has_price && $variation_price > 0 ) {
@@ -9656,7 +9727,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 								}
 								$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => $odoo_variant_id );
 							} else {
-								$this->logger->warning( sprintf( '[Variant] By-index: failed to update variant %d: %s', $odoo_variant_id, $update_result->get_error_message() ), 'api' );
+								$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] By-index: failed to update variant %d: %s' ), $odoo_variant_id, $update_result->get_error_message() ), 'api' );
 							}
 						}
 						$result['variations'] = $variation_results;
@@ -9704,7 +9775,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
-								$this->logger->info( sprintf( '[Variant] By-index: variant %d → SKU "%s", lst_price %.2f', $odoo_variant_id, $variation_sku, $variation_price ), 'api' );
+								$this->logger->info( sprintf( erp7sync_log_text( '[Variant] By-index: variant %d → SKU "%s", lst_price %.2f' ), $odoo_variant_id, $variation_sku, $variation_price ), 'api' );
 								// The pricelist price is the one Odoo charges, so it is held back
 								// whenever lst_price is: "Update price on existing products" off.
 								if ( $erp7sync_variation_has_price && $variation_price > 0 ) {
@@ -9712,15 +9783,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 								}
 								$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => $odoo_variant_id );
 							} else {
-								$this->logger->warning( sprintf( '[Variant] By-index: failed to update variant %d: %s', $odoo_variant_id, $update_result->get_error_message() ), 'api' );
+								$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] By-index: failed to update variant %d: %s' ), $odoo_variant_id, $update_result->get_error_message() ), 'api' );
 							}
 						}
 						$result['variations'] = $variation_results;
 					} else {
-						$this->logger->warning( sprintf( '[Variant] By-index: Odoo has %d variants (%d remaining), WC has %d unmatched - cannot sync by index', count( $odoo_variant_ids ), $remaining_count, $unmatched_wc_count ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] By-index: Odoo has %d variants (%d remaining), WC has %d unmatched - cannot sync by index' ), count( $odoo_variant_ids ), $remaining_count, $unmatched_wc_count ), 'api' );
 					}
 				} else {
-					$this->logger->warning( '[Variant] By-index: could not read template product_variant_ids', 'api' );
+					$this->logger->warning( erp7sync_log_text( '[Variant] By-index: could not read template product_variant_ids' ), 'api' );
 				}
 			}
 
@@ -9754,7 +9825,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$variant_ids = $this->search_records( 'product.product', $domain, 1 );
 				if ( ! is_wp_error( $variant_ids ) && ! empty( $variant_ids ) ) {
 					$variant_id = absint( $variant_ids[0] );
-					$this->logger->info( sprintf( 'Found variant %d for template %d (by template search)', $variant_id, $template_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Found variant %d for template %d (by template search)' ), $variant_id, $template_id ), 'api' );
 				}
 			}
 			
@@ -9780,7 +9851,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					&& function_exists( 'erp7sync_export_updates_existing_price' )
 					&& ! erp7sync_export_updates_existing_price() ) {
 					$erp7sync_has_price = false;
-					$this->logger->info( sprintf( 'Product %d: price left as Odoo has it — "Update price on existing products" is off', $product->get_id() ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Product %d: price left as Odoo has it — "Update price on existing products" is off' ), $product->get_id() ), 'api' );
 				}
 				$simple_price       = $erp7sync_has_price ? erp7sync_effective_export_price( $product_data ) : 0;
 				$variant_update_data = array(
@@ -9793,12 +9864,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				
 				$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $product_data['variant_custom_fields'] ?? null, $product->get_id() );
 				$this->update_record( 'product.product', $variant_id, $variant_update_data );
-				$this->logger->info( sprintf( 'Updated variant %d for product %d', $variant_id, $product->get_id() ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Updated variant %d for product %d' ), $variant_id, $product->get_id() ), 'api' );
 				if ( $simple_price > 0 ) {
 					$this->update_variant_pricelist_item( $variant_id, $simple_price );
 				}
 			} else {
-				$this->logger->warning( sprintf( 'Could not find variant for template %d, SKU %s', $template_id, $sku ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Could not find variant for template %d, SKU %s' ), $template_id, $sku ), 'api' );
 			}
 			$result['variant_id'] = $variant_id;
 		}
@@ -9810,7 +9881,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		
 		$this->logger->info( 
 			sprintf( 
-				'[Stock] Product %d: manage=%s, qty=%s, variant=%s, template=%s', 
+				erp7sync_log_text( '[Stock] Product %d: manage=%s, qty=%s, variant=%s, template=%s' ), 
 				$product->get_id(), 
 				$manage_stock ? 'yes' : 'no',
 				$stock_quantity !== null ? $stock_quantity : 'N/A',
@@ -9834,7 +9905,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$erp7sync_stock_result = $this->update_product_stock( $variation_result['variant_id'], $var_stock, $template_id );
 							// Said when it did not land, rather than reported as synced.
 							if ( is_wp_error( $erp7sync_stock_result ) ) {
-								$this->logger->warning( sprintf( '[Stock] Variation %1$d: stock %2$d was not written to Odoo — %3$s', (int) $var_data['woo_id'], $var_stock, $erp7sync_stock_result->get_error_message() ), 'product' );
+								$this->logger->warning( sprintf( erp7sync_log_text( '[Stock] Variation %1$d: stock %2$d was not written to Odoo — %3$s' ), (int) $var_data['woo_id'], $var_stock, $erp7sync_stock_result->get_error_message() ), 'product' );
 							}
 						} else {
 							// Sync 0 when variation manages stock but qty not set, so Odoo reflects WC
@@ -9850,12 +9921,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// Simple products: update stock
 			$this->update_product_stock( $variant_id, $stock_quantity, $template_id );
 		} elseif ( $manage_stock && $stock_quantity !== null && ! $variant_id ) {
-			$this->logger->warning( sprintf( '[Stock] No variant ID for product %d', $product->get_id() ), 'product' );
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Stock] No variant ID for product %d' ), $product->get_id() ), 'product' );
 		}
 
 		// When a new product was just created in Odoo, ensure price and inventory are synced.
 		if ( $template_was_created ) {
-			$this->logger->info( sprintf( '[New product] Template %d was created in Odoo - ensuring price and inventory are synced', $template_id ), 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[New product] Template %d was created in Odoo - ensuring price and inventory are synced' ), $template_id ), 'product' );
 			// Price is already set in template/variant create and variant update above.
 			// For storable products, ensure Odoo has a stock quant even if WC did not send stock (e.g. manage_stock off or qty 0).
 			if ( $product_type === 'consu' && ( $manage_stock || ! empty( $vals['is_storable'] ) ) ) {
@@ -9896,16 +9967,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 */
 	private function update_product_stock( $product_variant_id, $stock_quantity, $template_id = null ) {
 		if ( empty( $product_variant_id ) ) {
-			$this->logger->warning( '[Stock] Variant ID empty, skipping', 'product' );
+			$this->logger->warning( erp7sync_log_text( '[Stock] Variant ID empty, skipping' ), 'product' );
 			return false;
 		}
 
-		$this->logger->info( sprintf( '[Stock] Updating variant %d to qty %d', $product_variant_id, $stock_quantity ), 'product' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Updating variant %d to qty %d' ), $product_variant_id, $stock_quantity ), 'product' );
 
 		$location_id = $this->get_default_stock_location_id();
 		if ( ! $location_id ) {
-			$this->logger->error( '[Stock] No location ID found. Configure warehouse in settings.', 'product' );
-			return new WP_Error( 'no_location', 'Stock location not configured' );
+			$this->logger->error( erp7sync_log_text( '[Stock] No location ID found. Configure warehouse in settings.' ), 'product' );
+			return new WP_Error( 'no_location', __( 'Stock location not configured', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
 		$qty = max( 0, absint( $stock_quantity ) );
@@ -9922,7 +9993,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		);
 
 		if ( is_wp_error( $existing_quants ) ) {
-			$this->logger->error( sprintf( '[Stock] Search error: %s', $existing_quants->get_error_message() ), 'product' );
+			$this->logger->error( sprintf( erp7sync_log_text( '[Stock] Search error: %s' ), $existing_quants->get_error_message() ), 'product' );
 			return $existing_quants;
 		}
 
@@ -9936,22 +10007,22 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// Try direct quantity write first (some Odoo/API setups allow it and it updates on-hand immediately).
 			$result = $this->update_record( 'stock.quant', $quant_id, array( 'quantity' => $qty ) );
 			if ( ! is_wp_error( $result ) ) {
-				$this->logger->info( sprintf( '[Stock] Success: updated quant %d (quantity), variant %d, qty %d', $quant_id, $product_variant_id, $qty ), 'product' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Success: updated quant %d (quantity), variant %d, qty %d' ), $quant_id, $product_variant_id, $qty ), 'product' );
 				return true;
 			}
 			// Fallback: inventory_quantity + action_apply_inventory (standard Odoo flow when quantity is readonly).
-			$this->logger->info( sprintf( '[Stock] Updating existing quant %d to inventory_quantity %d', $quant_id, $qty ), 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Updating existing quant %d to inventory_quantity %d' ), $quant_id, $qty ), 'product' );
 			$result = $this->update_record( 'stock.quant', $quant_id, array( 'inventory_quantity' => $qty ) );
 			if ( is_wp_error( $result ) ) {
-				$this->logger->error( sprintf( '[Stock] Update failed: %s', $result->get_error_message() ), 'product' );
+				$this->logger->error( sprintf( erp7sync_log_text( '[Stock] Update failed: %s' ), $result->get_error_message() ), 'product' );
 				return $result;
 			}
 			$this->call_method( 'stock.quant', 'action_apply_inventory', array( array( $quant_id ) ), array( 'context' => $apply_context ) );
-			$this->logger->info( sprintf( '[Stock] Success: updated quant %d, variant %d, qty %d', $quant_id, $product_variant_id, $qty ), 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Success: updated quant %d, variant %d, qty %d' ), $quant_id, $product_variant_id, $qty ), 'product' );
 			return true;
 		}
 
-		$this->logger->info( sprintf( '[Stock] Creating quant for variant %d, location %d, qty %d', $product_variant_id, $location_id, $qty ), 'product' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Creating quant for variant %d, location %d, qty %d' ), $product_variant_id, $location_id, $qty ), 'product' );
 		// Try create with quantity first (some Odoo/API setups allow it).
 		$create_payload = array(
 			'product_id'  => absint( $product_variant_id ),
@@ -9966,13 +10037,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $created_id ) && false !== stripos( $created_id->get_error_message(), 'consumable' ) ) {
 			$erp7sync_storable = $this->update_record( 'product.product', absint( $product_variant_id ), array( 'is_storable' => true ) );
 			if ( ! is_wp_error( $erp7sync_storable ) ) {
-				$this->logger->info( sprintf( '[Stock] Variant %d was not tracked in Odoo; inventory tracking switched on', $product_variant_id ), 'product' );
+				$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Variant %d was not tracked in Odoo; inventory tracking switched on' ), $product_variant_id ), 'product' );
 				$created_id = $this->create_record( 'stock.quant', $create_payload );
 			}
 		}
 		if ( ! is_wp_error( $created_id ) ) {
 			$created_id = absint( $created_id );
-			$this->logger->info( sprintf( '[Stock] Success: created quant %d (quantity) for variant %d, qty %d', $created_id, $product_variant_id, $qty ), 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Success: created quant %d (quantity) for variant %d, qty %d' ), $created_id, $product_variant_id, $qty ), 'product' );
 			return true;
 		}
 		// Fallback: inventory_quantity + inventory_quantity_set, then action_apply_inventory.
@@ -9984,14 +10055,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		);
 		$created_id = $this->create_record( 'stock.quant', $create_payload );
 		if ( is_wp_error( $created_id ) ) {
-			$this->logger->error( sprintf( '[Stock] Create failed: %s', $created_id->get_error_message() ), 'product' );
+			$this->logger->error( sprintf( erp7sync_log_text( '[Stock] Create failed: %s' ), $created_id->get_error_message() ), 'product' );
 			return $created_id;
 		}
 		$created_id = absint( $created_id );
 		if ( $created_id ) {
 			$this->call_method( 'stock.quant', 'action_apply_inventory', array( array( $created_id ) ), array( 'context' => $apply_context ) );
 		}
-		$this->logger->info( sprintf( '[Stock] Success: created quant %d for variant %d, qty %d', $created_id, $product_variant_id, $qty ), 'product' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Stock] Success: created quant %d for variant %d, qty %d' ), $created_id, $product_variant_id, $qty ), 'product' );
 		return true;
 	}
 
@@ -10049,7 +10120,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$this->logger->info(
-			sprintf( 'search_read failed on %s (%s); falling back to search + read', $model, $rows->get_error_message() ),
+			sprintf( erp7sync_log_text( 'search_read failed on %s (%s); falling back to search + read' ), $model, $rows->get_error_message() ),
 			'api'
 		);
 
@@ -10124,7 +10195,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		if ( '' === $detected['description'] && '' === $detected['gallery'] ) {
 			$this->logger->warning(
-				'Odoo has neither an eCommerce description field nor a product image gallery — the eCommerce (Website Sale) module does not look installed.',
+				erp7sync_log_text( 'Odoo has neither an eCommerce description field nor a product image gallery — the eCommerce (Website Sale) module does not look installed.' ),
 				'product-import'
 			);
 		}
@@ -10327,7 +10398,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
 			if ( $this->logger ) {
 				$this->logger->warning(
-					'Image checksum lookup failed; checking images by Odoo write date instead: ' . ( is_wp_error( $rows ) ? $rows->get_error_message() : 'unexpected reply' ),
+					sprintf( erp7sync_log_text( 'Image checksum lookup failed; checking images by Odoo write date instead: %s' ), ( is_wp_error( $rows ) ? $rows->get_error_message() : 'unexpected reply' ) ),
 					'product-import'
 				);
 			}
@@ -10373,12 +10444,33 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$ids[] = $known[ $key ];
 				continue;
 			}
+			if ( isset( $this->erp7sync_tag_failed[ $key ] ) ) {
+				// Already refused once in this request: asking again for every
+				// product only repeats the same error in Odoo's log.
+				continue;
+			}
 			$created = $this->create_record( 'product.tag', array( 'name' => $name ) );
 			if ( is_wp_error( $created ) ) {
+				// The map can be older than the tag. The save hook keeps one API
+				// object for a whole process, so a map read before the tag
+				// existed answered "new" for every later product, and each one
+				// was refused with "Tag name already exists!". Read the list
+				// once more and use the tag if it is there now.
+				$this->erp7sync_tag_map = null;
+				$fresh                  = $this->product_tag_map();
+				if ( ! is_wp_error( $fresh ) ) {
+					$known = $fresh;
+					if ( isset( $known[ $key ] ) ) {
+						$ids[] = $known[ $key ];
+						continue;
+					}
+				}
+				$this->erp7sync_tag_failed[ $key ] = true;
+				$this->erp7sync_tag_map            = $known;
 				// One tag that will not create must not fail the product: the
 				// rest of the export is still correct without it.
 				$this->logger->warning(
-					sprintf( 'Could not create Odoo product tag "%1$s": %2$s', $name, $created->get_error_message() ),
+					sprintf( erp7sync_log_text( 'Could not create Odoo product tag "%1$s": %2$s' ), $name, $created->get_error_message() ),
 					'product'
 				);
 				continue;
@@ -10777,7 +10869,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( $this->logger ) {
 				$this->logger->warning(
 					sprintf(
-						'Grouped image read for %d product(s) failed, reading them one at a time: %s',
+						erp7sync_log_text( 'Grouped image read for %d product(s) failed, reading them one at a time: %s' ),
 						count( $ids ),
 						is_wp_error( $rows ) ? $rows->get_error_message() : 'unexpected reply'
 					),
@@ -11146,7 +11238,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( $decoded_size > $max_bytes ) {
 				$this->logger->warning(
 					sprintf(
-						'Skipped Odoo gallery image %1$d for product %2$d: %3$d bytes exceeds the %4$d byte ceiling.',
+						erp7sync_log_text( 'Skipped Odoo gallery image %1$d for product %2$d: %3$d bytes exceeds the %4$d byte ceiling.' ),
 						$odoo_image_id,
 						$product_id,
 						$decoded_size,
@@ -11171,7 +11263,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( is_wp_error( $attachment_id ) ) {
 				$this->logger->warning(
 					sprintf(
-						'Could not attach Odoo gallery image %1$d for product %2$d: %3$s',
+						erp7sync_log_text( 'Could not attach Odoo gallery image %1$d for product %2$d: %3$s' ),
 						$odoo_image_id,
 						$product_id,
 						$attachment_id->get_error_message()
@@ -11427,7 +11519,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 		if ( ! $odoo_id ) {
 			$this->logger->warning(
-				sprintf( '[Category] No Odoo mapping for Woo term %d on product %d; skipping categ_id write.', $leaf_id, $product->get_id() ),
+				sprintf( erp7sync_log_text( '[Category] No Odoo mapping for Woo term %d on product %d; skipping categ_id write.' ), $leaf_id, $product->get_id() ),
 				'api'
 			);
 			return new WP_Error(
@@ -11444,7 +11536,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$write = $this->update_record( 'product.template', $template_id, array( 'categ_id' => (int) $odoo_id ) );
 		if ( is_wp_error( $write ) ) {
 			$this->logger->warning(
-				sprintf( '[Category] Failed to set categ_id %d on template %d: %s', $odoo_id, $template_id, $write->get_error_message() ),
+				sprintf( erp7sync_log_text( '[Category] Failed to set categ_id %d on template %d: %s' ), $odoo_id, $template_id, $write->get_error_message() ),
 				'api'
 			);
 			return $write;
@@ -11452,7 +11544,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		update_post_meta( $product->get_id(), '_odoo_category_id', (int) $odoo_id );
 		$this->logger->info(
-			sprintf( '[Category] Set template %d categ_id to %d (Woo term %d) for product %d.', $template_id, $odoo_id, $leaf_id, $product->get_id() ),
+			sprintf( erp7sync_log_text( '[Category] Set template %d categ_id to %d (Woo term %d) for product %d.' ), $template_id, $odoo_id, $leaf_id, $product->get_id() ),
 			'api'
 		);
 		return true;
@@ -11519,7 +11611,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( empty( $this->erp7sync_odoo_categories_by_id ) ) {
 			$fetched = $this->fetch_all_odoo_product_categories();
 			if ( is_wp_error( $fetched ) ) {
-				$this->logger->warning( '[Category] Could not fetch Odoo categories for lazy map: ' . $fetched->get_error_message(), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( '[Category] Could not fetch Odoo categories for lazy map: %s' ), $fetched->get_error_message() ), 'api' );
 				return 0;
 			}
 			$this->index_odoo_product_categories( $fetched );
@@ -11656,7 +11748,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( (int) $expected_parent < 0 ) {
 			$this->logger->info(
 				sprintf(
-					'[Category] Skipped Woo category "%1$s" (%2$d): its parent has no Odoo category yet, so where it belongs is not known.',
+					erp7sync_log_text( '[Category] Skipped Woo category "%1$s" (%2$d): its parent has no Odoo category yet, so where it belongs is not known.' ),
 					isset( $term->name ) ? $term->name : '',
 					$term_id
 				),
@@ -11682,7 +11774,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					&& html_entity_decode( $stored_name, ENT_QUOTES, 'UTF-8' ) === $erp7sync_plain ) {
 					$erp7sync_renamed = $this->update_record( 'product.category', $stored, array( 'name' => $erp7sync_plain ) );
 					if ( ! is_wp_error( $erp7sync_renamed ) ) {
-						$this->logger->info( sprintf( '[Category] Renamed Odoo category %1$d "%2$s" to "%3$s".', $stored, $stored_name, $erp7sync_plain ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Category] Renamed Odoo category %1$d "%2$s" to "%3$s".' ), $stored, $stored_name, $erp7sync_plain ), 'api' );
 						$stored_name = $erp7sync_plain;
 						$this->erp7sync_odoo_categories_by_id[ $stored ]['name'] = $erp7sync_plain;
 					}
@@ -11713,7 +11805,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$this->persist_category_term_mapping( $term_id, $stored, $stored_name, $expected_parent );
 				$this->logger->info(
 					sprintf(
-						'[Category] Re-parented Odoo category %1$d "%2$s" from %3$d to %4$d for Woo term %5$d.',
+						erp7sync_log_text( '[Category] Re-parented Odoo category %1$d "%2$s" from %3$d to %4$d for Woo term %5$d.' ),
 						$stored,
 						$stored_name,
 						$actual_parent,
@@ -11727,7 +11819,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 			$this->logger->warning(
 				sprintf(
-					'[Category] Could not re-parent Odoo category %1$d "%2$s" (%3$d -> %4$d): %5$s',
+					erp7sync_log_text( '[Category] Could not re-parent Odoo category %1$d "%2$s" (%3$d -> %4$d): %5$s' ),
 					$stored,
 					$stored_name,
 					$actual_parent,
@@ -11753,7 +11845,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				&& html_entity_decode( $erp7sync_found_name, ENT_QUOTES, 'UTF-8' ) === $erp7sync_term_name ) {
 				$erp7sync_renamed = $this->update_record( 'product.category', $found, array( 'name' => $erp7sync_term_name ) );
 				if ( ! is_wp_error( $erp7sync_renamed ) ) {
-					$this->logger->info( sprintf( '[Category] Renamed Odoo category %1$d "%2$s" to "%3$s".', $found, $erp7sync_found_name, $erp7sync_term_name ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( '[Category] Renamed Odoo category %1$d "%2$s" to "%3$s".' ), $found, $erp7sync_found_name, $erp7sync_term_name ), 'api' );
 					$erp7sync_found_name = $erp7sync_term_name;
 					if ( isset( $this->erp7sync_odoo_categories_by_id[ $found ] ) ) {
 						$this->erp7sync_odoo_categories_by_id[ $found ]['name'] = $erp7sync_term_name;
@@ -11779,7 +11871,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$created = $this->create_record( 'product.category', $vals );
 		if ( is_wp_error( $created ) ) {
 			$this->logger->warning(
-				sprintf( '[Category] Failed creating Odoo category "%s": %s', $term->name, $created->get_error_message() ),
+				sprintf( erp7sync_log_text( '[Category] Failed creating Odoo category "%s": %s' ), $term->name, $created->get_error_message() ),
 				'api'
 			);
 			return $created;
@@ -11797,7 +11889,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		);
 		$this->erp7sync_odoo_categories_by_key[ $key ] = $created;
 		$this->persist_category_term_mapping( $term_id, $created, $erp7sync_term_name, $expected_parent );
-		$this->logger->info( sprintf( '[Category] Created Odoo category %d "%s" (parent %d) for Woo term %d.', $created, $term->name, $expected_parent, $term_id ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( '[Category] Created Odoo category %d "%s" (parent %d) for Woo term %d.' ), $created, $term->name, $expected_parent, $term_id ), 'api' );
 
 		return $created;
 	}
@@ -11841,9 +11933,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 			$this->logger->warning(
 				sprintf(
-					'[Category] Odoo category %1$d was also recorded against Woo categor%2$s %3$s. Kept the mapping on %4$d and cleared the rest; a product import reads this to place products, and more than one owner let it choose wrongly.',
+					count( $erp7sync_others ) > 1
+						? erp7sync_log_text( '[Category] Odoo category %1$d was also recorded against Woo categories %2$s. Kept the mapping on %3$d and cleared the rest; a product import reads this to place products, and more than one owner let it choose wrongly.' )
+						: erp7sync_log_text( '[Category] Odoo category %1$d was also recorded against Woo category %2$s. Kept the mapping on %3$d and cleared the rest; a product import reads this to place products, and more than one owner let it choose wrongly.' ),
 					$odoo_id,
-					count( $erp7sync_others ) > 1 ? 'ies' : 'y',
 					implode( ', ', $erp7sync_others ),
 					$term_id
 				),

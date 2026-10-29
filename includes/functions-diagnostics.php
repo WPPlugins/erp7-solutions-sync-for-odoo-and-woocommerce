@@ -679,7 +679,7 @@ function erp7sync_rest_diagnostics( $request ) {
 	// The store says so in its own log too: a support read is not a silent one.
 	if ( class_exists( 'ERP7Sync_Logger' ) ) {
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Diagnostics requested by the connector (support).', 'api' );
+		$logger->info( erp7sync_log_text( 'Diagnostics requested by the connector (support).' ), 'api' );
 	}
 
 	return $response( array( 'success' => true, 'data' => $payload ), 200 );

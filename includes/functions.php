@@ -137,50 +137,87 @@ function erp7sync_is_local_dev_site() {
  * @return array|null
  */
 function erp7sync_get_announcement( $force_refresh = false ) {
-	$cached = get_transient( 'erp7sync_connector_announcement' );
+	$erp7sync_list = erp7sync_get_announcements( $force_refresh );
+	return empty( $erp7sync_list ) ? null : $erp7sync_list[0];
+}
+
+/**
+ * Every announcement this store should see, in the order to show them.
+ *
+ * The connector can aim an announcement at particular stores, and a store that
+ * had one stopped seeing general announcements, because only one was ever
+ * read. It now answers with an `announcements` list: the store's own first,
+ * then the newest general one.
+ *
+ * A connector that has not been updated sends only `data`, which is read as a
+ * list of one, so an older service keeps working unchanged.
+ *
+ * @param bool $force_refresh Skip the cache.
+ * @return array List of announcements, each with id, title, message, type,
+ *               link_url and link_label. Empty when there is nothing to show.
+ */
+function erp7sync_get_announcements( $force_refresh = false ) {
+	$cached = get_transient( 'erp7sync_connector_announcements' );
 	if ( ! $force_refresh && false !== $cached ) {
-		// 'none' is the negative-cache sentinel (a real announcement is an array).
-		return is_array( $cached ) ? $cached : null;
+		// 'none' is the negative-cache sentinel (a real answer is an array).
+		return is_array( $cached ) ? $cached : array();
 	}
 
 	if ( ! erp7sync_ensure_class( 'ERP7Sync_Middleware_API' ) ) {
-		return null;
+		return array();
 	}
 
 	$api    = new ERP7Sync_Middleware_API();
 	$result = $api->get_announcement();
 	if ( is_wp_error( $result ) ) {
-		set_transient( 'erp7sync_connector_announcement', 'none', 5 * MINUTE_IN_SECONDS );
-		return null;
+		set_transient( 'erp7sync_connector_announcements', 'none', 5 * MINUTE_IN_SECONDS );
+		return array();
 	}
 
-	$item = ( is_array( $result ) && isset( $result['data'] ) ) ? $result['data'] : null;
-	if ( ! is_array( $item ) || empty( $item['id'] ) || empty( $item['message'] ) ) {
-		set_transient( 'erp7sync_connector_announcement', 'none', 5 * MINUTE_IN_SECONDS );
-		return null;
+	// The list when the connector sends one; otherwise the single `data` it
+	// has always sent, as a list of one.
+	$erp7sync_items = array();
+	if ( is_array( $result ) && isset( $result['announcements'] ) && is_array( $result['announcements'] ) ) {
+		$erp7sync_items = $result['announcements'];
+	} elseif ( is_array( $result ) && isset( $result['data'] ) && is_array( $result['data'] ) ) {
+		$erp7sync_items = array( $result['data'] );
 	}
 
 	$erp7sync_types = array( 'info', 'success', 'warning', 'critical' );
-	$erp7sync_type  = isset( $item['type'] ) ? sanitize_key( (string) $item['type'] ) : 'info';
-	$announcement   = array(
-		'id'         => absint( $item['id'] ),
-		'title'      => isset( $item['title'] ) ? sanitize_text_field( (string) $item['title'] ) : '',
-		'message'    => sanitize_text_field( (string) $item['message'] ),
-		'type'       => in_array( $erp7sync_type, $erp7sync_types, true ) ? $erp7sync_type : 'info',
-		'link_url'   => ! empty( $item['link_url'] ) ? esc_url_raw( (string) $item['link_url'] ) : '',
-		'link_label' => ! empty( $item['link_label'] ) ? sanitize_text_field( (string) $item['link_label'] ) : '',
-	);
+	$announcements  = array();
+	foreach ( $erp7sync_items as $item ) {
+		if ( ! is_array( $item ) || empty( $item['id'] ) || empty( $item['message'] ) ) {
+			continue;
+		}
+		$erp7sync_type   = isset( $item['type'] ) ? sanitize_key( (string) $item['type'] ) : 'info';
+		$announcements[] = array(
+			'id'         => absint( $item['id'] ),
+			'title'      => isset( $item['title'] ) ? sanitize_text_field( (string) $item['title'] ) : '',
+			'message'    => sanitize_text_field( (string) $item['message'] ),
+			'type'       => in_array( $erp7sync_type, $erp7sync_types, true ) ? $erp7sync_type : 'info',
+			'link_url'   => ! empty( $item['link_url'] ) ? esc_url_raw( (string) $item['link_url'] ) : '',
+			'link_label' => ! empty( $item['link_label'] ) ? sanitize_text_field( (string) $item['link_label'] ) : '',
+		);
+	}
+
+	if ( empty( $announcements ) ) {
+		set_transient( 'erp7sync_connector_announcements', 'none', 5 * MINUTE_IN_SECONDS );
+		return array();
+	}
 
 	// Short TTL: an announcement edited or deleted in the connector should
 	// reach stores within minutes, not an hour.
-	set_transient( 'erp7sync_connector_announcement', $announcement, 10 * MINUTE_IN_SECONDS );
-	return $announcement;
+	set_transient( 'erp7sync_connector_announcements', $announcements, 10 * MINUTE_IN_SECONDS );
+	return $announcements;
 }
 
 /**
- * Drop the cached announcement so the next read refetches.
+ * Drop the cached announcements so the next read refetches.
  */
 function erp7sync_flush_announcement_cache() {
+	delete_transient( 'erp7sync_connector_announcements' );
+	// The key used before a store could see more than one. Cleared too, so an
+	// upgrade does not leave a stale row behind forever.
 	delete_transient( 'erp7sync_connector_announcement' );
 }
 
@@ -642,7 +679,7 @@ function erp7sync_repair_variation_odoo_ids() {
 		$logger = new ERP7Sync_Logger();
 		$logger->info(
 			sprintf(
-				'Cleared %d variation(s) whose _odoo_variation_id held the WooCommerce id; they will be re-linked on the next sync.',
+				erp7sync_log_text( 'Cleared %d variation(s) whose _odoo_variation_id held the WooCommerce id; they will be re-linked on the next sync.' ),
 				$cleared
 			),
 			'upgrade'
@@ -1116,7 +1153,8 @@ function erp7sync_get_last_sync_label() {
 	if ( ! $ts ) {
 		return __( 'Never', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 	}
-	return human_time_diff( $ts, current_time( 'timestamp' ) ) . ' ' . __( 'ago', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	/* translators: %s: a time span, e.g. 5 mins */
+	return sprintf( __( '%s ago', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), human_time_diff( $ts, current_time( 'timestamp' ) ) );
 }
 
 /**
@@ -1211,6 +1249,7 @@ function erp7sync_load_files() {
 		'class-odoo-wc-subscription-sync.php',
 		'class-odoo-wc-subscription-frontend.php',
 		'class-odoo-wc-settings.php',
+		'settings-transfer.php',
 		'class-odoo-wc-dashboard.php',
 		'class-odoo-wc-product-sync.php',
 		'background-process/class-odoo-wc-product-import.php',
@@ -1617,6 +1656,51 @@ function erp7sync_get_setting( $key, $default = '' ) {
 		return erp7sync_get_connector_api_url();
 	}
 	return isset( $settings[ $key ] ) ? $settings[ $key ] : $default;
+}
+
+/**
+ * An Odoo language code (fr_FR, es_419, sr@latin), or '' when the value is not one.
+ *
+ * @param mixed $value Candidate code.
+ * @return string
+ */
+function erp7sync_odoo_lang_code( $value ) {
+	$value = is_string( $value ) ? trim( $value ) : '';
+	return 1 === preg_match( '/^[a-z]{2,3}(_[A-Z]{2}|_\d{3})?(@[a-z]+)?$/', $value ) ? $value : '';
+}
+
+/**
+ * The language Odoo reads and writes names in for this store, or '' for Odoo's default.
+ *
+ * The connector applies it to every call: with a language set, Odoo compares
+ * name searches and writes names in that language, so it is one choice for
+ * everything, never per call.
+ *
+ * @return string
+ */
+function erp7sync_get_odoo_lang() {
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	return erp7sync_odoo_lang_code( is_array( $settings ) ? ( $settings['odoo_lang'] ?? '' ) : '' );
+}
+
+/**
+ * A log message in the site's language.
+ *
+ * Wrap the literal text of every message the store reads (sprintf() it after,
+ * never before). Translating before after_setup_theme makes WordPress 6.7+
+ * report the plugin's translations as loaded too early, and some messages
+ * are logged that early, so those keep their English. build/i18n.sh extracts
+ * these texts for translators alongside __().
+ *
+ * @param string $text English message, with sprintf() placeholders.
+ * @return string
+ */
+function erp7sync_log_text( $text ) {
+	if ( ! did_action( 'after_setup_theme' ) && ! doing_action( 'after_setup_theme' ) ) {
+		return $text;
+	}
+	// phpcs:ignore WordPress.WP.I18n.NonSingularStringLiteralText -- literals are extracted by build/i18n.sh (xgettext --keyword=erp7sync_log_text).
+	return translate( $text, 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 }
 
 /**
@@ -2153,7 +2237,7 @@ function erp7sync_repair_queue_timestamps() {
 		) );
 		if ( $moved > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
 			$logger = new ERP7Sync_Logger();
-			$logger->info( sprintf( 'Queue timestamp repair: released %d row(s) stranded by the UTC offset.', $moved ), 'queue' );
+			$logger->info( sprintf( erp7sync_log_text( 'Queue timestamp repair: released %d row(s) stranded by the UTC offset.' ), $moved ), 'queue' );
 		}
 	} elseif ( $offset_hours > 0 && class_exists( 'ERP7Sync_Api_Queue' ) ) {
 		// The stale-processing sweep never matched on these sites, so rows can be
@@ -2162,7 +2246,7 @@ function erp7sync_repair_queue_timestamps() {
 		$requeued = (int) $queue->requeue_stale_processing( 15 );
 		if ( $requeued > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
 			$logger = new ERP7Sync_Logger();
-			$logger->info( sprintf( 'Queue timestamp repair: recovered %d row(s) stuck in processing.', $requeued ), 'queue' );
+			$logger->info( sprintf( erp7sync_log_text( 'Queue timestamp repair: recovered %d row(s) stuck in processing.' ), $requeued ), 'queue' );
 		}
 	}
 
@@ -2315,7 +2399,7 @@ function erp7sync_apply_order_export_bulk_callback( array $rows, $success, $mess
 			sprintf( __( 'Order export FAILED: #%1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id, $reason ),
 			'failed'
 		);
-		$logger->error( sprintf( 'Order #%1$d could not be saved in Odoo — %2$s', $order_id, $reason ), 'order-export' );
+		$logger->error( sprintf( erp7sync_log_text( 'Order #%1$d could not be saved in Odoo — %2$s' ), $order_id, $reason ), 'order-export' );
 		$logger->debug( sprintf( 'Order #%1$d failed: connector job %2$s', $order_id, $job_id ), 'order-export' );
 	}
 
@@ -2336,7 +2420,7 @@ function erp7sync_apply_order_export_bulk_callback( array $rows, $success, $mess
 		update_option( 'erp7sync_order_export_remaining', max( 0, $remaining - $finished ) );
 		$remaining = max( 0, $remaining - $finished );
 	}
-	$logger->info( sprintf( 'Odoo answered: %1$d orders saved, %2$d finished.', $done, $finished ), 'order-export' );
+	$logger->info( sprintf( erp7sync_log_text( 'Odoo answered: %1$d orders saved, %2$d finished.' ), $done, $finished ), 'order-export' );
 	$logger->debug( sprintf( 'Order export batch answer: connector job %s', $job_id ), 'order-export' );
 
 	$pending  = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT, ERP7Sync_Api_Queue::STATUS_PENDING );
@@ -2408,7 +2492,7 @@ function erp7sync_apply_order_import_bulk_callback( array $rows, $success, $mess
 			continue;
 		}
 		$api_queue->mark_failed( $row['id'], $reason );
-		$logger->error( sprintf( 'Odoo sale order %1$d could not be imported — %2$s', $odoo_order_id, $reason ), 'order-import' );
+		$logger->error( sprintf( erp7sync_log_text( 'Odoo sale order %1$d could not be imported — %2$s' ), $odoo_order_id, $reason ), 'order-import' );
 		$logger->debug( sprintf( 'Odoo sale order %1$d failed: connector job %2$s', $odoo_order_id, $job_id ), 'order-import' );
 		++$finished;
 	}
@@ -2419,7 +2503,7 @@ function erp7sync_apply_order_import_bulk_callback( array $rows, $success, $mess
 			update_option( 'erp7sync_order_import_remaining', $remaining - 1 );
 		}
 	}
-	$logger->info( sprintf( 'Odoo answered: %1$d orders ready to import, %2$d finished.', $deferred, $finished ), 'order-import' );
+	$logger->info( sprintf( erp7sync_log_text( 'Odoo answered: %1$d orders ready to import, %2$d finished.' ), $deferred, $finished ), 'order-import' );
 	$logger->debug( sprintf( 'Order import batch answer: connector job %s', $job_id ), 'order-import' );
 
 	if ( $deferred > 0 && ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
@@ -2647,11 +2731,11 @@ function erp7sync_handle_catalog_webhook_row_default( $row, $success, $data, $me
 	$type = isset( $row['type'] ) ? (string) $row['type'] : '';
 	if ( $success ) {
 		$api_queue->mark_completed( $row['id'] );
-		$logger->info( sprintf( 'An answer arrived for "%s", which this site does not handle.', $type ), 'queue' );
+		$logger->info( sprintf( erp7sync_log_text( 'An answer arrived for "%s", which this site does not handle.' ), $type ), 'queue' );
 		$logger->debug( sprintf( 'Unhandled answer for %1$s: connector job %2$s', $type, $job_id ), 'queue' );
 	} else {
 		$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-		$logger->error( sprintf( 'An answer arrived for "%1$s", which this site does not handle — %2$s', $type, $message ), 'queue' );
+		$logger->error( sprintf( erp7sync_log_text( 'An answer arrived for "%1$s", which this site does not handle — %2$s' ), $type, $message ), 'queue' );
 		$logger->debug( sprintf( 'Unhandled answer for %1$s: connector job %2$s', $type, $job_id ), 'queue' );
 	}
 	return null;
@@ -2854,7 +2938,7 @@ function erp7sync_handle_product_import_bulk_callback( $rows, $success, $data, $
 	}
 
 	$logger->info(
-		sprintf( 'Product import bulk callback (job_id: %s): %d stored, %d skipped, %d failed, %d requeued', $job_id, $stored, $skipped, $failed, $retried ),
+		sprintf( erp7sync_log_text( 'Product import bulk callback (job_id: %s): %d stored, %d skipped, %d failed, %d requeued' ), $job_id, $stored, $skipped, $failed, $retried ),
 		'product-import'
 	);
 
@@ -2964,7 +3048,7 @@ function erp7sync_handle_inventory_bulk_callback( $rows, $success, $data, $messa
 		if ( isset( $index['ok'][ $key ] ) ) {
 			$applied = function_exists( 'erp7sync_apply_inventory_sync_data' )
 				? erp7sync_apply_inventory_sync_data( $template_id, $index['ok'][ $key ], $us, $up )
-				: new WP_Error( 'no_handler', 'Inventory apply handler unavailable' );
+				: new WP_Error( 'no_handler', __( 'Inventory apply handler unavailable', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			if ( is_wp_error( $applied ) ) {
 				$api_queue->mark_failed( $row_id, $applied->get_error_message() );
 				$failed++;
@@ -3022,7 +3106,7 @@ function erp7sync_handle_inventory_bulk_callback( $rows, $success, $data, $messa
 	}
 
 	$logger->info(
-		sprintf( 'Inventory bulk callback (job_id: %s): %d applied, %d failed, %d requeued, %d already final', $job_id, $done, $failed, $retried, $skipped ),
+		sprintf( erp7sync_log_text( 'Inventory bulk callback (job_id: %s): %d applied, %d failed, %d requeued, %d already final' ), $job_id, $done, $failed, $retried, $skipped ),
 		'inventory-sync'
 	);
 
@@ -3144,7 +3228,7 @@ function erp7sync_handle_product_export_batch_callback( $rows, $success, $data, 
 
 	$logger->info(
 		sprintf(
-			'Product export batch callback (job_id: %s): %d stored, %d already final, %d requeued%s',
+			erp7sync_log_text( 'Product export batch callback (job_id: %s): %d stored, %d already final, %d requeued%s' ),
 			$job_id,
 			$stored,
 			$skipped,
@@ -3278,7 +3362,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 
 	// Log webhook receipt (avoid dumping full product payloads — they can include large base64 images).
 	$logger->info(
-		sprintf( 'Webhook received for job_id %s', (string) $job_id ),
+		sprintf( erp7sync_log_text( 'Webhook received for job_id %s' ), (string) $job_id ),
 		'queue'
 	);
 	$secret = function_exists( 'erp7sync_ensure_order_sync_webhook_secret' )
@@ -3332,7 +3416,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 				$api_queue->set_middleware_job_id( (int) $row['id'], $job_id );
 				$logger->info(
 					sprintf(
-						'Webhook callback: job_id %s matched order_import via odoo_order_id %d (row %d)',
+						erp7sync_log_text( 'Webhook callback: job_id %s matched order_import via odoo_order_id %d (row %d)' ),
 						$job_id,
 						$odoo_order_id_fallback,
 						(int) $row['id']
@@ -3520,11 +3604,11 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 					erp7sync_update_user_meta( $customer_id, '_erp7sync_synced_date', current_time( 'mysql' ) );
 				}
 			}
-			$logger->info( sprintf( 'Order #%d saved in Odoo.', $order_id ), 'order-export' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order #%d saved in Odoo.' ), $order_id ), 'order-export' );
 			$logger->debug( sprintf( 'Order #%1$d: connector job %2$s', $order_id, $job_id ), 'order-export' );
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-			$logger->error( sprintf( 'Order #%1$d could not be saved in Odoo — %2$s', $order_id, $message ), 'order-export' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order #%1$d could not be saved in Odoo — %2$s' ), $order_id, $message ), 'order-export' );
 			$logger->debug( sprintf( 'Order #%1$d failed: connector job %2$s', $order_id, $job_id ), 'order-export' );
 		}
 		// Decrement remaining and clear running when all order exports are finalized.
@@ -3558,7 +3642,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 			if ( is_wp_error( $order_payload ) ) {
 				$api_queue->mark_failed( $row['id'], $order_payload->get_error_message() );
 				$logger->error(
-					sprintf( 'Order import webhook: order %d - %s (job_id: %s)', $odoo_order_id, $order_payload->get_error_message(), $job_id ),
+					sprintf( erp7sync_log_text( 'Order import webhook: order %d - %s (job_id: %s)' ), $odoo_order_id, $order_payload->get_error_message(), $job_id ),
 					'order-import'
 				);
 				$remaining = (int) get_option( 'erp7sync_order_import_remaining', 0 );
@@ -3567,7 +3651,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 				}
 			} elseif ( $api_queue->mark_webhook_received( $row['id'], $order_payload, 'order_data' ) ) {
 				$logger->info(
-					sprintf( 'Order import webhook: order %d deferred to background (job_id: %s)', $odoo_order_id, $job_id ),
+					sprintf( erp7sync_log_text( 'Order import webhook: order %d deferred to background (job_id: %s)' ), $odoo_order_id, $job_id ),
 					'order-import'
 				);
 				if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
@@ -3575,7 +3659,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 				}
 			} else {
 				$api_queue->mark_failed( $row['id'], __( 'Failed to queue order import for background apply', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-				$logger->error( sprintf( 'Odoo sale order %d arrived but could not be queued for import.', $odoo_order_id ), 'order-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Odoo sale order %d arrived but could not be queued for import.' ), $odoo_order_id ), 'order-import' );
 				$logger->debug( sprintf( 'Odoo sale order %1$d: connector job %2$s', $odoo_order_id, $job_id ), 'order-import' );
 				$remaining = (int) get_option( 'erp7sync_order_import_remaining', 0 );
 				if ( $remaining > 0 ) {
@@ -3584,7 +3668,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 			}
 		} else {
 			$api_queue->mark_failed( $row['id'], $message ? $message : __( 'Middleware reported failure', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
-			$logger->error( sprintf( 'Odoo sale order %1$d could not be imported — %2$s', $odoo_order_id, $message ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Odoo sale order %1$d could not be imported — %2$s' ), $odoo_order_id, $message ), 'order-import' );
 			$logger->debug( sprintf( 'Odoo sale order %1$d failed: connector job %2$s', $odoo_order_id, $job_id ), 'order-import' );
 			$remaining = (int) get_option( 'erp7sync_order_import_remaining', 0 );
 			if ( $remaining > 0 ) {
@@ -3621,7 +3705,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 		if ( $pro_response instanceof WP_REST_Response ) {
 			return $pro_response;
 		}
-		$logger->warning( sprintf( 'An answer arrived for "%s", which this site does not handle.', $row['type'] ), 'queue' );
+		$logger->warning( sprintf( erp7sync_log_text( 'An answer arrived for "%s", which this site does not handle.' ), $row['type'] ), 'queue' );
 		$logger->debug( sprintf( 'Unhandled answer for %1$s: connector job %2$s', $row['type'], $job_id ), 'queue' );
 	}
 

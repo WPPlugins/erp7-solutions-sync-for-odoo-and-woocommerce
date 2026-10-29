@@ -39,7 +39,7 @@ class ERP7Sync_Import_Single_Product_Job extends ERP7Sync_Job {
 		$logger = new ERP7Sync_Logger();
 		$api = new ERP7Sync_API();
 
-		$logger->info( sprintf( 'Queue: Importing product template %d from Odoo', $this->product_template_id ), 'queue' );
+		$logger->info( sprintf( erp7sync_log_text( 'Queue: Importing product template %d from Odoo' ), $this->product_template_id ), 'queue' );
 
 		// Check if product already exists.
 		//
@@ -70,7 +70,7 @@ class ERP7Sync_Import_Single_Product_Job extends ERP7Sync_Job {
 		);
 
 		if ( ! empty( $existing_products ) ) {
-			$logger->info( sprintf( 'Queue: Product template %d already exists, skipping', $this->product_template_id ), 'queue' );
+			$logger->info( sprintf( erp7sync_log_text( 'Queue: Product template %d already exists, skipping' ), $this->product_template_id ), 'queue' );
 			return array( 'skipped' => true, 'product_id' => $existing_products[0] );
 		}
 
@@ -151,7 +151,7 @@ class ERP7Sync_Import_Single_Product_Job extends ERP7Sync_Job {
 	public function failed( $exception ) {
 		$logger = new ERP7Sync_Logger();
 		$logger->error(
-			sprintf( 'Queue: Failed to import product template %d: %s', $this->product_template_id, $exception->getMessage() ),
+			sprintf( erp7sync_log_text( 'Queue: Failed to import product template %d: %s' ), $this->product_template_id, $exception->getMessage() ),
 			'queue'
 		);
 	}

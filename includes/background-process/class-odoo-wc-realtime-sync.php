@@ -117,7 +117,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 	 */
 	private function run_task( $item ) {
 		if ( ! is_array( $item ) || ! isset( $item['type'] ) || ! isset( $item['id'] ) ) {
-			$this->logger->warning( 'Invalid sync item in real-time sync queue', 'product' );
+			$this->logger->warning( erp7sync_log_text( 'Invalid sync item in real-time sync queue' ), 'product' );
 			return false;
 		}
 
@@ -796,7 +796,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 
 		$this->logger->info(
 			sprintf(
-				'[Real-Time Sync %s] Completed: %d items processed successfully out of %d total',
+				erp7sync_log_text( '[Real-Time Sync %s] Completed: %d items processed successfully out of %d total' ),
 				$type,
 				$success,
 				$total
@@ -896,7 +896,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 				delete_post_meta( $variation->post_id, '_odoo_product_id' );
 				$this->logger->info( 
 					sprintf( 
-						'Cleaned up: Removed _odoo_product_id from variation %d (variations should not have _odoo_product_id)', 
+						erp7sync_log_text( 'Cleaned up: Removed _odoo_product_id from variation %d (variations should not have _odoo_product_id)' ), 
 						$variation->post_id
 					), 
 					'product' 
@@ -907,7 +907,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 		if ( $duplicate_count > 1 ) {
 			$this->logger->error( 
 				sprintf( 
-					'Data integrity issue: Found %d parent products with _odoo_product_id = %d. Only the first will be used.', 
+					erp7sync_log_text( 'Data integrity issue: Found %d parent products with _odoo_product_id = %d. Only the first will be used.' ), 
 					$duplicate_count, 
 					$odoo_id 
 				), 
@@ -939,7 +939,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 			if ( count( $all_odoo_ids ) > 1 ) {
 				$this->logger->error( 
 					sprintf( 
-						'Data integrity issue: WC product %d has MULTIPLE _odoo_product_id values: %s. This will cause conflicts!', 
+						erp7sync_log_text( 'Data integrity issue: WC product %d has MULTIPLE _odoo_product_id values: %s. This will cause conflicts!' ), 
 						$found_id, 
 						implode( ', ', $all_odoo_ids ) 
 					), 
@@ -948,12 +948,12 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 			}
 			
 			if ( (int) $actual_odoo_id === (int) $odoo_id ) {
-				$this->logger->info( sprintf( 'Found product by _odoo_product_id: WC ID %d for Odoo template ID %d', $found_id, $odoo_id ), 'product' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Found product by _odoo_product_id: WC ID %d for Odoo template ID %d' ), $found_id, $odoo_id ), 'product' );
 				return $found_id;
 			} else {
 				$this->logger->warning( 
 					sprintf( 
-						'Database query found WC ID %d but meta value mismatch: expected %d, found %s (all values: %s)', 
+						erp7sync_log_text( 'Database query found WC ID %d but meta value mismatch: expected %d, found %s (all values: %s)' ), 
 						$found_id, 
 						$odoo_id, 
 						$actual_odoo_id,
@@ -980,7 +980,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 						// Product already linked to a different Odoo ID - don't overwrite!
 						$this->logger->warning( 
 							sprintf( 
-								'SKU fallback skipped: WC product %d (SKU: %s) already linked to Odoo ID %d, cannot link to %d', 
+								erp7sync_log_text( 'SKU fallback skipped: WC product %d (SKU: %s) already linked to Odoo ID %d, cannot link to %d' ), 
 								$wc_product_id, 
 								$sku, 
 								$existing_odoo_id, 
@@ -1000,7 +1000,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 						update_post_meta( $wc_product_id, '_odoo_product_id', $odoo_id );
 						$this->logger->info( 
 							sprintf( 
-								'Found product by SKU fallback: WC ID %d for Odoo template ID %d (SKU: %s) - set _odoo_product_id meta', 
+								erp7sync_log_text( 'Found product by SKU fallback: WC ID %d for Odoo template ID %d (SKU: %s) - set _odoo_product_id meta' ), 
 								$wc_product_id, 
 								$odoo_id, 
 								$sku 
@@ -1019,7 +1019,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 					} else {
 						$this->logger->info( 
 							sprintf( 
-								'Found product by SKU fallback: WC ID %d for Odoo template ID %d (SKU: %s) - already has correct _odoo_product_id', 
+								erp7sync_log_text( 'Found product by SKU fallback: WC ID %d for Odoo template ID %d (SKU: %s) - already has correct _odoo_product_id' ), 
 								$wc_product_id, 
 								$odoo_id, 
 								$sku 
@@ -1038,7 +1038,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 
 		$this->logger->warning( 
 			sprintf( 
-				'Product not found: Odoo template ID %d (searched by _odoo_product_id%s). Product may not be imported yet.', 
+				erp7sync_log_text( 'Product not found: Odoo template ID %d (searched by _odoo_product_id%s). Product may not be imported yet.' ), 
 				$odoo_id, 
 				$odoo_data ? ' and SKU' : '' 
 			), 

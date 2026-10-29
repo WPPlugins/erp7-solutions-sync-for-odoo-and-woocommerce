@@ -103,7 +103,7 @@ class ERP7Sync_Order_Import {
 
 				$logger->info(
 					sprintf(
-						'Order import (order_for_wc): Odoo order %1$d already exists as WC order %2$d, %3$s%4$s',
+						erp7sync_log_text( 'Order import (order_for_wc): Odoo order %1$d already exists as WC order %2$d, %3$s%4$s' ),
 						$odoo_order_id,
 						$existing_id,
 						$status_updated ? 'status updated from Odoo' : 'nothing to update',
@@ -144,7 +144,7 @@ class ERP7Sync_Order_Import {
 					$erp7sync_new_id = self::maybe_create_customer( $billing, $logger );
 					$wc_order->set_customer_id( $erp7sync_new_id );
 					if ( ! $erp7sync_new_id ) {
-						$logger->info( sprintf( 'Order import: no WP user for %s; creating guest order', sanitize_email( $billing['email'] ) ), 'order-import' );
+						$logger->info( sprintf( erp7sync_log_text( 'Order import: no WP user for %s; creating guest order' ), sanitize_email( $billing['email'] ) ), 'order-import' );
 					}
 				}
 			} else {
@@ -359,7 +359,7 @@ class ERP7Sync_Order_Import {
 					$wc_order->save();
 					if ( $logger ) {
 						$logger->info(
-							sprintf( 'Order %d: applied %d mapped field(s) from Odoo', $wc_order->get_id(), $erp7sync_fm_applied ),
+							sprintf( erp7sync_log_text( 'Order %d: applied %d mapped field(s) from Odoo' ), $wc_order->get_id(), $erp7sync_fm_applied ),
 							'order-import'
 						);
 					}
@@ -376,7 +376,7 @@ class ERP7Sync_Order_Import {
 					} elseif ( $logger && $erp7sync_from !== $status ) {
 						$logger->info(
 							sprintf(
-								'Order %1$d: left as %2$s; Odoo reports %3$s, which would move it backwards.',
+								erp7sync_log_text( 'Order %1$d: left as %2$s; Odoo reports %3$s, which would move it backwards.' ),
 								$wc_order->get_id(),
 								$erp7sync_from,
 								$status
@@ -387,7 +387,7 @@ class ERP7Sync_Order_Import {
 				}
 			}
 
-			$logger->success( sprintf( 'Order imported from Odoo: sale order %d → WooCommerce order #%s.', $odoo_order_id, $wc_order_id ), 'order-import' );
+			$logger->success( sprintf( erp7sync_log_text( 'Order imported from Odoo: sale order %d → WooCommerce order #%s.' ), $odoo_order_id, $wc_order_id ), 'order-import' );
 			return array( 'wc_order_id' => $wc_order_id, 'imported' => true );
 		} catch ( Exception $e ) {
 			/* translators: %s: exception error message */
@@ -562,7 +562,7 @@ class ERP7Sync_Order_Import {
 				} elseif ( $erp7sync_existing_link !== $odoo_tpl && $logger ) {
 					$logger->warning(
 						sprintf(
-							'Order import: product %d is already linked to Odoo template %d; leaving it alone rather than re-pointing it at %d.',
+							erp7sync_log_text( 'Order import: product %d is already linked to Odoo template %d; leaving it alone rather than re-pointing it at %d.' ),
 							$product->get_id(),
 							$erp7sync_existing_link,
 							$odoo_tpl
@@ -708,13 +708,13 @@ class ERP7Sync_Order_Import {
 				|| ! erp7sync_is_orphan_sku_lookup_error( $e->getMessage() )
 				|| erp7sync_clear_orphan_sku_lookup( $sku ) < 1
 			) {
-				$logger->error( sprintf( 'Order import: could not create variation for SKU %s — %s', $sku, $e->getMessage() ), 'order-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order import: could not create variation for SKU %s — %s' ), $sku, $e->getMessage() ), 'order-import' );
 				return false;
 			}
 			try {
 				$variation->save();
 			} catch ( Exception $retry_error ) {
-				$logger->error( sprintf( 'Order import: could not create variation for SKU %s after clearing stale lookup rows — %s', $sku, $retry_error->getMessage() ), 'order-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order import: could not create variation for SKU %s after clearing stale lookup rows — %s' ), $sku, $retry_error->getMessage() ), 'order-import' );
 				return false;
 			}
 		}
@@ -743,7 +743,7 @@ class ERP7Sync_Order_Import {
 
 		$logger->info(
 			sprintf(
-				'Order import: created WC variation %d of product %d from line (SKU: %s, Odoo variant: %d, template: %d, %s)',
+				erp7sync_log_text( 'Order import: created WC variation %d of product %d from line (SKU: %s, Odoo variant: %d, template: %d, %s)' ),
 				$variation_id,
 				$parent->get_id(),
 				$sku,
@@ -817,7 +817,7 @@ class ERP7Sync_Order_Import {
 				// maintains must not be silently converted to variable.
 				if ( 'order_import' !== $product->get_meta( '_erp7sync_import_source' ) ) {
 					$logger->warning(
-						sprintf( 'Order import: product %d is the store copy of Odoo template %d but is not a variable product; leaving it unchanged.', $existing_id, $template_id ),
+						sprintf( erp7sync_log_text( 'Order import: product %d is the store copy of Odoo template %d but is not a variable product; leaving it unchanged.' ), $existing_id, $template_id ),
 						'order-import'
 					);
 					return false;
@@ -843,7 +843,7 @@ class ERP7Sync_Order_Import {
 		try {
 			$parent->save();
 		} catch ( Exception $e ) {
-			$logger->error( sprintf( 'Order import: could not create variable parent for Odoo template %d — %s', $template_id, $e->getMessage() ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: could not create variable parent for Odoo template %d — %s' ), $template_id, $e->getMessage() ), 'order-import' );
 			return false;
 		}
 
@@ -853,7 +853,7 @@ class ERP7Sync_Order_Import {
 		update_post_meta( $parent_id, '_erp7sync_imported', 'yes' );
 		update_post_meta( $parent_id, '_erp7sync_import_source', 'order_import' );
 
-		$logger->info( sprintf( 'Order import: created variable product %d for Odoo template %d (%s)', $parent_id, $template_id, $name ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: created variable product %d for Odoo template %d (%s)' ), $parent_id, $template_id, $name ), 'order-import' );
 
 		$erp7sync_parent_cache[ $template_id ] = $parent_id;
 
@@ -945,7 +945,7 @@ class ERP7Sync_Order_Import {
 			// Fall through to the simple product: recording the order with a
 			// placeholder beats failing the import outright.
 			$logger->warning(
-				sprintf( 'Order import: could not build variation for SKU %s (Odoo template %d); falling back to a simple product.', $sku, $erp7sync_template_id ),
+				sprintf( erp7sync_log_text( 'Order import: could not build variation for SKU %s (Odoo template %d); falling back to a simple product.' ), $sku, $erp7sync_template_id ),
 				'order-import'
 			);
 		}
@@ -978,21 +978,21 @@ class ERP7Sync_Order_Import {
 				|| ! erp7sync_is_orphan_sku_lookup_error( $e->getMessage() )
 				|| erp7sync_clear_orphan_sku_lookup( $sku ) < 1
 			) {
-				$logger->error( sprintf( 'Order import: could not create product for SKU %s — %s', $sku, $e->getMessage() ), 'order-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order import: could not create product for SKU %s — %s' ), $sku, $e->getMessage() ), 'order-import' );
 				return false;
 			}
-			$logger->warning( sprintf( 'Order import: SKU %s was held by stale lookup rows for deleted products; cleared and retrying.', $sku ), 'order-import' );
+			$logger->warning( sprintf( erp7sync_log_text( 'Order import: SKU %s was held by stale lookup rows for deleted products; cleared and retrying.' ), $sku ), 'order-import' );
 			try {
 				$product->save();
 			} catch ( Exception $retry_error ) {
-				$logger->error( sprintf( 'Order import: could not create product for SKU %s after clearing stale lookup rows — %s', $sku, $retry_error->getMessage() ), 'order-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order import: could not create product for SKU %s after clearing stale lookup rows — %s' ), $sku, $retry_error->getMessage() ), 'order-import' );
 				return false;
 			}
 		}
 
 		$this->apply_odoo_meta_to_imported_product( $product, $line, $odoo_order_id, $logger );
 
-		$logger->info( sprintf( 'Order import: created WC product %d from line (SKU: %s, Odoo ID: %d)', $product->get_id(), $sku, $odoo_id ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: created WC product %d from line (SKU: %s, Odoo ID: %d)' ), $product->get_id(), $sku, $odoo_id ), 'order-import' );
 		return $product;
 	}
 
@@ -1129,7 +1129,7 @@ class ERP7Sync_Order_Import {
 
 		if ( is_wp_error( $user_id ) ) {
 			$logger->warning(
-				sprintf( 'Order import: could not create a customer for %s (%s); importing as a guest order', $email, $user_id->get_error_message() ),
+				sprintf( erp7sync_log_text( 'Order import: could not create a customer for %s (%s); importing as a guest order' ), $email, $user_id->get_error_message() ),
 				'order-import'
 			);
 			return 0;
@@ -1155,7 +1155,7 @@ class ERP7Sync_Order_Import {
 		}
 		update_user_meta( $user_id, '_erp7sync_created_by_import', 'yes' );
 
-		$logger->info( sprintf( 'Order import: created customer #%d for %s', $user_id, $email ), 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Order import: created customer #%d for %s' ), $user_id, $email ), 'order-import' );
 
 		return (int) $user_id;
 	}

@@ -86,7 +86,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 		$order_id = absint( $item );
 
 		if ( ! $order_id ) {
-			$this->logger->warning( 'Invalid order ID in export queue', 'order' );
+			$this->logger->warning( erp7sync_log_text( 'Invalid order ID in export queue' ), 'order' );
 			return false;
 		}
 
@@ -118,7 +118,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 						update_option( 'erp7sync_order_export_remaining', max( 0, $remaining - 1 ) );
 					}
 					$this->logger->info(
-						sprintf( 'Order %1$d (%2$s) is outside the export date range; not exported.', $order_id, gmdate( 'Y-m-d', $erp7sync_ts ) ),
+						sprintf( erp7sync_log_text( 'Order %1$d (%2$s) is outside the export date range; not exported.' ), $order_id, gmdate( 'Y-m-d', $erp7sync_ts ) ),
 						'order'
 					);
 					return false;
@@ -167,7 +167,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 				}
 
 				$this->logger->info(
-					sprintf( 'Successfully exported order %d to Odoo', $order_id ),
+					sprintf( erp7sync_log_text( 'Successfully exported order %d to Odoo' ), $order_id ),
 					'order'
 				);
 				erp7sync_log_item(
@@ -179,7 +179,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 			} elseif ( $already_synced ) {
 				// Order was already synced, don't count as new export.
 				$this->logger->info(
-					sprintf( 'Order %d was already synced to Odoo, skipping', $order_id ),
+					sprintf( erp7sync_log_text( 'Order %d was already synced to Odoo, skipping' ), $order_id ),
 					'order'
 				);
 			} else {
@@ -205,7 +205,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 				}
 				
 				$this->logger->warning(
-					sprintf( 'Order %d was skipped or failed to export: %s', $order_id, $skip_reason ),
+					sprintf( erp7sync_log_text( 'Order %d was skipped or failed to export: %s' ), $order_id, $skip_reason ),
 					'order'
 				);
 			}
@@ -214,7 +214,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 
 		} catch ( Exception $e ) {
 			$this->logger->error(
-				sprintf( 'Exception exporting order %d: %s', $order_id, $e->getMessage() ),
+				sprintf( erp7sync_log_text( 'Exception exporting order %d: %s' ), $order_id, $e->getMessage() ),
 				'order'
 			);
 			return false;
@@ -267,7 +267,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 
 		$this->logger->success(
 			sprintf(
-				'Order export completed: %d exported, %d skipped or failed (of %d total).',
+				erp7sync_log_text( 'Order export completed: %d exported, %d skipped or failed (of %d total).' ),
 				$successful,
 				$skipped,
 				$total
@@ -298,7 +298,7 @@ class ERP7Sync_Order_Export extends WP_Background_Process {
 		) );
 		
 		if ( $deleted > 0 ) {
-			$this->logger->info( sprintf( 'Order export: Deleted %d batch(es) from queue', $deleted ), 'order-export' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order export: Deleted %d batch(es) from queue' ), $deleted ), 'order-export' );
 		}
 
 		// phpcs:enable

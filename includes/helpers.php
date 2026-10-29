@@ -21,7 +21,10 @@ if ( ! defined( 'ABSPATH' ) ) {
 function erp7sync_db_table( $suffix ) {
 	global $wpdb;
 	$suffix = preg_replace( '/[^a-zA-Z0-9_]/', '', (string) $suffix );
-	return $wpdb->prefix . $suffix;
+	// Filterable so the test runner can give the suites a log table of their
+	// own (tests/bootstrap.php); whatever comes back is held to a table name.
+	$table = (string) apply_filters( 'erp7sync_db_table', $wpdb->prefix . $suffix, $suffix );
+	return preg_replace( '/[^a-zA-Z0-9_]/', '', $table );
 }
 
 /**
@@ -499,7 +502,7 @@ function erp7sync_invoice_exported_order( $order, $odoo_order_id = 0 ) {
 		$backend = ( new ERP7Sync_API() )->get_backend();
 		if ( ! $backend || ! method_exists( $backend, 'create_invoice_for_order' ) ) {
 			if ( $logger ) {
-				$logger->warning( sprintf( 'Order %d: invoicing is not supported by this Odoo backend', $order->get_id() ), 'order' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Order %d: invoicing is not supported by this Odoo backend' ), $order->get_id() ), 'order' );
 			}
 			return array( 'invoiced' => false, 'reason' => 'backend_cannot_invoice' );
 		}
@@ -510,7 +513,7 @@ function erp7sync_invoice_exported_order( $order, $odoo_order_id = 0 ) {
 			// invoiced on delivered quantities cannot be invoiced until it ships.
 			if ( $logger ) {
 				$logger->warning(
-					sprintf( 'Order #%1$s: no invoice created — %2$s', $order->get_order_number(), $result->get_error_message() ),
+					sprintf( erp7sync_log_text( 'Order #%1$s: no invoice created — %2$s' ), $order->get_order_number(), $result->get_error_message() ),
 					'order'
 				);
 			}
@@ -518,7 +521,7 @@ function erp7sync_invoice_exported_order( $order, $odoo_order_id = 0 ) {
 		}
 	} catch ( Exception $e ) {
 		if ( $logger ) {
-			$logger->error( sprintf( 'Order %1$d: invoicing failed — %2$s', $order->get_id(), $e->getMessage() ), 'order' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order %1$d: invoicing failed — %2$s' ), $order->get_id(), $e->getMessage() ), 'order' );
 		}
 		return array( 'invoiced' => false, 'reason' => 'exception' );
 	}
@@ -2345,6 +2348,20 @@ function erp7sync_get_active_syncs() {
 			$note = (string) get_option( 'erp7sync_product_import_extras_activity', '' );
 		}
 
+		// Jobs the OdooConnector service accepted and has not started for a
+		// long time (see ERP7Sync_Cron::record_connector_stall()). Without
+		// this the bar sat at 0% with nothing to say why.
+		$erp7sync_stall = get_option( 'erp7sync_connector_stalled', array() );
+		if ( is_array( $erp7sync_stall ) && $queue_type && in_array( $queue_type, (array) ( $erp7sync_stall['types'] ?? array() ), true )
+			&& ( time() - (int) ( $erp7sync_stall['checked_at'] ?? 0 ) ) < HOUR_IN_SECONDS ) {
+			$erp7sync_stall_note = sprintf(
+				/* translators: %d: minutes */
+				__( 'Waiting for the OdooConnector service: nothing has started for %d minutes. See Sync Logs.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				max( 1, (int) ( $erp7sync_stall['minutes'] ?? 0 ) )
+			);
+			$note = '' === $note ? $erp7sync_stall_note : $note . ' · ' . $erp7sync_stall_note;
+		}
+
 		$active[] = array(
 			'key'           => $key,
 			'keys'          => array( $key ),
@@ -2520,7 +2537,10 @@ function erp7sync_stop_sync_flow( $flow ) {
 	}
 	update_option( $config['prefix'] . '_remaining', 0 );
 	update_option( $config['prefix'] . '_count', 0 );
-	update_option( $config['prefix'] . '_completed_at', current_time( 'mysql' ) );
+	// A stop, not a completion. Writing _completed_at here made every "Last …
+	// completed at" line show the moment of the Stop, and for inventory it also
+	// moved the inventory timestamp: a sync stopped at 0 of 40 read as done.
+	update_option( $config['prefix'] . '_stopped_at', current_time( 'mysql' ), false );
 
 	if ( 'product_import_extras' === $queue_type || 'media' === (string) get_option( 'erp7sync_realtime_sync_type', '' ) ) {
 		delete_option( 'erp7sync_image_import_run' );
@@ -2570,7 +2590,7 @@ function erp7sync_stop_sync_flow( $flow ) {
 
 	if ( class_exists( 'ERP7Sync_Logger' ) ) {
 		$logger = new ERP7Sync_Logger();
-		$logger->warning( sprintf( 'Sync stopped by admin: %s (%d queued items cancelled).', erp7sync_flow_label( $flow, $config ), $deleted ), 'queue' );
+		$logger->warning( sprintf( erp7sync_log_text( 'Sync stopped by admin: %s (%d queued items cancelled).' ), erp7sync_flow_label( $flow, $config ), $deleted ), 'queue' );
 	}
 
 	return array(
@@ -4710,14 +4730,31 @@ add_action( 'admin_notices', 'erp7sync_render_wp_dashboard_banner' );
  * deletes it in the connector.
  */
 function erp7sync_render_announcement_bar() {
-	if ( ! function_exists( 'erp7sync_get_announcement' ) ) {
+	if ( ! function_exists( 'erp7sync_get_announcements' ) ) {
 		return;
 	}
-	$announcement = erp7sync_get_announcement();
-	if ( empty( $announcement['id'] ) ) {
+	// A store can be shown more than one: an announcement written for it, and
+	// the general one it would otherwise have missed while that was running.
+	$erp7sync_announcements = erp7sync_get_announcements();
+	if ( empty( $erp7sync_announcements ) ) {
 		return;
 	}
 
+	foreach ( $erp7sync_announcements as $announcement ) {
+		if ( empty( $announcement['id'] ) ) {
+			continue;
+		}
+		erp7sync_render_one_announcement( $announcement );
+	}
+}
+
+/**
+ * One announcement bar. Split out of the loop above so each is drawn the same
+ * way, whatever a store happens to be shown.
+ *
+ * @param array $announcement id, title, message, type, link_url, link_label.
+ */
+function erp7sync_render_one_announcement( $announcement ) {
 	$icons = array(
 		'info'     => 'megaphone',
 		'success'  => 'yes-alt',
@@ -4727,7 +4764,7 @@ function erp7sync_render_announcement_bar() {
 	$icon = isset( $icons[ $announcement['type'] ] ) ? $icons[ $announcement['type'] ] : 'megaphone';
 	?>
 	<div class="erp7sync-announcement erp7sync-announcement--<?php echo esc_attr( $announcement['type'] ); ?>"
-		id="erp7sync-announcement" data-announcement-id="<?php echo esc_attr( $announcement['id'] ); ?>">
+		id="erp7sync-announcement-<?php echo esc_attr( $announcement['id'] ); ?>" data-announcement-id="<?php echo esc_attr( $announcement['id'] ); ?>">
 		<span class="erp7sync-announcement__icon dashicons dashicons-<?php echo esc_attr( $icon ); ?>" aria-hidden="true"></span>
 		<div class="erp7sync-announcement__body">
 			<?php if ( '' !== $announcement['title'] ) : ?>
@@ -5419,6 +5456,15 @@ function erp7sync_render_sync_widget() {
 					b.title = b.getAttribute( 'data-erp7sync-title' ) || '';
 					b.removeAttribute( 'data-erp7sync-lock' );
 					b.removeAttribute( 'data-erp7sync-title' );
+					// Re-enabling a button still labelled "Export Running..." reads
+					// as a run that never ends. Only the trailing text node is
+					// replaced: these buttons open with a dashicon span.
+					var idle = b.getAttribute( 'data-erp7sync-idle-label' );
+					if ( idle ) {
+						var last = b.lastChild;
+						while ( last && last.nodeType !== 3 ) { last = last.previousSibling; }
+						if ( last ) { last.nodeValue = ' ' + idle; }
+					}
 				}
 			} );
 		}
@@ -6799,7 +6845,7 @@ function erp7sync_order_sync_date_window( $direction = 'export', $refresh = fals
 		if ( function_exists( 'erp7sync_get_logger' ) ) {
 			$logger = erp7sync_get_logger();
 			if ( is_object( $logger ) && method_exists( $logger, 'warning' ) ) {
-				$logger->warning( sprintf( 'Order %s date range ends (%s) before it starts (%s); ignoring both.', $direction, $to, $from ), 'order' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Order %s date range ends (%s) before it starts (%s); ignoring both.' ), $direction, $to, $from ), 'order' );
 			}
 		}
 		$from = null;
@@ -7224,7 +7270,7 @@ function erp7sync_import_odoo_credit_notes( $limit = 25, $force = false ) {
 		$result['failed']  = 1;
 		$result['message'] = $notes->get_error_message();
 		if ( $logger ) {
-			$logger->error( sprintf( 'Refund import: could not read credit notes from Odoo — %s', $notes->get_error_message() ), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Refund import: could not read credit notes from Odoo — %s' ), $notes->get_error_message() ), 'order-import' );
 		}
 		return $result;
 	}
@@ -7265,7 +7311,7 @@ function erp7sync_import_odoo_credit_notes( $limit = 25, $force = false ) {
 		$result['failed']
 	);
 	if ( $logger && $result['checked'] > 0 ) {
-		$logger->info( 'Refund import: ' . $result['message'], 'order-import' );
+		$logger->info( sprintf( erp7sync_log_text( 'Refund import: %s' ), $result['message'] ), 'order-import' );
 	}
 
 	return $result;
@@ -7343,7 +7389,7 @@ function erp7sync_find_order_from_credit_note_lines( $note_id, $logger = null ) 
 		$order = erp7sync_find_order_by_meta( '_erp7sync_order_id', $odoo_order_id );
 		if ( $order ) {
 			if ( $logger ) {
-				$logger->info( sprintf( 'Refund import: credit note %1$d matched order #%2$s through its sale order lines.', $note_id, $order->get_order_number() ), 'order-import' );
+				$logger->info( sprintf( erp7sync_log_text( 'Refund import: credit note %1$d matched order #%2$s through its sale order lines.' ), $note_id, $order->get_order_number() ), 'order-import' );
 			}
 			return $order;
 		}
@@ -7384,7 +7430,7 @@ function erp7sync_apply_odoo_credit_note( array $note, $logger = null ) {
 	}
 	if ( ! $order ) {
 		if ( $logger ) {
-			$logger->info( sprintf( 'Refund import: credit note %1$s (%2$d) belongs to no order in this store; skipped.', $note['name'] ?? '?', $note_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Refund import: credit note %1$s (%2$d) belongs to no order in this store; skipped.' ), $note['name'] ?? '?', $note_id ), 'order-import' );
 		}
 		return 'skipped';
 	}
@@ -7409,7 +7455,7 @@ function erp7sync_apply_odoo_credit_note( array $note, $logger = null ) {
 	$remaining = round( (float) $order->get_total() - $refunded, 2 );
 	if ( $remaining <= 0 ) {
 		if ( $logger ) {
-			$logger->warning( sprintf( 'Refund import: order #%1$s is already fully refunded; credit note %2$s not applied.', $order->get_order_number(), $note['name'] ?? $note_id ), 'order-import' );
+			$logger->warning( sprintf( erp7sync_log_text( 'Refund import: order #%1$s is already fully refunded; credit note %2$s not applied.' ), $order->get_order_number(), $note['name'] ?? $note_id ), 'order-import' );
 		}
 		return 'skipped';
 	}
@@ -7421,7 +7467,7 @@ function erp7sync_apply_odoo_credit_note( array $note, $logger = null ) {
 		if ( $logger ) {
 			$logger->warning(
 				sprintf(
-					'Refund import: credit note %1$s is %2$s but order #%3$s has only %4$s left to refund; refunding that.',
+					erp7sync_log_text( 'Refund import: credit note %1$s is %2$s but order #%3$s has only %4$s left to refund; refunding that.' ),
 					$note['name'] ?? $note_id,
 					erp7sync_format_price( $amount ),
 					$order->get_order_number(),
@@ -7479,7 +7525,7 @@ function erp7sync_apply_odoo_credit_note( array $note, $logger = null ) {
 		if ( $logger ) {
 			$logger->error(
 				sprintf(
-					'Refund import: could not refund order #%1$s for credit note %2$s — %3$s',
+					erp7sync_log_text( 'Refund import: could not refund order #%1$s for credit note %2$s — %3$s' ),
 					$order->get_order_number(),
 					$note['name'] ?? $note_id,
 					is_wp_error( $refund ) ? $refund->get_error_message() : __( 'unknown error', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
@@ -7507,7 +7553,7 @@ function erp7sync_apply_odoo_credit_note( array $note, $logger = null ) {
 	if ( $logger ) {
 		$logger->success(
 			sprintf(
-				'Refund imported from Odoo: credit note %1$s → WooCommerce order #%2$s, %3$s.',
+				erp7sync_log_text( 'Refund imported from Odoo: credit note %1$s → WooCommerce order #%2$s, %3$s.' ),
 				$note['name'] ?? $note_id,
 				$order->get_order_number(),
 				erp7sync_format_price( $amount )
@@ -7616,7 +7662,7 @@ function erp7sync_credit_note_line_items( $order, array $lines, $logger = null )
 		}
 		if ( ! $item_id ) {
 			if ( $logger ) {
-				$logger->info( sprintf( 'Refund import: credit note line "%s" matches no item on order #%s; refunding by amount instead.', $label ?: '?', $order->get_order_number() ), 'order-import' );
+				$logger->info( sprintf( erp7sync_log_text( 'Refund import: credit note line "%s" matches no item on order #%s; refunding by amount instead.' ), $label ?: '?', $order->get_order_number() ), 'order-import' );
 			}
 			return null;
 		}
@@ -10099,7 +10145,7 @@ function erp7sync_apply_odoo_order_status( $wc_order, $odoo_value, $logger = nul
 		if ( $logger ) {
 			$logger->info(
 				sprintf(
-					'Order %1$d: left as %2$s; Odoo reports %3$s, which would move it backwards.',
+					erp7sync_log_text( 'Order %1$d: left as %2$s; Odoo reports %3$s, which would move it backwards.' ),
 					$wc_order->get_id(),
 					$current,
 					$target
@@ -10160,7 +10206,7 @@ function erp7sync_apply_odoo_order_status( $wc_order, $odoo_value, $logger = nul
 	}
 
 	if ( $logger ) {
-		$logger->info( sprintf( 'Order %d: status %s → %s from Odoo', $wc_order->get_id(), $current, $target ), $context );
+		$logger->info( sprintf( erp7sync_log_text( 'Order %d: status %s → %s from Odoo' ), $wc_order->get_id(), $current, $target ), $context );
 	}
 
 	return true;

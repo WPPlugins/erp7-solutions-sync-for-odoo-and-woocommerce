@@ -123,7 +123,7 @@ class ERP7Sync_Customer_Sync {
 	public function sync_customer( $customer_id ) {
 		// Validate customer ID.
 		if ( empty( $customer_id ) || ! is_numeric( $customer_id ) ) {
-			$this->logger->error( 'Invalid customer ID provided for sync', 'customer' );
+			$this->logger->error( erp7sync_log_text( 'Invalid customer ID provided for sync' ), 'customer' );
 			return false;
 		}
 
@@ -136,7 +136,7 @@ class ERP7Sync_Customer_Sync {
 		$export_guest_customers = ( $unified_settings['customer_export_guest'] ?? get_option( 'erp7sync_customer_export_guest', 'no' ) ) === 'yes';
 
 		if ( ! $customer_export_enabled ) {
-			$this->logger->info( "Customer export is disabled, skipping customer sync for customer {$customer_id}", 'customer' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Customer export is disabled, skipping customer sync for customer %s' ), $customer_id ), 'customer' );
 			return false;
 		}
 
@@ -161,7 +161,7 @@ class ERP7Sync_Customer_Sync {
 		// Prevent multiple simultaneous sync attempts for the same customer.
 		$sync_lock_key = 'erp7sync_customer_sync_' . $customer_id;
 		if ( get_transient( $sync_lock_key ) ) {
-			$this->logger->info( "Customer {$customer_id} sync already in progress, skipping", 'customer' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s sync already in progress, skipping' ), $customer_id ), 'customer' );
 			return true;
 		}
 
@@ -177,7 +177,7 @@ class ERP7Sync_Customer_Sync {
 
 			// Check if customer is excluded from sync.
 			if ( 'yes' === get_user_meta( $customer_id, '_exclude_from_odoo', true ) ) {
-				$this->logger->info( "Customer {$customer_id} excluded from sync", 'customer' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s excluded from sync' ), $customer_id ), 'customer' );
 				return true;
 			}
 
@@ -185,7 +185,7 @@ class ERP7Sync_Customer_Sync {
 			$user_id = $customer->get_id();
 			$is_guest = 0 === $customer_id || 0 === $user_id;
 			if ( $is_guest && ! $export_guest_customers ) {
-				$this->logger->info( "Guest customer export is disabled, skipping guest customer sync for customer {$customer_id}", 'customer' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Guest customer export is disabled, skipping guest customer sync for customer %s' ), $customer_id ), 'customer' );
 				delete_transient( $sync_lock_key );
 				return false;
 			}
@@ -220,7 +220,7 @@ class ERP7Sync_Customer_Sync {
 				delete_user_meta( $customer_id, '_odoo_sync_error' );
 				delete_user_meta( $customer_id, '_odoo_sync_error_date' );
 
-				$this->logger->info( "Customer {$customer_id} synced successfully", 'customer' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s synced successfully' ), $customer_id ), 'customer' );
 				delete_transient( $sync_lock_key );
 				return true;
 			} else {
@@ -228,7 +228,7 @@ class ERP7Sync_Customer_Sync {
 				throw new Exception( 'Sync failed: ' . $error_message );
 			}
 		} catch ( Exception $e ) {
-			$this->logger->error( "Customer sync failed for {$customer_id}: " . $e->getMessage(), 'customer' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Customer sync failed for %s: %s' ), $customer_id, $e->getMessage() ), 'customer' );
 			update_user_meta( $customer_id, '_odoo_sync_error', sanitize_text_field( $e->getMessage() ) );
 			update_user_meta( $customer_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
 			delete_transient( $sync_lock_key );
@@ -244,7 +244,7 @@ class ERP7Sync_Customer_Sync {
 	 */
 	public function batch_sync_customers( $customer_ids ) {
 		if ( empty( $customer_ids ) || ! is_array( $customer_ids ) ) {
-			$this->logger->error( 'Invalid customer IDs provided for batch sync', 'customer' );
+			$this->logger->error( erp7sync_log_text( 'Invalid customer IDs provided for batch sync' ), 'customer' );
 			return array(
 				'success' => 0,
 				'failed' => 0,
@@ -263,7 +263,7 @@ class ERP7Sync_Customer_Sync {
 		foreach ( $customer_ids as $customer_id ) {
 			if ( ! is_numeric( $customer_id ) || $customer_id <= 0 ) {
 				$results['skipped']++;
-				$this->logger->warning( "Skipped invalid customer ID: {$customer_id}", 'customer' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Skipped invalid customer ID: %s' ), $customer_id ), 'customer' );
 				continue;
 			}
 
@@ -293,7 +293,7 @@ class ERP7Sync_Customer_Sync {
 
 		$this->logger->info(
 			sprintf(
-				'Batch sync completed: %d success, %d failed, %d skipped',
+				erp7sync_log_text( 'Batch sync completed: %d success, %d failed, %d skipped' ),
 				$results['success'],
 				$results['failed'],
 				$results['skipped']
@@ -331,7 +331,7 @@ class ERP7Sync_Customer_Sync {
 			} while ( count( $batch_ids ) === $per_page );
 
 			if ( empty( $customer_ids ) ) {
-				$this->logger->warning( 'No customers found to sync', 'customer' );
+				$this->logger->warning( erp7sync_log_text( 'No customers found to sync' ), 'customer' );
 				return array(
 					'success' => 0,
 					'failed' => 0,
@@ -341,11 +341,11 @@ class ERP7Sync_Customer_Sync {
 				);
 			}
 
-			$this->logger->info( sprintf( 'Starting sync of %d customers', count( $customer_ids ) ), 'customer' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Starting sync of %d customers' ), count( $customer_ids ) ), 'customer' );
 
 			return $this->batch_sync_customers( $customer_ids );
 		} catch ( Exception $e ) {
-			$this->logger->error( 'Failed to sync all customers: ' . $e->getMessage(), 'customer' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to sync all customers: %s' ), $e->getMessage() ), 'customer' );
 			return array(
 				'success' => 0,
 				'failed' => 0,

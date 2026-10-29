@@ -75,7 +75,7 @@ abstract class ERP7Sync_API_Base {
 			}
 			return $payload['exp'] < time();
 		} catch ( Exception $e ) {
-			$this->logger->warning( 'Error checking token expiration: ' . $e->getMessage(), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Error checking token expiration: %s' ), $e->getMessage() ), 'api' );
 			return true;
 		}
 	}
@@ -161,7 +161,7 @@ abstract class ERP7Sync_API_Base {
 
 		if ( $erp7sync_creds_changed && false === get_transient( 'erp7sync_force_register_throttle' ) ) {
 			set_transient( 'erp7sync_force_register_throttle', time(), 120 );
-			$this->logger->info( 'Odoo credentials changed since last registration; forcing re-register to push new key', 'api' );
+			$this->logger->info( erp7sync_log_text( 'Odoo credentials changed since last registration; forcing re-register to push new key' ), 'api' );
 			$this->token = '';
 			delete_option( 'erp7sync_api_token' );
 			$register_result = $this->register();
@@ -181,7 +181,7 @@ abstract class ERP7Sync_API_Base {
 			// So only fall through for transient problems (network, connector
 			// down). A rejection must surface.
 			if ( $this->is_credential_rejection( $register_result ) ) {
-				$this->logger->warning( 'Re-register rejected the new Odoo credentials: ' . $register_result->get_error_message(), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Re-register rejected the new Odoo credentials: %s' ), $register_result->get_error_message() ), 'api' );
 				// Remember it so calls made while the throttle is active report the
 				// real reason instead of silently logging in with the old key.
 				$erp7sync_reject_data = $register_result->get_error_data();
@@ -197,7 +197,7 @@ abstract class ERP7Sync_API_Base {
 				);
 				return $register_result;
 			}
-			$this->logger->warning( 'Forced re-register failed (transient), falling back to login flow: ' . $register_result->get_error_message(), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Forced re-register failed (transient), falling back to login flow: %s' ), $register_result->get_error_message() ), 'api' );
 		}
 
 		$login_payload = array( 'domain' => $domain );
@@ -229,6 +229,12 @@ abstract class ERP7Sync_API_Base {
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 			$login_payload['odoo_company_id'] = ERP7Sync_Company_Helper::get_restricted_company_id();
 		}
+		// The language Odoo reads and writes names in ('' for Odoo's default).
+		// Sent on every login, like the company, so a change reaches the
+		// connector with the next token.
+		if ( function_exists( 'erp7sync_get_odoo_lang' ) ) {
+			$login_payload['odoo_lang'] = erp7sync_get_odoo_lang();
+		}
 		// Reported alongside the counts that already travel here, so support can
 		// answer "how was this store configured?" without site access. Redacted
 		// — see erp7sync_settings_for_support().
@@ -236,7 +242,7 @@ abstract class ERP7Sync_API_Base {
 			$login_payload['plugin_settings'] = erp7sync_settings_for_support();
 		}
 
-		$this->logger->info( 'Attempting middleware login', 'api' );
+		$this->logger->info( erp7sync_log_text( 'Attempting middleware login' ), 'api' );
 		$response = $this->post_auth_request( '/auth/login', $login_payload );
 		$login_error = $this->parse_auth_response( $response );
 		if ( true === $login_error ) {
@@ -245,7 +251,7 @@ abstract class ERP7Sync_API_Base {
 
 		if ( $this->is_subscription_required_auth_error( $login_error ) && empty( $login_payload['plan_type'] ) ) {
 			$login_payload['plan_type'] = 'free';
-			$this->logger->info( 'Retrying middleware login with plan_type free', 'api' );
+			$this->logger->info( erp7sync_log_text( 'Retrying middleware login with plan_type free' ), 'api' );
 			$response = $this->post_auth_request( '/auth/login', $login_payload );
 			$login_error = $this->parse_auth_response( $response );
 			if ( true === $login_error ) {
@@ -253,7 +259,7 @@ abstract class ERP7Sync_API_Base {
 			}
 		}
 
-		$this->logger->info( 'Login failed or token expired, falling back to register', 'api' );
+		$this->logger->info( erp7sync_log_text( 'Login failed or token expired, falling back to register' ), 'api' );
 		return $this->register();
 	}
 
@@ -334,6 +340,9 @@ abstract class ERP7Sync_API_Base {
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 			$data['odoo_company_id'] = ERP7Sync_Company_Helper::get_restricted_company_id();
 		}
+		if ( function_exists( 'erp7sync_get_odoo_lang' ) ) {
+			$data['odoo_lang'] = erp7sync_get_odoo_lang();
+		}
 		if ( function_exists( 'erp7sync_settings_for_support' ) ) {
 			$data['plugin_settings'] = erp7sync_settings_for_support();
 		}
@@ -351,7 +360,7 @@ abstract class ERP7Sync_API_Base {
 		$response = $this->post_auth_request( '/auth/register', $data );
 
 		if ( is_wp_error( $response ) ) {
-			$this->logger->error( 'Registration failed: ' . $response->get_error_message(), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Registration failed: %s' ), $response->get_error_message() ), 'api' );
 			return $response;
 		}
 
@@ -372,7 +381,7 @@ abstract class ERP7Sync_API_Base {
 				// These credentials work now — drop any remembered rejection.
 				delete_transient( 'erp7sync_last_register_error' );
 				delete_transient( 'erp7sync_suggested_database' );
-				$this->logger->info( 'Registration successful', 'api' );
+				$this->logger->info( erp7sync_log_text( 'Registration successful' ), 'api' );
 				return true;
 			}
 		}
@@ -393,7 +402,7 @@ abstract class ERP7Sync_API_Base {
 		}
 
 		if ( $this->is_subscription_required_auth_error( $error_message ) && 'free' !== $plan_type ) {
-			$this->logger->info( 'Registration rejected for subscription, retrying with plan_type free', 'api' );
+			$this->logger->info( erp7sync_log_text( 'Registration rejected for subscription, retrying with plan_type free' ), 'api' );
 			return $this->register( 'free' );
 		}
 
@@ -412,7 +421,7 @@ abstract class ERP7Sync_API_Base {
 			}
 		}
 
-		$this->logger->error( 'Registration failed: ' . $error_message . ( $database ? ' (Database: ' . $database . ')' : '' ), 'api' );
+		$this->logger->error( sprintf( erp7sync_log_text( 'Registration failed: %s%s' ), $error_message, ( $database ? ' (Database: ' . $database . ')' : '' ) ), 'api' );
 		return new WP_Error(
 			'registration_failed',
 			$error_message,
@@ -646,7 +655,7 @@ abstract class ERP7Sync_API_Base {
 				$valid_detected_version = $detected_version; // Store valid version
 			} else {
 				// Invalid detected version - log, clear it, and fall back to configured
-				$this->logger->warning( sprintf( 'Invalid detected version "%s" (normalized: %s, major: %d). Clearing invalid version and using configured version instead.', $detected_version, $detected_normalized['normalized'] ?? 'empty', $detected_normalized['major'] ?? 0 ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Invalid detected version "%s" (normalized: %s, major: %d). Clearing invalid version and using configured version instead.' ), $detected_version, $detected_normalized['normalized'] ?? 'empty', $detected_normalized['major'] ?? 0 ), 'api' );
 				// Clear invalid detected versions from database
 				delete_option( 'erp7sync_version' );
 				delete_option( 'erp7sync_odoo_version' );
@@ -658,7 +667,7 @@ abstract class ERP7Sync_API_Base {
 		
 		// If configured version is also invalid, try to use it anyway but log a warning
 		if ( empty( $normalized['normalized'] ) && ! empty( $configured_version ) ) {
-			$this->logger->warning( sprintf( 'Configured version "%s" could not be normalized. Backend selection may default to legacy.', $configured_version ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Configured version "%s" could not be normalized. Backend selection may default to legacy.' ), $configured_version ), 'api' );
 		}
 
 		return array(
@@ -713,7 +722,7 @@ abstract class ERP7Sync_API_Base {
 		// NOTE: We do NOT overwrite erp7sync_integration_settings['version']
 		// That should remain as the user-selected version from settings
 		
-		$this->logger->info( 'Detected Odoo version: ' . $detected_version . ' (saved to erp7sync_version, user-selected version preserved in settings)', 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Detected Odoo version: %s (saved to erp7sync_version, user-selected version preserved in settings)' ), $detected_version ), 'api' );
 	}
 
 	/**
@@ -1048,7 +1057,7 @@ abstract class ERP7Sync_API_Base {
 			if ( $variation_sku === '' ) {
 				$this->logger->warning(
 					sprintf(
-						'Variation "%s" (ID: %d) of product "%s" (ID: %d) has no SKU. Skipping from export. Add a unique SKU on each variation.',
+						erp7sync_log_text( 'Variation "%s" (ID: %d) of product "%s" (ID: %d) has no SKU. Skipping from export. Add a unique SKU on each variation.' ),
 						$variation->get_name(),
 						$variation_id,
 						$product->get_name(),
@@ -1063,7 +1072,7 @@ abstract class ERP7Sync_API_Base {
 			if ( $parent_sku !== '' && $variation_sku === $parent_sku ) {
 				$this->logger->warning(
 					sprintf(
-						'Variation "%s" (ID: %d) of product "%s" (ID: %d) has the same SKU as the parent. Skipping from export.',
+						erp7sync_log_text( 'Variation "%s" (ID: %d) of product "%s" (ID: %d) has the same SKU as the parent. Skipping from export.' ),
 						$variation->get_name(),
 						$variation_id,
 						$product->get_name(),
@@ -1100,7 +1109,7 @@ abstract class ERP7Sync_API_Base {
 				if ( ! empty( $variation_regular_price ) && $variation_regular_price !== '' ) {
 					$this->logger->warning( 
 						sprintf( 
-							'Variation %d (SKU: %s) has no _regular_price meta, falling back to get_regular_price() = %s', 
+							erp7sync_log_text( 'Variation %d (SKU: %s) has no _regular_price meta, falling back to get_regular_price() = %s' ), 
 							$variation_id, 
 							$variation_sku,
 							$variation_regular_price
@@ -1111,7 +1120,7 @@ abstract class ERP7Sync_API_Base {
 					// If still empty, log error - this variation has no price set
 					$this->logger->error( 
 						sprintf( 
-							'Variation %d (SKU: %s) has NO price set - neither _regular_price meta nor get_regular_price() returned a value', 
+							erp7sync_log_text( 'Variation %d (SKU: %s) has NO price set - neither _regular_price meta nor get_regular_price() returned a value' ), 
 							$variation_id, 
 							$variation_sku
 						), 
@@ -1171,7 +1180,7 @@ abstract class ERP7Sync_API_Base {
 			// Log the price being synced for debugging - explicitly show WC variation → Odoo variant mapping
 			$this->logger->info( 
 				sprintf( 
-					'[Price Fetch] WC Variation %d (SKU: %s): Regular price = %s (raw: %s) → Formatted for Odoo = %.2f', 
+					erp7sync_log_text( '[Price Fetch] WC Variation %d (SKU: %s): Regular price = %s (raw: %s) → Formatted for Odoo = %.2f' ), 
 					$variation_id, 
 					$variation_sku,
 					$variation_regular_price,
@@ -1501,11 +1510,11 @@ abstract class ERP7Sync_API_Base {
 		$line_items = array();
 		$all_items = $order->get_items();
 		$total_items_count = count( $all_items );
-		$this->logger->info( sprintf( 'Order %d has %d total items to process', $order_id, $total_items_count ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d has %d total items to process' ), $order_id, $total_items_count ), 'api' );
 
 		foreach ( $all_items as $item ) {
 			if ( ! is_a( $item, 'WC_Order_Item_Product' ) ) {
-				$this->logger->info( sprintf( 'Order %d: Skipping non-product item (type: %s)', $order_id, get_class( $item ) ), 'api' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Skipping non-product item (type: %s)' ), $order_id, get_class( $item ) ), 'api' );
 				continue;
 			}
 
@@ -1528,17 +1537,17 @@ abstract class ERP7Sync_API_Base {
 				}
 			}
 			
-			$this->logger->info( sprintf( 'Order %d: Processing item "%s" (product_id: %d, variation_id: %d, quantity: %s, SKU: %s)', $order_id, $item_name, $woo_product_id, $woo_variation_id, $quantity, $item_sku ? $item_sku : 'N/A' ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Processing item "%s" (product_id: %d, variation_id: %d, quantity: %s, SKU: %s)' ), $order_id, $item_name, $woo_product_id, $woo_variation_id, $quantity, $item_sku ? $item_sku : 'N/A' ), 'api' );
 
 			// Check quantity first - skip if invalid.
 			if ( $quantity <= 0 ) {
-				$this->logger->warning( sprintf( 'Order %d: Item "%s" has invalid quantity (%s), skipping', $order_id, $item_name, $quantity ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" has invalid quantity (%s), skipping' ), $order_id, $item_name, $quantity ), 'api' );
 				continue;
 			}
 
 			// If product not found in WooCommerce, try to find it in Odoo by SKU or stored Odoo ID.
 			if ( ! $product ) {
-				$this->logger->warning( sprintf( 'Order %d: Item "%s" - Product not found in WooCommerce (product_id: %d). Attempting to find in Odoo...', $order_id, $item_name, $woo_product_id ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Product not found in WooCommerce (product_id: %d). Attempting to find in Odoo...' ), $order_id, $item_name, $woo_product_id ), 'api' );
 				
 				// Try to get SKU from item if available.
 				if ( empty( $item_sku ) ) {
@@ -1572,33 +1581,33 @@ abstract class ERP7Sync_API_Base {
 				// Try to find product in Odoo by SKU or stored Odoo ID.
 				$odoo_product_id = null;
 				if ( ! empty( $item_sku ) ) {
-					$this->logger->info( sprintf( 'Order %d: Searching for product in Odoo by SKU "%s"...', $order_id, $item_sku ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Searching for product in Odoo by SKU "%s"...' ), $order_id, $item_sku ), 'api' );
 					if ( method_exists( $this, 'find_product_in_odoo_by_sku' ) ) {
 						$odoo_product_id = $this->find_product_in_odoo_by_sku( $item_sku );
 						if ( $odoo_product_id && $odoo_product_id > 0 ) {
-							$this->logger->info( sprintf( 'Order %d: ✓ Found product in Odoo by SKU "%s" (Odoo ID: %d)', $order_id, $item_sku, $odoo_product_id ), 'api' );
+							$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: ✓ Found product in Odoo by SKU "%s" (Odoo ID: %d)' ), $order_id, $item_sku, $odoo_product_id ), 'api' );
 						} else {
-							$this->logger->warning( sprintf( 'Order %d: ✗ Product not found in Odoo by SKU "%s" (returned: %s)', $order_id, $item_sku, wp_json_encode( $odoo_product_id ) ), 'api' );
+							$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: ✗ Product not found in Odoo by SKU "%s" (returned: %s)' ), $order_id, $item_sku, wp_json_encode( $odoo_product_id ) ), 'api' );
 						}
 					} else {
-						$this->logger->warning( sprintf( 'Order %d: find_product_in_odoo_by_sku method not available in API backend', $order_id ), 'api' );
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: find_product_in_odoo_by_sku method not available in API backend' ), $order_id ), 'api' );
 					}
 				} else {
-					$this->logger->warning( sprintf( 'Order %d: No SKU available to search in Odoo (item_sku: %s)', $order_id, wp_json_encode( $item_sku ) ), 'api' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: No SKU available to search in Odoo (item_sku: %s)' ), $order_id, wp_json_encode( $item_sku ) ), 'api' );
 				}
 				
 				// If not found by SKU, try stored Odoo ID.
 				if ( ( ! $odoo_product_id || $odoo_product_id <= 0 ) && ! empty( $stored_odoo_variant_id ) ) {
 					$odoo_product_id = absint( $stored_odoo_variant_id );
-					$this->logger->info( sprintf( 'Order %d: Using stored Odoo variant ID: %d', $order_id, $odoo_product_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Using stored Odoo variant ID: %d' ), $order_id, $odoo_product_id ), 'api' );
 				} elseif ( ( ! $odoo_product_id || $odoo_product_id <= 0 ) && ! empty( $stored_odoo_id ) ) {
 					$odoo_product_id = absint( $stored_odoo_id );
-					$this->logger->info( sprintf( 'Order %d: Using stored Odoo template ID: %d', $order_id, $odoo_product_id ), 'api' );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Using stored Odoo template ID: %d' ), $order_id, $odoo_product_id ), 'api' );
 				}
 				
 				// If found in Odoo, use it. Otherwise skip.
 				if ( ! $odoo_product_id || $odoo_product_id <= 0 ) {
-					$this->logger->error( sprintf( 'Order %d: Item "%s" - Product not found in WooCommerce and could not be located in Odoo (SKU: %s, Stored Odoo ID: %s, Stored Variant ID: %s). Skipping item.', $order_id, $item_name, $item_sku ? $item_sku : 'N/A', $stored_odoo_id ? $stored_odoo_id : 'N/A', $stored_odoo_variant_id ? $stored_odoo_variant_id : 'N/A' ), 'api' );
+					$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - Product not found in WooCommerce and could not be located in Odoo (SKU: %s, Stored Odoo ID: %s, Stored Variant ID: %s). Skipping item.' ), $order_id, $item_name, $item_sku ? $item_sku : 'N/A', $stored_odoo_id ? $stored_odoo_id : 'N/A', $stored_odoo_variant_id ? $stored_odoo_variant_id : 'N/A' ), 'api' );
 					continue;
 				}
 				
@@ -1675,7 +1684,7 @@ abstract class ERP7Sync_API_Base {
 
 			// Quantity check already done above for missing products, but check again here for existing products.
 			if ( $quantity <= 0 ) {
-				$this->logger->warning( sprintf( 'Order %d: Item "%s" has invalid quantity (%s), skipping', $order_id, $item_name, $quantity ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" has invalid quantity (%s), skipping' ), $order_id, $item_name, $quantity ), 'api' );
 				continue;
 			}
 
@@ -1753,7 +1762,7 @@ abstract class ERP7Sync_API_Base {
 			) + erp7sync_order_line_tax_field( $item );
 		}
 
-		$this->logger->info( sprintf( 'Order %d: Prepared %d valid line items out of %d total items', $order_id, count( $line_items ), $total_items_count ), 'api' );
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Prepared %d valid line items out of %d total items' ), $order_id, count( $line_items ), $total_items_count ), 'api' );
 
 		if ( empty( $line_items ) ) {
 			/*
@@ -1761,7 +1770,7 @@ abstract class ERP7Sync_API_Base {
 			 */
 			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped,WordPress.Security.EscapeOutput.OutputNotEscaped -- Exception message, not output
 			// phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
-			$this->logger->error( sprintf( 'Order %d: No valid line items after processing. Total items: %d. All items were skipped.', $order_id, $total_items_count ), 'api' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Order %d: No valid line items after processing. Total items: %d. All items were skipped.' ), $order_id, $total_items_count ), 'api' );
 			throw new Exception( esc_html( sprintf( __( 'Order %d has no valid line items', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ) ) ); // phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
 		}
 
@@ -2503,7 +2512,7 @@ abstract class ERP7Sync_API_Base {
 	 */
 	public function get_product_template_ids_for_import( $conditions = array(), $page_size = 0 ) {
 		$this->logger->info(
-			sprintf( 'get_product_template_ids_for_import called with %d initial conditions', count( $conditions ) ),
+			sprintf( erp7sync_log_text( 'get_product_template_ids_for_import called with %d initial conditions' ), count( $conditions ) ),
 			'api'
 		);
 
@@ -2511,7 +2520,7 @@ abstract class ERP7Sync_API_Base {
 		$conditions = $this->normalize_product_import_conditions( $conditions );
 
 		$this->logger->info(
-			sprintf( 'After normalization: %d conditions - %s', count( $conditions ), json_encode( $conditions ) ),
+			sprintf( erp7sync_log_text( 'After normalization: %d conditions - %s' ), count( $conditions ), json_encode( $conditions ) ),
 			'api'
 		);
 
@@ -2524,7 +2533,7 @@ abstract class ERP7Sync_API_Base {
 					$company_id   = $company_condition['field_value'];
 					$conditions[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
 					$this->logger->info(
-						sprintf( 'Added company condition (company_id in [%d, false])', $company_id ),
+						sprintf( erp7sync_log_text( 'Added company condition (company_id in [%d, false])' ), $company_id ),
 						'api'
 					);
 				}
@@ -2532,7 +2541,7 @@ abstract class ERP7Sync_API_Base {
 		}
 
 		$this->logger->info(
-			sprintf( 'Searching product.template with final conditions (%d total): %s', count( $conditions ), json_encode( $conditions ) ),
+			sprintf( erp7sync_log_text( 'Searching product.template with final conditions (%d total): %s' ), count( $conditions ), json_encode( $conditions ) ),
 			'api'
 		);
 
@@ -2562,7 +2571,7 @@ abstract class ERP7Sync_API_Base {
 							return $page;
 						}
 						$this->logger->warning(
-							sprintf( 'Product id page at offset %1$d failed (%2$s); continuing with the %3$d id(s) already read', $offset, $page->get_error_message(), count( $ids ) ),
+							sprintf( erp7sync_log_text( 'Product id page at offset %1$d failed (%2$s); continuing with the %3$d id(s) already read' ), $offset, $page->get_error_message(), count( $ids ) ),
 							'api'
 						);
 						break;
@@ -2582,7 +2591,7 @@ abstract class ERP7Sync_API_Base {
 
 		if ( is_wp_error( $ids ) ) {
 			$this->logger->error(
-				sprintf( 'Failed to search product.template: %s', $ids->get_error_message() ),
+				sprintf( erp7sync_log_text( 'Failed to search product.template: %s' ), $ids->get_error_message() ),
 				'api'
 			);
 			return $ids;
@@ -2591,7 +2600,7 @@ abstract class ERP7Sync_API_Base {
 		$result = array_values( array_unique( array_map( 'absint', (array) $ids ) ) );
 
 		$this->logger->info(
-			sprintf( 'Returning %d product.template IDs for import', count( $result ) ),
+			sprintf( erp7sync_log_text( 'Returning %d product.template IDs for import' ), count( $result ) ),
 			'api'
 		);
 

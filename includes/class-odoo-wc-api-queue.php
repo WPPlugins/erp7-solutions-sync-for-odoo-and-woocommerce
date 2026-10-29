@@ -658,7 +658,7 @@ class ERP7Sync_Api_Queue {
 		// age is exactly how long the callback has been owed.
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT id, type, middleware_job_id, attempts, max_attempts FROM {$this->table}
+				"SELECT id, type, middleware_job_id, attempts, max_attempts, reserved_at FROM {$this->table}
 				 WHERE status = %s AND reserved_at < %s
 				 ORDER BY reserved_at ASC
 				 LIMIT %d",
@@ -1004,7 +1004,7 @@ class ERP7Sync_Api_Queue {
 
 		if ( $requeued > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
 			$logger = new ERP7Sync_Logger();
-			$logger->info( sprintf( 'Webhook timeout: re-queued %d row(s) for another attempt.', $requeued ), 'queue' );
+			$logger->info( sprintf( erp7sync_log_text( 'Webhook timeout: re-queued %d row(s) for another attempt.' ), $requeued ), 'queue' );
 		}
 
 		return false === $affected ? 0 : (int) $affected;

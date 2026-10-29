@@ -106,7 +106,7 @@ class ERP7Sync_Queue {
 		$cron_scheduled = wp_next_scheduled( 'erp7sync_process_queue' );
 		if ( ! $cron_scheduled ) {
 			wp_schedule_event( time() + 10, 'every_minute', 'erp7sync_process_queue' );
-			$logger->info( 'Queue worker cron scheduled (self-healing)', 'queue' );
+			$logger->info( erp7sync_log_text( 'Queue worker cron scheduled (self-healing)' ), 'queue' );
 		}
 
 		// Prevent duplicate triggers in the same request (use transient lock)

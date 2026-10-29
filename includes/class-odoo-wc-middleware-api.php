@@ -238,7 +238,7 @@ class ERP7Sync_Middleware_API {
 
 		if ( is_wp_error( $response ) ) {
 			$this->record_circuit_failure();
-			$this->logger->error( 'Middleware API request failed: ' . $response->get_error_message(), 'billing' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Middleware API request failed: %s' ), $response->get_error_message() ), 'billing' );
 			return $response;
 		}
 
@@ -255,12 +255,12 @@ class ERP7Sync_Middleware_API {
 
 		if ( $status_code >= 400 ) {
 			$message = is_array( $data ) && isset( $data['message'] ) ? $data['message'] : __( 'Middleware API request failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-			$this->logger->error( 'Middleware API error: ' . $message, 'billing' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Middleware API error: %s' ), $message ), 'billing' );
 			return new WP_Error( 'middleware_error', $message, array( 'status' => $status_code ) );
 		}
 
 		if ( null === $data ) {
-			$this->logger->error( 'Middleware API returned invalid JSON.', 'billing' );
+			$this->logger->error( erp7sync_log_text( 'Middleware API returned invalid JSON.' ), 'billing' );
 			return new WP_Error( 'invalid_response', __( 'Invalid response from middleware.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
@@ -284,7 +284,7 @@ class ERP7Sync_Middleware_API {
 		if ( $failures >= 5 ) {
 			set_transient( 'erp7sync_middleware_circuit_open', 1, 5 * MINUTE_IN_SECONDS );
 			delete_transient( 'erp7sync_middleware_failures' );
-			$this->logger->warning( 'Middleware circuit breaker opened after 5 consecutive failures; skipping connector requests for 5 minutes.', 'billing' );
+			$this->logger->warning( erp7sync_log_text( 'Middleware circuit breaker opened after 5 consecutive failures; skipping connector requests for 5 minutes.' ), 'billing' );
 			return;
 		}
 		set_transient( 'erp7sync_middleware_failures', $failures, 10 * MINUTE_IN_SECONDS );

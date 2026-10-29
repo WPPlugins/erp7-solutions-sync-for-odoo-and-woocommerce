@@ -19,17 +19,23 @@ if ( ! defined( 'ABSPATH' ) ) {
 class ERP7Sync_Logger {
 
 	/**
-	 * Log table name
-	 *
-	 * @var string
-	 */
-	private $table_name;
-
-	/**
 	 * Constructor
 	 */
 	public function __construct() {
-		$this->table_name = esc_sql( erp7sync_db_table( 'odoo_logs' ) );
+	}
+
+	/**
+	 * Log table name, looked up on each use.
+	 *
+	 * It used to be read once, here in the constructor, so a logger built when
+	 * the plugin loaded kept writing to the table it saw then. Looked up each
+	 * time, every logger follows erp7sync_db_table() — which is how the test
+	 * runner keeps the suites' lines out of the site's Sync Logs.
+	 *
+	 * @return string
+	 */
+	private function table_name() {
+		return esc_sql( erp7sync_db_table( 'odoo_logs' ) );
 	}
 
 	/**
@@ -102,13 +108,13 @@ class ERP7Sync_Logger {
 		if ( ! $this->ensure_log_table() ) {
 			if ( class_exists( 'WC_Logger' ) ) {
 				$wc_logger = wc_get_logger();
-				$wc_logger->error( "Odoo logs table doesn't exist: {$this->table_name}. Message: {$message}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$wc_logger->error( "Odoo logs table doesn't exist: {$this->table_name()}. Message: {$message}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 			return;
 		}
 
 		$result = $wpdb->insert(
-			$this->table_name,
+			$this->table_name(),
 			array(
 				'log_message' => $message,
 				'log_type' => $type,
@@ -131,7 +137,7 @@ class ERP7Sync_Logger {
 			if ( class_exists( 'WC_Logger' ) ) {
 				$wc_logger = wc_get_logger();
 				$error_msg = $wpdb->last_error ? $wpdb->last_error : 'Unknown database error';
-				$wc_logger->error( "Failed to insert log into {$this->table_name}: {$error_msg}. Message: {$message}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$wc_logger->error( "Failed to insert log into {$this->table_name()}: {$error_msg}. Message: {$message}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 		}
 
@@ -177,7 +183,7 @@ class ERP7Sync_Logger {
 		$table_exists = $wpdb->get_var(
 			$wpdb->prepare(
 				'SHOW TABLES LIKE %s',
-				$this->table_name
+				$this->table_name()
 			)
 		);
 
@@ -188,7 +194,7 @@ class ERP7Sync_Logger {
 			$table_exists = $wpdb->get_var(
 				$wpdb->prepare(
 					'SHOW TABLES LIKE %s',
-					$this->table_name
+					$this->table_name()
 				)
 			);
 		} elseif ( function_exists( 'erp7sync_migrate_logs_table' ) ) {
@@ -320,7 +326,7 @@ class ERP7Sync_Logger {
 		$table_exists = $wpdb->get_var(
 			$wpdb->prepare(
 				'SHOW TABLES LIKE %s',
-				$this->table_name
+				$this->table_name()
 			)
 		);
 
@@ -356,7 +362,7 @@ class ERP7Sync_Logger {
 		$where_clause = implode( ' AND ', $where );
 
 		// Get total count.
-		$total_query = "SELECT COUNT(*) FROM `{$this->table_name}` WHERE {$where_clause}";
+		$total_query = "SELECT COUNT(*) FROM `{$this->table_name()}` WHERE {$where_clause}";
 		if ( ! empty( $values ) ) {
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Query is prepared with placeholders
 			$total_query = $wpdb->prepare( $total_query, $values );
@@ -365,7 +371,7 @@ class ERP7Sync_Logger {
 		$total = (int) $wpdb->get_var( $total_query );
 
 		// Get logs.
-		$logs_query = "SELECT * FROM `{$this->table_name}` WHERE {$where_clause} ORDER BY log_time DESC LIMIT %d OFFSET %d";
+		$logs_query = "SELECT * FROM `{$this->table_name()}` WHERE {$where_clause} ORDER BY log_time DESC LIMIT %d OFFSET %d";
 		$query_values = $values;
 		$query_values[] = $per_page;
 		$query_values[] = $offset;
@@ -377,7 +383,7 @@ class ERP7Sync_Logger {
 			// Log error to WooCommerce logger as fallback.
 			if ( class_exists( 'WC_Logger' ) ) {
 				$wc_logger = wc_get_logger();
-				$wc_logger->error( "Error fetching logs from {$this->table_name}: {$wpdb->last_error}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				$wc_logger->error( "Error fetching logs from {$this->table_name()}: {$wpdb->last_error}", array( 'source' => 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 		}
 
@@ -404,7 +410,7 @@ class ERP7Sync_Logger {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
 		return $wpdb->query(
 			$wpdb->prepare(
-				"DELETE FROM {$this->table_name} WHERE log_time < %s",
+				"DELETE FROM {$this->table_name()} WHERE log_time < %s",
 				$date
 			)
 		);
@@ -420,7 +426,7 @@ class ERP7Sync_Logger {
 
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
 		return $wpdb->get_results(
-			"SELECT * FROM {$this->table_name} ORDER BY log_time DESC"
+			"SELECT * FROM {$this->table_name()} ORDER BY log_time DESC"
 		);
 	}
 
@@ -501,7 +507,7 @@ class ERP7Sync_Logger {
 		$table_exists = $wpdb->get_var(
 			$wpdb->prepare(
 				'SHOW TABLES LIKE %s',
-				$this->table_name
+				$this->table_name()
 			)
 		);
 
@@ -512,7 +518,7 @@ class ERP7Sync_Logger {
 				$table_exists = $wpdb->get_var(
 					$wpdb->prepare(
 						'SHOW TABLES LIKE %s',
-						$this->table_name
+						$this->table_name()
 					)
 				);
 			}
@@ -524,8 +530,8 @@ class ERP7Sync_Logger {
 		$result['table_exists'] = (bool) $table_exists;
 
 		if ( ! $table_exists ) {
-			$result['message'] = "Table {$this->table_name} does not exist and could not be created";
-			$result['errors'][] = "Table missing: {$this->table_name}";
+			$result['message'] = "Table {$this->table_name()} does not exist and could not be created";
+			$result['errors'][] = "Table missing: {$this->table_name()}";
 			return $result;
 		}
 
@@ -533,7 +539,7 @@ class ERP7Sync_Logger {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
 		$column_exists = $wpdb->get_results(
 			$wpdb->prepare(
-				"SHOW COLUMNS FROM {$this->table_name} LIKE %s",
+				"SHOW COLUMNS FROM {$this->table_name()} LIKE %s",
 				'log_context'
 			)
 		);
@@ -546,7 +552,7 @@ class ERP7Sync_Logger {
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
 				$column_exists = $wpdb->get_results(
 					$wpdb->prepare(
-						"SHOW COLUMNS FROM {$this->table_name} LIKE %s",
+						"SHOW COLUMNS FROM {$this->table_name()} LIKE %s",
 						'log_context'
 					)
 				);
@@ -562,7 +568,7 @@ class ERP7Sync_Logger {
 		// Test insert.
 		$test_message = 'Logger test - ' . current_time( 'mysql' );
 		$insert_result = $wpdb->insert(
-			$this->table_name,
+			$this->table_name(),
 			array(
 				'log_message' => $test_message,
 				'log_type' => 'info',
@@ -585,7 +591,7 @@ class ERP7Sync_Logger {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe, cannot use placeholder
 		$read_result = $wpdb->get_row(
 			$wpdb->prepare(
-				"SELECT * FROM {$this->table_name} WHERE id = %d",
+				"SELECT * FROM {$this->table_name()} WHERE id = %d",
 				$insert_id
 			)
 		);
@@ -599,7 +605,7 @@ class ERP7Sync_Logger {
 		}
 
 		// Clean up test log.
-		$wpdb->delete( $this->table_name, array( 'id' => $insert_id ), array( '%d' ) );
+		$wpdb->delete( $this->table_name(), array( 'id' => $insert_id ), array( '%d' ) );
 
 		return $result;
 	}

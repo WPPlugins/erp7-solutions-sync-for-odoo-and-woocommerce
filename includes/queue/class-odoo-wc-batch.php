@@ -121,7 +121,7 @@ class ERP7Sync_Batch {
 
 		$logger = new ERP7Sync_Logger();
 		$logger->info( 
-			sprintf( 'Batch %s created: %d jobs queued', $batch_id, count( $jobs ) ), 
+			sprintf( erp7sync_log_text( 'Batch %s created: %d jobs queued' ), $batch_id, count( $jobs ) ), 
 			'queue' 
 		);
 
@@ -320,7 +320,7 @@ class ERP7Sync_Batch {
 		if ( $batch ) {
 			$logger = new ERP7Sync_Logger();
 			$logger->warning( 
-				sprintf( 'Batch %s: Job failed (%d failed, %d completed, %d pending)', $batch_id, $batch->failed_jobs, $batch->completed_jobs, $batch->pending_jobs ), 
+				sprintf( erp7sync_log_text( 'Batch %s: Job failed (%d failed, %d completed, %d pending)' ), $batch_id, $batch->failed_jobs, $batch->completed_jobs, $batch->pending_jobs ), 
 				'queue' 
 			);
 
@@ -331,7 +331,7 @@ class ERP7Sync_Batch {
 			// Check if batch is complete (all jobs done, even if some failed)
 			if ( $batch->pending_jobs === 0 ) {
 				$logger->info( 
-					sprintf( 'Batch %s: All jobs finished (%d completed, %d failed)', $batch_id, $batch->completed_jobs, $batch->failed_jobs ), 
+					sprintf( erp7sync_log_text( 'Batch %s: All jobs finished (%d completed, %d failed)' ), $batch_id, $batch->completed_jobs, $batch->failed_jobs ), 
 					'queue' 
 				);
 				self::fireCallbacks( $batch_id, 'finally' );

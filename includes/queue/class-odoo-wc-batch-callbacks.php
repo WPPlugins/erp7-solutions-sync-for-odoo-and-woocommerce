@@ -27,7 +27,7 @@ class ERP7Sync_Batch_Callbacks {
 	public static function orders_completed( $batch ) {
 		$logger = new ERP7Sync_Logger();
 		$logger->info(
-			sprintf( 'Queue Batch %s: Completed - %d jobs succeeded', $batch->id, $batch->completed_jobs ),
+			sprintf( erp7sync_log_text( 'Queue Batch %s: Completed - %d jobs succeeded' ), $batch->id, $batch->completed_jobs ),
 			'order-import'
 		);
 	}
@@ -41,7 +41,7 @@ class ERP7Sync_Batch_Callbacks {
 	public static function orders_failed( $batch ) {
 		$logger = new ERP7Sync_Logger();
 		$logger->warning(
-			sprintf( 'Queue Batch %s: Had %d failures out of %d jobs', $batch->id, $batch->failed_jobs, $batch->total_jobs ),
+			sprintf( erp7sync_log_text( 'Queue Batch %s: Had %d failures out of %d jobs' ), $batch->id, $batch->failed_jobs, $batch->total_jobs ),
 			'order-import'
 		);
 	}
@@ -67,7 +67,7 @@ class ERP7Sync_Batch_Callbacks {
 	public static function cron_orders_completed( $batch ) {
 		$logger = new ERP7Sync_Logger();
 		$logger->info(
-			sprintf( 'Cron Queue Batch %s: Completed - %d jobs succeeded', $batch->id, $batch->completed_jobs ),
+			sprintf( erp7sync_log_text( 'Cron Queue Batch %s: Completed - %d jobs succeeded' ), $batch->id, $batch->completed_jobs ),
 			'cron'
 		);
 
@@ -86,7 +86,7 @@ class ERP7Sync_Batch_Callbacks {
 	public static function cron_orders_failed( $batch ) {
 		$logger = new ERP7Sync_Logger();
 		$logger->warning(
-			sprintf( 'Cron Queue Batch %s: Had %d failures out of %d jobs', $batch->id, $batch->failed_jobs, $batch->total_jobs ),
+			sprintf( erp7sync_log_text( 'Cron Queue Batch %s: Had %d failures out of %d jobs' ), $batch->id, $batch->failed_jobs, $batch->total_jobs ),
 			'cron'
 		);
 	}
@@ -104,7 +104,7 @@ class ERP7Sync_Batch_Callbacks {
 
 		$logger = new ERP7Sync_Logger();
 		$logger->info(
-			sprintf( 'Queue Batch %s: Product import completed - %d jobs succeeded', $batch->id, $batch->completed_jobs ),
+			sprintf( erp7sync_log_text( 'Queue Batch %s: Product import completed - %d jobs succeeded' ), $batch->id, $batch->completed_jobs ),
 			'product-import'
 		);
 
@@ -137,7 +137,7 @@ class ERP7Sync_Batch_Callbacks {
 			update_option( 'erp7sync_product_import_completed_at', current_time( 'mysql' ) );
 			delete_option( 'erp7sync_product_import_batch_ids' ); // Clean up
 			$logger->info(
-				sprintf( '[Product Import] All batches completed: %d products imported', $total ),
+				sprintf( erp7sync_log_text( '[Product Import] All batches completed: %d products imported' ), $total ),
 				'product-import'
 			);
 		}
@@ -156,7 +156,7 @@ class ERP7Sync_Batch_Callbacks {
 
 		$logger = new ERP7Sync_Logger();
 		$logger->warning(
-			sprintf( 'Queue Batch %s: Product import had %d failures out of %d jobs', $batch->id, $batch->failed_jobs, $batch->total_jobs ),
+			sprintf( erp7sync_log_text( 'Queue Batch %s: Product import had %d failures out of %d jobs' ), $batch->id, $batch->failed_jobs, $batch->total_jobs ),
 			'product-import'
 		);
 
@@ -189,7 +189,7 @@ class ERP7Sync_Batch_Callbacks {
 			update_option( 'erp7sync_product_import_completed_at', current_time( 'mysql' ) );
 			delete_option( 'erp7sync_product_import_batch_ids' ); // Clean up
 			$logger->info(
-				sprintf( '[Product Import] All batches completed: %d succeeded, %d failed', $batch->completed_jobs, $batch->failed_jobs ),
+				sprintf( erp7sync_log_text( '[Product Import] All batches completed: %d succeeded, %d failed' ), $batch->completed_jobs, $batch->failed_jobs ),
 				'product-import'
 			);
 		}

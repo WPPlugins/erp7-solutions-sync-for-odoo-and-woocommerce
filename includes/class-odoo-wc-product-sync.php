@@ -168,7 +168,7 @@ class ERP7Sync_Product_Sync {
 		// lock for the same reason the import check above is — answering the
 		// cheap question first saves two option writes per product.
 		if ( function_exists( 'erp7sync_product_export_excluded' ) && erp7sync_product_export_excluded( $product_id ) ) {
-			$this->logger->info( "Skipping product export for {$product_id}: excluded from export by its ID or category", 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Skipping product export for %s: excluded from export by its ID or category' ), $product_id ), 'product' );
 			return true;
 		}
 
@@ -178,14 +178,14 @@ class ERP7Sync_Product_Sync {
 		// Charcoal", SKU odoo-64). The queued export already refused these;
 		// the save hooks did not.
 		if ( function_exists( 'erp7sync_is_partial_order_import_product' ) && erp7sync_is_partial_order_import_product( $product_id ) ) {
-			$this->logger->info( "Skipping product export for {$product_id}: it is a placeholder from order import, already in Odoo", 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Skipping product export for %s: it is a placeholder from order import, already in Odoo' ), $product_id ), 'product' );
 			return true;
 		}
 
 		// Prevent duplicate syncs within 5 seconds (both hooks might fire).
 		$sync_lock_key = 'erp7sync_sync_lock_' . $product_id;
 		if ( get_transient( $sync_lock_key ) ) {
-			$this->logger->info( "Skipping duplicate product export for {$product_id} (sync already in progress)", 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Skipping duplicate product export for %s (sync already in progress)' ), $product_id ), 'product' );
 			return true;
 		}
 		set_transient( $sync_lock_key, true, 5 ); // Lock for 5 seconds.
@@ -198,7 +198,7 @@ class ERP7Sync_Product_Sync {
 			// Skip export for products that were imported in the last 30 seconds.
 			if ( ( $current_time - $import_time ) < 30 ) {
 				delete_transient( $sync_lock_key );
-				$this->logger->info( "Skipping product export for {$product_id} - recently imported", 'product' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Skipping product export for %s - recently imported' ), $product_id ), 'product' );
 				return true;
 			}
 		}
@@ -206,7 +206,7 @@ class ERP7Sync_Product_Sync {
 		// Validate product ID.
 		if ( empty( $product_id ) || ! is_numeric( $product_id ) ) {
 			delete_transient( $sync_lock_key );
-			$this->logger->error( 'Invalid product ID provided for sync', 'product' );
+			$this->logger->error( erp7sync_log_text( 'Invalid product ID provided for sync' ), 'product' );
 			return false;
 		}
 
@@ -222,7 +222,7 @@ class ERP7Sync_Product_Sync {
 			// Check if product is excluded from sync.
 			if ( 'yes' === get_post_meta( $product_id, '_exclude_from_odoo', true ) ) {
 				delete_transient( $sync_lock_key );
-				$this->logger->info( "Product {$product_id} excluded from sync", 'product' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Product %s excluded from sync' ), $product_id ), 'product' );
 				return true;
 			}
 
@@ -273,7 +273,7 @@ class ERP7Sync_Product_Sync {
 					update_post_meta( $product_id, '_odoo_product_id', sanitize_text_field( $result['data']['odoo_product_id'] ) );
 				}
 
-				$this->logger->info( "Product {$product_id} synced successfully", 'product' );
+				$this->logger->info( sprintf( erp7sync_log_text( 'Product %s synced successfully' ), $product_id ), 'product' );
 				delete_transient( $sync_lock_key );
 				return true;
 			} else {
@@ -315,7 +315,7 @@ class ERP7Sync_Product_Sync {
 				throw new Exception( $user_message );
 			}
 		} catch ( Exception $e ) {
-			$this->logger->error( "Product sync failed for {$product_id}: " . $e->getMessage(), 'product' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Product sync failed for %s: %s' ), $product_id, $e->getMessage() ), 'product' );
 			update_post_meta( $product_id, '_odoo_sync_error', sanitize_text_field( $e->getMessage() ) );
 			update_post_meta( $product_id, '_odoo_sync_error_date', current_time( 'mysql' ) );
 			delete_transient( $sync_lock_key );
@@ -331,7 +331,7 @@ class ERP7Sync_Product_Sync {
 	 */
 	public function batch_sync_products( $product_ids ) {
 		if ( empty( $product_ids ) || ! is_array( $product_ids ) ) {
-			$this->logger->error( 'Invalid product IDs provided for batch sync', 'product' );
+			$this->logger->error( erp7sync_log_text( 'Invalid product IDs provided for batch sync' ), 'product' );
 			return array(
 				'success' => 0,
 				'failed' => 0,
@@ -350,7 +350,7 @@ class ERP7Sync_Product_Sync {
 		foreach ( $product_ids as $product_id ) {
 			if ( ! is_numeric( $product_id ) || $product_id <= 0 ) {
 				$results['skipped']++;
-				$this->logger->warning( "Skipped invalid product ID: {$product_id}", 'product' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Skipped invalid product ID: %s' ), $product_id ), 'product' );
 				continue;
 			}
 
@@ -389,7 +389,7 @@ class ERP7Sync_Product_Sync {
 
 		$this->logger->info(
 			sprintf(
-				'Batch sync completed: %d success, %d failed, %d skipped',
+				erp7sync_log_text( 'Batch sync completed: %d success, %d failed, %d skipped' ),
 				$results['success'],
 				$results['failed'],
 				$results['skipped']
@@ -427,7 +427,7 @@ class ERP7Sync_Product_Sync {
 			} while ( count( $batch_ids ) === $per_page );
 
 			if ( empty( $product_ids ) ) {
-				$this->logger->warning( 'No products found to sync', 'product' );
+				$this->logger->warning( erp7sync_log_text( 'No products found to sync' ), 'product' );
 				return array(
 					'success' => 0,
 					'failed' => 0,
@@ -437,11 +437,11 @@ class ERP7Sync_Product_Sync {
 				);
 			}
 
-			$this->logger->info( sprintf( 'Starting sync of %d products', count( $product_ids ) ), 'product' );
+			$this->logger->info( sprintf( erp7sync_log_text( 'Starting sync of %d products' ), count( $product_ids ) ), 'product' );
 
 			return $this->batch_sync_products( $product_ids );
 		} catch ( Exception $e ) {
-			$this->logger->error( 'Failed to sync all products: ' . $e->getMessage(), 'product' );
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to sync all products: %s' ), $e->getMessage() ), 'product' );
 			return array(
 				'success' => 0,
 				'failed' => 0,
@@ -490,7 +490,7 @@ class ERP7Sync_Product_Sync {
 					WC_Post_Data::do_deferred_product_sync();
 				} catch ( \Throwable $erp7sync_defer_error ) {
 					// A parent-sync failure must not replace the import's result.
-					$this->logger->warning( 'Deferred parent sync during import failed: ' . $erp7sync_defer_error->getMessage(), 'product-import' );
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Deferred parent sync during import failed: %s' ), $erp7sync_defer_error->getMessage() ), 'product-import' );
 				}
 				// WooCommerce's walker does NOT empty the queue it just processed
 				// (class-wc-post-data.php: do_deferred_product_sync walks the global
@@ -542,7 +542,7 @@ class ERP7Sync_Product_Sync {
 			// Check if product should be excluded by category.
 			if ( $odoo_category_id && in_array( $odoo_category_id, $exclude_categories, true ) ) {
 				$this->logger->info(
-					sprintf( 'Product %d excluded by category %d', $odoo_product_data['id'] ?? 0, $odoo_category_id ),
+					sprintf( erp7sync_log_text( 'Product %d excluded by category %d' ), $odoo_product_data['id'] ?? 0, $odoo_category_id ),
 					'product-import'
 				);
 				return new WP_Error( 'excluded_category', __( 'Product excluded by category setting', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -563,7 +563,7 @@ class ERP7Sync_Product_Sync {
 				}
 				if ( erp7sync_product_tags_excluded( $erp7sync_incoming_tags, 'import' ) ) {
 					$this->logger->info(
-						sprintf( 'Product %1$d excluded: tagged %2$s in Odoo', $odoo_product_data['id'] ?? 0, implode( ', ', $erp7sync_incoming_tags ) ),
+						sprintf( erp7sync_log_text( 'Product %1$d excluded: tagged %2$s in Odoo' ), $odoo_product_data['id'] ?? 0, implode( ', ', $erp7sync_incoming_tags ) ),
 						'product-import'
 					);
 					return new WP_Error( 'excluded_tag', __( 'Product excluded by the Odoo tag skip list', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -577,7 +577,7 @@ class ERP7Sync_Product_Sync {
 			$erp7sync_template_id        = isset( $odoo_product_data['id'] ) ? absint( $odoo_product_data['id'] ) : 0;
 			if ( $erp7sync_template_id && in_array( $erp7sync_template_id, $erp7sync_excluded_templates, true ) ) {
 				$this->logger->info(
-					sprintf( 'Product %d excluded: its Odoo template id is on the skip list', $erp7sync_template_id ),
+					sprintf( erp7sync_log_text( 'Product %d excluded: its Odoo template id is on the skip list' ), $erp7sync_template_id ),
 					'product-import'
 				);
 				return new WP_Error( 'excluded_template', __( 'Product excluded by the Odoo product ID skip list', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -634,7 +634,7 @@ class ERP7Sync_Product_Sync {
 					$odoo_product_data[ $sku_field ] = $sku;
 					
 					$this->logger->info(
-						sprintf( 'Generated SKU "%s" for product "%s" (Odoo ID: %d) during order import', $sku, $product_name, $odoo_id ),
+						sprintf( erp7sync_log_text( 'Generated SKU "%s" for product "%s" (Odoo ID: %d) during order import' ), $sku, $product_name, $odoo_id ),
 						'product-import'
 					);
 				} else {
@@ -686,7 +686,7 @@ class ERP7Sync_Product_Sync {
 								}
 								$variations[ $index ][ $sku_field ] = $generated_sku;
 								$this->logger->info(
-									sprintf( 'Generated SKU "%s" for variation ID %d during order import', $generated_sku, $variation_id ),
+									sprintf( erp7sync_log_text( 'Generated SKU "%s" for variation ID %d during order import' ), $generated_sku, $variation_id ),
 									'product-import'
 								);
 							} else {
@@ -799,7 +799,7 @@ class ERP7Sync_Product_Sync {
 
 					$existing_product_id = $erp7sync_candidate;
 					$this->logger->info(
-						sprintf( 'Product import: matched Odoo template %d to WooCommerce #%d via variation SKU %s', absint( $odoo_id ), $existing_product_id, $erp7sync_vsku ),
+						sprintf( erp7sync_log_text( 'Product import: matched Odoo template %d to WooCommerce #%d via variation SKU %s' ), absint( $odoo_id ), $existing_product_id, $erp7sync_vsku ),
 						'product-import'
 					);
 					break;
@@ -816,7 +816,7 @@ class ERP7Sync_Product_Sync {
 				// durable, which is the whole point of having made it.
 				$this->remember_odoo_link( $existing_product_id, $odoo_id );
 				$this->logger->info(
-					sprintf( 'Product %d already exists and update is disabled', $existing_product_id ),
+					sprintf( erp7sync_log_text( 'Product %d already exists and update is disabled' ), $existing_product_id ),
 					'product-import'
 				);
 				if ( function_exists( 'erp7sync_count_import_outcome' ) ) {
@@ -856,7 +856,7 @@ class ERP7Sync_Product_Sync {
 						// needs no write.
 						$this->remember_odoo_link( $existing_product_id, $odoo_id );
 						$this->logger->info(
-							sprintf( 'Product %d: nothing this import would write has changed in Odoo — no WooCommerce update needed', $existing_product_id ),
+							sprintf( erp7sync_log_text( 'Product %d: nothing this import would write has changed in Odoo — no WooCommerce update needed' ), $existing_product_id ),
 							'product-import'
 						);
 						if ( function_exists( 'erp7sync_count_import_outcome' ) ) {
@@ -1012,7 +1012,7 @@ class ERP7Sync_Product_Sync {
 					$product->update_meta_data( '_erp7sync_awaiting_price', 'yes' );
 					$this->logger->info(
 						sprintf(
-							'Product "%1$s" (Odoo %2$d) created as a draft: it has no price yet. The inventory and price sync publishes it once Odoo gives it one.',
+							erp7sync_log_text( 'Product "%1$s" (Odoo %2$d) created as a draft: it has no price yet. The inventory and price sync publishes it once Odoo gives it one.' ),
 							isset( $odoo_product_data['name'] ) ? $odoo_product_data['name'] : '',
 							(int) $odoo_id
 						),
@@ -1079,7 +1079,7 @@ class ERP7Sync_Product_Sync {
 					// Do not query Odoo for category details in callback flow.
 					$this->logger->warning(
 						sprintf(
-							'Category import skipped for product %d: categ_id_details missing (categ_id=%d).',
+							erp7sync_log_text( 'Category import skipped for product %d: categ_id_details missing (categ_id=%d).' ),
 							$product_id,
 							$odoo_category_id
 						),
@@ -1148,12 +1148,12 @@ class ERP7Sync_Product_Sync {
 			// Log import with variant count if applicable.
 			if ( $is_variable && $variants_created > 0 ) {
 				$this->logger->info(
-					sprintf( 'Imported product from Odoo: %s (WC ID: %d) with %d variant(s)', $product_name, $product_id, $variants_created ),
+					sprintf( erp7sync_log_text( 'Imported product from Odoo: %s (WC ID: %d) with %d variant(s)' ), $product_name, $product_id, $variants_created ),
 					'product-import'
 				);
 			} else {
 				$this->logger->info(
-					sprintf( 'Imported product from Odoo: %s (WC ID: %d)', $product_name, $product_id ),
+					sprintf( erp7sync_log_text( 'Imported product from Odoo: %s (WC ID: %d)' ), $product_name, $product_id ),
 					'product-import'
 				);
 			}
@@ -1199,7 +1199,7 @@ class ERP7Sync_Product_Sync {
 				if ( $erp7sync_cleared > 0 ) {
 					$this->logger->warning(
 						sprintf(
-							'SKU %1$s was held by %2$d stale lookup row(s) for deleted product(s); cleared and retrying import.',
+							erp7sync_log_text( 'SKU %1$s was held by %2$d stale lookup row(s) for deleted product(s); cleared and retrying import.' ),
 							$erp7sync_sku,
 							$erp7sync_cleared
 						),
@@ -1210,7 +1210,7 @@ class ERP7Sync_Product_Sync {
 			}
 
 			$this->logger->error(
-				'Error importing product from Odoo: ' . $e->getMessage(),
+				sprintf( erp7sync_log_text( 'Error importing product from Odoo: %s' ), $e->getMessage() ),
 				'product-import'
 			);
 			return new WP_Error( 'import_exception', $e->getMessage() );
@@ -1426,7 +1426,7 @@ class ERP7Sync_Product_Sync {
 				$resolved = $api->read_product_tag_names( $ids );
 				if ( is_wp_error( $resolved ) ) {
 					$this->logger->warning(
-						sprintf( 'Product %1$d: could not read Odoo tag names — %2$s', $product_id, $resolved->get_error_message() ),
+						sprintf( erp7sync_log_text( 'Product %1$d: could not read Odoo tag names — %2$s' ), $product_id, $resolved->get_error_message() ),
 						'product-import'
 					);
 					return;
@@ -1465,7 +1465,7 @@ class ERP7Sync_Product_Sync {
 		$result = wp_set_object_terms( $product_id, $unique, 'product_tag', (bool) $append );
 		if ( is_wp_error( $result ) ) {
 			$this->logger->warning(
-				sprintf( 'Product %1$d: could not set tags — %2$s', $product_id, $result->get_error_message() ),
+				sprintf( erp7sync_log_text( 'Product %1$d: could not set tags — %2$s' ), $product_id, $result->get_error_message() ),
 				'product-import'
 			);
 			return;
@@ -1473,7 +1473,7 @@ class ERP7Sync_Product_Sync {
 
 		$this->logger->info(
 			sprintf(
-				'Product %1$d: %2$s %3$d tag(s) — %4$s',
+				erp7sync_log_text( 'Product %1$d: %2$s %3$d tag(s) — %4$s' ),
 				$product_id,
 				$append ? 'added' : 'set to',
 				count( $unique ),
@@ -1486,7 +1486,7 @@ class ERP7Sync_Product_Sync {
 	private function import_product_category( $product_id, $odoo_category_id ) {
 		if ( empty( $odoo_category_id ) || $odoo_category_id <= 0 ) {
 			$this->logger->warning(
-				sprintf( 'Invalid Odoo category ID %d for product %d', $odoo_category_id, $product_id ),
+				sprintf( erp7sync_log_text( 'Invalid Odoo category ID %d for product %d' ), $odoo_category_id, $product_id ),
 				'product-import'
 			);
 			return;
@@ -1497,7 +1497,7 @@ class ERP7Sync_Product_Sync {
 
 		if ( empty( $term_ids ) || ! is_array( $term_ids ) ) {
 			$this->logger->warning(
-				sprintf( 'Failed to get/create category %d for product %d', $odoo_category_id, $product_id ),
+				sprintf( erp7sync_log_text( 'Failed to get/create category %d for product %d' ), $odoo_category_id, $product_id ),
 				'product-import'
 			);
 			return;
@@ -1507,7 +1507,7 @@ class ERP7Sync_Product_Sync {
 		$assign_result = wp_set_object_terms( $product_id, $term_ids, 'product_cat', false );
 		if ( is_wp_error( $assign_result ) ) {
 			$this->logger->error(
-				sprintf( 'Failed to assign categories to product %d: %s', $product_id, $assign_result->get_error_message() ),
+				sprintf( erp7sync_log_text( 'Failed to assign categories to product %d: %s' ), $product_id, $assign_result->get_error_message() ),
 				'product-import'
 			);
 			return;
@@ -1515,7 +1515,7 @@ class ERP7Sync_Product_Sync {
 
 		update_post_meta( $product_id, '_odoo_category_id', $odoo_category_id );
 		$this->logger->info(
-			sprintf( 'Assigned categories %s to product %d', implode( ', ', $term_ids ), $product_id ),
+			sprintf( erp7sync_log_text( 'Assigned categories %s to product %d' ), implode( ', ', $term_ids ), $product_id ),
 			'product-import'
 		);
 	}
@@ -1547,7 +1547,7 @@ class ERP7Sync_Product_Sync {
 
 		if ($odoo_category_id <= 0 || '' === $category_name) {
 			$this->logger->warning(
-				sprintf('Invalid category_details for product %d: %s', $product_id, wp_json_encode($category_details)),
+				sprintf(erp7sync_log_text( 'Invalid category_details for product %d: %s' ), $product_id, wp_json_encode($category_details)),
 				'product-import'
 			);
 			return;
@@ -1605,7 +1605,7 @@ class ERP7Sync_Product_Sync {
 
 		if (is_wp_error($assign_result)) {
 			$this->logger->error(
-				sprintf('Failed assigning categories to product %d: %s', $product_id, $assign_result->get_error_message()),
+				sprintf(erp7sync_log_text( 'Failed assigning categories to product %d: %s' ), $product_id, $assign_result->get_error_message()),
 				'product-import'
 			);
 			return;
@@ -1616,8 +1616,9 @@ class ERP7Sync_Product_Sync {
 			wp_remove_object_terms($product_id, $stale, 'product_cat');
 			$this->logger->info(
 				sprintf(
-					'Removed categor%1$s this import had assigned and no longer sends from product %2$d: %3$s',
-					count($stale) > 1 ? 'ies' : 'y',
+					count( $stale ) > 1
+						? erp7sync_log_text( 'Removed categories this import had assigned and no longer sends from product %1$d: %2$s' )
+						: erp7sync_log_text( 'Removed a category this import had assigned and no longer sends from product %1$d: %2$s' ),
 					$product_id,
 					implode(', ', $stale)
 				),
@@ -1632,7 +1633,7 @@ class ERP7Sync_Product_Sync {
 		update_post_meta($product_id, '_odoo_category_id', $odoo_category_id);
 
 		$this->logger->info(
-			sprintf('Assigned category chain "%s" to product %d', $complete_name, $product_id),
+			sprintf(erp7sync_log_text( 'Assigned category chain "%s" to product %d' ), $complete_name, $product_id),
 			'product-import'
 		);
 	}
@@ -1775,7 +1776,7 @@ class ERP7Sync_Product_Sync {
 			if (count($candidates) > 1) {
 				$this->logger->warning(
 					sprintf(
-						'Category mapping is ambiguous: Odoo category %1$d is recorded against %2$d WooCommerce categories (%3$s). Matching "%4$s" by name under its parent instead. Run the category mapping repair to make this one-to-one.',
+						erp7sync_log_text( 'Category mapping is ambiguous: Odoo category %1$d is recorded against %2$d WooCommerce categories (%3$s). Matching "%4$s" by name under its parent instead. Run the category mapping repair to make this one-to-one.' ),
 						$odoo_category_id,
 						count($candidates),
 						implode(', ', array_map(static function ($t) {
@@ -1829,7 +1830,7 @@ class ERP7Sync_Product_Sync {
 
 		if (is_wp_error($term_data)) {
 			$this->logger->error(
-				sprintf('Failed creating category "%s": %s', $category_name, $term_data->get_error_message()),
+				sprintf(erp7sync_log_text( 'Failed creating category "%s": %s' ), $category_name, $term_data->get_error_message()),
 				'product-import'
 			);
 			return false;
@@ -1843,7 +1844,7 @@ class ERP7Sync_Product_Sync {
 		}
 
 		$this->logger->info(
-			sprintf('Created category "%s" (ID: %d)', $category_name, $term_id),
+			sprintf(erp7sync_log_text( 'Created category "%s" (ID: %d)' ), $category_name, $term_id),
 			'product-import'
 		);
 
@@ -2098,7 +2099,7 @@ class ERP7Sync_Product_Sync {
 				$product->set_attributes( $attributes );
 				$product->save();
 				$this->logger->info(
-					sprintf( 'Set %d attributes on product %d (%s)', count( $attributes ), $product_id, $attributes_as ),
+					sprintf( erp7sync_log_text( 'Set %d attributes on product %d (%s)' ), count( $attributes ), $product_id, $attributes_as ),
 					'product-import'
 				);
 			}
@@ -2265,7 +2266,7 @@ class ERP7Sync_Product_Sync {
 				}
 			} else {
 				$this->logger->warning(
-					sprintf( 'Failed to fetch product.template.attribute.value records for %d IDs', count( $template_value_ids ) ),
+					sprintf( erp7sync_log_text( 'Failed to fetch product.template.attribute.value records for %d IDs' ), count( $template_value_ids ) ),
 					'product-import'
 				);
 			}
@@ -2520,7 +2521,7 @@ class ERP7Sync_Product_Sync {
 					delete_post_meta( $existing_variation_id, '_odoo_product_id' );
 					$this->logger->info(
 						sprintf( 
-							'Cleaned up: Removed incorrect _odoo_product_id (%s) from existing variation %d during import', 
+							erp7sync_log_text( 'Cleaned up: Removed incorrect _odoo_product_id (%s) from existing variation %d during import' ), 
 							$existing_odoo_product_id,
 							$existing_variation_id
 						),
@@ -2848,7 +2849,7 @@ class ERP7Sync_Product_Sync {
 					$variant_has_own_price = true;
 					$this->logger->info(
 						sprintf( 
-							'Using variation pricelist_price %.2f for variation %d (Odoo ID: %d, SKU: %s) - pricelist %s configured',
+							erp7sync_log_text( 'Using variation pricelist_price %.2f for variation %d (Odoo ID: %d, SKU: %s) - pricelist %s configured' ),
 							$variant_price,
 							$variation_odoo_id,
 							$variation_odoo_id,
@@ -2865,7 +2866,7 @@ class ERP7Sync_Product_Sync {
 					$variant_has_own_price = true;
 					$this->logger->info(
 						sprintf( 
-							'Variation %d (Odoo ID: %d, SKU: %s) has no pricelist_price. Using template pricelist_price %.2f (pricelist %s configured)',
+							erp7sync_log_text( 'Variation %d (Odoo ID: %d, SKU: %s) has no pricelist_price. Using template pricelist_price %.2f (pricelist %s configured)' ),
 							$variation_odoo_id,
 							$variation_odoo_id,
 							$variation_sku,
@@ -2882,7 +2883,7 @@ class ERP7Sync_Product_Sync {
 					$variant_has_own_price = true;
 					$this->logger->warning(
 						sprintf( 
-							'No pricelist price found for variation %d (Odoo ID: %d, SKU: %s). Using template list_price %.2f as last resort (pricelist %s configured but no pricelist entry found)',
+							erp7sync_log_text( 'No pricelist price found for variation %d (Odoo ID: %d, SKU: %s). Using template list_price %.2f as last resort (pricelist %s configured but no pricelist entry found)' ),
 							$variation_odoo_id,
 							$variation_odoo_id,
 							$variation_sku,
@@ -2894,7 +2895,7 @@ class ERP7Sync_Product_Sync {
 				} else {
 					$this->logger->error(
 						sprintf( 
-							'No price found for variation %d (Odoo ID: %d, SKU: %s) with pricelist %s configured. Pricelist price not available and template price also not available.',
+							erp7sync_log_text( 'No price found for variation %d (Odoo ID: %d, SKU: %s) with pricelist %s configured. Pricelist price not available and template price also not available.' ),
 							$variation_odoo_id,
 							$variation_odoo_id,
 							$variation_sku,
@@ -2914,7 +2915,7 @@ class ERP7Sync_Product_Sync {
 					$price_extra = isset( $variation_data['price_extra'] ) ? $variation_data['price_extra'] : 0;
 					$this->logger->info(
 						sprintf( 
-							'Using variation lst_price (computed sales price) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured. Breakdown: list_price=%.2f, price_extra=%.2f',
+							erp7sync_log_text( 'Using variation lst_price (computed sales price) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured. Breakdown: list_price=%.2f, price_extra=%.2f' ),
 							$variant_price,
 							$variation_odoo_id,
 							$variation_odoo_id,
@@ -2937,7 +2938,7 @@ class ERP7Sync_Product_Sync {
 						$variant_has_own_price = true;
 						$this->logger->info(
 							sprintf( 
-								'Using computed lst_price (list_price + price_extra) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured. Breakdown: list_price=%.2f, price_extra=%.2f',
+								erp7sync_log_text( 'Using computed lst_price (list_price + price_extra) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured. Breakdown: list_price=%.2f, price_extra=%.2f' ),
 								$variant_price,
 								$variation_odoo_id,
 								$variation_odoo_id,
@@ -2956,7 +2957,7 @@ class ERP7Sync_Product_Sync {
 					$variant_has_own_price = true;
 					$this->logger->info(
 						sprintf( 
-							'Using variation list_price (base price) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured, lst_price not available',
+							erp7sync_log_text( 'Using variation list_price (base price) %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured, lst_price not available' ),
 							$variant_price,
 							$variation_odoo_id,
 							$variation_odoo_id,
@@ -2972,7 +2973,7 @@ class ERP7Sync_Product_Sync {
 					$variant_has_own_price = true;
 					$this->logger->info(
 						sprintf( 
-							'Using variation price field %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured',
+							erp7sync_log_text( 'Using variation price field %.2f for variation %d (Odoo ID: %d, SKU: %s) - no pricelist configured' ),
 							$variant_price,
 							$variation_odoo_id,
 							$variation_odoo_id,
@@ -2985,7 +2986,7 @@ class ERP7Sync_Product_Sync {
 				if ( ! $variant_has_own_price ) {
 					$this->logger->warning(
 						sprintf( 
-							'Variation %d (Odoo ID: %d, SKU: %s) has no own price and no pricelist is configured. Cannot use template price - variant must have its own price. Available fields: lst_price=%s, list_price=%s, price_extra=%s, price=%s',
+							erp7sync_log_text( 'Variation %d (Odoo ID: %d, SKU: %s) has no own price and no pricelist is configured. Cannot use template price - variant must have its own price. Available fields: lst_price=%s, list_price=%s, price_extra=%s, price=%s' ),
 							$variation_odoo_id,
 							$variation_odoo_id,
 							$variation_sku,
@@ -3006,7 +3007,7 @@ class ERP7Sync_Product_Sync {
 				$price_source = 'standard_price';
 				$this->logger->warning(
 					sprintf( 
-						'Using standard_price (cost) %.2f as last resort for variation %d (Odoo ID: %d, SKU: %s)',
+						erp7sync_log_text( 'Using standard_price (cost) %.2f as last resort for variation %d (Odoo ID: %d, SKU: %s)' ),
 						$variant_price,
 						$variation_odoo_id,
 						$variation_odoo_id,
@@ -3065,21 +3066,21 @@ class ERP7Sync_Product_Sync {
 					&& erp7sync_clear_orphan_sku_lookup( $variation_sku ) > 0
 				) {
 					$this->logger->warning(
-						sprintf( 'Variation SKU %s was held by stale lookup rows for deleted variations; cleared and retrying.', $variation_sku ),
+						sprintf( erp7sync_log_text( 'Variation SKU %s was held by stale lookup rows for deleted variations; cleared and retrying.' ), $variation_sku ),
 						'product-import'
 					);
 					try {
 						$variation_id = $variation->save();
 					} catch ( Exception $variation_retry_error ) {
 						$this->logger->error(
-							sprintf( 'Failed saving variation (SKU: %1$s) after clearing stale lookup rows: %2$s', $variation_sku, $variation_retry_error->getMessage() ),
+							sprintf( erp7sync_log_text( 'Failed saving variation (SKU: %1$s) after clearing stale lookup rows: %2$s' ), $variation_sku, $variation_retry_error->getMessage() ),
 							'product-import'
 						);
 						continue;
 					}
 				} else {
 					$this->logger->error(
-						sprintf( 'Failed saving variation (SKU: %1$s): %2$s', $variation_sku, $variation_error->getMessage() ),
+						sprintf( erp7sync_log_text( 'Failed saving variation (SKU: %1$s): %2$s' ), $variation_sku, $variation_error->getMessage() ),
 						'product-import'
 					);
 					continue;
@@ -3116,7 +3117,7 @@ class ERP7Sync_Product_Sync {
 							: (string) $variant_price;
 						update_post_meta( $variation_id, '_price', $erp7sync_effective );
 						$this->logger->warning(
-							sprintf( 'Price repair: variation %d had _regular_price "%s", expected %.2f — re-asserted', $variation_id, (string) $saved_price, $variant_price ),
+							sprintf( erp7sync_log_text( 'Price repair: variation %d had _regular_price "%s", expected %.2f — re-asserted' ), $variation_id, (string) $saved_price, $variant_price ),
 							'product-import'
 						);
 					}
@@ -3124,7 +3125,7 @@ class ERP7Sync_Product_Sync {
 					// Price was found but not set - log why
 					$this->logger->warning(
 						sprintf( 
-							'Price %.2f found but NOT SET for variation %d (Odoo ID: %d, SKU: %s) - should_set_price=false, existing=%s, update_price=%s, has_pricelist=%s',
+							erp7sync_log_text( 'Price %.2f found but NOT SET for variation %d (Odoo ID: %d, SKU: %s) - should_set_price=false, existing=%s, update_price=%s, has_pricelist=%s' ),
 							$variant_price,
 							$variation_id,
 							$variation_odoo_id,
@@ -3158,7 +3159,7 @@ class ERP7Sync_Product_Sync {
 					delete_post_meta( $variation_id, '_odoo_product_id' );
 					$this->logger->info(
 						sprintf( 
-							'Cleaned up: Removed incorrect _odoo_product_id (%s) from variation %d during import (variations should only have _odoo_variation_id)', 
+							erp7sync_log_text( 'Cleaned up: Removed incorrect _odoo_product_id (%s) from variation %d during import (variations should only have _odoo_variation_id)' ), 
 							$existing_odoo_product_id,
 							$variation_id
 						),
@@ -3196,7 +3197,7 @@ class ERP7Sync_Product_Sync {
 				$erp7sync_vt_key = sanitize_title( $erp7sync_vt );
 				if ( empty( $erp7sync_parent_attrs[ $erp7sync_vt_key ]['is_variation'] ) ) {
 					$this->logger->warning(
-						sprintf( 'Parent %d attribute "%s" is missing or not flagged for variations — its variations will be unselectable on the storefront', $product_id, $erp7sync_vt ),
+						sprintf( erp7sync_log_text( 'Parent %d attribute "%s" is missing or not flagged for variations — its variations will be unselectable on the storefront' ), $product_id, $erp7sync_vt ),
 						'product-import'
 					);
 				}
@@ -3207,7 +3208,7 @@ class ERP7Sync_Product_Sync {
 			$missing_ids = array_slice( array_values( $missing_template_value_ids ), 0, 10 );
 			$this->logger->warning(
 				sprintf(
-					'Missing %d template value ID(s) for product %d. Sample: %s',
+					erp7sync_log_text( 'Missing %d template value ID(s) for product %d. Sample: %s' ),
 					count( $missing_template_value_ids ),
 					$product_id,
 					implode( ', ', $missing_ids )
@@ -3220,7 +3221,7 @@ class ERP7Sync_Product_Sync {
 			$missing_ids = array_slice( array_values( $missing_taxonomy_attr_ids ), 0, 10 );
 			$this->logger->warning(
 				sprintf(
-					'Missing taxonomy for %d attribute ID(s) on product %d. Sample: %s',
+					erp7sync_log_text( 'Missing taxonomy for %d attribute ID(s) on product %d. Sample: %s' ),
 					count( $missing_taxonomy_attr_ids ),
 					$product_id,
 					implode( ', ', $missing_ids )
@@ -3236,7 +3237,7 @@ class ERP7Sync_Product_Sync {
 			}
 			$this->logger->warning(
 				sprintf(
-					'Could not create %d attribute term(s) on product %d. Sample: %s',
+					erp7sync_log_text( 'Could not create %d attribute term(s) on product %d. Sample: %s' ),
 					$missing_term_count,
 					$product_id,
 					$sample
@@ -3248,7 +3249,7 @@ class ERP7Sync_Product_Sync {
 		if ( $no_attribute_variations > 0 ) {
 			$this->logger->warning(
 				sprintf(
-					'%d variation(s) on product %d have no attributes set and may show as "Any".',
+					erp7sync_log_text( '%d variation(s) on product %d have no attributes set and may show as "Any".' ),
 					$no_attribute_variations,
 					$product_id
 				),
@@ -3260,7 +3261,7 @@ class ERP7Sync_Product_Sync {
 		if ( $variants_created_count > 0 || $variants_updated_count > 0 ) {
 			$this->logger->info(
 				sprintf(
-					'Variable product "%s" (WC ID: %d): Created %d variant(s), Updated %d variant(s), Skipped %d variant(s)',
+					erp7sync_log_text( 'Variable product "%s" (WC ID: %d): Created %d variant(s), Updated %d variant(s), Skipped %d variant(s)' ),
 					$product->get_name(),
 					$product_id,
 					$variants_created_count,
@@ -3275,7 +3276,7 @@ class ERP7Sync_Product_Sync {
 		if ( $skipped_variations_count > 0 && $valid_variations_count === 0 ) {
 			$this->logger->warning(
 				sprintf(
-					'All variations of variable product "%s" (WC ID: %d, Odoo ID: %d) were skipped due to missing SKU. Product creation skipped.',
+					erp7sync_log_text( 'All variations of variable product "%s" (WC ID: %d, Odoo ID: %d) were skipped due to missing SKU. Product creation skipped.' ),
 					$product->get_name(),
 					$product_id,
 					$product_data['id'] ?? 0
@@ -3321,7 +3322,7 @@ class ERP7Sync_Product_Sync {
 		if ( $current ) {
 			$this->logger->warning(
 				sprintf(
-					'Product import: WooCommerce #%d is already linked to Odoo template %d; leaving it alone rather than re-pointing it at %d. Two Odoo products may share one SKU.',
+					erp7sync_log_text( 'Product import: WooCommerce #%d is already linked to Odoo template %d; leaving it alone rather than re-pointing it at %d. Two Odoo products may share one SKU.' ),
 					$product_id,
 					$current,
 					$odoo_id

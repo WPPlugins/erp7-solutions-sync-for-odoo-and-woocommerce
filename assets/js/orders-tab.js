@@ -554,7 +554,7 @@
 								var queuedCount = data.queued || data.count || 0;
 								$importAllProgress.show();
 								$importAllProgressBar.css('width', '2%');
-								$importAllStatus.html(erp7syncOrdersI18n.queued + ': ' + queuedCount + ' ' + erp7syncOrdersI18n.orders_processing);
+								$importAllStatus.text(erp7syncOrdersI18n.queued_orders_processing.replace('%d', queuedCount));
 								if ($('#wc-odoo-queue-management-wrap').data('queue-section-enabled') === 1) {
 									$('#wc-odoo-queue-management-wrap').show();
 									if (typeof updateUnifiedQueueMonitor === 'function') {
@@ -1061,7 +1061,8 @@
 								|| response.data.code === 'other_flow_running'
 								|| response.data.code === 'flow_disabled'
 								|| response.data.code === 'quota_exceeded'
-								|| response.data.code === 'nothing_queued');
+								|| response.data.code === 'nothing_queued'
+								|| response.data.code === 'nothing_to_export');
 							if (!declined && $progressContainer.length) {
 								$('#wc-odoo-order-export-status').text(erp7syncOrdersI18n.failed);
 							}
@@ -1241,6 +1242,12 @@
 							seen[flow] = false;
 							$(cfg.fill).css('width', '100%');
 							if (cfg.percent) { $(cfg.percent).text(100); }
+							// The count was left at whatever the last poll saw while
+							// the run was still live, so a three-order export settled
+							// at "2 / 3 (100%)": polling is every ten seconds and the
+							// last item to finish is routinely missed. 100% and the
+							// total are the same statement.
+							if (cfg.count && cfg.total) { $(cfg.count).text($(cfg.total).text()); }
 							if (cfg.state) { $(cfg.state).text(erp7syncOrdersI18n.completed); }
 							$(cfg.stop).hide();
 						}

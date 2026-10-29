@@ -34,7 +34,7 @@
         $('#manual-export-customers').on('click', function(e) {
             e.preventDefault();
             if (self && self.performSync) {
-                self.performSync($(this), 'erp7sync_export_customers', 'Exporting customers...');
+                self.performSync($(this), 'erp7sync_export_customers', erp7sync_ajax.strings.exporting_customers);
             }
         });
     });
@@ -49,7 +49,7 @@
             $button.prop('disabled', true);
             $progressContainer.show();
             $progressFill.css('width', '0%');
-            $progressText.text((erp7sync_ajax.strings && erp7sync_ajax.strings.loading) || 'Starting import...');
+            $progressText.text(erp7sync_ajax.strings.import_starting);
             $progressMessage.empty();
 
             var tracking = false;
@@ -67,7 +67,7 @@
                         tracking = true;
                         $progressMessage.empty().append(
                             $('<div class="wc-odoo-message success"><span class="dashicons dashicons-yes-alt"></span></div>')
-                                .append(document.createTextNode(' ' + ((response.data && response.data.message) || 'Import started')))
+                                .append(document.createTextNode(' ' + ((response.data && response.data.message) || erp7sync_ajax.strings.import_started)))
                         );
                         ERP7SyncProAdmin.trackProductImport($button, false);
                     } else {
@@ -78,20 +78,20 @@
                         }
                         $progressFill.css('width', '100%');
                         $progressFill.css('background-color', '#dc3232');
-                        $progressText.text('Import failed');
+                        $progressText.text(erp7sync_ajax.strings.import_failed);
                         $progressMessage.empty().append(
                             $('<div class="wc-odoo-message error"><span class="dashicons dashicons-dismiss"></span></div>')
-                                .append(document.createTextNode(' ' + ((response.data && response.data.message) || 'Import failed')))
+                                .append(document.createTextNode(' ' + ((response.data && response.data.message) || erp7sync_ajax.strings.import_failed)))
                         );
                     }
                 },
                 error: function(xhr, status, error) {
                     $progressFill.css('width', '100%');
                     $progressFill.css('background-color', '#dc3232');
-                    $progressText.text('Import failed');
+                    $progressText.text(erp7sync_ajax.strings.import_failed);
                     $progressMessage.empty().append(
                         $('<div class="wc-odoo-message error"><span class="dashicons dashicons-dismiss"></span></div>')
-                            .append(document.createTextNode(' Error: ' + error))
+                            .append(document.createTextNode(' ' + erp7sync_ajax.strings.error + ' ' + error))
                     );
                 },
                 complete: function() {

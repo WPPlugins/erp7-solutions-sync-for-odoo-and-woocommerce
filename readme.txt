@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.5
+Stable tag: 2.3.6
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -14,7 +14,7 @@ WooCommerce Odoo integration: sync orders, products, inventory, customers, invoi
 
 **Sync WooCommerce and Odoo automatically — orders, products, inventory, customers, invoices and payments, in both directions, with no CSVs and no manual re-keying.**
 
-This WooCommerce Odoo integration connects your storefront to your back office. Set it up once and every order, customer, product and payment reaches Odoo's Sales, Inventory and Invoicing apps on its own. [Read the setup guide](https://odooconnector.cloud/docs) or [see how the plans compare](https://odooconnector.cloud/pricing).
+This WooCommerce Odoo integration connects your storefront to your back office. Set it up once and every order, customer, product and payment reaches Odoo's Sales, Inventory and Invoicing apps on its own. [Read the setup guide](https://odooconnector.cloud/woocommerce/docs).
 
 Built for stores that cannot afford synchronization errors, this connector runs on an asynchronous background queue. This means a slow Odoo server will never slow down your WooCommerce checkout.
 
@@ -171,9 +171,22 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 4. Odoo sync logs — a plain-language record of every product and order, filterable by type and context
 5. WooCommerce customer export to Odoo — in bulk or the moment an account changes, limited to the roles you pick
 6. Odoo sync defaults: company, warehouse and price list — company, warehouse, price list, journals and tax, chosen from your own Odoo
-7. Plans — every feature is in the plugin; the service plan governs how much you sync, never what works
 
 == Changelog ==
+
+= 2.3.6 =
+* Added - Move your settings from one store to another. Health → Move settings downloads a file of everything that can travel, and applies one downloaded from another store — so a configuration tested on a staging site does not have to be typed again on the live one. Your Odoo address, database, username and API key are never in the file, and neither is the connector the store talks to; those stay with the store they belong to. Settings that name a record inside one Odoo — the invoice journal, warehouse, taxes, sales team — are checked against the Odoo you are importing into and left for you to set when that record is not there, with a list saying which. Nothing is written until you have seen what would change The screen is available before Odoo is connected, which is when a new store is most likely to be applying a file; settings that name an Odoo record are applied as they came, and the preview says to check them once Odoo is connected
+* Fixed - Stopping a sync no longer reports it as completed. Stop set the "Last … completed at" time, so an inventory sync stopped at 0 of 40 products read "Last inventory sync completed at" the moment of the Stop, and the same went for the other syncs. Stop now leaves the last real completion time alone. A time already overwritten by an earlier Stop stays as it is until the next completed run
+* Fixed - Export Orders with nothing left to export no longer shows "Status: Failed 0 / 0". When every order had already gone to Odoo, the button said "No orders to export" and the progress panel then reported a failed run. The panel is now left as it was, and the message still says there is nothing to export
+* Fixed - Import Products says when product import is switched off. With "Enable Product Import" saved as off, the button searched Odoo, imported nothing and answered "No products to sync", which looked like the import could not see new products. It now says the import is switched off and names the setting to turn on, without searching Odoo first
+* Fixed - Export Orders no longer queues refunds as orders. WooCommerce stores a refund as an order of its own, so the button picked refunds up with the orders, and each one then failed with "Order not found" and counted as a failed order in the run's progress. Only orders are picked now; refunds are still sent by the refund sync, when it is on, as before. The "sync recent orders" action had the same gap and is fixed too
+* Fixed - Customer export spends less time on large customer lists. Every contact written to Odoo looked its country up again — three times for each customer, since a customer is written along with its billing and delivery contacts — so an export of a thousand customers spent a third of all its Odoo calls re-asking for the same country. A country is now looked up once for each batch the export works through, and a country code this Odoo has no country for is not searched for again either. The saving applies anywhere an address goes to Odoo, order export and order import included. Needs no connector update
+* Fixed - A finished order export stops looking like a running one. The panel settled at "Progress: 2 / 3 (100%)" with a full bar, "Status: Completed" and the log reporting all three orders saved: the count was left at whatever was last read while the run was still going, and the last order to finish was missed every time. It now ends at the run total. The "Export Running..." button is also handed back when the run ends — opening the Orders tab while an export was going left it greyed out and labelled that way until the page was reloaded, with no way to start another export meanwhile
+
+= 2.3.5.1 =
+* Added - The dashboard can show a message written for your store as well as the general service news, instead of only one of them. A store the service has written to directly used to see that message and nothing else, so a general notice — scheduled maintenance, for instance — never reached it while the other was running. Both are now shown, yours first. Needs the matching connector update; with an older connector one message is shown, exactly as before
+* Fixed - A Completed order of virtual products is invoiced. Products invoiced in Odoo on delivered quantities were never invoiceable when they were services, because a service has no delivery order and its delivered quantity stays 0 until someone types it in; the order reached Odoo and the log said "nothing to invoice yet (delivered quantities may be required)". A Completed order now counts as delivered: the connector sets the delivered quantity on those lines only, then invoices. Products that ship through an Odoo delivery still wait for it to be validated, and an order invoiced on Processing still waits until something is delivered. Needs the matching connector update
+* Fixed - Exporting products no longer creates the same Odoo product tag over and over. A tag that already existed was matched only by exact spelling and case, so every product carrying it added another copy, and Odoo filled with near-duplicate tags that split the products between them. An existing tag is now found and reused whatever its case, and only a genuinely new one is created
 
 = 2.3.5 =
 * Added - Shipment tracking reaches Odoo. With "Send shipment tracking to Odoo" on (Orders tab, off by default), the tracking number and status a shipping plugin stores on an order go to that order's delivery in Odoo, with a note on the delivery and on the sales order naming the carrier, number and status. It reads WooCommerce Shipment Tracking, Advanced Shipment Tracking, AfterShip, YITH Order Tracking and Germanized, the fields many smaller plugins use, and any field you name under "Custom tracking fields"; the same number from two plugins is sent once. Only news is sent: a new number or a changed status. A private note on the WooCommerce order says what went where. "Tracking as a note line" also puts each new number on the Odoo sales order as a line. Where Odoo has no Delivery app the number goes in the delivery's notes. Needs the matching connector update
@@ -279,8 +292,6 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 * Fixed - Stop could not end a sync that was still collecting the products it was about to work on. Nothing had been queued yet, so Stop found nothing to cancel and left the run marked as preparing: the widget went on reporting "Sync in progress" and the button could be pressed repeatedly with no effect
 * Fixed - A new sync opened showing the previous run's log lines beneath a progress bar reading 0%, which reads as a run already well under way. The console is now cleared the moment a run starts collecting, and says what it is doing
 * Fixed - Starting an image import on a large catalogue read the Odoo link back one product at a time — twenty thousand extra database queries inside a single admin request, long enough to be cut off before the run had queued anything
-
-For older releases, see the full changelog: https://plugins.svn.wordpress.org/erp7-solutions-sync-for-odoo-and-woocommerce/trunk/changelog.txt
 
 == Upgrade Notice ==
 

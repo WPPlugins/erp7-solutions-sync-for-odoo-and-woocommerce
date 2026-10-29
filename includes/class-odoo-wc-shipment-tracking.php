@@ -484,7 +484,7 @@ class ERP7Sync_Shipment_Tracking {
 		if ( is_wp_error( $response ) || (int) ( $response['code'] ?? 0 ) >= 300 ) {
 			$reason = is_wp_error( $response ) ? $response->get_error_message() : ( $response['message'] ?? '' );
 			if ( is_object( $logger ) ) {
-				$logger->warning( sprintf( 'Order %1$d: tracking was not sent to Odoo — %2$s', $order->get_id(), $reason ), 'order' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: tracking was not sent to Odoo — %2$s' ), $order->get_id(), $reason ), 'order' );
 			}
 			return false;
 		}
@@ -534,7 +534,7 @@ class ERP7Sync_Shipment_Tracking {
 		}
 		if ( is_object( $logger ) ) {
 			$where = is_array( $response['data'] ?? null ) && ! empty( $response['data']['picking_name'] ) ? $response['data']['picking_name'] : (string) $odoo_order_id;
-			$logger->info( sprintf( 'Order %1$d: tracking %2$s sent to Odoo delivery %3$s', $order->get_id(), implode( ', ', wp_list_pluck( $items, 'number' ) ), $where ), 'order' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order %1$d: tracking %2$s sent to Odoo delivery %3$s' ), $order->get_id(), implode( ', ', wp_list_pluck( $items, 'number' ) ), $where ), 'order' );
 		}
 		return true;
 	}

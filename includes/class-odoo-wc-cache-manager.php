@@ -47,6 +47,7 @@ class ERP7Sync_Cache_Manager {
 		'fiscal_positions',
 		'journals',
 		'payment_terms',
+		'languages',
 		// 'cost_centers', 'territories', 'customer_groups' and 'uoms' were
 		// listed here and nothing in the plugin ever read them. They are
 		// ERPNext vocabulary left over from the code this started as, and the
@@ -155,6 +156,7 @@ class ERP7Sync_Cache_Manager {
 				'fiscal_positions' => 'get_fiscal_positions',
 				'journals' => 'get_journals',
 				'payment_terms' => 'get_payment_terms',
+				'languages' => 'get_languages',
 			);
 
 			if ( ! isset( $method_map[ $type ] ) ) {
@@ -272,6 +274,7 @@ class ERP7Sync_Cache_Manager {
 			}
 
 			$status[ $type ] = array(
+				'label' => self::get_cache_type_label( $type ),
 				'exists' => false !== $cached_data,
 				'count' => false !== $cached_data ? ( is_array( $cached_data ) ? count( $cached_data ) : 1 ) : 0,
 				'expires_in' => $timeout ? max( 0, $timeout - time() ) : 0,
@@ -280,6 +283,29 @@ class ERP7Sync_Cache_Manager {
 		}
 
 		return $status;
+	}
+
+	/**
+	 * The name of a cached list, as the Cache tab shows it.
+	 *
+	 * @param string $type Cache type.
+	 * @return string
+	 */
+	public static function get_cache_type_label( $type ) {
+		$labels = array(
+			'companies'        => __( 'Companies', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'warehouses'       => __( 'Warehouses', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'price_lists'      => __( 'Price lists', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'currencies'       => __( 'Currencies', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'sales_teams'      => __( 'Sales teams', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'tax_templates'    => __( 'Taxes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'item_groups'      => __( 'Product categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'fiscal_positions' => __( 'Fiscal positions', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'journals'         => __( 'Journals', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'payment_terms'    => __( 'Payment terms', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'languages'        => __( 'Languages', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		);
+		return isset( $labels[ $type ] ) ? $labels[ $type ] : ucwords( str_replace( '_', ' ', (string) $type ) );
 	}
 
 	/**

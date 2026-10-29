@@ -148,7 +148,7 @@ class ERP7Sync_API {
 				$valid_detected_version = $detected_version; // Store valid version
 			} else {
 				// Invalid detected version - log, clear it, and fall back to configured
-				$this->logger->warning( sprintf( 'Invalid detected version "%s" (normalized: %s, major: %d). Clearing invalid version and using configured version instead.', $detected_version, $detected_normalized['normalized'] ?? 'empty', $detected_normalized['major'] ?? 0 ), 'api' );
+				$this->logger->warning( sprintf( erp7sync_log_text( 'Invalid detected version "%s" (normalized: %s, major: %d). Clearing invalid version and using configured version instead.' ), $detected_version, $detected_normalized['normalized'] ?? 'empty', $detected_normalized['major'] ?? 0 ), 'api' );
 				// Clear invalid detected versions from database
 				delete_option( 'erp7sync_version' );
 				delete_option( 'erp7sync_odoo_version' );
@@ -160,7 +160,7 @@ class ERP7Sync_API {
 		
 		// If configured version is also invalid, try to use it anyway but log a warning
 		if ( empty( $normalized['normalized'] ) && ! empty( $configured_version ) ) {
-			$this->logger->warning( sprintf( 'Configured version "%s" could not be normalized. Backend selection may default to legacy.', $configured_version ), 'api' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Configured version "%s" could not be normalized. Backend selection may default to legacy.' ), $configured_version ), 'api' );
 		}
 
 		return array(
@@ -464,7 +464,7 @@ class ERP7Sync_API {
 			// If connector doesn't have the endpoint (e.g. 404), fall back to search so import still works.
 			if ( is_wp_error( $order_ids ) ) {
 				$this->logger->info(
-					sprintf( 'fetch_orders_for_import failed (%s), falling back to search_records', $order_ids->get_error_message() ),
+					sprintf( erp7sync_log_text( 'fetch_orders_for_import failed (%s), falling back to search_records' ), $order_ids->get_error_message() ),
 					'api'
 				);
 			} else {
@@ -617,6 +617,19 @@ class ERP7Sync_API {
 			return new WP_Error( 'unsupported', __( 'Sales teams are not available on this connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 		return $backend->get_sales_teams( $company_id );
+	}
+
+	/**
+	 * Fetch the languages installed in Odoo (res.lang).
+	 *
+	 * @return array|WP_Error Array of languages or WP_Error on failure.
+	 */
+	public function get_languages() {
+		$backend = $this->get_backend();
+		if ( ! method_exists( $backend, 'get_languages' ) ) {
+			return new WP_Error( 'unsupported', __( 'Odoo languages are not available on this connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		return $backend->get_languages();
 	}
 
 	/**

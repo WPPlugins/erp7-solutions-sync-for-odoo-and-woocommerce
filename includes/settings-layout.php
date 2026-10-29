@@ -223,6 +223,7 @@ function erp7sync_settings_layout() {
 		'erp7sync_warehouse'            => __( 'Warehouse', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_price_list'           => __( 'Price list', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_sku_mapping'          => __( 'SKU mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_odoo_lang'            => __( 'Odoo language', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_invoice_journal'      => __( 'Sale invoice journal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_default_tax'          => __( 'Order tax', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_shipping_tax'         => __( 'Shipping tax', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),

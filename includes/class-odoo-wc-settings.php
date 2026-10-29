@@ -124,6 +124,7 @@ class ERP7Sync_Settings {
 		add_action( 'wp_ajax_erp7sync_get_fiscal_positions', array( $this, 'ajax_get_fiscal_positions' ) );
 		add_action( 'wp_ajax_erp7sync_get_payment_terms', array( $this, 'ajax_get_payment_terms' ) );
 		add_action( 'wp_ajax_erp7sync_get_categories', array( $this, 'ajax_get_categories' ) );
+		add_action( 'wp_ajax_erp7sync_get_languages', array( $this, 'ajax_get_languages' ) );
 		// Field mapping endpoints exist only while the feature is available, so
 		// a site that switched it off keeps no route that calls Odoo.
 		if ( function_exists( 'erp7sync_field_mapping_available' ) && erp7sync_field_mapping_available() ) {
@@ -142,6 +143,9 @@ class ERP7Sync_Settings {
 
 		// Log management AJAX.
 		add_action( 'wp_ajax_erp7sync_download_logs', array( $this, 'ajax_download_logs' ) );
+		add_action( 'wp_ajax_erp7sync_transfer_export', array( $this, 'ajax_transfer_export' ) );
+		add_action( 'wp_ajax_erp7sync_transfer_preview', array( $this, 'ajax_transfer_preview' ) );
+		add_action( 'wp_ajax_erp7sync_transfer_apply', array( $this, 'ajax_transfer_apply' ) );
 		add_action( 'wp_ajax_erp7sync_clear_logs', array( $this, 'ajax_clear_logs' ) );
 
 		// Initialize dashboard.
@@ -345,6 +349,20 @@ class ERP7Sync_Settings {
 					'error' => __( 'Error!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'loading' => __( 'Loading...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'search_odoo_fields' => __( 'Search Odoo fields…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_preparing' => __( 'Preparing…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_empty'     => __( 'not set', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_reading'   => __( 'Reading the file…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_checking'  => __( 'Checking what would change, and whether the Odoo records it names exist here…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_unreadable' => __( 'That file could not be read. Choose the .json file exported from the other store.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_no_odoo'   => __( 'Odoo is not connected on this store yet, so settings that name an Odoo record — the invoice journal, warehouse, taxes — are applied as they came. Check them once you have connected Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_applying'  => __( 'Applying…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_failed'    => __( 'That did not work. Try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_will_change' => __( 'settings would change on this store:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_will_change_one' => __( 'setting would change on this store:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_nothing'   => __( 'Nothing would change — this store already matches the file.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_skipped'   => __( 'Left for you to set, because they name records this Odoo does not have:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_ignored'   => __( 'Ignored, because they belong to the store the file came from:', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'transfer_other_odoo' => __( 'This file came from a store using a different Odoo database. Settings that name an Odoo record are likely to be left unset — check the list below.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'no_fields_match' => __( 'No matching field', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'sync_started' => __( 'Sync started...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'sync_completed' => __( 'Sync completed successfully!', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -373,6 +391,35 @@ class ERP7Sync_Settings {
 					'import_finished' => __( 'Import finished', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'health_running' => __( 'Checking…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'health_failed' => __( 'The health check could not run. Reload the page and try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					/* translators: %s: Odoo version number, e.g. 19.0 */
+					'odoo_version' => __( 'Odoo %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'err_auth_odoo' => __( 'Authentication failed. Please check your Odoo API credentials and try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'err_connection_odoo' => __( 'Connection failed. Please check your internet connection and Odoo server status.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'err_timeout' => __( 'Request timed out. The Odoo server may be busy. Please try again later.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'err_auth_api' => __( 'Authentication failed. Please check your API credentials in the settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'err_forbidden' => __( 'Access denied. You may not have permission to perform this action.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'err_not_found' => __( 'Service not found. Please check your API URL configuration.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'err_server_odoo' => __( 'Server error. The Odoo server encountered an error. Please try again later.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'err_connection' => __( 'Connection failed. Please check your internet connection and try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'cache_cached' => __( 'Cached', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'cache_empty' => __( 'Empty', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'cache_expired' => __( 'Expired', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					/* translators: 1: hours, 2: minutes */
+					'cache_hours_minutes' => __( '%1$dh %2$dm', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'refresh' => __( 'Refresh', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'clear' => __( 'Clear', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'cache_status_failed' => __( 'Failed to load cache status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					/* translators: %d: Odoo record id */
+					'item_number' => __( 'Item #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'select_tax_type' => __( 'Select Tax Type', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'select_shipping_tax_type' => __( 'Select Shipping Tax Type', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'plan_price_failed' => __( 'We couldn’t price the switch right now. Try again in a few minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'never' => __( 'Never', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'exporting_customers' => __( 'Exporting customers...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'import_starting' => __( 'Starting import...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'import_started' => __( 'Import started', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'import_failed' => __( 'Import failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'fill_required' => __( 'Please fill in all required fields.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 				),
 			)
 		);
@@ -870,6 +917,19 @@ class ERP7Sync_Settings {
 					'label'           => __( 'Cache', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'requires_config' => true,
 				),
+				// Open before Odoo is connected. A brand new store is the one
+				// most likely to be importing a configuration, and requiring
+				// a connection hid the screen from exactly that merchant.
+				//
+				// Nearly every setting in a file means the same thing with or
+				// without Odoo. Only the handful naming an Odoo record need a
+				// connection to check, and there is already an answer for when
+				// they cannot be: they are carried as they are, and listed, so
+				// the merchant knows to look at them once connected.
+				'transfer' => array(
+					'label'           => __( 'Move settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'requires_config' => false,
+				),
 			),
 			'products' => array(
 				'sync'      => array(
@@ -931,6 +991,55 @@ class ERP7Sync_Settings {
 	 */
 	public static function sync_defaults_saved( $settings ) {
 		return is_array( $settings ) && array_key_exists( 'sku_mapping', $settings );
+	}
+
+	/**
+	 * The Odoo language to show as selected.
+	 *
+	 * A saved choice always wins. A store that already saved its settings and
+	 * never chose keeps Odoo's default: with a language set, Odoo matches and
+	 * writes names in it, which must not change under an existing store. Only
+	 * a new install starts on the site's language, and only when Odoo has it.
+	 *
+	 * @param string $saved      Saved code, '' when none.
+	 * @param bool   $setup_done Whether the store has saved its settings before.
+	 * @param array  $codes      Language codes installed in Odoo.
+	 * @param string $locale     The site's locale, e.g. fr_FR.
+	 * @return string
+	 */
+	public static function odoo_lang_preselect( $saved, $setup_done, $codes, $locale ) {
+		if ( '' !== (string) $saved ) {
+			return (string) $saved;
+		}
+		if ( $setup_done ) {
+			return '';
+		}
+		return in_array( (string) $locale, array_map( 'strval', (array) $codes ), true ) ? (string) $locale : '';
+	}
+
+	/**
+	 * Act on a changed Odoo language. Returns whether it changed.
+	 *
+	 * The connector learns the language at login, so the token is dropped and
+	 * the next call logs in with the new one. The Odoo lists cached in the old
+	 * language are dropped too.
+	 *
+	 * @param string $before Code before saving.
+	 * @param string $after  Code after saving.
+	 * @return bool
+	 */
+	public static function odoo_lang_changed( $before, $after ) {
+		if ( (string) $before === (string) $after ) {
+			return false;
+		}
+		delete_option( 'erp7sync_api_token' );
+		if ( class_exists( 'ERP7Sync_Cache_Manager' ) ) {
+			ERP7Sync_Cache_Manager::clear_cache( null );
+		}
+		if ( function_exists( 'erp7sync_flush_product_field_caches' ) ) {
+			erp7sync_flush_product_field_caches();
+		}
+		return true;
 	}
 
 	/**
@@ -1065,6 +1174,11 @@ class ERP7Sync_Settings {
 
 		if ( 'cache' === $subtab ) {
 			$this->render_cache_tab();
+			return;
+		}
+
+		if ( 'transfer' === $subtab ) {
+			$this->render_transfer_tab();
 			return;
 		}
 
@@ -2807,7 +2921,7 @@ class ERP7Sync_Settings {
 				$erp7sync_purge_logger = new ERP7Sync_Logger();
 				$erp7sync_purge_logger->warning(
 					sprintf(
-						'%s — cleared Odoo record links: %d product, %d customer, %d category, %d order. Records will be matched afresh on the next sync.',
+						erp7sync_log_text( '%s — cleared Odoo record links: %d product, %d customer, %d category, %d order. Records will be matched afresh on the next sync.' ),
 						$erp7sync_disconnected ? 'Connection removed' : 'Odoo database changed',
 						$erp7sync_purged['postmeta'] ?? 0,
 						$erp7sync_purged['usermeta'] ?? 0,
@@ -2820,7 +2934,7 @@ class ERP7Sync_Settings {
 		} elseif ( in_array( 'odoo_url', $erp7sync_changed, true ) && class_exists( 'ERP7Sync_Logger' ) ) {
 			$erp7sync_url_logger = new ERP7Sync_Logger();
 			$erp7sync_url_logger->warning(
-				'Odoo URL changed but the database name did not. Existing record links were kept — if this is a different Odoo, use Clear Data so records are matched afresh instead of duplicated.',
+				erp7sync_log_text( 'Odoo URL changed but the database name did not. Existing record links were kept — if this is a different Odoo, use Clear Data so records are matched afresh instead of duplicated.' ),
 				'api'
 			);
 		}
@@ -2870,7 +2984,7 @@ class ERP7Sync_Settings {
 
 		if ( class_exists( 'ERP7Sync_Logger' ) ) {
 			$erp7sync_logger = new ERP7Sync_Logger();
-			$erp7sync_logger->info( 'Connection settings changed (' . implode( ', ', $erp7sync_changed ) . ') — cached remote data cleared and scheduled syncs unscheduled.', 'api' );
+			$erp7sync_logger->info( sprintf( erp7sync_log_text( 'Connection settings changed (%s) — cached remote data cleared and scheduled syncs unscheduled.' ), implode( ', ', $erp7sync_changed ) ), 'api' );
 		}
 
 		return true;
@@ -3007,6 +3121,10 @@ class ERP7Sync_Settings {
 			),
 			'company_mode' => array(
 				'key' => 'erp7sync_company_mode',
+				'default' => '',
+			),
+			'odoo_lang' => array(
+				'key' => 'erp7sync_odoo_lang',
 				'default' => '',
 			),
 			'invoice_journal' => array(
@@ -3660,8 +3778,19 @@ class ERP7Sync_Settings {
 	}
 
 		/**
-		 * AJAX handler for getting companies.
+		 * AJAX handler for getting the languages installed in Odoo.
 		 */
+	public function ajax_get_languages() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+		$this->get_data_with_cache( 'languages', 'get_languages', __( 'Failed to fetch Odoo languages.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+	}
+
+	/**
+	 * AJAX handler for getting companies.
+	 */
 	public function ajax_get_companies() {
 		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
 		if ( ! current_user_can( 'manage_options' ) ) {
@@ -3998,6 +4127,108 @@ class ERP7Sync_Settings {
 		/**
 		 * AJAX handler to download logs.
 		 */
+	/**
+	 * Read the uploaded file out of the request.
+	 *
+	 * The browser reads the chosen file and posts its text, so there is no
+	 * $_FILES handling here at all — the same shape ajax_fm_save() already
+	 * takes, and no temp files or MIME guessing to get wrong.
+	 *
+	 * @return array|WP_Error
+	 */
+	private function transfer_posted_file() {
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON; every value is sanitized by the settings screens on apply.
+		$raw = isset( $_POST['file'] ) ? json_decode( wp_unslash( $_POST['file'] ), true ) : null;
+		if ( ! is_array( $raw ) ) {
+			return new WP_Error(
+				'erp7sync_transfer_unreadable',
+				__( 'That file could not be read. Choose the .json file exported from the other store.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			);
+		}
+		return $raw;
+	}
+
+	/**
+	 * Build this store's settings file for download.
+	 *
+	 * Base64 in a JSON response, turned into a file by the browser — the same
+	 * route the log download already takes, so nothing new streams from PHP.
+	 */
+	public function ajax_transfer_export() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), 403 );
+		}
+		if ( ! function_exists( 'erp7sync_transfer_export' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Moving settings is not available on this site.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		$file = erp7sync_transfer_export();
+		$host = wp_parse_url( home_url(), PHP_URL_HOST );
+		$name = sanitize_file_name( 'erp7sync-settings-' . ( $host ? $host : 'store' ) . '-' . gmdate( 'Y-m-d' ) . '.json' );
+
+		wp_send_json_success(
+			array(
+				'content'  => base64_encode( (string) wp_json_encode( $file, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Transport for the browser to save as a file, matching ajax_download_logs().
+				'filename' => $name,
+				'count'    => count( $file['settings'] ),
+			)
+		);
+	}
+
+	/**
+	 * Say what applying an uploaded file would do, changing nothing.
+	 */
+	public function ajax_transfer_preview() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), 403 );
+		}
+
+		$file = $this->transfer_posted_file();
+		if ( is_wp_error( $file ) ) {
+			wp_send_json_error( array( 'message' => $file->get_error_message() ) );
+		}
+
+		$preview = erp7sync_transfer_preview( $file );
+		if ( is_wp_error( $preview ) ) {
+			wp_send_json_error( array( 'message' => $preview->get_error_message() ) );
+		}
+
+		wp_send_json_success( $preview );
+	}
+
+	/**
+	 * Apply an uploaded file.
+	 */
+	public function ajax_transfer_apply() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), 403 );
+		}
+
+		$file = $this->transfer_posted_file();
+		if ( is_wp_error( $file ) ) {
+			wp_send_json_error( array( 'message' => $file->get_error_message() ) );
+		}
+
+		$result = erp7sync_transfer_apply( $file );
+		if ( is_wp_error( $result ) ) {
+			wp_send_json_error( array( 'message' => $result->get_error_message() ) );
+		}
+
+		$applied = count( $result['changes'] );
+		$result['message'] = $applied > 0
+			/* translators: %d: number of settings changed */
+			? sprintf( _n( '%d setting updated.', '%d settings updated.', $applied, 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $applied )
+			: __( 'Nothing to change — this store already matches the file.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+
+		wp_send_json_success( $result );
+	}
+
 	public function ajax_download_logs() {
 		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
 
@@ -4881,7 +5112,9 @@ class ERP7Sync_Settings {
 		}
 
 		// Check and populate common caches if they don't exist
-		$common_types = array( 'companies', 'warehouses', 'price_lists', 'journals', 'tax_templates', 'fiscal_positions' );
+		// Languages too: saving a new Odoo language drops every cached list, and
+		// without this the language list came back empty, showing a bare code.
+		$common_types = array( 'companies', 'warehouses', 'price_lists', 'journals', 'tax_templates', 'fiscal_positions', 'languages' );
 
 		foreach ( $common_types as $type ) {
 			$cache_exists = ERP7Sync_Cache_Manager::peek_cache( $type );
@@ -4918,6 +5151,7 @@ class ERP7Sync_Settings {
 					'use_fiscal_positions' => isset( $_POST['erp7sync_use_fiscal_positions'] ) ? true : false,
 					'fiscal_position' => sanitize_text_field( wp_unslash( $_POST['erp7sync_fiscal_position'] ?? '' ) ),
 					'sku_mapping' => sanitize_text_field( wp_unslash( $_POST['erp7sync_sku_mapping'] ?? 'default_code' ) ),
+					'odoo_lang' => erp7sync_odoo_lang_code( sanitize_text_field( wp_unslash( $_POST['erp7sync_odoo_lang'] ?? '' ) ) ),
 				);
 
 				// The connector holds calls to the company it was told at login.
@@ -4925,9 +5159,13 @@ class ERP7Sync_Settings {
 				// the token and let the next call log in with the new one.
 				$erp7sync_company_before = class_exists( 'ERP7Sync_Company_Helper' ) ? ERP7Sync_Company_Helper::get_restricted_company_id() : 0;
 				$erp7sync_setup_done     = self::sync_defaults_saved( get_option( 'erp7sync_integration_settings', array() ) );
+				$erp7sync_lang_before    = erp7sync_get_odoo_lang();
 				$this->save_unified_settings( $settings );
 				if ( class_exists( 'ERP7Sync_Company_Helper' ) && ERP7Sync_Company_Helper::get_restricted_company_id() !== $erp7sync_company_before ) {
 					delete_option( 'erp7sync_api_token' );
+				}
+				if ( self::odoo_lang_changed( $erp7sync_lang_before, erp7sync_get_odoo_lang() ) ) {
+					set_transient( 'erp7sync_odoo_lang_changed_notice', 1, 10 * MINUTE_IN_SECONDS );
 				}
 
 				// Configuration is the last step of setup, so hand the admin on to
@@ -4957,6 +5195,21 @@ class ERP7Sync_Settings {
 		$use_fiscal_positions  = (bool) ( $unified_settings['use_fiscal_positions'] ?? false );
 		$selected_fiscal       = $unified_settings['fiscal_position'] ?? '';
 		$sku_mapping           = $unified_settings['sku_mapping'] ?? 'default_code';
+		$odoo_lang_items       = $this->get_cached_data_items( 'languages' );
+		$odoo_lang_options     = array();
+		foreach ( $odoo_lang_items as $erp7sync_lang_item ) {
+			$erp7sync_lang_code = erp7sync_odoo_lang_code( isset( $erp7sync_lang_item['code'] ) ? $erp7sync_lang_item['code'] : '' );
+			if ( '' !== $erp7sync_lang_code ) {
+				$odoo_lang_options[ $erp7sync_lang_code ] = isset( $erp7sync_lang_item['name'] ) && '' !== $erp7sync_lang_item['name'] ? $erp7sync_lang_item['name'] : $erp7sync_lang_code;
+			}
+		}
+		$site_locale           = function_exists( 'determine_locale' ) ? determine_locale() : get_locale();
+		$selected_odoo_lang    = self::odoo_lang_preselect(
+			erp7sync_get_odoo_lang(),
+			self::sync_defaults_saved( get_option( 'erp7sync_integration_settings', array() ) ),
+			array_keys( $odoo_lang_options ),
+			$site_locale
+		);
 
 		$company_options       = $this->get_cached_company_options();
 		$warehouse_options     = $selected_company ? $this->get_cached_warehouse_options( $selected_company ) : array();
@@ -5129,6 +5382,49 @@ class ERP7Sync_Settings {
 						<p class="description">
 								<?php esc_html_e( 'Map WooCommerce product SKUs to the selected Odoo field.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 						</p>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row">
+						<label for="erp7sync_odoo_lang"><?php esc_html_e( 'Odoo language', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+					</th>
+					<td>
+						<?php if ( get_transient( 'erp7sync_odoo_lang_changed_notice' ) ) : ?>
+							<?php delete_transient( 'erp7sync_odoo_lang_changed_notice' ); ?>
+							<div class="notice notice-info inline"><p>
+								<?php esc_html_e( 'Odoo language changed. The lists on this screen are fetched again in the new language. Products already in WooCommerce keep their names until they are next imported.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</p></div>
+						<?php endif; ?>
+						<div class="erp7sync-flex-row">
+						<select id="erp7sync_odoo_lang" name="erp7sync_odoo_lang" class="regular-text"
+							data-source="languages"
+							data-value-field="code"
+							data-preloaded="<?php echo ! empty( $odoo_lang_options ) ? 'true' : 'false'; ?>"
+							data-current-value="<?php echo esc_attr( $selected_odoo_lang ); ?>">
+							<option value="" <?php selected( $selected_odoo_lang, '' ); ?>><?php esc_html_e( "Odoo's default language", 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+							<?php foreach ( $odoo_lang_options as $erp7sync_lang_code => $erp7sync_lang_label ) : ?>
+								<option value="<?php echo esc_attr( $erp7sync_lang_code ); ?>" <?php selected( $selected_odoo_lang, $erp7sync_lang_code ); ?>><?php echo esc_html( $erp7sync_lang_label ); ?></option>
+							<?php endforeach; ?>
+							<?php if ( '' !== $selected_odoo_lang && ! isset( $odoo_lang_options[ $selected_odoo_lang ] ) ) : ?>
+								<option value="<?php echo esc_attr( $selected_odoo_lang ); ?>" selected><?php echo esc_html( $selected_odoo_lang ); ?></option>
+							<?php endif; ?>
+						</select>
+							<button type="button" id="refresh-odoo-lang-btn" class="button button-secondary">
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<span class="screen-reader-text"><?php esc_html_e( 'Refresh options from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</button>
+						</div>
+						<p class="description">
+							<?php esc_html_e( 'The language names are read from and written to Odoo in: sales teams, warehouses and the other lists here, and product, category and attribute names on import and export. Choose the language your team uses in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						</p>
+						<?php if ( ! isset( $odoo_lang_options[ $site_locale ] ) && ! empty( $odoo_lang_options ) ) : ?>
+							<p class="description">
+								<?php
+								/* translators: %s: the site's language code, e.g. fr_FR */
+								echo esc_html( sprintf( __( 'Your site language (%s) is not installed in Odoo. To use it, add it in Odoo under Settings → Languages, then refresh this list.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $site_locale ) );
+								?>
+							</p>
+						<?php endif; ?>
 					</td>
 				</tr>
 				<tr>
@@ -6131,6 +6427,58 @@ class ERP7Sync_Settings {
 		/**
 		 * Render cache tab.
 		 */
+	/**
+	 * Move settings: download this store's configuration, or apply another's.
+	 *
+	 * Two halves on one screen, because they are two ends of one job and the
+	 * merchant does them on two different stores a few minutes apart.
+	 *
+	 * The import shows what it would change before it changes anything. A
+	 * settings screen that silently rewrote 120 values would be one nobody
+	 * dared use.
+	 */
+	private function render_transfer_tab() {
+		?>
+		<div class="erp7sync-subcard">
+			<div class="erp7sync-subcard__header">
+				<span class="dashicons dashicons-migrate" aria-hidden="true"></span>
+				<h3><?php esc_html_e( 'Move settings between stores', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+			</div>
+			<p class="erp7sync-subcard__intro">
+				<?php esc_html_e( 'Finished setting up on a test store? Download its settings here and apply them on the live one, instead of typing them all again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</p>
+
+			<h4><?php esc_html_e( 'Download', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
+			<p class="description">
+				<?php esc_html_e( 'Saves a .json file of everything that can be moved. Your Odoo address, database, username and API key are not in it, and neither is the service this store talks to — those belong to this store and stay here.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</p>
+			<p>
+				<button type="button" class="button" id="erp7sync-transfer-export">
+					<span class="dashicons dashicons-download" aria-hidden="true"></span>
+					<?php esc_html_e( 'Download settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				</button>
+			</p>
+
+			<hr />
+
+			<h4><?php esc_html_e( 'Apply a file', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h4>
+			<p class="description">
+				<?php esc_html_e( 'Choose a file downloaded from another store. You will see exactly what would change before anything is written.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</p>
+			<p>
+				<input type="file" id="erp7sync-transfer-file" accept="application/json,.json" />
+			</p>
+			<div id="erp7sync-transfer-preview"></div>
+			<p id="erp7sync-transfer-actions" style="display:none">
+				<button type="button" class="button button-primary" id="erp7sync-transfer-apply">
+					<?php esc_html_e( 'Apply these settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				</button>
+			</p>
+			<div id="erp7sync-transfer-result"></div>
+		</div>
+		<?php
+	}
+
 	private function render_cache_tab() {
 		?>
 		<div class="wc-odoo-cache-management">
@@ -6822,7 +7170,7 @@ class ERP7Sync_Settings {
 
 				// Log settings change.
 				$logger = new ERP7Sync_Logger();
-				$logger->info( 'Order settings saved successfully', 'order' );
+				$logger->info( erp7sync_log_text( 'Order settings saved successfully' ), 'order' );
 
 				// Reschedule order import cron if master (Odoo → WC) and order import are enabled
 				$odoo_to_wc = ( $settings['order_odoo_to_wc_enabled'] ?? 'no' ) === 'yes';
@@ -6830,7 +7178,7 @@ class ERP7Sync_Settings {
 					wp_clear_scheduled_hook( 'erp7sync_import_orders' );
 					$cron = new ERP7Sync_Cron();
 					$cron->schedule_events();
-					$logger->info( sprintf( 'Order import cron rescheduled with frequency: %s', $settings['order_import_frequency'] ?? 'hourly' ), 'order' );
+					$logger->info( sprintf( erp7sync_log_text( 'Order import cron rescheduled with frequency: %s' ), $settings['order_import_frequency'] ?? 'hourly' ), 'order' );
 				} else {
 					wp_clear_scheduled_hook( 'erp7sync_import_orders' );
 				}
@@ -6847,9 +7195,9 @@ class ERP7Sync_Settings {
 					&& ( $settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 				if ( $erp7sync_export_cron_on ) {
 					wp_schedule_event( erp7sync_next_schedule_start( $settings['order_export_frequency'] ?? 'hourly' ), $settings['order_export_frequency'] ?? 'hourly', 'erp7sync_sync_orders' );
-					$logger->info( sprintf( 'Scheduled order export enabled (frequency: %s)', $settings['order_export_frequency'] ?? 'hourly' ), 'order' );
+					$logger->info( sprintf( erp7sync_log_text( 'Scheduled order export enabled (frequency: %s)' ), $settings['order_export_frequency'] ?? 'hourly' ), 'order' );
 				} else {
-					$logger->info( 'Scheduled order export disabled', 'order' );
+					$logger->info( erp7sync_log_text( 'Scheduled order export disabled' ), 'order' );
 				}
 
 				// Clear the hooks registered flag so hooks can be re-registered with new settings
@@ -7250,7 +7598,15 @@ class ERP7Sync_Settings {
 					<div class="erp7sync-manual-row">
 						<span class="erp7sync-manual-row__note"><?php esc_html_e( 'Manual: process all unsynced orders now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 						<span class="erp7sync-manual-row__actions">
-							<button type="button" id="wc-odoo-export-orders-btn" class="button erp7sync-sync-btn button-primary" <?php echo $is_running ? 'disabled' : ''; ?>>
+							<?php
+							// The marker and the idle label are what let the global
+							// sync widget hand this button back when the run ends.
+							// Without them a page opened mid-run kept a disabled
+							// button reading "Export Running..." until a reload,
+							// because the widget only ever re-enables what it
+							// disabled itself.
+							?>
+							<button type="button" id="wc-odoo-export-orders-btn" class="button erp7sync-sync-btn button-primary" data-erp7sync-idle-label="<?php esc_attr_e( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>" <?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>>
 								<span class="dashicons dashicons-upload" aria-hidden="true"></span>
 								<?php echo $is_running ? esc_html__( 'Export Running...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : esc_html__( 'Start Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 							</button>
@@ -8564,6 +8920,8 @@ class ERP7Sync_Settings {
 			'import_is_already_running_processing_wil' => __( 'Import is already running. Processing will continue in the background.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'queued' => __( 'Queued', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'orders_processing' => __( 'orders. Processing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			/* translators: %d: number of orders queued */
+			'queued_orders_processing' => __( 'Queued: %d orders. Processing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'bulk_import_encountered_an_error' => __( 'Bulk import encountered an error', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'network_error_or_timeout_occurred_progre' => __( 'Network error or timeout occurred. Progress has been saved. Continuing in background...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			'request_timed_out_progress_saved_continu' => __( 'Request timed out. Progress saved. Continuing in background...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -8862,7 +9220,7 @@ class ERP7Sync_Settings {
 		}
 
 		$logger = new ERP7Sync_Logger();
-		$logger->info( 'Manual queue worker execution triggered by admin', 'queue' );
+		$logger->info( erp7sync_log_text( 'Manual queue worker execution triggered by admin' ), 'queue' );
 
 		if ( ! class_exists( 'ERP7Sync_Worker' ) ) {
 			wp_send_json_error( array( 'message' => __( 'Queue system not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
@@ -8887,7 +9245,7 @@ class ERP7Sync_Settings {
 		
 		$logger->info( 
 			sprintf( 
-				'Manual queue worker: Processed %d order jobs and %d default jobs (Total: %d)', 
+				erp7sync_log_text( 'Manual queue worker: Processed %d order jobs and %d default jobs (Total: %d)' ), 
 				$processed_orders, 
 				$processed_default,
 				$total_processed
@@ -9128,7 +9486,7 @@ class ERP7Sync_Settings {
 
 		if ( ! empty( $existing_orders ) ) {
 			$existing_order_id = absint( $existing_orders[0] );
-			$logger->info( sprintf( 'Order %d already exists as WC order %d, skipping', $odoo_order_id, $existing_order_id ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order %d already exists as WC order %d, skipping' ), $odoo_order_id, $existing_order_id ), 'order-import' );
 			return array(
 				'skipped' => true,
 				'wc_order_id' => $existing_order_id,
@@ -9225,7 +9583,7 @@ class ERP7Sync_Settings {
 
 				$logger->info(
 					sprintf(
-						'Bulk import: Order %1$d already exists as WC order %2$d, %3$s',
+						erp7sync_log_text( 'Bulk import: Order %1$d already exists as WC order %2$d, %3$s' ),
 						$odoo_order_id,
 						$existing_order_id,
 						$status_updated ? 'status updated from Odoo' : 'nothing to update'
@@ -9532,13 +9890,13 @@ class ERP7Sync_Settings {
 					$mapped_status = str_replace( 'wc-', '', $mapped_status );
 					/* translators: %s: Odoo order state */
 					$wc_order->update_status( $mapped_status, sprintf( __( 'Order status set from Odoo state: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_state ) );
-					$logger->info( sprintf( 'Bulk import: Set order status to "%s" based on Odoo state "%s"', $mapped_status, $odoo_state ), 'order-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Bulk import: Set order status to "%s" based on Odoo state "%s"' ), $mapped_status, $odoo_state ), 'order-import' );
 				} else {
 					// No mapping found, use default (pending payment)
 					$default_status = 'pending';
 					/* translators: %s: Odoo order state */
 					$wc_order->update_status( $default_status, sprintf( __( 'Order status defaulted (no mapping for Odoo state: %s)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $odoo_state ) );
-					$logger->info( sprintf( 'Bulk import: No status mapping found for Odoo state "%s", using default "%s"', $odoo_state, $default_status ), 'order-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Bulk import: No status mapping found for Odoo state "%s", using default "%s"' ), $odoo_state, $default_status ), 'order-import' );
 				}
 			}
 
@@ -9563,14 +9921,14 @@ class ERP7Sync_Settings {
 		$logger = new ERP7Sync_Logger();
 
 		try {
-			$logger->info( 'Order import: start_order_import_process invoked', 'order-import' );
+			$logger->info( erp7sync_log_text( 'Order import: start_order_import_process invoked' ), 'order-import' );
 			if ( empty( $nonce ) || ( ! wp_verify_nonce( $nonce, 'erp7sync_nonce' ) && ! wp_verify_nonce( $nonce, 'wp_rest' ) ) ) {
-				$logger->warning( 'Order import: Nonce failed validation', 'order-import' );
+				$logger->warning( erp7sync_log_text( 'Order import: Nonce failed validation' ), 'order-import' );
 				return new WP_Error( 'security_check_failed', __( 'Security check failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
 			if ( ! current_user_can( 'manage_options' ) ) {
-				$logger->error( 'Order import: Permission denied for user ' . get_current_user_id(), 'order-import' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order import: Permission denied for user %s' ), get_current_user_id() ), 'order-import' );
 				return new WP_Error( 'permission_denied', __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -9579,7 +9937,7 @@ class ERP7Sync_Settings {
 			// would import back.
 			if ( function_exists( 'erp7sync_order_flow_busy' )
 				&& ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT === erp7sync_order_flow_busy( ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT ) ) {
-				$logger->info( 'Order import: an order export is running', 'order-import' );
+				$logger->info( erp7sync_log_text( 'Order import: an order export is running' ), 'order-import' );
 				return new WP_Error(
 					'other_flow_running',
 					__( 'An order export is running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
@@ -9598,7 +9956,7 @@ class ERP7Sync_Settings {
 				}
 				$remaining = (int) get_option( 'erp7sync_order_import_remaining', 0 );
 				if ( $queue_size > 0 || $awaiting > 0 || $remaining > 0 ) {
-					$logger->info( sprintf( 'Order import: Already running with %d pending, %d awaiting webhook, %d remaining', $queue_size, $awaiting, $remaining ), 'order-import' );
+					$logger->info( sprintf( erp7sync_log_text( 'Order import: Already running with %d pending, %d awaiting webhook, %d remaining' ), $queue_size, $awaiting, $remaining ), 'order-import' );
 					if ( ! wp_next_scheduled( 'erp7sync_process_api_queue_all' ) ) {
 						wp_schedule_single_event( time() + 5, 'erp7sync_process_api_queue_all' );
 					}
@@ -9613,29 +9971,29 @@ class ERP7Sync_Settings {
 					);
 				}
 				// Stale: no jobs left, clean up.
-				$logger->warning( 'Order import: Marked as running but no jobs in queue, cleaning up', 'order-import' );
+				$logger->warning( erp7sync_log_text( 'Order import: Marked as running but no jobs in queue, cleaning up' ), 'order-import' );
 				update_option( 'erp7sync_order_import_running', false );
 				update_option( 'erp7sync_order_import_count', 0 );
 				update_option( 'erp7sync_order_import_remaining', 0 );
 			}
 
-			$logger->info( 'Order import: Starting import process', 'order-import' );
+			$logger->info( erp7sync_log_text( 'Order import: Starting import process' ), 'order-import' );
 
 			$api_url = erp7sync_get_setting( 'api_url', '' );
 			if ( empty( $api_url ) ) {
-				$logger->error( 'Order import: API URL is not configured', 'order-import' );
+				$logger->error( erp7sync_log_text( 'Order import: API URL is not configured' ), 'order-import' );
 				return new WP_Error( 'missing_api_url', __( 'API URL is not configured. Please configure it in the API Settings tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
 			$unified_settings         = get_option( 'erp7sync_integration_settings', array() );
 			$order_odoo_to_wc_enabled = ( $unified_settings['order_odoo_to_wc_enabled'] ?? 'no' ) === 'yes';
 			if ( ! $order_odoo_to_wc_enabled ) {
-				$logger->error( 'Order import: Odoo → WooCommerce is disabled in settings', 'order-import' );
+				$logger->error( erp7sync_log_text( 'Order import: Odoo → WooCommerce is disabled in settings' ), 'order-import' );
 				return new WP_Error( 'import_disabled', __( 'Odoo → WooCommerce is disabled in settings. Enable it in Orders settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
 			if ( ! class_exists( 'ERP7Sync_API' ) ) {
-				$logger->error( 'Order import: ERP7Sync_API class not found', 'order-import' );
+				$logger->error( erp7sync_log_text( 'Order import: ERP7Sync_API class not found' ), 'order-import' );
 				return new WP_Error( 'api_unavailable', __( 'API class not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -9658,7 +10016,7 @@ class ERP7Sync_Settings {
 			$batch_size = isset( $unified_settings['order_import_batch_size'] ) ? absint( $unified_settings['order_import_batch_size'] ) : 50;
 			$batch_size = max( 1, min( 250, $batch_size ) );
 
-			$logger->info( 'Order import: Fetching order IDs from Odoo (same flow as product import)', 'order-import' );
+			$logger->info( erp7sync_log_text( 'Order import: Fetching order IDs from Odoo (same flow as product import)' ), 'order-import' );
 
 			// Fetch all order IDs. Prefer a single-call fetch (limit=0) when supported,
 			// otherwise fall back to paginated fetching.
@@ -9667,7 +10025,7 @@ class ERP7Sync_Settings {
 			if ( method_exists( $api, 'get_sale_order_ids_for_import' ) ) {
 				$single = $api->get_sale_order_ids_for_import( $conditions, 0, 0 );
 				if ( is_wp_error( $single ) ) {
-					$logger->warning( 'Order import: Single-call order ID fetch failed, falling back to paginated fetch - ' . $single->get_error_message(), 'order-import' );
+					$logger->warning( sprintf( erp7sync_log_text( 'Order import: Single-call order ID fetch failed, falling back to paginated fetch - %s' ), $single->get_error_message() ), 'order-import' );
 				} else {
 					$single_call_ok = true;
 					foreach ( (array) $single as $id ) {
@@ -9698,7 +10056,7 @@ class ERP7Sync_Settings {
 						}
 					}
 					if ( is_wp_error( $order_ids ) ) {
-						$logger->error( 'Order import: Failed to fetch order IDs - ' . $order_ids->get_error_message(), 'order-import' );
+						$logger->error( sprintf( erp7sync_log_text( 'Order import: Failed to fetch order IDs - %s' ), $order_ids->get_error_message() ), 'order-import' );
 						return new WP_Error( 'odoo_fetch_failed', $order_ids->get_error_message() );
 					}
 					foreach ( (array) $order_ids as $id ) {
@@ -9712,7 +10070,7 @@ class ERP7Sync_Settings {
 			}
 
 			if ( empty( $all_order_ids ) ) {
-				$logger->info( 'Order import: No orders found in Odoo', 'order-import' );
+				$logger->info( erp7sync_log_text( 'Order import: No orders found in Odoo' ), 'order-import' );
 				return new WP_Error( 'no_orders', __( 'No orders found in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -9723,7 +10081,7 @@ class ERP7Sync_Settings {
 			$erp7sync_oi_quota_cap     = function_exists( 'erp7sync_get_quota_remaining' ) ? erp7sync_get_quota_remaining( 'orders' ) : null;
 			if ( null !== $erp7sync_oi_quota_cap && $erp7sync_oi_batch_total > $erp7sync_oi_quota_cap ) {
 				if ( 0 === $erp7sync_oi_quota_cap ) {
-					$logger->warning( sprintf( 'Order import blocked: monthly free order sync limit reached (%d orders found).', $erp7sync_oi_batch_total ), 'order-import' );
+					$logger->warning( sprintf( erp7sync_log_text( 'Order import blocked: monthly free order sync limit reached (%d orders found).' ), $erp7sync_oi_batch_total ), 'order-import' );
 					return new WP_Error(
 						'quota_exceeded',
 						function_exists( 'erp7sync_service_quota_exceeded_message' )
@@ -9733,16 +10091,16 @@ class ERP7Sync_Settings {
 				}
 				$all_order_ids             = array_slice( $all_order_ids, 0, $erp7sync_oi_quota_cap );
 				$erp7sync_oi_quota_skipped = $erp7sync_oi_batch_total - $erp7sync_oi_quota_cap;
-				$logger->warning( sprintf( 'Order import capped at %1$d of %2$d orders (free plan limit; %3$d skipped).', count( $all_order_ids ), $erp7sync_oi_batch_total, $erp7sync_oi_quota_skipped ), 'order-import' );
+				$logger->warning( sprintf( erp7sync_log_text( 'Order import capped at %1$d of %2$d orders (free plan limit; %3$d skipped).' ), count( $all_order_ids ), $erp7sync_oi_batch_total, $erp7sync_oi_quota_skipped ), 'order-import' );
 			}
 			update_option( 'erp7sync_order_import_batch_total', $erp7sync_oi_batch_total );
 			update_option( 'erp7sync_order_import_quota_skipped', $erp7sync_oi_quota_skipped );
 
 			$total = count( $all_order_ids );
-			$logger->info( sprintf( 'Order import: Found %d order IDs to import (queue mode)', $total ), 'order-import' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order import: Found %d order IDs to import (queue mode)' ), $total ), 'order-import' );
 
 			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
-				$logger->error( 'Order import: ERP7Sync_Api_Queue class not found', 'order-import' );
+				$logger->error( erp7sync_log_text( 'Order import: ERP7Sync_Api_Queue class not found' ), 'order-import' );
 				return new WP_Error( 'queue_unavailable', __( 'Queue system not available', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -9756,7 +10114,7 @@ class ERP7Sync_Settings {
 				if ( $cleared ) {
 					$logger->info(
 						sprintf(
-							'Order import: removed %d completed/failed queue row(s) before new batch.',
+							erp7sync_log_text( 'Order import: removed %d completed/failed queue row(s) before new batch.' ),
 							(int) $cleared
 						),
 						'order-import'
@@ -9780,7 +10138,7 @@ class ERP7Sync_Settings {
 			}
 
 			if ( $enqueued <= 0 ) {
-				$logger->warning( 'Order import: No valid order IDs enqueued', 'order-import' );
+				$logger->warning( erp7sync_log_text( 'Order import: No valid order IDs enqueued' ), 'order-import' );
 				return new WP_Error( 'no_valid_orders', __( 'No valid orders to import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
@@ -9816,7 +10174,7 @@ class ERP7Sync_Settings {
 				'remaining' => $enqueued,
 			);
 		} catch ( Exception $e ) {
-			$logger->error( 'Order import: Exception - ' . $e->getMessage(), 'order-import' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order import: Exception - %s' ), $e->getMessage() ), 'order-import' );
 			/* translators: %s: error message */
 			return new WP_Error( 'import_exception', sprintf( __( 'Import failed: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $e->getMessage() ) );
 		}
@@ -9850,7 +10208,7 @@ class ERP7Sync_Settings {
 			// Check permissions.
 			if ( ! current_user_can( 'manage_options' ) ) {
 				if ( $logger ) {
-				$logger->error( 'Order export: Permission denied for user ' . get_current_user_id(), 'order-export' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order export: Permission denied for user %s' ), get_current_user_id() ), 'order-export' );
 				}
 				wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 				return;
@@ -9863,7 +10221,7 @@ class ERP7Sync_Settings {
 			$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 			if ( ! $order_wc_to_odoo_enabled ) {
 				if ( $logger ) {
-					$logger->warning( 'Order export: WooCommerce → Odoo is disabled in Orders settings', 'order-export' );
+					$logger->warning( erp7sync_log_text( 'Order export: WooCommerce → Odoo is disabled in Orders settings' ), 'order-export' );
 				}
 				wp_send_json_error( array( 'message' => __( 'Order export to Odoo is disabled. Enable "WooCommerce → Odoo" in Orders settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 				return;
@@ -9871,7 +10229,7 @@ class ERP7Sync_Settings {
 
 			// Check if already running.
 			if ( erp7sync_order_export_running() ) {
-				$logger->warning( 'Order export: Already running', 'order-export' );
+				$logger->warning( erp7sync_log_text( 'Order export: Already running' ), 'order-export' );
 				wp_send_json_error( array( 'message' => __( 'Export is already running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
 			}
 
@@ -9879,7 +10237,7 @@ class ERP7Sync_Settings {
 			// an import creating orders mid-export works against it.
 			if ( function_exists( 'erp7sync_order_flow_busy' )
 				&& ERP7Sync_Api_Queue::TYPE_ORDER_IMPORT === erp7sync_order_flow_busy( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT ) ) {
-				$logger->warning( 'Order export: an order import is running', 'order-export' );
+				$logger->warning( erp7sync_log_text( 'Order export: an order import is running' ), 'order-export' );
 				wp_send_json_error(
 					array(
 						'message'     => __( 'An order import is running. Wait for it to finish, or stop it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -9890,14 +10248,14 @@ class ERP7Sync_Settings {
 			}
 
 			if ( $logger ) {
-			$logger->info( 'Order export: Starting export process', 'order-export' );
+			$logger->info( erp7sync_log_text( 'Order export: Starting export process' ), 'order-export' );
 			}
 
 			// Check if WooCommerce is active
 			if ( ! class_exists( 'WooCommerce' ) ) {
 				$error_msg = __( 'WooCommerce is not active', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				if ( $logger ) {
-					$logger->error( 'Order export: ' . $error_msg, 'order-export' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order export: %s' ), $error_msg ), 'order-export' );
 				}
 				wp_send_json_error( array( 'message' => $error_msg ) );
 				return;
@@ -9907,7 +10265,7 @@ class ERP7Sync_Settings {
 			if ( ! function_exists( 'erp7sync_get_setting' ) ) {
 				$error_msg = __( 'Plugin helper functions not loaded. Please refresh the page.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				if ( $logger ) {
-					$logger->error( 'Order export: ' . $error_msg, 'order-export' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order export: %s' ), $error_msg ), 'order-export' );
 				}
 				wp_send_json_error( array( 'message' => $error_msg ) );
 				return;
@@ -9917,7 +10275,7 @@ class ERP7Sync_Settings {
 			if ( empty( $api_url ) ) {
 				$error_msg = __( 'API URL is not configured. Please configure it in the API Settings tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				if ( $logger ) {
-				$logger->error( 'Order export: ' . $error_msg, 'order-export' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order export: %s' ), $error_msg ), 'order-export' );
 				}
 				wp_send_json_error( array( 'message' => $error_msg ) );
 				return;
@@ -9928,6 +10286,11 @@ class ERP7Sync_Settings {
 			// This prevents recreating duplicate Odoo orders on repeated manual exports.
 			$args = array(
 				'limit' => 1000, // Increased from 500 to handle larger batches
+				// Orders only. Without a type wc_get_orders() returns refunds too,
+				// which carry a "completed" status of their own: the queue then
+				// failed each one with "Order not found" and the run counted it
+				// as a failed order.
+				'type' => 'shop_order',
 				// Only the statuses the Orders tab exports. Without this the button
 				// queued cancelled, refunded and failed orders as well — 1,029 of
 				// 5,000 on one store — and sent them all to Odoo.
@@ -10006,21 +10369,28 @@ class ERP7Sync_Settings {
 
 			if ( 0 === count( $order_ids ) ) {
 				if ( $logger ) {
-					$logger->info( 'Order export: No unsynced orders found', 'order-export' );
+					$logger->info( erp7sync_log_text( 'Order export: No unsynced orders found' ), 'order-export' );
 				}
-				wp_send_json_error( array( 'message' => __( 'No orders to export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+				// The code lets the Orders tab tell "nothing left" from a failure:
+				// without it the panel read "Status: Failed  0 / 0".
+				wp_send_json_error(
+					array(
+						'message' => __( 'No orders to export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						'code'    => 'nothing_to_export',
+					)
+				);
 				return;
 			}
 
 			if ( $logger ) {
-				$logger->info( 'Order export: Found ' . count( $order_ids ) . ' unsynced orders to export', 'order-export' );
+				$logger->info( sprintf( erp7sync_log_text( 'Order export: Found %s unsynced orders to export' ), count( $order_ids ) ), 'order-export' );
 			}
 
 			// Enqueue each order to API queue table for background processing.
 			if ( ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
 				$error_msg = __( 'API queue not found. Please reinstall the plugin.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				if ( $logger ) {
-					$logger->error( 'Order export: ' . $error_msg, 'order-export' );
+					$logger->error( sprintf( erp7sync_log_text( 'Order export: %s' ), $error_msg ), 'order-export' );
 				}
 				wp_send_json_error( array( 'message' => $error_msg ) );
 				return;
@@ -10105,7 +10475,7 @@ class ERP7Sync_Settings {
 			}
 
 			if ( $logger ) {
-				$logger->info( 'Order export: Queued ' . $total . ' orders in API queue for background export' . ( $quota_skipped > 0 ? sprintf( ' (%d of %d skipped — free plan limit)', $quota_skipped, $batch_total ) : '' ), 'order-export' );
+				$logger->info( sprintf( erp7sync_log_text( 'Order export: Queued %s orders in API queue for background export%s' ), $total, ( $quota_skipped > 0 ? sprintf( ' (%d of %d skipped — free plan limit)', $quota_skipped, $batch_total ) : '' ) ), 'order-export' );
 			}
 
 			$erp7sync_start_message = $quota_skipped > 0
@@ -10141,7 +10511,7 @@ class ERP7Sync_Settings {
 			$error_file = $e->getFile();
 			$error_line = $e->getLine();
 			if ( $logger ) {
-				$logger->error( sprintf( 'Order export: Exception in %s:%d - %s | Trace: %s', $error_file, $error_line, $error_msg, $e->getTraceAsString() ), 'order-export' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order export: Exception in %s:%d - %s | Trace: %s' ), $error_file, $error_line, $error_msg, $e->getTraceAsString() ), 'order-export' );
 			} else {
 				$this->log_error( sprintf( 'ERP7 Sync: Order export exception in %s:%d - %s', $error_file, $error_line, $error_msg ) );
 			}
@@ -10159,7 +10529,7 @@ class ERP7Sync_Settings {
 			$error_file = $e->getFile();
 			$error_line = $e->getLine();
 			if ( $logger ) {
-				$logger->error( sprintf( 'Order export: Fatal error in %s:%d - %s', $error_file, $error_line, $error_msg ), 'order-export' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order export: Fatal error in %s:%d - %s' ), $error_file, $error_line, $error_msg ), 'order-export' );
 			} else {
 				$this->log_error( sprintf( 'ERP7 Sync: Order export fatal error in %s:%d - %s', $error_file, $error_line, $error_msg ) );
 			}
@@ -10177,7 +10547,7 @@ class ERP7Sync_Settings {
 			$error_file = $e->getFile();
 			$error_line = $e->getLine();
 			if ( $logger ) {
-				$logger->error( sprintf( 'Order export: Throwable error in %s:%d - %s', $error_file, $error_line, $error_msg ), 'order-export' );
+				$logger->error( sprintf( erp7sync_log_text( 'Order export: Throwable error in %s:%d - %s' ), $error_file, $error_line, $error_msg ), 'order-export' );
 			} else {
 				$this->log_error( sprintf( 'ERP7 Sync: Order export throwable error in %s:%d - %s', $error_file, $error_line, $error_msg ) );
 			}
@@ -10282,7 +10652,7 @@ class ERP7Sync_Settings {
 			update_option( 'erp7sync_order_export_completed_at', current_time( 'mysql' ) );
 			delete_option( 'erp7sync_order_export_stop' );
 
-			$logger->info( sprintf( 'Order export stopped. Cleared %d API queue row(s), %d legacy batch(es).', $deleted_api_queue, $deleted_batches ), 'order-export' );
+			$logger->info( sprintf( erp7sync_log_text( 'Order export stopped. Cleared %d API queue row(s), %d legacy batch(es).' ), $deleted_api_queue, $deleted_batches ), 'order-export' );
 
 			wp_send_json_success(
 				array(
@@ -10290,7 +10660,7 @@ class ERP7Sync_Settings {
 				)
 			);
 		} catch ( Exception $e ) {
-			$logger->error( 'Order export stop: Exception - ' . $e->getMessage(), 'order-export' );
+			$logger->error( sprintf( erp7sync_log_text( 'Order export stop: Exception - %s' ), $e->getMessage() ), 'order-export' );
 			/* translators: %s: Error message */
 			wp_send_json_error(
 				array(
@@ -10550,7 +10920,7 @@ class ERP7Sync_Settings {
 				// Clear bulk import progress
 				delete_transient( 'erp7sync_bulk_import_progress' );
 				
-				$logger->info( 'Queue system tables cleared', 'queue' );
+				$logger->info( erp7sync_log_text( 'Queue system tables cleared' ), 'queue' );
 			}
 			
 			// 6. Clear any other background process batches (catch-all)
@@ -10604,7 +10974,7 @@ class ERP7Sync_Settings {
 			}
 			
 			$summary = implode( ', ', $cleared_items );
-			$logger->info( sprintf( 'All queues and running processes cleared: %s', $summary ), 'system' );
+			$logger->info( sprintf( erp7sync_log_text( 'All queues and running processes cleared: %s' ), $summary ), 'system' );
 			
 			wp_send_json_success(
 				array(
@@ -10616,7 +10986,7 @@ class ERP7Sync_Settings {
 			// phpcs:enable
 			
 		} catch ( Exception $e ) {
-			$logger->error( 'Clear all queues: Exception - ' . $e->getMessage(), 'system' );
+			$logger->error( sprintf( erp7sync_log_text( 'Clear all queues: Exception - %s' ), $e->getMessage() ), 'system' );
 			wp_send_json_error(
 				array(
 					/* translators: %s: error message */
