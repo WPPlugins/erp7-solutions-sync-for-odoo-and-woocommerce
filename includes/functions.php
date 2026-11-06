@@ -282,10 +282,15 @@ function erp7sync_get_connector_pricing_plans( $force = false ) {
 		if ( '' === $slug ) {
 			continue;
 		}
+		// A plan with no price is not something a store can be sold, so it never
+		// reaches the cards. Worth knowing when a plan the connector lists seems
+		// to have gone missing here.
 		$price = isset( $item['price'] ) ? (float) $item['price'] : 0;
 		if ( $price <= 0 ) {
 			continue;
 		}
+		// Every plan is rebuilt into this shape, so a field the connector starts
+		// sending is dropped unless it is named here.
 		$plans[ $slug ] = array(
 			'name'             => isset( $item['name'] ) ? sanitize_text_field( (string) $item['name'] ) : $slug,
 			'slug'             => $slug,
@@ -293,6 +298,10 @@ function erp7sync_get_connector_pricing_plans( $force = false ) {
 			'billing_period'   => isset( $item['billing_period'] ) ? sanitize_text_field( (string) $item['billing_period'] ) : 'month',
 			'billing_interval' => isset( $item['billing_interval'] ) ? absint( $item['billing_interval'] ) : 1,
 			'trial_days'       => isset( $item['trial_days'] ) ? absint( $item['trial_days'] ) : 0,
+			// The plan this store is subscribed to, as the connector sees it. A
+			// connector too old to send it leaves every plan unmarked, which is
+			// the same as a store that is subscribed to nothing.
+			'current'          => ! empty( $item['current'] ),
 		);
 	}
 
@@ -784,6 +793,11 @@ function erp7sync_deactivate() {
 	// (debugging, updates), so the connector only records a timestamp for it —
 	// the goodbye email is reserved for a real uninstall.
 	erp7sync_send_goodbye_ping( 'deactivated' );
+
+	// Reported, so it is no longer waiting. A store that reactivates and later
+	// deactivates again without answering would otherwise send this answer a
+	// second time, dated to the wrong departure.
+	delete_option( 'erp7sync_deactivation_answer' );
 }
 
 /**
@@ -803,6 +817,48 @@ function erp7sync_deactivate() {
  *                         process before it is ever sent.
  * @return void
  */
+/**
+ * What the goodbye ping says.
+ *
+ * The answer to "why are you leaving?" is stored when the merchant submits it
+ * on the Plugins screen, which happens before deactivation runs — so by the
+ * time this builds the payload it is simply there to read. A merchant who
+ * skipped the question, or a store deactivated by WP-CLI or another plugin
+ * where no question was ever shown, leaves no option behind and the fields are
+ * left out: the connector then keeps whatever that store said last time,
+ * rather than having it blanked.
+ *
+ * @since 2.3.7
+ *
+ * @param string $reason 'deactivated' or 'uninstalled'.
+ * @return array The request body.
+ */
+function erp7sync_goodbye_payload( $reason ) {
+	$payload = array(
+		'reason'      => sanitize_key( $reason ),
+		'domain'      => site_url(),
+		'admin_email' => function_exists( 'erp7sync_notification_email' ) ? erp7sync_notification_email() : get_option( 'admin_email' ),
+	);
+
+	$answer = get_option( 'erp7sync_deactivation_answer', array() );
+	if ( ! is_array( $answer ) ) {
+		return $payload;
+	}
+
+	$key     = isset( $answer['reason'] ) ? sanitize_key( (string) $answer['reason'] ) : '';
+	$details = isset( $answer['details'] ) ? trim( (string) $answer['details'] ) : '';
+	if ( '' === $key && '' === $details ) {
+		return $payload;
+	}
+
+	// Optional on the server: an older connector ignores both fields, so a new
+	// plugin on an old connector reports the event exactly as it did before.
+	$payload['feedback_reason']  = $key;
+	$payload['feedback_details'] = mb_substr( $details, 0, 2000 );
+
+	return $payload;
+}
+
 function erp7sync_send_goodbye_ping( $reason, $blocking = false ) {
 	$token = get_option( 'erp7sync_api_token', '' );
 	if ( ! is_string( $token ) || '' === $token ) {
@@ -827,13 +883,7 @@ function erp7sync_send_goodbye_ping( $reason, $blocking = false ) {
 				'Authorization' => 'Bearer ' . $token,
 				'Content-Type'  => 'application/json',
 			),
-			'body'     => wp_json_encode(
-				array(
-					'reason'      => sanitize_key( $reason ),
-					'domain'      => site_url(),
-					'admin_email' => function_exists( 'erp7sync_notification_email' ) ? erp7sync_notification_email() : get_option( 'admin_email' ),
-				)
-			),
+			'body'     => wp_json_encode( erp7sync_goodbye_payload( $reason ) ),
 		)
 	);
 }
@@ -1251,6 +1301,7 @@ function erp7sync_load_files() {
 		'class-odoo-wc-settings.php',
 		'settings-transfer.php',
 		'class-odoo-wc-dashboard.php',
+		'class-odoo-wc-deactivation-feedback.php',
 		'class-odoo-wc-product-sync.php',
 		'background-process/class-odoo-wc-product-import.php',
 		'background-process/class-odoo-wc-realtime-sync.php',
@@ -2982,7 +3033,72 @@ function erp7sync_index_inventory_bulk_callback( $data ) {
 
 	$bulk = ! empty( $data['bulk'] ) || array_key_exists( 'results', $data );
 
-	return array( 'ok' => $ok, 'err' => $err, 'bulk' => (bool) $bulk );
+	// The connector explains a batch it could not answer fully: warehouses that
+	// no longer exist, or an Odoo with no Inventory app and therefore no stock
+	// figures at all. Passed on rather than dropped — always an array, so a
+	// caller need not care whether the connector is old enough to send them.
+	$notes = array();
+	if ( isset( $data['notes'] ) && is_array( $data['notes'] ) ) {
+		foreach ( $data['notes'] as $note ) {
+			if ( is_string( $note ) && '' !== trim( $note ) ) {
+				$notes[] = $note;
+			}
+		}
+	}
+
+	return array( 'ok' => $ok, 'err' => $err, 'bulk' => (bool) $bulk, 'notes' => $notes );
+}
+
+/**
+ * Put the connector's notes about an inventory batch in front of the merchant.
+ *
+ * Without this they went nowhere. A store whose Odoo has no Inventory app is
+ * the case that matters: its product quantities are all zero and there is
+ * nothing anywhere saying why, because Odoo is not failing — it simply has no
+ * stock figures to give.
+ *
+ * Reported once per note per hour. A sync of 500 products is fifty batches and
+ * every one of them carries the same note, which would bury the run's real
+ * output in identical lines.
+ *
+ * @since 2.3.7
+ * @param array $data Connector result or webhook payload.
+ * @return void
+ */
+function erp7sync_report_inventory_notes( $data ) {
+	if ( ! is_array( $data ) || empty( $data['notes'] ) || ! is_array( $data['notes'] ) ) {
+		return;
+	}
+
+	$seen = get_transient( 'erp7sync_inventory_note_seen' );
+	$seen = is_array( $seen ) ? $seen : array();
+
+	foreach ( $data['notes'] as $note ) {
+		if ( ! is_string( $note ) ) {
+			continue;
+		}
+		// The note is the connector's text on its way to an admin screen, so it
+		// is treated as untrusted input like any other remote string.
+		$note = sanitize_text_field( $note );
+		if ( '' === $note ) {
+			continue;
+		}
+
+		$key = md5( $note );
+		if ( isset( $seen[ $key ] ) ) {
+			continue;
+		}
+		$seen[ $key ] = time();
+
+		if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+			erp7sync_append_realtime_sync_log( $note, 'warning', 'inventory' );
+		}
+		if ( class_exists( 'ERP7Sync_Logger' ) ) {
+			( new ERP7Sync_Logger() )->warning( $note, 'inventory-sync' );
+		}
+	}
+
+	set_transient( 'erp7sync_inventory_note_seen', $seen, HOUR_IN_SECONDS );
 }
 
 /**
@@ -3003,6 +3119,7 @@ function erp7sync_index_inventory_bulk_callback( $data ) {
  */
 function erp7sync_handle_inventory_bulk_callback( $rows, $success, $data, $message, $job_id, $api_queue, $logger ) {
 	$index     = erp7sync_index_inventory_bulk_callback( $data );
+	erp7sync_report_inventory_notes( $data );
 	$done      = 0;
 	$failed    = 0;
 	$retried   = 0;
@@ -3360,11 +3477,16 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 	}
 	$job_id = is_numeric( $job_id_raw ) ? (string) $job_id_raw : sanitize_text_field( (string) $job_id_raw );
 
-	// Log webhook receipt (avoid dumping full product payloads — they can include large base64 images).
-	$logger->info(
-		sprintf( erp7sync_log_text( 'Webhook received for job_id %s' ), (string) $job_id ),
-		'queue'
-	);
+	// Who is calling, before anything else happens.
+	//
+	// This used to log "Webhook received for job_id …" first and compare the
+	// secret afterwards, so an unauthenticated caller reached a database write.
+	// An info row only persists while log_level is 'debug', which made it
+	// harmless on most stores — but a store with debug logging on is a store
+	// somebody is diagnosing, and its log is the thing being read. Twenty-five
+	// refused calls with twenty-five job ids added twenty-five lines to it; the
+	// logger's one-a-minute flood guard keys on the message, so varying the id
+	// walked straight past it.
 	$secret = function_exists( 'erp7sync_ensure_order_sync_webhook_secret' )
 		? erp7sync_ensure_order_sync_webhook_secret()
 		: (string) get_option( 'erp7sync_order_sync_webhook_secret', '' );
@@ -3381,6 +3503,12 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 		$res->header( 'Content-Type', 'application/json' );
 		return $res;
 	}
+
+	// Log webhook receipt (avoid dumping full product payloads — they can include large base64 images).
+	$logger->info(
+		sprintf( erp7sync_log_text( 'Webhook received for job_id %s' ), (string) $job_id ),
+		'queue'
+	);
 
 	$normalized = erp7sync_normalize_middleware_webhook_result( is_array( $body ) ? $body : array() );
 	$success    = $normalized['success'];
@@ -3477,6 +3605,7 @@ function erp7sync_handle_order_sync_webhook( $request ) {
 	// per-template response.
 	if ( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC === $row['type'] ) {
 		$inv_index = erp7sync_index_inventory_bulk_callback( $data );
+		erp7sync_report_inventory_notes( $data );
 		if ( $inv_index['bulk'] ) {
 			return erp7sync_handle_inventory_bulk_callback( $rows, $success, $data, $message, $job_id, $api_queue, $logger );
 		}

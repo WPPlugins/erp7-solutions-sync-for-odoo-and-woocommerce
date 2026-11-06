@@ -45,6 +45,12 @@ class ERP7Sync_Dashboard {
 				erp7sync_render_announcement_bar();
 			}
 
+			// The review ask, under the news rather than above it: the service
+			// has something to tell this store, and we have a favour to ask.
+			if ( function_exists( 'erp7sync_render_review_prompt' ) ) {
+				erp7sync_render_review_prompt();
+			}
+
 			// Setup guidance: connecting Odoo is only step one — nothing syncs
 			// until products, orders and customers are configured. Show what is
 			// left, in order, with a direct link to each.
@@ -632,7 +638,20 @@ class ERP7Sync_Dashboard {
 					}
 					?>
 				</h3>
-				<p class="erp7sync-dash-upsell__sub"><?php esc_html_e( 'The free plan includes 10 order, 10 product and 10 customer syncs each month. Go Pro for unlimited syncs plus inventory & price sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<p class="erp7sync-dash-upsell__sub">
+					<?php
+					$erp7sync_uc_allowance = erp7sync_free_plan_allowance();
+					if ( is_array( $erp7sync_uc_allowance ) ) {
+						printf(
+							/* translators: %s: the free monthly allowance, e.g. "10 orders, 10 products and 10 customers" */
+							esc_html__( 'The free plan includes %s synced each month. Go Pro for unlimited syncs plus inventory & price sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							esc_html( erp7sync_free_plan_allowance_phrase( $erp7sync_uc_allowance ) )
+						);
+					} else {
+						esc_html_e( 'The free plan includes a monthly allowance of orders, products and customers. Go Pro for unlimited syncs plus inventory & price sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
+					?>
+				</p>
 				<ul class="erp7sync-dash-upsell__perks">
 					<li><span class="dashicons dashicons-yes" aria-hidden="true"></span><?php esc_html_e( 'Unlimited orders, products & customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
 					<li><span class="dashicons dashicons-yes" aria-hidden="true"></span><?php esc_html_e( 'Inventory & price sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>

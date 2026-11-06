@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.6
+Stable tag: 2.3.7
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -65,8 +65,8 @@ We know what happens when a sync fails during a busy sales event. We built this 
 
 Every single feature listed above is fully functional in the plugin itself. There are no disabled code paths, trialware gates, or hidden "Pro-only" toggle switches inside WordPress. The connection runs through the OdooConnector service.
 
-* **Free Plan:** Includes 10 orders, 10 products, and 10 customers synced per month forever. Ideal for testing and very low-volume setups.
-* **Paid Plans:** Removes the volume limits for growing stores. Every paid plan includes a 14-day free trial (cancel anytime, no charge until the trial ends).
+* **Free Plan:** Currently 25 orders, 25 products, and 25 customers synced per month, free forever — enough for testing and very low-volume setups. The plugin's Features tab always shows your store's current allowance.
+* **Paid Plans:** Removes the volume limits for growing stores. Cancel at any time, and the plugin shows the price and any free trial a plan carries before you subscribe.
 * **Real Support:** Live-chat support is built directly into the plugin settings page — and yes, we provide support to Free plan users, too.
 
 = Technical Requirements =
@@ -95,7 +95,7 @@ Every single feature listed above is fully functional in the plugin itself. Ther
 
 = Is this plugin free? Does it require a paid service? =
 
-The plugin is free and every feature in it is fully functional. Synchronization runs through the OdooConnector cloud service, whose free plan includes 10 order, 10 product, and 10 customer syncs per calendar month — enough to run a small store or evaluate everything. Paid service plans remove the limits and add inventory/price sync, and come with a 14-day free trial.
+The plugin is free and every feature in it is fully functional. Synchronization runs through the OdooConnector cloud service, whose free plan currently includes 25 order, 25 product, and 25 customer syncs per calendar month — enough to run a small store or evaluate everything. Paid service plans remove the limits and add inventory/price sync; the plugin shows the price and any free trial before you subscribe.
 
 = How do I sync WooCommerce orders to Odoo? =
 
@@ -114,7 +114,7 @@ Free:
 * Order export to Odoo — automatic on checkout, on status change, and manual
 * Order import from Odoo, invoice creation, payment registration, and refund sync (credit notes)
 * Product import and export, customer export
-* 10 orders, 10 products, and 10 customers synced per month
+* 25 orders, 25 products, and 25 customers synced per month
 * Dashboard, sync logs, and live-chat support
 
 Paid:
@@ -123,9 +123,9 @@ Paid:
 * Inventory and price sync (scheduled and on-demand, per warehouse)
 * Scheduled automation with background processing
 * Priority email support
-* 14-day free trial — cancel anytime
+* Cancel at any time — no contract
 
-The Plans tab in the plugin shows the full comparison.
+The Plans tab in the plugin shows the full comparison, and the Features tab shows your store's current monthly allowance.
 
 = Does it work with Odoo Online (odoo.com) and Odoo.sh? =
 
@@ -161,7 +161,7 @@ The same way for every version: paste your Odoo URL, database name, username and
 
 = What is the difference between the free and paid versions? =
 
-Every feature is in the plugin itself, free. The paid plan governs how much you sync, never what works: the free plan includes 10 order, product and customer syncs per month, and Pro removes the limits. Nothing is disabled, no feature is held back, and your settings keep working if a plan lapses.
+Every feature is in the plugin itself, free. The paid plan governs how much you sync, never what works: the free plan currently includes 25 order, product and customer syncs per month, and Pro removes the limits. Nothing is disabled, no feature is held back, and your settings keep working if a plan lapses.
 
 == Screenshots ==
 
@@ -173,6 +173,22 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 6. Odoo sync defaults: company, warehouse and price list — company, warehouse, price list, journals and tax, chosen from your own Odoo
 
 == Changelog ==
+
+= 2.3.7 =
+* Fixed - The free plan's monthly allowance is quoted from the service instead of always being printed as ten. Ten screens said it in so many words — the upgrade banner above the settings tabs, the banner on the WordPress dashboard, the upgrade card on the plugin's Dashboard, the upgrade sidebar, the Free plan card and the Free-vs-Pro comparison on the Features tab, the usage block, the Upgrade to Pro card, the monthly-limit notice and the "limit reached" dialog all read "10 orders, 10 products and 10 customers" whatever the service was actually allowing, so a store given a larger allowance was told it had ten, and a store given a smaller one was promised ten it did not have. Each screen now names the allowance the service last reported, per sync type, and a store that has never had an answer is told the free plan has a monthly allowance rather than being quoted a number nobody has given it. The counters beside those sentences were always the service's own figures and are unchanged, and no connector update is needed: the allowance has always travelled with them.
+* Fixed - The order-sync callback checks who is calling before it writes anything to the sync log. A caller that did not know the store's webhook secret was refused, as it always was, but the refusal was recorded first — so on a store with debug logging switched on, repeated calls from anywhere on the internet could fill the Sync Logs screen and bury the lines that matter. Nothing is written now until the secret matches. Stores on the default logging level were never affected
+* Fixed - Customer export asks Odoo far less and finishes sooner. Each batch of customers now asks once which of them Odoo already knows and what addresses they already have, instead of asking twice over for every customer in turn — a batch of ten went from ninety Odoo calls to thirty-two. Exports are limited by how fast Odoo will answer, so fewer questions is the whole of the saving: a run of a thousand customers that took an hour and a half should now take a fraction of it. Nothing about what reaches Odoo has changed, and a store syncing one customer at a time works exactly as before
+* Fixed - An order that reached Odoo without its tax now says which of the two reasons it was. The log warned "Line 163 has tax_ids  but tax amount is 0. Check if tax IDs are valid in Odoo." for every line whenever Odoo returned no tax — including lines carrying no tax at all, where the list of ids came out empty and the advice sent you looking for ids that were never sent. A line with no tax now says so, and says to set a default tax or add the matching tax in Odoo; a line whose ids Odoo would not apply still asks you to check those ids. Only the wording changed, so an order already exported is unaffected
+* Fixed - Customer export stops asking Odoo for the same country list over and over. The country a contact belongs to was looked up once per batch, but the export starts a fresh connection for every batch of ten — so a run of a thousand customers asked Odoo which countries it has around three hundred times, for an answer that does not change. The list is now read once and kept for a day, on the Cache tab beside the other Odoo lookups, where Refresh clears it. A country code the list does not cover is still looked up directly, so a country you add in Odoo is found on the next sync rather than after the cache expires. Nothing about what reaches Odoo has changed, and no connector update is needed
+* Added - A one-off invitation to review the plugin on WordPress.org, shown on the Dashboard once a store has had the plugin for a while and has seen it sync something — never on a store whose syncs have not worked, and never more than once however you answer it. Whether it is shown at all, and how many days a store must have had the plugin first, are set on the service side, so nothing is asked until we turn it on. A permanent "Leave a review" link also sits in the footer of the plugin's own screens, for anyone who dismissed the card and later changed their mind. Needs the matching connector update
+* Added - Deactivating the plugin now asks why, so a problem we could have fixed does not leave with you. One list of reasons and a box for anything else; it can be skipped or closed and the plugin deactivates either way, exactly as the link always did. Nothing is asked on a store that has not connected Odoo, because the answer travels on the same notification the plugin has always sent when it is switched off — there is no new connection and nothing extra is sent. The reasons come from the service, so they can change without you updating the plugin; a store that cannot reach it, or has not connected, sees the list the plugin ships, in its own language. Needs the matching connector update
+* Fixed - Products import from an Odoo that has no Inventory app. The quantity fields are not part of Odoo itself, they come with the Inventory app, so on a database without it every product read was refused with "Invalid field 'qty_available' on 'product.template'" and the whole batch was lost — on one store, every import batch for days. The connector now asks the Odoo once whether it has those fields and leaves them out when it does not, so products, prices, images and categories all import as usual and only the stock figures are missing. Stores that do have Inventory are unaffected and nothing extra is asked of them. Needs the matching connector update
+* Fixed - An inventory sync now says why it brought no stock. The connector has always been able to explain a batch it could not answer fully — warehouses that no longer exist in Odoo, or an Odoo keeping no stock figures at all — and the plugin discarded every one of those messages, so the merchant saw quantities silently arrive as zero. The explanation now appears in the sync log, once per run rather than once per batch. Needs the matching connector update
+* Added - The subscribe button, the plan badges and the WordPress dashboard banner show whatever free trial the plan on offer carries — including none at all, where the trial wording disappears rather than advertising days the plan will not give. A trial changed on the service side reaches the store within five minutes, with no plugin update needed, so the length a store is shown is always the length it would actually get. A store already part-way through a trial keeps the days it was given; a change applies to new subscriptions only. Needs the matching connector update
+* Fixed - The Plans card no longer calls a finished subscription "Active". When a cancellation is never closed off at the service, the stored record keeps reading "active", and the card printed that word straight out — so a store saw a green Active badge, and a "Next billing date" already weeks in the past, directly above a button offering it a free trial. The card now goes by the date, as the rest of the screen already did: a subscription whose paid period has ended reads "Ended" and shows when access stopped. A store that is genuinely subscribed sees no change
+* Fixed - The Plans card quotes the price of the plan you can actually buy. A store whose subscription had been ended by the service, or whose cancellation had run past the period it paid for, was shown the price of the plan it used to have — $9.00 a month, say — directly above a button charging $15.00 for the plan now on offer, with that plan's trial length beside it; price and button disagreed about what was being bought. The card now describes the plan on offer the moment a store has no paid access, and goes on describing the store's own plan for as long as it does — including a plan that is no longer sold to anyone, which the service now sends back for the stores still paying for it. A paying store whose record did not carry its own price or billing period was quoted the first plan in the list instead, and could be offered a switch to the yearly billing it was already on; both now follow the plan that store is really on. Needs the matching connector update for a retired plan to be named; the price a store is quoted is corrected either way
+* Fixed - A store whose subscription the service ended is told when there is nothing for it to buy. The Plans card said "Subscribe again to continue using the paid service" and then, whenever the connector could not be reached or had no plan for that store, showed no button and no explanation at all — the "Pricing is unavailable right now" message the rest of the screen has always used could not be reached once a subscription was terminated. It now appears there too, saying which of the two reasons it is, with the Try again button beside it. A terminated store that does have a plan to buy sees exactly what it saw before, and no connector update is needed
+* Fixed - Products with a single-value attribute import with their variation, price and SKU. A product whose Odoo template carried an attribute with one value — Size: Unica, say — arrived in WooCommerce as a variable product with no variations, no price and the rest of its import missing, and failed the same way on every run after that. Odoo reports a one-variant template's internal reference as the template's own, so the import put it on the parent product, and WooCommerce then refused the variation that needed it: a reference belongs to one product or variation, never two. The reference now goes to the variation, where stock and price already live, and the parent is left without one, which is how WooCommerce expects a variable product to be built. Products with two or more variants were never affected and are unchanged. A product already stuck in the broken shape repairs itself on the next import of it — the parent lets go of the reference and the missing variation is created, with its price arriving from the next inventory sync. A store that wants its own reference on the parent can set one with the new erp7sync_import_parent_sku filter
 
 = 2.3.6 =
 * Added - Move your settings from one store to another. Health → Move settings downloads a file of everything that can travel, and applies one downloaded from another store — so a configuration tested on a staging site does not have to be typed again on the live one. Your Odoo address, database, username and API key are never in the file, and neither is the connector the store talks to; those stay with the store they belong to. Settings that name a record inside one Odoo — the invoice journal, warehouse, taxes, sales team — are checked against the Odoo you are importing into and left for you to set when that record is not there, with a list saying which. Nothing is written until you have seen what would change The screen is available before Odoo is connected, which is when a new store is most likely to be applying a file; settings that name an Odoo record are applied as they came, and the preview says to check them once Odoo is connected

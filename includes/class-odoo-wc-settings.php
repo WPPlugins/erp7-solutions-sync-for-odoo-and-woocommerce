@@ -1467,15 +1467,58 @@ class ERP7Sync_Settings {
 
 	private function render_pricing_tier_cards( $plans, $subscription, $has_active_subscription ) {
 		$order_limit     = function_exists( 'erp7sync_get_lite_order_sync_monthly_limit' ) ? erp7sync_get_lite_order_sync_monthly_limit() : 10;
-		$plan_slug       = is_array( $plans ) && ! empty( $plans ) ? (string) array_key_first( $plans ) : '';
-		$plan            = ( '' !== $plan_slug && isset( $plans[ $plan_slug ] ) ) ? $plans[ $plan_slug ] : null;
+		// What the service actually allows, per bucket, when it has said so. The
+		// three are separate settings on the service and need not agree, so one
+		// number repeated three times is a claim about two buckets nobody made.
+		// The old filterable constant stays as the fallback: this card is a price
+		// list, so it has to state something even on a store that has never had
+		// an answer.
+		$erp7sync_allowance = function_exists( 'erp7sync_free_plan_allowance' ) ? erp7sync_free_plan_allowance() : null;
+		if ( ! is_array( $erp7sync_allowance ) ) {
+			$erp7sync_allowance = array(
+				'orders'    => (int) $order_limit,
+				'products'  => (int) $order_limit,
+				'customers' => (int) $order_limit,
+			);
+		}
 		// Monthly and yearly side by side. Monthly is the first non-yearly plan —
 		// what this card showed before yearly existed. With no yearly plan in the
 		// connector, $erp7sync_yearly stays null and the card is unchanged.
 		$erp7sync_pair = function_exists( 'erp7sync_plan_pair' ) ? erp7sync_plan_pair( $plans ) : array( 'monthly' => '', 'yearly' => '' );
-		if ( '' !== $erp7sync_pair['monthly'] ) {
+		$plan_slug     = '';
+		$plan          = null;
+		// Which plan this card is about. While a store still has paid access the
+		// card is about the plan it pays for, even one that is no longer sold to
+		// anyone; once it does not, the card is an offer, and the plan on offer is
+		// the one the connector lists first.
+		//
+		// The connector marks the store's own plan current. plan_id names it as
+		// well, for a connector too old to send the flag.
+		if ( $has_active_subscription ) {
+			foreach ( (array) $plans as $erp7sync_slug => $erp7sync_candidate ) {
+				if ( is_array( $erp7sync_candidate ) && ! empty( $erp7sync_candidate['current'] ) ) {
+					$plan_slug = (string) $erp7sync_slug;
+					$plan      = $erp7sync_candidate;
+					break;
+				}
+			}
+			$erp7sync_own_slug = is_array( $subscription ) && ! empty( $subscription['plan_id'] ) ? sanitize_key( (string) $subscription['plan_id'] ) : '';
+			if ( null === $plan && '' !== $erp7sync_own_slug && isset( $plans[ $erp7sync_own_slug ] ) && is_array( $plans[ $erp7sync_own_slug ] ) ) {
+				$plan_slug = $erp7sync_own_slug;
+				$plan      = $plans[ $erp7sync_own_slug ];
+			}
+		}
+		if ( null === $plan && '' !== $erp7sync_pair['monthly'] ) {
 			$plan_slug = $erp7sync_pair['monthly'];
 			$plan      = $plans[ $plan_slug ];
+		}
+		// A catalogue of nothing but yearly plans still has something to show.
+		if ( null === $plan && is_array( $plans ) && ! empty( $plans ) ) {
+			$erp7sync_first = (string) array_key_first( $plans );
+			if ( is_array( $plans[ $erp7sync_first ] ) ) {
+				$plan_slug = $erp7sync_first;
+				$plan      = $plans[ $erp7sync_first ];
+			}
 		}
 		$erp7sync_yearly_slug = $erp7sync_pair['yearly'];
 		$erp7sync_yearly      = '' !== $erp7sync_yearly_slug ? $plans[ $erp7sync_yearly_slug ] : null;
@@ -1485,7 +1528,14 @@ class ERP7Sync_Settings {
 		// Admin-terminated on the service side: no residual access, no reactivation —
 		// the store must purchase a new subscription.
 		$is_terminated   = ( 'terminated' === $status );
-		$plan_name       = is_array( $subscription ) && ! empty( $subscription['plan_name'] ) ? $subscription['plan_name'] : ( is_array( $plan ) ? ( $plan['name'] ?? '' ) : '' );
+		// The subscription row is the truth about what a store is being charged,
+		// and the only source left when the connector cannot be reached — but only
+		// while the store still has access. Once it does not, the row describes a
+		// plan it can no longer buy, and showing that price above a button that
+		// charges a different one is how a terminated store came to be quoted
+		// $9.00 for a $15.00 plan.
+		$erp7sync_from_row = $has_active_subscription && is_array( $subscription );
+		$plan_name       = $erp7sync_from_row && ! empty( $subscription['plan_name'] ) ? $subscription['plan_name'] : ( is_array( $plan ) ? ( $plan['name'] ?? '' ) : '' );
 		// Free-trial length for NEW checkouts (managed per plan in the connector
 		// admin). Only advertised to stores without an active subscription.
 		$erp7sync_trial_days      = ( ! $has_active_subscription && is_array( $plan ) && ! empty( $plan['trial_days'] ) ) ? absint( $plan['trial_days'] ) : 0;
@@ -1493,8 +1543,8 @@ class ERP7Sync_Settings {
 			/* translators: %d: number of free-trial days */
 			? sprintf( __( 'Start %d-day free trial', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_trial_days )
 			: __( 'Subscribe to OdooConnector service', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
-		$plan_price      = is_array( $subscription ) && isset( $subscription['price'] ) ? (float) $subscription['price'] : ( is_array( $plan ) ? (float) ( $plan['price'] ?? 0 ) : 0 );
-		$billing_period  = is_array( $subscription ) && ! empty( $subscription['billing_period'] ) ? $subscription['billing_period'] : ( is_array( $plan ) ? ( $plan['billing_period'] ?? 'month' ) : 'month' );
+		$plan_price      = $erp7sync_from_row && isset( $subscription['price'] ) ? (float) $subscription['price'] : ( is_array( $plan ) ? (float) ( $plan['price'] ?? 0 ) : 0 );
+		$billing_period  = $erp7sync_from_row && ! empty( $subscription['billing_period'] ) ? $subscription['billing_period'] : ( is_array( $plan ) ? ( $plan['billing_period'] ?? 'month' ) : 'month' );
 
 		// Subscription dates for the service card (formatted, empty when absent/zero).
 		// Key spelling differs by source: local DB rows use created_at, fresh
@@ -1551,9 +1601,9 @@ class ERP7Sync_Settings {
 					<li>
 						<?php
 						printf(
-							/* translators: %d: free syncs per month per type */
-							esc_html__( '%d order, product & customer syncs per month each', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-							(int) $order_limit
+							/* translators: %s: the free monthly allowance, e.g. "10 orders, 10 products and 10 customers" */
+							esc_html__( '%s synced per month', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							esc_html( erp7sync_free_plan_allowance_phrase( $erp7sync_allowance ) )
 						);
 						?>
 					</li>
@@ -1626,18 +1676,24 @@ class ERP7Sync_Settings {
 							</th>
 						</tr>
 						<?php
-						/* translators: %d: free syncs per month */
-						$erp7sync_limit_chip = sprintf( __( '%d/mo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), (int) $order_limit );
+						// Keyed by bucket: each row carries its own allowance, because
+						// the service sets the three separately.
 						$erp7sync_metered_rows = array(
-							__( 'Order syncs (with invoices & payments)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-							__( 'Product syncs (import & export)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-							__( 'Customer syncs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							'orders'    => __( 'Order syncs (with invoices & payments)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							'products'  => __( 'Product syncs (import & export)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							'customers' => __( 'Customer syncs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 						);
 						?>
-						<?php foreach ( $erp7sync_metered_rows as $erp7sync_metered_label ) : ?>
+						<?php foreach ( $erp7sync_metered_rows as $erp7sync_bucket => $erp7sync_metered_label ) : ?>
 							<tr>
 								<th scope="row"><?php echo esc_html( $erp7sync_metered_label ); ?></th>
-								<td><span class="erp7sync-limit-chip"><?php echo esc_html( $erp7sync_limit_chip ); ?></span></td>
+								<td><span class="erp7sync-limit-chip"><?php
+									printf(
+										/* translators: %d: free syncs per month */
+										esc_html__( '%d/mo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+										(int) $erp7sync_allowance[ $erp7sync_bucket ]
+									);
+								?></span></td>
 								<td><strong><?php esc_html_e( 'Unlimited', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong></td>
 							</tr>
 						<?php endforeach; ?>
@@ -1677,9 +1733,16 @@ class ERP7Sync_Settings {
 			<span class="erp7sync-plan-card__popular"><?php esc_html_e( 'Most popular', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 			<header class="erp7sync-pricing-card__header erp7sync-hero__header">
 				<h2><?php esc_html_e( 'OdooConnector Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-				<?php if ( $status ) : ?>
-					<span class="sync-status <?php echo esc_attr( $is_terminated ? 'sync-status-error' : ( $is_canceled ? 'sync-status-muted' : ( 'active' === $status ? 'sync-status-success' : 'sync-status-warning' ) ) ); ?>">
-						<?php echo esc_html( ucfirst( $status ) ); ?>
+				<?php
+				// One place decides this, so the pill cannot say "Active" on a
+				// card that is offering a free trial underneath it.
+				$erp7sync_pill = function_exists( 'erp7sync_subscription_status_pill' )
+					? erp7sync_subscription_status_pill( $status, $has_active_subscription, $is_terminated, $is_canceled )
+					: array( 'label' => '', 'class' => '' );
+				?>
+				<?php if ( '' !== $erp7sync_pill['label'] ) : ?>
+					<span class="sync-status <?php echo esc_attr( $erp7sync_pill['class'] ); ?>">
+						<?php echo esc_html( $erp7sync_pill['label'] ); ?>
 					</span>
 				<?php endif; ?>
 			</header>
@@ -1733,7 +1796,15 @@ class ERP7Sync_Settings {
 							<dt><?php esc_html_e( 'Access until', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></dt>
 							<dd><?php echo esc_html( $subscription_end_display ); ?></dd>
 						</div>
-					<?php elseif ( $subscription_next_bill_display && ! $is_canceled && ! $is_terminated ) : ?>
+					<?php elseif ( ! $has_active_subscription && $subscription_end_display ) : ?>
+						<?php // The period ran out without the service closing the record. Say
+							// when access stopped rather than naming a billing date that has
+							// already passed and will never be charged. ?>
+						<div class="erp7sync-subscription-dates__row">
+							<dt><?php esc_html_e( 'Access ended', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></dt>
+							<dd><?php echo esc_html( $subscription_end_display ); ?></dd>
+						</div>
+					<?php elseif ( $subscription_next_bill_display && $has_active_subscription && ! $is_canceled && ! $is_terminated ) : ?>
 						<div class="erp7sync-subscription-dates__row">
 							<dt><?php esc_html_e( 'Next billing date', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></dt>
 							<dd><?php echo esc_html( $subscription_next_bill_display ); ?></dd>
@@ -1818,6 +1889,13 @@ class ERP7Sync_Settings {
 					<?php if ( is_array( $plan ) && '' !== $plan_slug ) : ?>
 						<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label ); ?>
 						<?php $this->render_trust_signals(); ?>
+					<?php elseif ( '' !== $erp7sync_no_plan ) : ?>
+						<?php
+						// Told to subscribe again, with nothing to subscribe to. This
+						// branch answers before the no-plan one below, so without this
+						// the store was left with the instruction and no explanation.
+						$this->render_no_plan_alert( $erp7sync_no_plan, $erp7sync_retry_plans_url );
+						?>
 					<?php endif; ?>
 				<?php elseif ( $has_active_subscription && $is_canceled ) : ?>
 					<p class="erp7sync-pricing-card__hint"><?php esc_html_e( 'Service subscription canceled; access continues until the prepaid term ends.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
@@ -1830,24 +1908,7 @@ class ERP7Sync_Settings {
 					<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label ); ?>
 					<?php $this->render_trust_signals(); ?>
 				<?php elseif ( '' !== $erp7sync_no_plan ) : ?>
-					<div class="erp7sync-pricing-alert erp7sync-pricing-alert--warning">
-						<strong><?php esc_html_e( 'Pricing is unavailable right now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
-						<p>
-							<?php if ( 'unreachable' === $erp7sync_no_plan ) : ?>
-								<?php esc_html_e( 'We could not reach the OdooConnector service to load the plans. Your sync settings are unaffected — try again in a moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-							<?php else : ?>
-								<?php esc_html_e( 'The OdooConnector service has no plan available for this store yet. This usually means the store address changed; our team can re-issue your plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
-							<?php endif; ?>
-						</p>
-					</div>
-					<?php if ( current_user_can( 'manage_options' ) ) : ?>
-						<p class="erp7sync-pricing-card__hint">
-							<a class="button" href="<?php echo esc_url( $erp7sync_retry_plans_url ); ?>"><?php esc_html_e( 'Try again', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
-							<?php if ( function_exists( 'erp7sync_support_email_url' ) ) : ?>
-								<a href="<?php echo esc_url( erp7sync_support_email_url() ); ?>"><?php esc_html_e( 'Contact support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
-							<?php endif; ?>
-						</p>
-					<?php endif; ?>
+					<?php $this->render_no_plan_alert( $erp7sync_no_plan, $erp7sync_retry_plans_url ); ?>
 				<?php endif; ?>
 				<?php if ( function_exists( 'erp7sync_render_social_proof' ) ) { erp7sync_render_social_proof(); } ?>
 			</footer>
@@ -1863,11 +1924,9 @@ class ERP7Sync_Settings {
 			<p class="erp7sync-compare-details__sub">
 				<?php
 				printf(
-					/* translators: %d: free syncs per month per type */
-					esc_html__( 'Free includes %d orders, %d products and %d customers synced per month. Pro removes the limits.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-					(int) $order_limit,
-					(int) $order_limit,
-					(int) $order_limit
+					/* translators: %s: the free monthly allowance, e.g. "10 orders, 10 products and 10 customers" */
+					esc_html__( 'Free includes %s synced per month. Pro removes the limits.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					esc_html( erp7sync_free_plan_allowance_phrase( $erp7sync_allowance ) )
 				);
 				?>
 			</p>
@@ -1877,6 +1936,39 @@ class ERP7Sync_Settings {
 			?>
 		</details>
 		<?php
+	}
+
+	/**
+	 * Why there is no plan to buy, and what the merchant can do about it.
+	 *
+	 * Shared by the two places that can reach it: a store choosing a plan, and
+	 * a store the service has terminated. Both are being told to subscribe, so
+	 * both have to be told when there is nothing to subscribe to.
+	 *
+	 * @param string $reason    'unreachable' (the connector could not be called)
+	 *                          or 'none' (it answered, and has no plan for this store).
+	 * @param string $retry_url Nonced URL that refetches the plans.
+	 */
+	private function render_no_plan_alert( $reason, $retry_url ) {
+		?>
+		<div class="erp7sync-pricing-alert erp7sync-pricing-alert--warning">
+			<strong><?php esc_html_e( 'Pricing is unavailable right now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
+			<p>
+				<?php if ( 'unreachable' === $reason ) : ?>
+					<?php esc_html_e( 'We could not reach the OdooConnector service to load the plans. Your sync settings are unaffected — try again in a moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php else : ?>
+					<?php esc_html_e( 'The OdooConnector service has no plan available for this store yet. This usually means the store address changed; our team can re-issue your plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php endif; ?>
+			</p>
+		</div>
+		<?php if ( current_user_can( 'manage_options' ) ) : ?>
+			<p class="erp7sync-pricing-card__hint">
+				<a class="button" href="<?php echo esc_url( $retry_url ); ?>"><?php esc_html_e( 'Try again', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				<?php if ( function_exists( 'erp7sync_support_email_url' ) ) : ?>
+					<a href="<?php echo esc_url( erp7sync_support_email_url() ); ?>"><?php esc_html_e( 'Contact support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				<?php endif; ?>
+			</p>
+		<?php endif;
 	}
 
 	/**
@@ -2033,7 +2125,24 @@ class ERP7Sync_Settings {
 		if ( ! is_array( $usage ) || empty( $usage['buckets'] ) ) {
 			?>
 			<div class="erp7sync-usage">
-				<p class="erp7sync-usage__fallback"><?php esc_html_e( 'Free plan: 10 orders, 10 products and 10 customers sync at no cost every month. Usage counters will appear here once the store has synced with the service.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<p class="erp7sync-usage__fallback">
+					<?php
+					// This arm runs whenever the live /usage call fails, which is
+					// not the same as never having had an answer: the last one is
+					// remembered, and quoting it beats quoting a number the
+					// service may have changed.
+					$erp7sync_um_allowance = erp7sync_free_plan_allowance();
+					if ( is_array( $erp7sync_um_allowance ) ) {
+						printf(
+							/* translators: %s: the free monthly allowance, e.g. "10 orders, 10 products and 10 customers" */
+							esc_html__( 'Free plan: %s sync at no cost every month. Usage counters will appear here once the store has synced with the service.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							esc_html( erp7sync_free_plan_allowance_phrase( $erp7sync_um_allowance ) )
+						);
+					} else {
+						esc_html_e( 'Free plan: orders, products and customers sync at no cost every month, up to the plan\'s monthly allowance. Usage counters will appear here once the store has synced with the service.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
+					?>
+				</p>
 			</div>
 			<?php
 			return;

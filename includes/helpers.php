@@ -2730,6 +2730,66 @@ function erp7sync_is_product_exportable( $product_id ) {
 }
 
 /**
+ * The status pill shown beside the plan name on the Plans card.
+ *
+ * A subscription row can still read "active" long after its paid period ended:
+ * a cancel-at-period-end leaves the row alone and waits for the service to
+ * close it, and when that closing event never arrives the row keeps the word
+ * for ever. The card printed the raw status, so a merchant saw a green ACTIVE
+ * pill directly above a button offering them a free trial, beside a "next
+ * billing date" weeks in the past.
+ *
+ * The date decides, as it already does everywhere else on that screen —
+ * is_subscription_active() is what the rest of the card reasons with. Keeping
+ * the decision here means the pill cannot drift away from the page around it.
+ *
+ * A cancellation keeps saying "Canceled" whether or not its term has run out:
+ * that is the more specific truth, and the merchant already knows they
+ * cancelled.
+ *
+ * @param string $status        Raw subscription status from the record.
+ * @param bool   $is_active     Whether the subscription is active, date included.
+ * @param bool   $is_terminated Whether it was force-ended by an operator.
+ * @param bool   $is_canceled   Whether the merchant cancelled it.
+ * @return array{label:string,class:string} Empty label when there is nothing to show.
+ */
+function erp7sync_subscription_status_pill( $status, $is_active, $is_terminated = false, $is_canceled = false ) {
+	$status = is_scalar( $status ) ? trim( (string) $status ) : '';
+	if ( '' === $status ) {
+		return array(
+			'label' => '',
+			'class' => '',
+		);
+	}
+
+	if ( $is_terminated ) {
+		$class = 'sync-status-error';
+	} elseif ( $is_canceled ) {
+		$class = 'sync-status-muted';
+	} elseif ( 'active' === $status ) {
+		// The row says active; only the date can contradict it.
+		$class = $is_active ? 'sync-status-success' : 'sync-status-muted';
+	} else {
+		$class = 'sync-status-warning';
+	}
+
+	// Never the word "active" on a subscription this screen has already decided
+	// is not. Why it ended does not change that: the connector guards against a
+	// terminated row whose status a later webhook rewrites back to "active",
+	// and that is precisely the state that would otherwise paint a red ACTIVE
+	// on a store that has been cut off.
+	$label = ucfirst( $status );
+	if ( 'active' === $status && ! $is_active ) {
+		$label = __( 'Ended', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+
+	return array(
+		'label' => $label,
+		'class' => $class,
+	);
+}
+
+/**
  * Whether the current site has an active ERP7 Sync subscription.
  *
  * @return bool
@@ -3322,21 +3382,34 @@ function erp7sync_free_tier_info_message() {
 	if ( is_array( $usage ) && ! empty( $usage['buckets']['orders'] ) ) {
 		$b = $usage['buckets'];
 		return sprintf(
-			/* translators: 1-3: remaining orders/products/customers, 4: monthly limit, 5: Features tab link */
-			__( 'OdooConnector free plan: %1$d orders, %2$d products and %3$d customers left this month (of %4$d each — limits enforced by the service, not disabled in this plugin). See %5$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			/* translators: 1,3,5: remaining orders/products/customers; 2,4,6: each one's monthly allowance; 7: Features tab link */
+			__( 'OdooConnector free plan: %1$d of %2$d orders, %3$d of %4$d products and %5$d of %6$d customers left this month (limits enforced by the service, not disabled in this plugin). See %7$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 			(int) ( $b['orders']['remaining'] ?? 0 ),
+			(int) ( $b['orders']['limit'] ?? 0 ),
 			(int) ( $b['products']['remaining'] ?? 0 ),
+			(int) ( $b['products']['limit'] ?? 0 ),
 			(int) ( $b['customers']['remaining'] ?? 0 ),
-			(int) ( $b['orders']['limit'] ?? 10 ),
+			(int) ( $b['customers']['limit'] ?? 0 ),
 			'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
 		);
 	}
 
+	// With no per-bucket answer to hand, say what is known about orders and
+	// describe the allowance from the last answer the service gave rather than
+	// repeating the order figure as though it covered products and customers.
+	$erp7sync_allowance = erp7sync_free_plan_allowance();
+	if ( ! is_array( $erp7sync_allowance ) ) {
+		$erp7sync_allowance = array(
+			'orders'    => (int) $limit,
+			'products'  => (int) $limit,
+			'customers' => (int) $limit,
+		);
+	}
 	return sprintf(
-		/* translators: 1: estimated remaining, 2: monthly service limit, 3: Features tab link */
-		__( 'OdooConnector free plan: about %1$d of %2$d order syncs left this month, plus %2$d products and %2$d customers monthly (limits enforced by the service, not disabled in this plugin). See %3$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		/* translators: 1: estimated remaining order syncs, 2: the monthly allowance, e.g. "10 orders, 10 products and 10 customers", 3: Features tab link */
+		__( 'OdooConnector free plan: about %1$d order syncs left this month. The monthly allowance is %2$s, enforced by the service and not disabled in this plugin. See %3$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		(int) $remaining,
-		(int) $limit,
+		erp7sync_free_plan_allowance_phrase( $erp7sync_allowance ),
 		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>'
 	);
 }
@@ -3353,10 +3426,16 @@ function erp7sync_service_quota_exceeded_message( $bucket = 'orders' ) {
 		'customers' => __( 'customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 	);
 	$erp7sync_bucket_label = isset( $erp7sync_bucket_labels[ $bucket ] ) ? $erp7sync_bucket_labels[ $bucket ] : $erp7sync_bucket_labels['orders'];
+	// The bucket that ran out has its own allowance; the shared constant is only
+	// the fallback for a store the service has not answered yet.
+	$erp7sync_allowance    = erp7sync_free_plan_allowance();
+	$erp7sync_bucket_limit = ( is_array( $erp7sync_allowance ) && isset( $erp7sync_allowance[ $bucket ] ) )
+		? (int) $erp7sync_allowance[ $bucket ]
+		: erp7sync_get_lite_order_sync_monthly_limit();
 	return sprintf(
-		/* translators: 1: monthly limit, 2: Features tab link, 3: bucket label (order/product/customer) */
+		/* translators: 1: that bucket's monthly limit, 2: Features tab link, 3: bucket label (order/product/customer) */
 		__( 'OdooConnector reports you have used the free allowance of %1$d %3$s syncs for this month. Subscribe on the %2$s tab for a paid service plan, or wait until next month.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
-		erp7sync_get_lite_order_sync_monthly_limit(),
+		$erp7sync_bucket_limit,
 		'<a href="' . esc_url( admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) . '">' . esc_html__( 'Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</a>',
 		$erp7sync_bucket_label
 	);
@@ -4388,6 +4467,76 @@ function erp7sync_get_usage_cached() {
 }
 
 /**
+ * The free plan's monthly allowance, as the service last reported it.
+ *
+ * The limit stopped being a number the plugin knows: it is a setting on the
+ * service, changeable without a plugin release, and three screens used to say
+ * "10 orders, 10 products and 10 customers" regardless. What the service
+ * actually allows arrives on every /usage answer as buckets.<name>.limit, and
+ * erp7sync_get_usage_cached() keeps the last one — which is what makes this
+ * usable on the very screens that run when the live call has failed.
+ *
+ * Returns null, not a guess, when there is nothing to go on: a store the
+ * service calls unlimited has no free allowance to quote, and a store whose
+ * first answer has not arrived has not been told one. Callers word themselves
+ * without a number in that case rather than printing a 10 that may be wrong.
+ *
+ * @return array|null array( 'orders' => int, 'products' => int, 'customers' => int ), or null when unknown.
+ */
+function erp7sync_free_plan_allowance() {
+	$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
+	if ( ! is_array( $usage ) || ! empty( $usage['unlimited'] ) || empty( $usage['buckets'] ) ) {
+		return null;
+	}
+
+	$allowance = array();
+	foreach ( array( 'orders', 'products', 'customers' ) as $bucket ) {
+		if ( ! isset( $usage['buckets'][ $bucket ] ) || ! is_array( $usage['buckets'][ $bucket ] ) ) {
+			return null;
+		}
+		$limit = $usage['buckets'][ $bucket ];
+		// An unlimited bucket carries limit => null. Casting that to int gives
+		// 0, which reads as "nothing syncs free" — the opposite of the truth.
+		if ( ! empty( $limit['unlimited'] ) || ! isset( $limit['limit'] ) || null === $limit['limit'] ) {
+			return null;
+		}
+		$allowance[ $bucket ] = max( 0, (int) $limit['limit'] );
+	}
+
+	return $allowance;
+}
+
+/**
+ * The free allowance as a phrase: "10 orders, 10 products and 10 customers".
+ *
+ * The three buckets are set separately on the service, so each is named with
+ * its own number; one figure would be wrong about the other two. A bucket set
+ * to nothing reads "no products" rather than "0 products".
+ *
+ * @param array $allowance From erp7sync_free_plan_allowance().
+ * @return string
+ */
+function erp7sync_free_plan_allowance_phrase( $allowance ) {
+	$part = static function ( $count, $singular, $plural ) {
+		$count = (int) $count;
+		if ( $count < 1 ) {
+			/* translators: %s: plural name of a sync type, e.g. products */
+			return sprintf( __( 'no %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $plural );
+		}
+		/* translators: 1: a count, 2: name of a sync type, singular or plural as the count needs */
+		return sprintf( __( '%1$d %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $count, 1 === $count ? $singular : $plural );
+	};
+
+	return sprintf(
+		/* translators: 1: orders allowance, 2: products allowance, 3: customers allowance — each already "10 products" or "no products" */
+		__( '%1$s, %2$s and %3$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		$part( $allowance['orders'], __( 'order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), __( 'orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		$part( $allowance['products'], __( 'product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), __( 'products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		$part( $allowance['customers'], __( 'customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), __( 'customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) )
+	);
+}
+
+/**
  * Ask for the usage summary to be refreshed out of band.
  *
  * Throttled, because every admin page load and every progress poll reaches
@@ -4550,7 +4699,25 @@ function erp7sync_render_usage_banner() {
 						</span>
 					<?php endif; ?>
 				<?php else : ?>
-					<span class="erp7sync-usage-banner__lead"><?php esc_html_e( '10 orders, 10 products and 10 customers sync free every month.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					<?php
+					// No counters to show means the service has not told this store
+					// its allowance, so the sentence names no number. On the rare
+					// path where one is known, it is quoted rather than guessed.
+					$erp7sync_ub_allowance = erp7sync_free_plan_allowance();
+					?>
+					<span class="erp7sync-usage-banner__lead">
+						<?php
+						if ( is_array( $erp7sync_ub_allowance ) ) {
+							printf(
+								/* translators: %s: the free monthly allowance, e.g. "10 orders, 10 products and 10 customers" */
+								esc_html__( '%s sync free every month.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+								esc_html( erp7sync_free_plan_allowance_phrase( $erp7sync_ub_allowance ) )
+							);
+						} else {
+							esc_html_e( 'Orders, products and customers sync free every month, up to the free plan\'s monthly allowance.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+						}
+						?>
+					</span>
 				<?php endif; ?>
 			</div>
 		</div>
@@ -4645,7 +4812,18 @@ function erp7sync_render_wp_dashboard_banner() {
 		<div class="erp7sync-wpdash-banner__hero">
 			<h2><?php esc_html_e( 'Sync WooCommerce with Odoo — go unlimited with Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
 			<p>
-				<?php esc_html_e( 'Your free plan includes 10 order, 10 product and 10 customer syncs each month. Upgrade for unlimited syncs plus inventory & price sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php
+				$erp7sync_wb_allowance = erp7sync_free_plan_allowance();
+				if ( is_array( $erp7sync_wb_allowance ) ) {
+					printf(
+						/* translators: %s: the free monthly allowance, e.g. "10 orders, 10 products and 10 customers" */
+						esc_html__( 'Your free plan includes %s synced each month. Upgrade for unlimited syncs plus inventory & price sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( erp7sync_free_plan_allowance_phrase( $erp7sync_wb_allowance ) )
+					);
+				} else {
+					esc_html_e( 'Your free plan has a monthly allowance of orders, products and customers. Upgrade for unlimited syncs plus inventory & price sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
+				?>
 				<?php $erp7sync_wb_trial = erp7sync_get_plan_trial_days(); ?>
 				<?php if ( $erp7sync_wb_trial > 0 ) : ?>
 					<strong>
@@ -5045,7 +5223,20 @@ function erp7sync_render_upgrade_sidebar() {
 	<aside class="erp7sync-upgrade-sidebar">
 		<span class="erp7sync-upgrade-sidebar__eyebrow"><?php esc_html_e( 'Free plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 		<h3 class="erp7sync-upgrade-sidebar__title"><?php esc_html_e( 'Go unlimited with Pro', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
-		<p class="erp7sync-upgrade-sidebar__sub"><?php esc_html_e( '10 order, product and customer syncs per month on Free. Pro removes every limit.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+		<p class="erp7sync-upgrade-sidebar__sub">
+			<?php
+			$erp7sync_us_allowance = erp7sync_free_plan_allowance();
+			if ( is_array( $erp7sync_us_allowance ) ) {
+				printf(
+					/* translators: %s: the free monthly allowance, e.g. "10 orders, 10 products and 10 customers" */
+					esc_html__( '%s per month on Free. Pro removes every limit.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					esc_html( erp7sync_free_plan_allowance_phrase( $erp7sync_us_allowance ) )
+				);
+			} else {
+				esc_html_e( 'A monthly allowance of orders, products and customers on Free. Pro removes every limit.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			}
+			?>
+		</p>
 		<?php if ( ! empty( $buckets ) ) : ?>
 			<div class="erp7sync-upgrade-sidebar__meters">
 				<?php foreach ( $bucket_labels as $erp7sync_us_key => $erp7sync_us_label ) : ?>
@@ -5823,7 +6014,18 @@ function erp7sync_render_upgrade_modal() {
 			<button type="button" class="erp7sync-upgrade-modal__close" aria-label="<?php esc_attr_e( 'Close', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">&times;</button>
 			<h2 id="erp7sync-upgrade-modal-title" class="erp7sync-upgrade-modal__headline"><?php echo esc_html( $headline ); ?></h2>
 			<p class="erp7sync-upgrade-modal__sub">
-				<?php esc_html_e( 'The free plan includes 10 orders, 10 products and 10 customers synced per month. Upgrade to Pro for unlimited sync of everything, plus inventory & price sync and priority support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php
+				$erp7sync_um_allowance = erp7sync_free_plan_allowance();
+				if ( is_array( $erp7sync_um_allowance ) ) {
+					printf(
+						/* translators: %s: the free monthly allowance, e.g. "10 orders, 10 products and 10 customers" */
+						esc_html__( 'The free plan includes %s synced per month. Upgrade to Pro for unlimited sync of everything, plus inventory & price sync and priority support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( erp7sync_free_plan_allowance_phrase( $erp7sync_um_allowance ) )
+					);
+				} else {
+					esc_html_e( 'The free plan includes a monthly allowance of orders, products and customers. Upgrade to Pro for unlimited sync of everything, plus inventory & price sync and priority support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
+				?>
 				<?php if ( $resets ) : ?>
 					<?php
 					/* translators: %s: date the free counters reset */
@@ -5895,7 +6097,7 @@ function erp7sync_render_limit_modal() {
 			<span class="erp7sync-limit-modal__icon dashicons dashicons-warning" aria-hidden="true"></span>
 			<h2 id="erp7sync-limit-modal-title" class="erp7sync-upgrade-modal__headline" data-template="<?php esc_attr_e( 'Monthly free limit reached for %s syncs', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"><?php esc_html_e( 'Monthly free limit reached', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
 			<p class="erp7sync-upgrade-modal__sub">
-				<?php esc_html_e( 'You’ve used all 10 free syncs of this type for the month. Upgrade to Pro for unlimited sync of orders, products and customers — or wait for the monthly reset.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				<?php esc_html_e( 'You’ve used this month’s free syncs of this type. Upgrade to Pro for unlimited sync of orders, products and customers — or wait for the monthly reset.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 				<?php if ( $resets ) : ?>
 					<?php
 					/* translators: %s: date the free counters reset */
@@ -10315,8 +10517,8 @@ function erp7sync_product_excluded_from_sync( $product ) {
  * sections on a subscription ROW existing. A row exists from the moment someone
  * opens checkout, so an abandoned checkout — or a plan cancelled long ago —
  * left a store looking at "No payment method on file", an "Add card" button and
- * "We couldn't open the card page", directly above a button offering a 14-day
- * free trial. Nothing there could work: there is no subscription at Stripe to
+ * "We couldn't open the card page", directly above a button offering the free
+ * trial. Nothing there could work: there is no subscription at Stripe to
  * attach a card to.
  *
  * Deliberately broader than is_subscription_active(): a past_due, unpaid or
@@ -10961,4 +11163,419 @@ function erp7sync_settings_for_support( $with_layout = true ) {
 	 * @param array $rows The raw option rows, for reference.
 	 */
 	return (array) apply_filters( 'erp7sync_settings_for_support', $safe, $rows );
+}
+
+/**
+ * The review-prompt policy, as the connector currently has it.
+ *
+ * Cached like the announcements beside it, with the same negative-cache
+ * sentinel: a connector that cannot be reached, or an older one with no such
+ * endpoint, must not be asked again on every page load.
+ *
+ * The default is off. A store whose connector says nothing behaves exactly as
+ * it did before this existed — which is the rule for every new setting here.
+ *
+ * @return array{enabled:bool,min_days:int,url:string}
+ */
+function erp7sync_review_prompt_policy() {
+	$erp7sync_off = array( 'enabled' => false, 'min_days' => 10, 'url' => '' );
+
+	$cached = get_transient( 'erp7sync_review_prompt_policy' );
+	if ( false !== $cached ) {
+		return is_array( $cached ) ? $cached : $erp7sync_off;
+	}
+
+	if ( ! erp7sync_ensure_class( 'ERP7Sync_Middleware_API' ) ) {
+		return $erp7sync_off;
+	}
+
+	$api    = new ERP7Sync_Middleware_API();
+	$result = $api->get_review_prompt();
+	if ( is_wp_error( $result ) || ! is_array( $result ) || ! isset( $result['data'] ) || ! is_array( $result['data'] ) ) {
+		// 'none' rather than the array, so a failure is remembered briefly and
+		// a store with an older connector does not call it every page load.
+		set_transient( 'erp7sync_review_prompt_policy', 'none', 15 * MINUTE_IN_SECONDS );
+		return $erp7sync_off;
+	}
+
+	$data  = $result['data'];
+	$days  = isset( $data['min_days'] ) ? absint( $data['min_days'] ) : 10;
+	$url   = isset( $data['url'] ) ? trim( (string) $data['url'] ) : '';
+	$policy = array(
+		'enabled'  => ! empty( $data['enabled'] ),
+		'min_days' => min( 365, max( 1, $days ) ),
+		// Opened in the merchant's browser, so https or nothing.
+		'url'      => ( 0 === stripos( $url, 'https://' ) ) ? esc_url_raw( $url ) : '',
+	);
+
+	set_transient( 'erp7sync_review_prompt_policy', $policy, HOUR_IN_SECONDS );
+	return $policy;
+}
+
+/**
+ * Where "Leave a review" goes.
+ *
+ * The plugin's own WordPress.org page unless the connector names another, so
+ * the link keeps working on a store that has never connected.
+ *
+ * @return string
+ */
+function erp7sync_review_url_default() {
+	return 'https://wordpress.org/support/plugin/erp7-solutions-sync-for-odoo-and-woocommerce/reviews/#new-post';
+}
+
+/**
+ * The same link, allowing for a connector override.
+ *
+ * Reads the policy, so it reaches the network on a cold cache — only call it
+ * somewhere that has already decided this store is being asked. The footer
+ * link uses erp7sync_review_url_default() instead, precisely because it is
+ * drawn on every screen.
+ *
+ * @return string
+ */
+function erp7sync_review_url() {
+	$policy = erp7sync_review_prompt_policy();
+	if ( ! empty( $policy['url'] ) ) {
+		return $policy['url'];
+	}
+	return erp7sync_review_url_default();
+}
+
+/**
+ * Should this store be asked to leave a review?
+ *
+ * Asked once, ever. Every condition has to hold, and the one that matters most
+ * is that the plugin has visibly worked: a store whose syncs are failing is the
+ * one most likely to answer with one star, and asking it is both bad for the
+ * rating and rude.
+ *
+ * @return bool
+ */
+function erp7sync_should_ask_for_review() {
+	// Answered already — whichever way. Checked first because it is the common
+	// case and costs nothing.
+	if ( get_option( 'erp7sync_review_done' ) ) {
+		return false;
+	}
+
+	// Who may see it is a question about the viewer, and is asked where the
+	// card is drawn. This function answers only whether the STORE has earned
+	// the ask, so it can be reasoned about without a logged-in user.
+	//
+	// EVERY local condition is settled before the connector is asked anything.
+	// Reading the policy is an HTTP call, and this runs on the Dashboard of
+	// every store on every load: a store that cannot qualify must cost nothing.
+	// WordPress.org's rule, and this plugin's, is that nothing reaches the
+	// service before the merchant has connected Odoo — and a store that has
+	// never synced has never connected.
+	$installed = function_exists( 'erp7sync_installed_at' ) ? erp7sync_installed_at() : (string) get_option( 'erp7sync_installed_at', '' );
+	if ( '' === $installed ) {
+		return false;
+	}
+	$since = strtotime( $installed );
+	if ( ! $since ) {
+		return false;
+	}
+
+	// Has it ever actually worked? Any flow counts: a store that imports
+	// products and never exports an order has still been served. This is also
+	// the condition that keeps an unconnected store off the network, so it is
+	// checked before the policy rather than after.
+	$erp7sync_done = 0;
+	foreach ( array( 'erp7sync_order_export_successful', 'erp7sync_product_export_successful', 'erp7sync_product_import_successful', 'erp7sync_customer_export_successful' ) as $erp7sync_counter ) {
+		$erp7sync_done += (int) get_option( $erp7sync_counter, 0 );
+	}
+	if ( $erp7sync_done < 1 ) {
+		return false;
+	}
+
+	// Only now, for a store that has connected Odoo and seen it work.
+	$policy = erp7sync_review_prompt_policy();
+	if ( empty( $policy['enabled'] ) ) {
+		return false;
+	}
+
+	if ( ( time() - $since ) < ( (int) $policy['min_days'] * DAY_IN_SECONDS ) ) {
+		return false;
+	}
+
+	return true;
+}
+
+/**
+ * Mark the ask as answered, whichever button was pressed.
+ *
+ * One ask, ever: leaving a review, saying you already have, and dismissing all
+ * end here. There is no snooze — the footer link below is the way back for
+ * anyone who changes their mind.
+ */
+function erp7sync_review_mark_done() {
+	update_option( 'erp7sync_review_done', '1', false );
+}
+
+/**
+ * The permanent review link in the footer of this plugin's own screens.
+ *
+ * The card can be dismissed for good, so without this there would be no route
+ * left for a merchant who decides later. A plain link: it asks the connector
+ * nothing, respects no gate, and works on a store that has never connected.
+ *
+ * Only on this plugin's screens — replacing WordPress's footer line across
+ * wp-admin is not ours to do.
+ *
+ * @param string $text The footer text WordPress is about to print.
+ * @return string
+ */
+function erp7sync_review_footer_link( $text ) {
+	$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+	if ( ! $screen || false === strpos( (string) $screen->id, 'erp7sync' ) ) {
+		return $text;
+	}
+
+	return sprintf(
+		/* translators: 1: plugin name and version, 2: link to leave a review */
+		'%1$s &nbsp;&nbsp; %2$s',
+		esc_html( sprintf( 'ERP7 Sync for Odoo %s', defined( 'ERP7SYNC_VERSION' ) ? ERP7SYNC_VERSION : '' ) ),
+		sprintf(
+			/* translators: %s: link to leave a review on WordPress.org */
+			esc_html__( 'Finding it useful? %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			sprintf(
+				'<a href="%1$s" target="_blank" rel="noopener noreferrer"><strong>%2$s</strong></a>',
+				esc_url( erp7sync_review_url_default() ),
+				esc_html__( 'Leave a review', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			)
+		)
+	);
+}
+add_filter( 'admin_footer_text', 'erp7sync_review_footer_link' );
+
+/**
+ * The review card, drawn under any connector announcement on the Dashboard.
+ *
+ * Deliberately not an admin_notices banner: nothing of this plugin's runs on
+ * every admin page load, and a review ask is the last thing that should be the
+ * exception.
+ */
+function erp7sync_render_review_prompt() {
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		return;
+	}
+	if ( ! erp7sync_should_ask_for_review() ) {
+		return;
+	}
+
+	// What the plugin has actually done for this store. The ask is only
+	// defensible because of these numbers, so they are in the sentence.
+	$erp7sync_orders   = (int) get_option( 'erp7sync_order_export_successful', 0 );
+	$erp7sync_products = (int) get_option( 'erp7sync_product_export_successful', 0 ) + (int) get_option( 'erp7sync_product_import_successful', 0 );
+	?>
+	<div class="erp7sync-card erp7sync-review-prompt" id="erp7sync-review-prompt">
+		<button type="button" class="erp7sync-review-prompt__close" aria-label="<?php esc_attr_e( 'Dismiss', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>" data-erp7sync-review="dismiss">&times;</button>
+		<h2><?php esc_html_e( 'Is the Odoo sync doing its job?', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+		<p>
+			<?php
+			printf(
+				/* translators: 1: number of orders sent to Odoo, 2: number of products */
+				esc_html__( 'You have sent %1$s and %2$s to Odoo since installing this plugin. If it has saved you some re-keying, a review on WordPress.org helps other shops find it.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'<strong>' . esc_html( sprintf( _n( '%s order', '%s orders', $erp7sync_orders, 'erp7-solutions-sync-for-odoo-and-woocommerce' ), number_format_i18n( $erp7sync_orders ) ) ) . '</strong>',
+				'<strong>' . esc_html( sprintf( _n( '%s product', '%s products', $erp7sync_products, 'erp7-solutions-sync-for-odoo-and-woocommerce' ), number_format_i18n( $erp7sync_products ) ) ) . '</strong>'
+			);
+			?>
+		</p>
+		<p class="erp7sync-review-prompt__actions">
+			<a class="button button-primary" href="<?php echo esc_url( erp7sync_review_url() ); ?>" target="_blank" rel="noopener noreferrer" data-erp7sync-review="done"><?php esc_html_e( 'Leave a review', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+			<button type="button" class="button-link" data-erp7sync-review="done"><?php esc_html_e( 'I already did', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+		</p>
+	</div>
+	<?php
+}
+
+/**
+ * Remember that the ask was answered. Any of the three buttons lands here.
+ */
+function erp7sync_ajax_review_done() {
+	check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+	}
+	erp7sync_review_mark_done();
+	wp_send_json_success();
+}
+add_action( 'wp_ajax_erp7sync_review_done', 'erp7sync_ajax_review_done' );
+
+/**
+ * What to tell the merchant about a line whose order came back from Odoo untaxed.
+ *
+ * Odoo answering with no tax has two causes that want different answers, and
+ * one warning described only the first: it said the line "has tax_ids %s but
+ * tax amount is 0. Check if tax IDs are valid in Odoo." That was printed for
+ * every line whenever the order total carried no tax, whether or not the line
+ * had any ids. On a line with none the list came out empty — "has tax_ids
+ * but tax amount is 0" — and sent whoever was reading the log to go and
+ * validate ids that had never been sent, past the earlier warnings that name
+ * the real cause: no Odoo tax matched the rate WooCommerce charged.
+ *
+ * Ids Odoo declined to apply are worth checking. No ids at all is the mapping
+ * having found nothing, so the thing to say is that the order went out
+ * untaxed and where to fix it.
+ *
+ * @since 2.3.7
+ *
+ * @param int   $line_id sale.order.line id the warning is about.
+ * @param array $tax_ids Tax ids the line carries, as Odoo returned them.
+ * @return string The warning, without the "Order N: " prefix its caller adds.
+ */
+function erp7sync_zero_tax_line_notice( $line_id, $tax_ids = array() ) {
+	// tax_ids comes straight off an Odoo read, so it can hold strings; and a
+	// caller with no tax_ids field wraps a missing tax_id as array( '' ),
+	// which is no ids rather than an id named "".
+	$ids = array_values( array_filter( array_map( 'absint', (array) $tax_ids ) ) );
+
+	if ( empty( $ids ) ) {
+		return sprintf(
+			erp7sync_log_text( 'Line %d carries no tax, so Odoo had none to calculate and the line went out untaxed. Set a default tax in the plugin settings, or add the tax matching your WooCommerce rate in Odoo.' ),
+			absint( $line_id )
+		);
+	}
+
+	return sprintf(
+		erp7sync_log_text( 'Line %1$d has tax ids %2$s but the tax came back 0. Check that those ids are valid and active in Odoo.' ),
+		absint( $line_id ),
+		implode( ', ', $ids )
+	);
+}
+
+/**
+ * The reasons a deactivating store is offered, as the plugin ships them.
+ *
+ * This list is the fallback, and it is not a placeholder: it is the only
+ * wording WordPress.org translates, so a French or German store sees the
+ * question in its own language whenever the connector has no list of its own.
+ * A connector list replaces it whole rather than adding to it.
+ *
+ * @since 2.3.7
+ *
+ * @return array[] Each entry: array( 'key' => string, 'label' => string ).
+ */
+function erp7sync_deactivation_default_reasons() {
+	return array(
+		array( 'key' => 'sync_not_working', 'label' => __( 'The sync did not work properly', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( 'key' => 'too_slow', 'label' => __( 'It was too slow', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( 'key' => 'missing_feature', 'label' => __( 'A feature I need is missing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( 'key' => 'too_complicated', 'label' => __( 'It was too complicated to set up', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( 'key' => 'price', 'label' => __( 'The price did not suit me', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( 'key' => 'found_another', 'label' => __( 'I switched to another plugin', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( 'key' => 'temporary', 'label' => __( 'This is temporary — I will switch it back on', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+		array( 'key' => 'other', 'label' => __( 'Something else', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+	);
+}
+
+/**
+ * One reason row, normalised, or null when it is not a reason.
+ *
+ * The connector serves this list, so every row here arrived over HTTP and is
+ * about to be printed on an admin page and stored: a row without both a
+ * slug-shaped key and a label is dropped rather than half-used.
+ *
+ * @since 2.3.7
+ *
+ * @param mixed $row A row as the connector sent it.
+ * @return array|null array( 'key' => string, 'label' => string ), or null.
+ */
+function erp7sync_deactivation_reason_row( $row ) {
+	if ( ! is_array( $row ) ) {
+		return null;
+	}
+	// Not sanitize_key() on its own: it DELETES a space rather than replacing
+	// it, so "Too Slow" came out as "tooslow" here while the connector, which
+	// replaces runs of punctuation with an underscore, stored "too_slow". The
+	// same text has to produce the same key on both sides or the answers to one
+	// reason arrive under two.
+	$key   = isset( $row['key'] ) ? strtolower( (string) $row['key'] ) : '';
+	$key   = trim( preg_replace( '/[^a-z0-9]+/', '_', $key ), '_' );
+	$key   = sanitize_key( substr( $key, 0, 64 ) );
+	$label = isset( $row['label'] ) ? sanitize_text_field( (string) $row['label'] ) : '';
+	$label = trim( $label );
+	if ( '' === $key || '' === $label ) {
+		return null;
+	}
+	return array( 'key' => $key, 'label' => mb_substr( $label, 0, 200 ) );
+}
+
+/**
+ * The reasons to offer, the connector's list when it has one.
+ *
+ * Cached like the review-prompt policy beside it, with the same negative-cache
+ * sentinel: a connector that cannot be reached, or an older one that has never
+ * heard of this, must not be asked again every time the Plugins screen is
+ * opened.
+ *
+ * Only call this once a caller has decided this store is going to be asked.
+ * It reaches the network on a cold cache, and the Plugins screen is not the
+ * place to spend a request on a merchant who is only passing through.
+ *
+ * @since 2.3.7
+ *
+ * @return array[] The shipped list, or the connector's.
+ */
+function erp7sync_deactivation_reasons() {
+	$erp7sync_shipped = erp7sync_deactivation_default_reasons();
+
+	$cached = get_transient( 'erp7sync_deactivation_reasons' );
+	if ( false !== $cached ) {
+		return ( is_array( $cached ) && ! empty( $cached ) ) ? $cached : $erp7sync_shipped;
+	}
+
+	if ( ! function_exists( 'erp7sync_ensure_class' ) || ! erp7sync_ensure_class( 'ERP7Sync_Middleware_API' ) ) {
+		return $erp7sync_shipped;
+	}
+
+	$api    = new ERP7Sync_Middleware_API();
+	$result = $api->get_deactivation_reasons();
+	if ( is_wp_error( $result ) || ! is_array( $result ) || ! isset( $result['data'] ) || ! is_array( $result['data'] ) ) {
+		// 'none' rather than the list, so a failure is remembered briefly and a
+		// store on an older connector does not call it every time.
+		set_transient( 'erp7sync_deactivation_reasons', 'none', 15 * MINUTE_IN_SECONDS );
+		return $erp7sync_shipped;
+	}
+
+	$rows  = isset( $result['data']['reasons'] ) && is_array( $result['data']['reasons'] ) ? $result['data']['reasons'] : array();
+	$clean = array();
+	$seen  = array();
+	foreach ( $rows as $row ) {
+		$reason = erp7sync_deactivation_reason_row( $row );
+		if ( null === $reason || isset( $seen[ $reason['key'] ] ) ) {
+			continue;
+		}
+		$seen[ $reason['key'] ] = true;
+		$clean[]                = $reason;
+		if ( count( $clean ) >= 12 ) {
+			break;
+		}
+	}
+
+	// An empty answer is the connector's normal state until someone configures
+	// a list, and it means "use the wording you ship" — so it is cached as the
+	// answer it is, and the shipped list is what gets returned.
+	set_transient( 'erp7sync_deactivation_reasons', empty( $clean ) ? 'none' : $clean, HOUR_IN_SECONDS );
+	return empty( $clean ) ? $erp7sync_shipped : $clean;
+}
+
+/**
+ * Should this store be asked why it is deactivating?
+ *
+ * Only a store that has connected: the answer travels on the goodbye ping,
+ * which needs the connector token, so asking a store we cannot hear from would
+ * collect an answer and drop it. That is also WordPress.org's rule and this
+ * plugin's — nothing reaches the service before the merchant has connected
+ * Odoo.
+ *
+ * @since 2.3.7
+ *
+ * @return bool
+ */
+function erp7sync_should_ask_why_deactivating() {
+	$token = get_option( 'erp7sync_api_token', '' );
+	return is_string( $token ) && '' !== $token;
 }

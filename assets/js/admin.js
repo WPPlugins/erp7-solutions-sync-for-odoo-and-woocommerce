@@ -2449,3 +2449,17 @@
     window.ERP7SyncAdmin = OdooAdmin;
 
 })(jQuery);
+
+// Review prompt: whichever button is pressed, the ask is answered and never
+// shown again. The link still opens WordPress.org — the request only records
+// that we asked, so a slow or failed call never blocks the review itself.
+jQuery(function ($) {
+    $(document).on('click', '[data-erp7sync-review]', function () {
+        var $card = $('#erp7sync-review-prompt');
+        $.post(erp7sync_ajax.ajax_url, {
+            action: 'erp7sync_review_done',
+            nonce: erp7sync_ajax.nonce
+        });
+        $card.slideUp(150, function () { $card.remove(); });
+    });
+});

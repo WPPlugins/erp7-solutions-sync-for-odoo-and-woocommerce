@@ -904,12 +904,70 @@ class ERP7Sync_Product_Sync {
 			// Set basic product data.
 			$product->set_name( $product_name );
 
-			if ( ! empty( $sku ) && ( ! $existing_product_id || $update_products ) ) {
+			// Which SKU the PARENT gets, which for a variable product is usually
+			// none at all.
+			//
+			// A variable product in WooCommerce is a container: stock, price and
+			// the SKU belong to the variations under it, and a SKU may exist on
+			// one product or variation, never two. Odoo's
+			// product.template.default_code is a related field pointing at the
+			// single variant, so a template with ONE variant reports that
+			// variant's reference as its own — a store importing a product with
+			// a single-value attribute (Size: Unica) had MOC-NEG-TU written to
+			// the parent, and WooCommerce then refused the variation that
+			// actually carried it. That throw comes from set_sku() rather than
+			// save(), so the try/catch around the variation save never saw it:
+			// it escaped the whole import and left a variable product with no
+			// variations, no price and nothing the import does after that step,
+			// failing again on every run.
+			//
+			// A template with two or more variants has no default_code at all,
+			// which is why only single-variant templates were affected.
+			$erp7sync_parent_sku = $sku;
+			if ( $is_variable && $this->sku_belongs_to_a_variant( $sku, $variations, $sku_field ) ) {
+				$erp7sync_parent_sku = '';
+			}
+
+			/**
+			 * The SKU written to an imported product, before it is written.
+			 *
+			 * Return the Odoo SKU to put a variant's reference back on the
+			 * variable parent as earlier versions did, or any other string to
+			 * give the parent a reference of its own. An empty string leaves
+			 * the parent without one.
+			 *
+			 * @param string $erp7sync_parent_sku What the import would write ('' for none).
+			 * @param string $sku                 The SKU Odoo reports for the template.
+			 * @param bool   $is_variable         Whether this is a variable product.
+			 * @param array  $odoo_product_data   The Odoo payload.
+			 */
+			$erp7sync_parent_sku = (string) apply_filters( 'erp7sync_import_parent_sku', $erp7sync_parent_sku, $sku, $is_variable, $odoo_product_data );
+
+			if ( '' !== $erp7sync_parent_sku && ( ! $existing_product_id || $update_products ) ) {
 				// Never replace an existing product's real SKU with an auto-generated one
 				// (matched-by-Odoo-ID products may carry a merchant-assigned SKU).
 				$current_sku = $existing_product_id ? (string) $product->get_sku() : '';
 				if ( ! ( $sku_was_generated && '' !== $current_sku && $current_sku !== $sku ) ) {
-					$product->set_sku( $sku );
+					$product->set_sku( $erp7sync_parent_sku );
+				}
+			}
+
+			// A product imported before this was fixed is sitting at zero
+			// variations with the variant's SKU on its parent. Leaving that
+			// alone would keep it that way for ever, because the variation can
+			// never be created while the parent holds what it needs — so the
+			// parent lets go of it here, whatever "update existing products"
+			// says: the import is about to create the variation it belongs to.
+			//
+			// Only that exact SKU, so a reference the store put on the parent
+			// itself is never taken away.
+			if ( $is_variable && '' === $erp7sync_parent_sku && $existing_product_id && '' !== (string) $sku ) {
+				if ( (string) $product->get_sku() === (string) $sku ) {
+					$product->set_sku( '' );
+					$this->logger->info(
+						sprintf( erp7sync_log_text( 'Released SKU %1$s from variable product %2$d so its variation can carry it' ), $sku, $existing_product_id ),
+						'product-import'
+					);
 				}
 			}
 
@@ -2127,6 +2185,45 @@ class ERP7Sync_Product_Sync {
 	 * @param string $attributes_as 'local' = product-only attributes; 'global' = create WC taxonomies.
 	 * @return int Number of variants created/updated.
 	 */
+	/**
+	 * Is this SKU one that a variant under the template carries?
+	 *
+	 * Odoo relates a one-variant template's default_code to that variant, so
+	 * the template and its variant report the same reference. That is the
+	 * reference the variation has to be created with, and WooCommerce allows it
+	 * in one place only — so the answer here decides whether the parent may
+	 * have it.
+	 *
+	 * @param string $sku        The SKU Odoo reports for the template.
+	 * @param array  $variations Variant rows from the payload.
+	 * @param string $sku_field  Which Odoo field the store maps to the SKU.
+	 * @return bool
+	 */
+	private function sku_belongs_to_a_variant( $sku, $variations, $sku_field ) {
+		$sku = trim( (string) $sku );
+		if ( '' === $sku || empty( $variations ) || ! is_array( $variations ) ) {
+			return false;
+		}
+
+		foreach ( $variations as $erp7sync_variant ) {
+			if ( ! is_array( $erp7sync_variant ) ) {
+				continue;
+			}
+			// `sku` as well as the mapped field: the connector has sent variants
+			// under either name, and the variation creation reads the mapped
+			// field with the same fallback.
+			$erp7sync_candidate = isset( $erp7sync_variant[ $sku_field ] ) ? (string) $erp7sync_variant[ $sku_field ] : '';
+			if ( '' === trim( $erp7sync_candidate ) && isset( $erp7sync_variant['sku'] ) ) {
+				$erp7sync_candidate = (string) $erp7sync_variant['sku'];
+			}
+			if ( trim( $erp7sync_candidate ) === $sku ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
 	private function create_product_variations( $product_id, $variations, $product_data, $update_stocks = true, $update_price = true, $attributes_as = 'global', $include_other_data = true ) {
 		if ( empty( $variations ) || ! is_array( $variations ) ) {
 			return 0;

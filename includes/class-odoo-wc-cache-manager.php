@@ -48,6 +48,11 @@ class ERP7Sync_Cache_Manager {
 		'journals',
 		'payment_terms',
 		'languages',
+		// Countries belong with the rest: they describe the Odoo this store
+		// talks to, not anything about the records being synced, and the answer
+		// has not changed in years. Registered here so the Cache tab can show
+		// and clear them like every other lookup.
+		'countries',
 		// 'cost_centers', 'territories', 'customer_groups' and 'uoms' were
 		// listed here and nothing in the plugin ever read them. They are
 		// ERPNext vocabulary left over from the code this started as, and the
@@ -157,6 +162,7 @@ class ERP7Sync_Cache_Manager {
 				'journals' => 'get_journals',
 				'payment_terms' => 'get_payment_terms',
 				'languages' => 'get_languages',
+				'countries' => 'get_countries',
 			);
 
 			if ( ! isset( $method_map[ $type ] ) ) {

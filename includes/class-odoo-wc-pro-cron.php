@@ -709,6 +709,9 @@ class ERP7Sync_Pro_Cron {
 	private function apply_inventory_bulk_result( $result, $chunk, $api_queue ) {
 		$data    = isset( $result['data'] ) && is_array( $result['data'] ) ? $result['data'] : array();
 		$index   = function_exists( 'erp7sync_index_inventory_bulk_callback' ) ? erp7sync_index_inventory_bulk_callback( $data ) : array( 'ok' => array(), 'err' => array() );
+		if ( function_exists( 'erp7sync_report_inventory_notes' ) ) {
+			erp7sync_report_inventory_notes( $data );
+		}
 
 		// Two queries for the whole chunk instead of eight per template; see
 		// erp7sync_prefetch_inventory_products().

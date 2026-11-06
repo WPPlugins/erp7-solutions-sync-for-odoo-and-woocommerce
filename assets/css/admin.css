@@ -4077,3 +4077,53 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 	float: none;
 	margin: 0;
 }
+
+/* Review prompt — the one ask, on the Dashboard under any service news. */
+.erp7sync-review-prompt {
+    position: relative;
+    display: block;
+    margin-bottom: 20px;
+}
+.erp7sync-review-prompt h2 {
+    margin: 0 0 6px;
+    font-size: 16px;
+}
+.erp7sync-review-prompt p {
+    margin: 0 0 14px;
+    color: #50575e;
+    max-width: 640px;
+}
+.erp7sync-review-prompt__actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 0;
+}
+/* 44px targets, as every control on these screens has. */
+.erp7sync-review-prompt__actions .button,
+.erp7sync-review-prompt__actions .button-link {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+}
+.erp7sync-review-prompt__actions .button-link {
+    color: #714B67;
+    background: none;
+    border: 0;
+    cursor: pointer;
+    padding: 0 10px;
+}
+.erp7sync-review-prompt__close {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 44px;
+    height: 44px;
+    background: none;
+    border: 0;
+    cursor: pointer;
+    color: #646970;
+    font-size: 20px;
+    line-height: 1;
+}

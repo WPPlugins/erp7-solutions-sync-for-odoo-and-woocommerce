@@ -624,6 +624,21 @@ class ERP7Sync_API {
 	 *
 	 * @return array|WP_Error Array of languages or WP_Error on failure.
 	 */
+	/**
+	 * Every country Odoo knows, through whichever backend this connection uses.
+	 *
+	 * @since 2.3.7
+	 *
+	 * @return array|WP_Error
+	 */
+	public function get_countries() {
+		$backend = $this->get_backend();
+		if ( ! method_exists( $backend, 'get_countries' ) ) {
+			return new WP_Error( 'unsupported', __( 'Odoo countries are not available on this connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		return $backend->get_countries();
+	}
+
 	public function get_languages() {
 		$backend = $this->get_backend();
 		if ( ! method_exists( $backend, 'get_languages' ) ) {

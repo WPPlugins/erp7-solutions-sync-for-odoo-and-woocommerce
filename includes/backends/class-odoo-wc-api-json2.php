@@ -33,6 +33,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	private $erp7sync_country_ids_by_code = array();
 
 	/**
+	 * A tick's existing contacts, looked up in one call: lowercase email =>
+	 * partner row, or false for an email this Odoo has no contact for.
+	 *
+	 * Null until the batch lookup has run, so a single customer synced on its
+	 * own still asks for itself rather than reading an empty map as "no match".
+	 *
+	 * @var array<string,array|false>|null
+	 */
+	private $erp7sync_batch_partner_by_email = null;
+
+	/**
+	 * A tick's child contacts by parent id: parent id => rows. An entry that
+	 * exists and is empty means "asked, and this parent has none" — which is
+	 * true of every customer created during the tick, and saves asking.
+	 *
+	 * @var array<int,array>
+	 */
+	private $erp7sync_batch_contacts_by_parent = array();
+
+	/**
 	 * Request-level Odoo product.category index: id => row.
 	 *
 	 * @var array<int,array>
@@ -1490,17 +1510,31 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			: null;
 		$vals['state_id'] = $state_id ? (int) $state_id : false;
 
-		$erp7sync_existing = $this->search_read(
-			'res.partner',
-			array(
-				array( 'parent_id', '=', (int) $parent_id ),
-				array( 'type', '=', $type ),
-			),
-			array( 'id', 'name', 'street', 'street2', 'city', 'zip', 'country_id', 'state_id' ),
-			50,
-			0,
-			'id desc'
-		);
+		// This parent's contacts came back with the tick's batch read,
+		// including the common answer "it has none" — true of every customer
+		// created during the tick, and what used to cost a call each to learn.
+		$erp7sync_existing = null;
+		if ( array_key_exists( (int) $parent_id, $this->erp7sync_batch_contacts_by_parent ) ) {
+			$erp7sync_existing = array();
+			foreach ( $this->erp7sync_batch_contacts_by_parent[ (int) $parent_id ] as $erp7sync_child ) {
+				if ( ( $erp7sync_child['type'] ?? '' ) === $type ) {
+					$erp7sync_existing[] = $erp7sync_child;
+				}
+			}
+		}
+		if ( null === $erp7sync_existing ) {
+			$erp7sync_existing = $this->search_read(
+				'res.partner',
+				array(
+					array( 'parent_id', '=', (int) $parent_id ),
+					array( 'type', '=', $type ),
+				),
+				array( 'id', 'name', 'street', 'street2', 'city', 'zip', 'country_id', 'state_id' ),
+				50,
+				0,
+				'id desc'
+			);
+		}
 		$erp7sync_existing = is_wp_error( $erp7sync_existing ) ? array() : (array) $erp7sync_existing;
 
 		if ( ! empty( $erp7sync_existing ) ) {
@@ -1643,7 +1677,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 
-		$existing_ids = $this->search_records( 'res.partner', $conditions, 1 );
+		// Answered already for the whole tick, when several customers go out
+		// together. Null means no batch ran — a single customer, or a batch
+		// call that failed — so ask for this one as before.
+		$existing_ids = null;
+		if ( is_array( $this->erp7sync_batch_partner_by_email ) ) {
+			$erp7sync_hit = $this->erp7sync_batch_partner_by_email[ strtolower( trim( $email ) ) ] ?? false;
+			$existing_ids = ( $erp7sync_hit && ! empty( $erp7sync_hit['id'] ) ) ? array( (int) $erp7sync_hit['id'] ) : array();
+		}
+		if ( null === $existing_ids ) {
+			$existing_ids = $this->search_records( 'res.partner', $conditions, 1 );
+		}
 		if ( is_wp_error( $existing_ids ) ) {
 			return $existing_ids;
 		}
@@ -1788,6 +1832,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( is_wp_error( $partner_id ) ) {
 				return $partner_id;
 			}
+
+			// A contact created a moment ago has no children, so the two
+			// lookups below have nothing to find. Recording that here is what
+			// takes a fresh tick of ten from fifty-two calls to thirty-two:
+			// the batch read above only covers customers Odoo already had.
+			$this->erp7sync_batch_contacts_by_parent[ (int) $partner_id ] = array();
 		}
 
 		// Sync default invoice and delivery (billing/shipping) contacts for this customer and get their Odoo IDs.
@@ -1874,6 +1924,121 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param array $customers Customer objects or IDs.
 	 * @return array|WP_Error
 	 */
+	/**
+	 * Read what a tick of customers needs from Odoo, in two calls.
+	 *
+	 * Asks which of these emails Odoo already has a contact for, and then what
+	 * child contacts those contacts already carry. Per customer those are one
+	 * search and two search_reads; for ten customers they are two calls here.
+	 *
+	 * Failure is not fatal and not cached: if either call fails the maps stay
+	 * empty and every customer falls back to asking for itself, which is what
+	 * the export did before this existed.
+	 *
+	 * @param array $customers WC_Customer objects or ids.
+	 * @return void
+	 */
+	private function erp7sync_prime_customer_batch( $customers ) {
+		$this->erp7sync_batch_partner_by_email  = null;
+		$this->erp7sync_batch_contacts_by_parent = array();
+
+		// Not worth a round trip for one customer: the per-customer path makes
+		// the same single call.
+		if ( ! is_array( $customers ) || count( $customers ) < 2 ) {
+			return;
+		}
+
+		$emails = array();
+		foreach ( $customers as $customer ) {
+			$email = '';
+			if ( is_a( $customer, 'WC_Customer' ) ) {
+				$email = (string) $customer->get_email();
+			} elseif ( is_numeric( $customer ) ) {
+				$user  = get_userdata( (int) $customer );
+				$email = $user ? (string) $user->user_email : '';
+			}
+			$email = trim( $email );
+			if ( '' !== $email ) {
+				$emails[ strtolower( $email ) ] = $email;
+			}
+		}
+		if ( empty( $emails ) ) {
+			return;
+		}
+
+		$conditions = array( array( 'email', 'in', array_values( $emails ) ) );
+
+		// The same company scoping the per-customer lookup applies, or the
+		// batch would answer a different question from the one it replaces and
+		// hand back a contact belonging to another company.
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$multi_company = get_option( '_erp7sync_is_multi_company' );
+			if ( 1 == $multi_company ) { // phpcs:ignore WordPress.PHP.StrictComparisons.LooseComparison -- option is stored as "1" or 1, as the per-customer path reads it.
+				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
+				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
+					$conditions[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
+				}
+			}
+		}
+
+		$rows = $this->search_read( 'res.partner', $conditions, array( 'id', 'name', 'email' ), 1000 );
+		if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
+			// Left null, so every customer asks for itself as before.
+			return;
+		}
+
+		$by_email = array();
+		$parents  = array();
+		foreach ( $rows as $row ) {
+			if ( empty( $row['email'] ) ) {
+				continue;
+			}
+			$key = strtolower( trim( (string) $row['email'] ) );
+			// Odoo can hold more than one contact for an address; the per-
+			// customer path takes the first, so this does too.
+			if ( ! isset( $by_email[ $key ] ) ) {
+				$by_email[ $key ] = $row;
+				$parents[]        = (int) $row['id'];
+			}
+		}
+		$this->erp7sync_batch_partner_by_email = $by_email;
+
+		if ( empty( $parents ) ) {
+			return;
+		}
+
+		$children = $this->search_read(
+			'res.partner',
+			array(
+				array( 'parent_id', 'in', $parents ),
+				array( 'type', 'in', array( 'invoice', 'delivery' ) ),
+			),
+			array( 'id', 'name', 'street', 'street2', 'city', 'zip', 'country_id', 'state_id', 'type', 'parent_id' ),
+			1000,
+			0,
+			'id desc'
+		);
+		if ( is_wp_error( $children ) || ! is_array( $children ) ) {
+			return;
+		}
+
+		// Every parent asked about gets an entry, so "no contacts" is an answer
+		// rather than a gap that sends the caller back to Odoo.
+		foreach ( $parents as $parent ) {
+			$this->erp7sync_batch_contacts_by_parent[ $parent ] = array();
+		}
+		foreach ( $children as $child ) {
+			$parent = isset( $child['parent_id'] ) ? $child['parent_id'] : null;
+			if ( is_array( $parent ) ) {
+				$parent = isset( $parent[0] ) ? (int) $parent[0] : 0;
+			}
+			$parent = (int) $parent;
+			if ( $parent > 0 ) {
+				$this->erp7sync_batch_contacts_by_parent[ $parent ][] = $child;
+			}
+		}
+	}
+
 	private function sync_customers_json2( $customers ) {
 		if ( empty( $customers ) || ! is_array( $customers ) ) {
 			return new WP_Error( 'invalid_customers', __( 'Customers must be provided as an array', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -1884,6 +2049,19 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'data'    => array(),
 			'errors'  => array(),
 		);
+
+		// One question for the whole tick instead of one per customer.
+		//
+		// A 1,035-customer export took 90 minutes, and the connector log showed
+		// why: 90 Odoo calls for every 10 customers, at 3.9 calls a second
+		// against an ODOO_MAX_RPS of 4. Pinned at the rate budget, the only
+		// thing that makes it faster is asking less — thirty of those ninety
+		// were the same two reads repeated ten times over.
+		//
+		// Reads only. A batched create fails as one record, and a create is
+		// never replayed here after a timeout, so batching writes is a separate
+		// change with its own thinking about partial failure.
+		$this->erp7sync_prime_customer_batch( $customers );
 
 		foreach ( $customers as $customer ) {
 			if ( is_numeric( $customer ) ) {
@@ -3210,10 +3388,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					// Tax is still 0, log warning with tax IDs from lines
 					foreach ( $order_lines_read as $line ) {
 						$line_tax_ids = isset( $line['tax_ids'] ) ? $line['tax_ids'] : ( isset( $line['tax_id'] ) ? array( $line['tax_id'] ) : array() );
-						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Line %d has tax_ids %s but tax amount is 0. Check if tax IDs are valid in Odoo.' ), 
-							$order_id, 
-							$line['id'],
-							implode( ', ', $line_tax_ids )
+						// A line with no tax ids and a line Odoo would not apply
+						// its ids to are different problems; say which this is.
+						$this->logger->warning( sprintf(
+							erp7sync_log_text( 'Order %1$d: %2$s' ),
+							$order_id,
+							erp7sync_zero_tax_line_notice( $line['id'], $line_tax_ids )
 						), 'api' );
 					}
 				}
@@ -3748,6 +3928,47 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param string $country_code ISO country code (e.g., 'IN', 'US').
 	 * @return int|false Country ID or false if not found.
 	 */
+	/**
+	 * Every country Odoo knows, keyed by code, cached for a day.
+	 *
+	 * Stored under the cache manager's own key so the Cache tab lists it beside
+	 * the other lookups and "Refresh" clears it. Filled from this connection
+	 * rather than through the cache manager's own refresh, because the caller
+	 * is already holding an authenticated backend and building a second one
+	 * would be a second connection to do the same work.
+	 *
+	 * A failed fetch is not cached: a timeout must be retried, not turned into
+	 * a standing answer that this Odoo has no countries at all.
+	 *
+	 * @since 2.3.7
+	 *
+	 * @return array|false Code => id, or false when the list could not be read.
+	 */
+	private function country_ids_by_code_cached() {
+		$cached = get_transient( ERP7Sync_Cache_Manager::CACHE_PREFIX . 'countries' );
+		$rows   = false;
+
+		if ( is_array( $cached ) ) {
+			$rows = $cached;
+		} else {
+			$rows = $this->get_countries();
+			if ( is_wp_error( $rows ) || ! is_array( $rows ) || empty( $rows ) ) {
+				return false;
+			}
+			set_transient( ERP7Sync_Cache_Manager::CACHE_PREFIX . 'countries', $rows, DAY_IN_SECONDS );
+		}
+
+		$map = array();
+		foreach ( (array) $rows as $row ) {
+			if ( ! is_array( $row ) || empty( $row['code'] ) || empty( $row['id'] ) ) {
+				continue;
+			}
+			$map[ strtoupper( (string) $row['code'] ) ] = absint( $row['id'] );
+		}
+
+		return $map;
+	}
+
 	private function get_country_id_by_code( $country_code ) {
 		if ( empty( $country_code ) || ! is_string( $country_code ) ) {
 			return false;
@@ -3765,7 +3986,26 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $this->erp7sync_country_ids_by_code[ $code ];
 		}
 
-		// Search for country by code in Odoo.
+		// The per-object cache above covers one tick. The export builds a new
+		// instance for every tick of ten, so on a 1,000-customer run that was
+		// still a hundred rounds of the same question — measured at two or
+		// three `search res.country` calls per tick, roughly three hundred
+		// calls asking something whose answer has not changed since 2011.
+		//
+		// The whole list is small and fixed, so it is fetched once and kept for
+		// a day under the cache manager's own key, which is what lets the Cache
+		// tab show and clear it.
+		$erp7sync_map = $this->country_ids_by_code_cached();
+		if ( is_array( $erp7sync_map ) && array_key_exists( $code, $erp7sync_map ) ) {
+			$this->erp7sync_country_ids_by_code[ $code ] = $erp7sync_map[ $code ];
+			return $erp7sync_map[ $code ];
+		}
+
+		// Not in the cached list. That is NOT taken as "Odoo has no such
+		// country": the merchant may have added it since, and believing the
+		// day-old list would write contacts with no country until it expired.
+		// So the code is searched for directly — one call, and only for a code
+		// the cached list does not already answer.
 		$conditions = array( array( 'code', '=', $code ) );
 		$country_ids = $this->search_records( 'res.country', $conditions, 1 );
 
@@ -6324,6 +6564,43 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 *
 	 * @return array|WP_Error Array of languages or WP_Error on failure.
 	 */
+	/**
+	 * Every country Odoo knows, as the cache manager stores a lookup.
+	 *
+	 * The limit is explicit and generous. search_read defaults to 100 and there
+	 * are roughly 250 countries, so taking the default would quietly return a
+	 * partial list — and a partial list cached for a day is worse than none,
+	 * because the countries missing from it would resolve to nothing all day
+	 * without any error to show for it.
+	 *
+	 * @since 2.3.7
+	 *
+	 * @return array|WP_Error Rows of id, code and name, or WP_Error.
+	 */
+	public function get_countries() {
+		$records = $this->search_read( 'res.country', array(), array( 'id', 'code', 'name' ), 500 );
+
+		if ( is_wp_error( $records ) ) {
+			return $records;
+		}
+
+		$items = array();
+		foreach ( (array) $records as $record ) {
+			$code = isset( $record['code'] ) ? strtoupper( trim( (string) $record['code'] ) ) : '';
+			$id   = isset( $record['id'] ) ? absint( $record['id'] ) : 0;
+			if ( '' === $code || 0 === $id ) {
+				continue;
+			}
+			$items[] = array(
+				'id'   => $id,
+				'code' => $code,
+				'name' => isset( $record['name'] ) ? sanitize_text_field( $record['name'] ) : $code,
+			);
+		}
+
+		return $items;
+	}
+
 	public function get_languages() {
 		$records = $this->search_read( 'res.lang', array( array( 'active', '=', true ) ), array( 'id', 'code', 'name' ), 100 );
 
