@@ -7488,27 +7488,72 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 
 			if ( ! is_wp_error( $attr_line_result ) && ! empty( $attr_line_result ) ) {
+				// One read for every line's values together, not one per line.
+				// A product with three attributes cost four calls here; Odoo
+				// Online throttles a busy import and answers 429, and each extra
+				// call is another chance for this step to be the one that loses —
+				// which is how a product ends up with no attributes at all.
 				$attribute_line_values = array();
+				$erp7sync_value_ids    = array();
 				foreach ( $attr_line_result as $attr_line ) {
-					if ( ! empty( $attr_line['value_ids'] ) ) {
-						$values = $this->call_method(
-							'product.attribute.value',
-							'read',
-							array(
-								array( $attr_line['value_ids'] ),
-								array( 'fields' => array( 'id', 'name', 'attribute_id' ) ),
-							),
-							array(),
-							$queue
-						);
-						if ( ! is_wp_error( $values ) && ! empty( $values ) ) {
-							$attribute_line_values = array_merge( $attribute_line_values, $values );
+					if ( empty( $attr_line['value_ids'] ) || ! is_array( $attr_line['value_ids'] ) ) {
+						continue;
+					}
+					foreach ( $attr_line['value_ids'] as $erp7sync_value_id ) {
+						$erp7sync_value_id = absint( is_array( $erp7sync_value_id ) ? ( $erp7sync_value_id[0] ?? 0 ) : $erp7sync_value_id );
+						if ( $erp7sync_value_id > 0 ) {
+							$erp7sync_value_ids[ $erp7sync_value_id ] = true;
 						}
+					}
+				}
+				// array_keys() rather than array_unique(): a gapped list encodes
+				// as a JSON object and Odoo refuses it as a falsy id.
+				$erp7sync_value_ids = array_keys( $erp7sync_value_ids );
+
+				if ( ! empty( $erp7sync_value_ids ) ) {
+					$values = $this->call_method(
+						'product.attribute.value',
+						'read',
+						array(
+							array( $erp7sync_value_ids ),
+							array( 'fields' => array( 'id', 'name', 'attribute_id' ) ),
+						),
+						array(),
+						$queue
+					);
+					if ( ! is_wp_error( $values ) && ! empty( $values ) ) {
+						$attribute_line_values = $values;
+					} else {
+						$this->logger->warning(
+							sprintf(
+								erp7sync_log_text( 'Template %1$d: could not read the %2$d value(s) of its attribute lines (%3$s). Its options will be rebuilt from the variants.' ),
+								$template_id,
+								count( $erp7sync_value_ids ),
+								is_wp_error( $values ) ? $values->get_error_message() : erp7sync_log_text( 'Odoo returned no rows' )
+							),
+							'api'
+						);
 					}
 				}
 				$product_template['attribute_line_values'] = $attribute_line_values;
 				// Use expanded attribute lines so downstream variation builder has attribute_id/value_ids.
 				$product_template['attribute_line_ids'] = $attr_line_result;
+			} else {
+				// Leaving this silent cost a customer weeks: the lines stay as bare
+				// ids, the importer finds no options to put on the parent, and the
+				// product arrives as a variable product whose variations cannot be
+				// chosen — with nothing in the log to say why. The importer rebuilds
+				// the options from the variants now, but the failed read is still
+				// what a support request needs to see.
+				$this->logger->warning(
+					sprintf(
+						erp7sync_log_text( 'Template %1$d: could not expand its %2$d attribute line(s) (%3$s). Its options will be rebuilt from the variants.' ),
+						$template_id,
+						is_array( $product_template['attribute_line_ids'] ) ? count( $product_template['attribute_line_ids'] ) : 0,
+						is_wp_error( $attr_line_result ) ? $attr_line_result->get_error_message() : erp7sync_log_text( 'Odoo returned no rows' )
+					),
+					'api'
+				);
 			}
 		}
 

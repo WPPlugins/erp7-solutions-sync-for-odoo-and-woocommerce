@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.7
+Stable tag: 2.3.8
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -173,6 +173,12 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 6. Odoo sync defaults: company, warehouse and price list — company, warehouse, price list, journals and tax, chosen from your own Odoo
 
 == Changelog ==
+
+= 2.3.8 =
+* Fixed - Variable products import with variations the shopper can actually choose, on Odoo 19 and newer. A product arrived as a variable product with its variations underneath, but the parent had no attribute on it at all, so every variation read as "Any Size" and nothing could be put in the basket — which looks from the catalogue like the variations were never created. Odoo returns a template's attribute lines as a list of ids and nothing more, and the import expands them with a second call; when that call was refused, answered with nothing, or — on a busy store Odoo is rate-limiting — answered "Too Many Requests", every option was dropped and the parent was saved without any. The import now rebuilds the attributes from the variants themselves, which carry the same values and were already being read, so the parent gets its attribute and each variation keeps its own value. A product already imported in the broken shape is repaired the next time the import actually writes it — which, on a store with "Update existing products" switched off, or when nothing about the product has changed in Odoo since the last run, does not happen on its own; deleting the product and importing it again does. Products that imported correctly are unchanged, and no connector update is needed
+* Fixed - Importing a variable product asks Odoo for its attribute values once instead of once per attribute. A product with three attributes made four calls where one would do, and on a store Odoo is already answering "Too Many Requests" every extra call is another that can be refused — which is how a product lost its attributes altogether. The values for every attribute line are now read together. Nothing about what is imported has changed, and no connector update is needed
+* Fixed - Variable products import with their variations on the free plan. Working out which value each variation carries needs one lookup in Odoo, and the plugin asked for it with a search the service classes as a paid catalogue read, so a free store was refused with "an active plan is required" and every variation arrived with nothing selected. The lookup now reads the records by the ids it already has, which is the same records in one call and is allowed on every plan. Stores on a paid plan were never refused and are unchanged
+* Fixed - The log says when Odoo would not answer for a product's attributes. The call that expands a template's attribute lines could fail without writing a single line to the sync log, so a store whose Odoo refuses that read saw variations that could not be chosen and had nothing to go on. The failure is now recorded as a warning naming the product, at the default logging level
 
 = 2.3.7 =
 * Fixed - The free plan's monthly allowance is quoted from the service instead of always being printed as ten. Ten screens said it in so many words — the upgrade banner above the settings tabs, the banner on the WordPress dashboard, the upgrade card on the plugin's Dashboard, the upgrade sidebar, the Free plan card and the Free-vs-Pro comparison on the Features tab, the usage block, the Upgrade to Pro card, the monthly-limit notice and the "limit reached" dialog all read "10 orders, 10 products and 10 customers" whatever the service was actually allowing, so a store given a larger allowance was told it had ten, and a store given a smaller one was promised ten it did not have. Each screen now names the allowance the service last reported, per sync type, and a store that has never had an answer is told the free plan has a monthly allowance rather than being quoted a number nobody has given it. The counters beside those sentences were always the service's own figures and are unchanged, and no connector update is needed: the allowance has always travelled with them.

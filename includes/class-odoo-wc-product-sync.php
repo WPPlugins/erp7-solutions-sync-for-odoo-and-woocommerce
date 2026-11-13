@@ -2334,11 +2334,19 @@ class ERP7Sync_Product_Sync {
 		$template_value_map = array(); // product.template.attribute.value id => ['name' => ..., 'attribute_id' => int, 'product_attribute_value_id' => int].
 		if ( ! empty( $template_value_ids ) ) {
 			$api = new ERP7Sync_API();
-			$template_values = $api->search_read(
+			// read(), not search_read(): the ids are already known, so searching
+			// for them asks a question we have the answer to. It also matters on
+			// the free plan — the service classes an id-less bulk search over a
+			// product model as a paid catalogue read and refuses it with 403,
+			// which left every variation on a free store unable to be chosen.
+			// Reading named ids is the same records, one call, and allowed.
+			$template_values = $api->call_method(
 				'product.template.attribute.value',
-				array( array( 'id', 'in', $template_value_ids ) ),
-				array( 'id', 'name', 'product_attribute_value_id', 'attribute_id' ),
-				count( $template_value_ids )
+				'read',
+				array(
+					array( $template_value_ids ),
+					array( 'fields' => array( 'id', 'name', 'product_attribute_value_id', 'attribute_id' ) ),
+				)
 			);
 
 			if ( ! is_wp_error( $template_values ) && ! empty( $template_values ) && is_array( $template_values ) ) {
@@ -2351,11 +2359,18 @@ class ERP7Sync_Product_Sync {
 					$attribute_id = isset( $template_val['attribute_id'] )
 						? ( is_array( $template_val['attribute_id'] ) ? absint( $template_val['attribute_id'][0] ) : absint( $template_val['attribute_id'] ) )
 						: 0;
+					// attribute_id is a many2one, so the read already carries the
+					// attribute's own name beside its id. It is the only place the
+					// name appears when the parent's lines were never expanded.
+					$attribute_name = ( isset( $template_val['attribute_id'] ) && is_array( $template_val['attribute_id'] ) && isset( $template_val['attribute_id'][1] ) )
+						? sanitize_text_field( (string) $template_val['attribute_id'][1] )
+						: '';
 
 					if ( $template_id && $template_name ) {
 						$template_value_map[ $template_id ] = array(
 							'name' => $template_name,
 							'attribute_id' => $attribute_id,
+							'attribute_name' => $attribute_name,
 							'product_attribute_value_id' => $product_attr_value_id,
 							'slug' => sanitize_title( $template_name ),
 						);
@@ -2364,6 +2379,91 @@ class ERP7Sync_Product_Sync {
 			} else {
 				$this->logger->warning(
 					sprintf( erp7sync_log_text( 'Failed to fetch product.template.attribute.value records for %d IDs' ), count( $template_value_ids ) ),
+					'product-import'
+				);
+			}
+		}
+
+		// The parent's attribute lines are expanded by the import before they get
+		// here: product.template.attribute_line_ids is a one2many, so a read
+		// returns bare ids, and ERP7Sync_API_JSON2 reads the lines and their
+		// values to attach attribute_line_values. When that expansion did not
+		// happen — a refused read, an Odoo that answered with nothing — the lines
+		// are still bare ids and there are no values, so every line below finds
+		// no options and is skipped. The parent then gets no attributes at all
+		// and the variations under it cannot be chosen in the shop.
+		//
+		// The fallback near the top of this method covers the same gap from
+		// variants[*].attributes, which only the XML-RPC payload carries; on
+		// JSON-2 it never finds anything. What a JSON-2 variant does carry is
+		// product_template_attribute_value_ids, just read above into
+		// $template_value_map — and those rows name both the attribute and the
+		// value, which is everything a line needs.
+		$erp7sync_lines_are_expanded = false;
+		if ( ! empty( $product_data['attribute_line_ids'] ) && is_array( $product_data['attribute_line_ids'] ) ) {
+			$erp7sync_first_line = reset( $product_data['attribute_line_ids'] );
+			$erp7sync_lines_are_expanded = is_array( $erp7sync_first_line )
+				&& isset( $erp7sync_first_line['attribute_id'] )
+				&& isset( $erp7sync_first_line['value_ids'] );
+		}
+
+		if ( ( ! $erp7sync_lines_are_expanded || empty( $attr_value_map ) ) && ! empty( $template_value_map ) ) {
+			$erp7sync_rebuilt = array(); // Odoo attribute id => ['name' => ..., 'values' => [value id => name]].
+			foreach ( $template_value_map as $erp7sync_tpl_value_id => $erp7sync_tpl_value ) {
+				$erp7sync_attr_id   = absint( $erp7sync_tpl_value['attribute_id'] );
+				$erp7sync_attr_name = isset( $erp7sync_tpl_value['attribute_name'] ) ? (string) $erp7sync_tpl_value['attribute_name'] : '';
+				$erp7sync_value_name = isset( $erp7sync_tpl_value['name'] ) ? (string) $erp7sync_tpl_value['name'] : '';
+				// The value is keyed by its product.attribute.value id, because
+				// that is what an expanded line lists and what the variation loop
+				// looks values up by. An Odoo that did not return it leaves the
+				// template value's own id, which names the same option.
+				$erp7sync_value_id = absint( $erp7sync_tpl_value['product_attribute_value_id'] );
+				if ( $erp7sync_value_id <= 0 ) {
+					$erp7sync_value_id = absint( $erp7sync_tpl_value_id );
+				}
+
+				if ( $erp7sync_attr_id <= 0 || '' === $erp7sync_attr_name || $erp7sync_value_id <= 0 || '' === $erp7sync_value_name ) {
+					continue;
+				}
+
+				if ( ! isset( $erp7sync_rebuilt[ $erp7sync_attr_id ] ) ) {
+					$erp7sync_rebuilt[ $erp7sync_attr_id ] = array(
+						'name'   => $erp7sync_attr_name,
+						'values' => array(),
+					);
+				}
+				$erp7sync_rebuilt[ $erp7sync_attr_id ]['values'][ $erp7sync_value_id ] = $erp7sync_value_name;
+			}
+
+			if ( ! empty( $erp7sync_rebuilt ) ) {
+				$erp7sync_new_lines = array();
+				foreach ( $erp7sync_rebuilt as $erp7sync_attr_id => $erp7sync_info ) {
+					$erp7sync_new_lines[] = array(
+						'attribute_id' => array( $erp7sync_attr_id, $erp7sync_info['name'] ),
+						'value_ids'    => array_keys( $erp7sync_info['values'] ),
+					);
+					foreach ( $erp7sync_info['values'] as $erp7sync_value_id => $erp7sync_value_name ) {
+						// Anything Odoo did expand wins: this only fills the gaps.
+						if ( isset( $attr_value_map[ $erp7sync_value_id ] ) ) {
+							continue;
+						}
+						$attr_value_map[ $erp7sync_value_id ] = array(
+							'name'         => $erp7sync_value_name,
+							'attribute_id' => $erp7sync_attr_id,
+							'slug'         => sanitize_title( $erp7sync_value_name ),
+						);
+					}
+				}
+
+				$product_data['attribute_line_ids'] = $erp7sync_new_lines;
+				$this->logger->info(
+					sprintf(
+						erp7sync_log_text( 'Parent %1$d: Odoo sent %2$d attribute line(s) unexpanded, so they were rebuilt from the variants — %3$d attribute(s) from %4$d value(s).' ),
+						$product_id,
+						count( $erp7sync_new_lines ),
+						count( $erp7sync_rebuilt ),
+						count( $template_value_map )
+					),
 					'product-import'
 				);
 			}
