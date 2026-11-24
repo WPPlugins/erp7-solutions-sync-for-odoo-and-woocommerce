@@ -481,6 +481,36 @@
 	color: var(--e7s-ok);
 }
 
+/* Why the free plan is still being offered to a store that syncs without
+   limits: the grant, above the cards that would otherwise contradict it. */
+.erp7sync-comp-note {
+	display: flex;
+	align-items: flex-start;
+	gap: 10px;
+	margin: 0 0 20px;
+	padding: 14px 16px;
+	background: #eef7f0;
+	border: 1px solid #b7dcc0;
+	border-left: 4px solid #2a8a43;
+	border-radius: 10px;
+}
+
+.erp7sync-comp-note .dashicons {
+	color: #2a8a43;
+	flex: 0 0 auto;
+}
+
+.erp7sync-comp-note strong {
+	display: block;
+	font-size: 14px;
+}
+
+.erp7sync-comp-note p {
+	margin: 4px 0 0;
+	font-size: 13px;
+	color: var(--e7s-muted);
+}
+
 /* ---- Comparison table ---- */
 .erp7sync-compare-wrap {
 	overflow-x: auto;

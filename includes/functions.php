@@ -504,7 +504,7 @@ function erp7sync_run_api_queue_dispatcher_now() {
  * REST routes schema version. Bump when webhook paths change so sites auto-flush rewrites once.
  */
 if ( ! defined( 'ERP7SYNC_REST_ROUTES_VERSION' ) ) {
-	define( 'ERP7SYNC_REST_ROUTES_VERSION', 4 );
+	define( 'ERP7SYNC_REST_ROUTES_VERSION', 5 );
 }
 
 /**
@@ -547,6 +547,35 @@ function erp7sync_register_rest_routes() {
 	register_rest_route( 'odoo-connector/v1', '/order-sync-callback', $post_route );
 	register_rest_route( 'odoo-connector/v1', '/webhook', $get_route );
 	register_rest_route( 'odoo-connector/v1', '/webhook', $post_route );
+
+	// Real-time stock pushed in from the merchant's own Odoo. A route of its
+	// own: the callback above is built around matching a job_id to an API queue
+	// row and soft-acknowledges anything it cannot find, and a pushed event has
+	// no queue row. Same shared secret, checked the same way, before any work.
+	$erp7sync_stock_push_file = ERP7SYNC_PLUGIN_DIR . 'includes/functions-stock-push.php';
+	if ( ! function_exists( 'erp7sync_handle_stock_push' ) && file_exists( $erp7sync_stock_push_file ) ) {
+		require_once $erp7sync_stock_push_file;
+	}
+	if ( function_exists( 'erp7sync_handle_stock_push' ) ) {
+		register_rest_route(
+			'odoo-connector/v1',
+			'/stock-push',
+			array(
+				'methods'             => 'GET',
+				'permission_callback' => '__return_true',
+				'callback'            => 'erp7sync_rest_stock_push_health',
+			)
+		);
+		register_rest_route(
+			'odoo-connector/v1',
+			'/stock-push',
+			array(
+				'methods'             => 'POST',
+				'permission_callback' => '__return_true',
+				'callback'            => 'erp7sync_handle_stock_push',
+			)
+		);
+	}
 
 	// Support: the connector's admin asks the store for its own logs and
 	// environment, instead of a week of emails asking the merchant for them.
@@ -1267,6 +1296,12 @@ function erp7sync_load_files() {
 	$core = array(
 		'helpers.php',
 		'field-mapping.php',
+		// Function definitions only, and needed from three different kinds of
+		// request: the REST route that receives a push, the admin-ajax handler
+		// behind the button, and the settings screen that reads the switch.
+		// rest_api_init does not fire on admin-ajax, so loading it with the
+		// route alone left the button calling a function that was not there.
+		'functions-stock-push.php',
 		'class-odoo-wc-logger.php',
 		'class-odoo-wc-api-queue.php',
 		'class-odoo-wc-api-base.php',

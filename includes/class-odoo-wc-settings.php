@@ -479,6 +479,7 @@ class ERP7Sync_Settings {
 		register_setting( 'erp7sync_order_settings', 'erp7sync_order_import_end_date', array( $this, 'sanitize_date' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_update_price', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_categories', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_extra_category_field', 'sanitize_key' );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_attributes', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_stock_update_frequency', array( $this, 'sanitize_cron_interval' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_price_update_frequency', array( $this, 'sanitize_cron_interval' ) );
@@ -491,6 +492,7 @@ class ERP7Sync_Settings {
 
 		// Customer Settings (Export to Odoo).
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_export_enabled', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_match_by_phone', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_export_roles', array( $this, 'sanitize_array' ) );
 
 		// Order Settings (Export to Odoo).
@@ -822,16 +824,29 @@ class ERP7Sync_Settings {
 				// working tabs as a status pill: it doubles as the answer to
 				// "what plan am I on?", which the tab label never gave.
 				$erp7sync_on_free = function_exists( 'erp7sync_has_active_subscription' ) && ! erp7sync_has_active_subscription();
+				// Granted access reads as paid everywhere, which is correct — but
+				// "Pro plan active" on a store that never subscribed, with nothing
+				// saying it ends, is how a free month quietly becomes a surprise.
+				$erp7sync_comp_until = function_exists( 'erp7sync_comp_access_until' ) ? erp7sync_comp_access_until() : 0;
+				$erp7sync_pill_title = $erp7sync_comp_until > 0
+					/* translators: %s: the date the granted free access ends */
+					? sprintf( __( 'Free access until %s. Subscribe before then to keep the paid features.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), erp7sync_comp_access_date( $erp7sync_comp_until ) )
+					: '';
 				?>
 				<a href="<?php echo esc_url( erp7sync_admin_tab_url( 'features' ) ); ?>"
-				   class="erp7sync-plan-pill <?php echo $erp7sync_on_free ? 'is-upgrade' : 'is-active'; ?> <?php echo 'features' === $active_tab ? 'is-current' : ''; ?>">
+				   class="erp7sync-plan-pill <?php echo $erp7sync_on_free ? 'is-upgrade' : 'is-active'; ?> <?php echo 'features' === $active_tab ? 'is-current' : ''; ?>"
+				   <?php echo '' !== $erp7sync_pill_title ? 'title="' . esc_attr( $erp7sync_pill_title ) . '"' : ''; ?>>
 					<span class="erp7sync-plan-pill__star" aria-hidden="true">&#9733;</span>
 					<?php
-					echo esc_html(
-						$erp7sync_on_free
-							? __( 'Upgrade', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
-							: __( 'Pro plan active', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
-					);
+					if ( $erp7sync_comp_until > 0 ) {
+						echo esc_html__( 'Free access', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					} else {
+						echo esc_html(
+							$erp7sync_on_free
+								? __( 'Upgrade', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+								: __( 'Pro plan active', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+						);
+					}
 					?>
 				</a>
 			</nav>
@@ -1583,6 +1598,39 @@ class ERP7Sync_Settings {
 		$subscription_started_display   = $has_subscription ? $erp7sync_format_sub_date( $subscription['created_at'] ?? $subscription['createdAt'] ?? '' ) : '';
 		$subscription_next_bill_display = $has_subscription ? $erp7sync_format_sub_date( $subscription['next_payment_date'] ?? '' ) : '';
 		$subscription_end_display       = $has_subscription ? $erp7sync_format_sub_date( $subscription['end_date'] ?? '' ) : '';
+		// A granted store has no subscription row, so the cards below offer it the
+		// free plan while everything it syncs is unlimited. Say what is actually
+		// going on, above the cards, rather than leaving the two to contradict
+		// each other.
+		$erp7sync_pricing_comp = function_exists( 'erp7sync_comp_access_until' ) ? erp7sync_comp_access_until() : 0;
+		if ( $erp7sync_pricing_comp > 0 ) :
+			$erp7sync_pricing_comp_days = erp7sync_comp_access_days_left( $erp7sync_pricing_comp );
+			?>
+			<div class="erp7sync-comp-note">
+				<span class="dashicons dashicons-clock" aria-hidden="true"></span>
+				<div>
+					<strong>
+						<?php
+						printf(
+							/* translators: %s: the date the granted free access ends */
+							esc_html__( 'Free access until %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							esc_html( erp7sync_comp_access_date( $erp7sync_pricing_comp ) )
+						);
+						?>
+					</strong>
+					<p>
+						<?php
+						printf(
+							/* translators: %d: whole days of free access left */
+							esc_html( _n( 'Support granted this store every paid feature for %d more day. Subscribe before it ends to keep them — until then there is nothing to pay.', 'Support granted this store every paid feature for %d more days. Subscribe before it ends to keep them — until then there is nothing to pay.', $erp7sync_pricing_comp_days, 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+							(int) $erp7sync_pricing_comp_days
+						);
+						?>
+					</p>
+				</div>
+			</div>
+			<?php
+		endif;
 		?>
 		<div class="erp7sync-plan-cards<?php echo $has_active_subscription ? ' erp7sync-plan-cards--single' : ''; ?>">
 			<?php if ( ! $has_active_subscription ) : ?>
@@ -2111,11 +2159,22 @@ class ERP7Sync_Settings {
 		$usage = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
 
 		if ( ( is_array( $usage ) && ! empty( $usage['unlimited'] ) ) || ( null === $usage && $has_active_subscription ) ) {
+			$erp7sync_um_comp = function_exists( 'erp7sync_comp_access_until' ) ? erp7sync_comp_access_until( is_array( $usage ) ? $usage : null ) : 0;
 			?>
 			<div class="erp7sync-usage">
 				<span class="erp7sync-usage__unlimited">
 					<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
-					<?php esc_html_e( 'Unlimited syncs included with your plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					<?php
+					if ( $erp7sync_um_comp > 0 ) {
+						printf(
+							/* translators: %s: the date the granted free access ends */
+							esc_html__( 'Unlimited syncs until %s, granted by support', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+							esc_html( erp7sync_comp_access_date( $erp7sync_um_comp ) )
+						);
+					} else {
+						esc_html_e( 'Unlimited syncs included with your plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					}
+					?>
 				</span>
 			</div>
 			<?php
@@ -3295,6 +3354,12 @@ class ERP7Sync_Settings {
 				'key' => 'erp7sync_product_import_update_stocks',
 				'default' => 'no',
 			),
+			// Off until a merchant asks for it, so an upgraded store behaves
+			// exactly as it did: stock keeps arriving on the schedule.
+			'realtime_stock_enabled' => array(
+				'key' => 'erp7sync_realtime_stock_enabled',
+				'default' => 'no',
+			),
 			'product_import_update_price' => array(
 				'key' => 'erp7sync_product_import_update_price',
 				'default' => 'no',
@@ -3302,6 +3367,13 @@ class ERP7Sync_Settings {
 			'product_import_categories' => array(
 				'key' => 'erp7sync_product_import_categories',
 				'default' => 'no',
+			),
+			// The many2many on product.template holding a product's other Odoo
+			// categories. Empty by default: it is not a standard Odoo field, so
+			// a store that has not got one must ask for nothing.
+			'product_import_extra_category_field' => array(
+				'key' => 'erp7sync_product_import_extra_category_field',
+				'default' => '',
 			),
 			'product_import_attributes_as' => array(
 				'key' => 'erp7sync_product_import_attributes_as',
@@ -3346,6 +3418,13 @@ class ERP7Sync_Settings {
 			// Customer settings.
 			'customer_export_enabled' => array(
 				'key' => 'erp7sync_customer_export_enabled',
+				'default' => 'no',
+			),
+			// Finding a customer in Odoo by the number they ordered with, when
+			// their email matches nobody. Off by default: a number is a weaker
+			// identifier than an address, so no store gets it without asking.
+			'customer_match_by_phone' => array(
+				'key' => 'erp7sync_customer_match_by_phone',
 				'default' => 'no',
 			),
 			'customer_export_roles' => array(

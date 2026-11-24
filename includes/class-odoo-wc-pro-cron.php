@@ -94,6 +94,25 @@ class ERP7Sync_Pro_Cron {
 			return;
 		}
 
+		// wp_schedule_event() refuses a schedule WordPress does not know and
+		// returns false, which left the hook with no next run at all — the sync
+		// simply stopped, with nothing to say so. Every interval here used to
+		// come from a dropdown, so nobody met it; a value can also arrive in a
+		// settings file moved from another store, or from a schedule a plugin
+		// registered and later removed. Falling back keeps the sync running.
+		if ( ! array_key_exists( $interval, wp_get_schedules() ) ) {
+			$this->logger->warning(
+				sprintf(
+					/* translators: %1$s: cron hook, %2$s: the unknown schedule name */
+					erp7sync_log_text( '%1$s: WordPress has no schedule called "%2$s", so it was scheduled hourly instead. Choose a sync frequency again on the settings screen.' ),
+					$hook,
+					$interval
+				),
+				'cron'
+			);
+			$interval = 'hourly';
+		}
+
 		$erp7sync_next = wp_next_scheduled( $hook );
 		if ( $erp7sync_next ) {
 			$erp7sync_event = wp_get_scheduled_event( $hook );
@@ -231,6 +250,17 @@ class ERP7Sync_Pro_Cron {
 	 * @param string $busy Flow that blocked it, for the log.
 	 * @return void
 	 */
+	/**
+	 * Note on level: these messages are warnings, not info.
+	 *
+	 * A plain info row does not reach the database unless the store has turned
+	 * log level up to debug — only success, activity, warning, failed and error
+	 * persist at the default level. Every "this run did not happen" message in
+	 * this file used to be info, so the whole class of them was invisible to the
+	 * merchant who needed them, and a store could watch an hourly cron fire all
+	 * day against an empty log. A scheduled run declining to run is exactly the
+	 * kind of thing the default level exists to show.
+	 */
 	private function defer_run( $hook, $busy ) {
 		// Skip, unless a store asks for the catch-up.
 		//
@@ -244,7 +274,7 @@ class ERP7Sync_Pro_Cron {
 		// store that is busy at its daily slot imports nothing until tomorrow.
 		// Stores that would rather have the catch-up can switch it back on.
 		if ( ! (bool) apply_filters( 'erp7sync_defer_blocked_runs', false, $hook, $busy ) ) {
-			$this->logger->info(
+			$this->logger->warning(
 				sprintf( erp7sync_log_text( '%1$s skipped: %2$s is still running. It will run again at its next scheduled time.' ), $hook, $busy ),
 				'cron'
 			);
@@ -360,13 +390,18 @@ class ERP7Sync_Pro_Cron {
 			return;
 		}
 
-		// Only the realtime flows the dispatcher does not finalise. 'export'
-		// finalises above; inventory runs on the background processor, and a
-		// product sync on the product_import queue (checked below).
+		// Every kind of run, including one whose type says nothing at all. The
+		// type used to decide whether to look here, which meant an export - or a
+		// flag left behind with no type - was never reconciled: the option stayed
+		// true and silenced every scheduled inventory and price sync from then
+		// on, with nothing on any screen saying why. A store watched its stock
+		// stop following Odoo for five hours that way.
+		//
+		// What keeps a LIVE run safe was never the type. It is the two checks
+		// below - rows still moving on the run's own queue, and the idle state
+		// having to hold across two passes a grace period apart - and both of
+		// those apply whatever kind of run this is.
 		$erp7sync_type = (string) get_option( 'erp7sync_realtime_sync_type', '' );
-		if ( ! in_array( $erp7sync_type, array( 'inventory', 'products', 'media' ), true ) ) {
-			return;
-		}
 		// Most realtime runs go through the API queue — every product sync and the
 		// Import Inventories/Prices button — and never touch the background
 		// processor, which therefore reads idle from their first second. Asking it
@@ -2505,7 +2540,11 @@ class ERP7Sync_Pro_Cron {
 		// Same exclusion the manual import applies: a scheduled run that ignored
 		// it would undo, every hour, exactly what the merchant excluded.
 		$conditions = array_merge( $conditions, erp7sync_product_import_exclude_conditions() );
-		
+		// And the same for the ready field. This one matters most here: a
+		// scheduled run is the one nobody is watching, so a product the
+		// merchant is still finishing would appear on the shop overnight.
+		$conditions = array_merge( $conditions, erp7sync_product_import_include_conditions() );
+
 		$this->logger->info( erp7sync_log_text( 'Fetching product template IDs from Odoo (saleable and active templates only)' ), 'cron' );
 		// Batch size is the Odoo read page, not a cap on what may be queued: the
 		// catalogue arrives a page at a time so memory stays flat on a large one.
@@ -2813,7 +2852,7 @@ class ERP7Sync_Pro_Cron {
 
 		// Check if process is already running.
 		if ( get_option( 'erp7sync_realtime_sync_running', false ) ) {
-			$this->logger->info( erp7sync_log_text( 'Inventory/Price sync skipped - real-time sync already running' ), 'cron' );
+			$this->logger->warning( erp7sync_log_text( 'Inventory/Price sync skipped - real-time sync already running' ), 'cron' );
 			return;
 		}
 		// The flag alone let an hourly run start on top of the last one's batches —
@@ -2821,7 +2860,7 @@ class ERP7Sync_Pro_Cron {
 		// queued mean the previous run is not finished.
 		$erp7sync_batches_left = erp7sync_background_batches_pending( 'odoo_wc_realtime_sync' );
 		if ( $erp7sync_batches_left > 0 ) {
-			$this->logger->info( sprintf( erp7sync_log_text( 'Inventory/Price sync skipped - the previous run still has %d batch(es) queued' ), $erp7sync_batches_left ), 'cron' );
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Inventory/Price sync skipped - the previous run still has %d batch(es) queued' ), $erp7sync_batches_left ), 'cron' );
 			return;
 		}
 
@@ -2833,7 +2872,7 @@ class ERP7Sync_Pro_Cron {
 
 		// If neither sync is enabled, skip
 		if ( ! $sync_inventory && ! $sync_price ) {
-			$this->logger->info( erp7sync_log_text( 'Scheduled inventory/price sync skipped - both "Enable Stock Sync" and "Enable Price Sync" are disabled' ), 'cron' );
+			$this->logger->warning( erp7sync_log_text( 'Scheduled inventory/price sync skipped - both "Enable Stock Sync" and "Enable Price Sync" are disabled' ), 'cron' );
 			return;
 		}
 
@@ -2990,19 +3029,55 @@ class ERP7Sync_Pro_Cron {
 			}
 		}
 
+		// Each of the three refusals below says which one it was.
+		//
+		// They used to return in silence, and everything PAST them logs — both
+		// "skipped" branches and the deferral above. So a store in one of these
+		// cases saw the WP-Cron event firing hourly, a passing health check, and
+		// not one line in the sync log. Reported by a store that proved the cron
+		// was running, the licence active and the warehouse saved before anyone
+		// thought to check the second switch. A scheduled job that declines to
+		// run and will not say why costs more support time than the fault does.
+		//
+		// The logger suppresses a message it wrote recently, so an hourly store
+		// gets one line per reason, not one per tick.
 		if ( function_exists( 'erp7sync_can_use_feature' ) && ! erp7sync_can_use_feature( 'inventory' ) ) {
-			return; // Plan inactive: skip instead of spamming the service with denied requests.
+			// Plan inactive: skip instead of spamming the service with denied requests.
+			$this->logger->warning(
+				erp7sync_log_text( 'Scheduled stock sync skipped: the current plan does not include inventory sync.' ),
+				'cron'
+			);
+			return;
 		}
 		$pro_active = ( defined( 'ERP7SYNC_PRO_ACTIVE' ) && ERP7SYNC_PRO_ACTIVE )
 			|| ( function_exists( 'erp7sync_is_pro_active' ) && erp7sync_is_pro_active() );
 		if ( ! $pro_active ) {
+			$this->logger->warning(
+				erp7sync_log_text( 'Scheduled stock sync skipped: the Pro add-on is not active on this site.' ),
+				'cron'
+			);
 			return;
 		}
 
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$inventory_master = ( $unified_settings['inventory_sync_enabled'] ?? 'yes' ) === 'yes';
 		$stock_sync_on = ( $unified_settings['product_import_update_stocks'] ?? 'no' ) === 'yes';
-		if ( ! $inventory_master || ! $stock_sync_on ) {
+		if ( ! $inventory_master ) {
+			$this->logger->warning(
+				erp7sync_log_text( 'Scheduled stock sync skipped: "Enable Inventory Sync" is off on Products -> Inventory.' ),
+				'cron'
+			);
+			return;
+		}
+		if ( ! $stock_sync_on ) {
+			// Named separately from the master switch on purpose. These are two
+			// controls one line apart on the same screen, and a merchant who has
+			// turned the master on reads "inventory sync is enabled" and stops
+			// looking. Saying which one is off is the whole value of the line.
+			$this->logger->warning(
+				erp7sync_log_text( 'Scheduled stock sync skipped: "Enable Stock Sync" is off on Products -> Inventory. "Enable Inventory Sync" alone is not enough.' ),
+				'cron'
+			);
 			return;
 		}
 		$this->sync_inventory_and_price();
@@ -3013,19 +3088,40 @@ class ERP7Sync_Pro_Cron {
 	 * Sync price from Odoo (backward compatibility - calls unified sync).
 	 */
 	public function sync_price() {
+		// Same reasoning as sync_stock() above: a refusal names itself.
 		if ( function_exists( 'erp7sync_can_use_feature' ) && ! erp7sync_can_use_feature( 'inventory' ) ) {
-			return; // Plan inactive: skip instead of spamming the service with denied requests.
+			// Plan inactive: skip instead of spamming the service with denied requests.
+			$this->logger->warning(
+				erp7sync_log_text( 'Scheduled price sync skipped: the current plan does not include inventory sync.' ),
+				'cron'
+			);
+			return;
 		}
 		$pro_active = ( defined( 'ERP7SYNC_PRO_ACTIVE' ) && ERP7SYNC_PRO_ACTIVE )
 			|| ( function_exists( 'erp7sync_is_pro_active' ) && erp7sync_is_pro_active() );
 		if ( ! $pro_active ) {
+			$this->logger->warning(
+				erp7sync_log_text( 'Scheduled price sync skipped: the Pro add-on is not active on this site.' ),
+				'cron'
+			);
 			return;
 		}
 
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$inventory_master = ( $unified_settings['inventory_sync_enabled'] ?? 'yes' ) === 'yes';
 		$price_sync_on = ( $unified_settings['product_import_update_price'] ?? 'no' ) === 'yes';
-		if ( ! $inventory_master || ! $price_sync_on ) {
+		if ( ! $inventory_master ) {
+			$this->logger->warning(
+				erp7sync_log_text( 'Scheduled price sync skipped: "Enable Inventory Sync" is off on Products -> Inventory.' ),
+				'cron'
+			);
+			return;
+		}
+		if ( ! $price_sync_on ) {
+			$this->logger->warning(
+				erp7sync_log_text( 'Scheduled price sync skipped: "Enable Price Sync" is off on Products -> Inventory.' ),
+				'cron'
+			);
 			return;
 		}
 		$this->sync_inventory_and_price();

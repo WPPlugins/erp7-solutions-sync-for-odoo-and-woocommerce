@@ -68,6 +68,7 @@ function erp7sync_settings_layout() {
 		'erp7sync_product_import_update'                => __( 'Update Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_inactive'              => __( 'Import Archived Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_categories'            => __( 'Import Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_product_import_extra_category_field'  => __( 'Extra Category Field', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_tags'                  => __( 'Import Tags', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_extra_tags'            => __( 'Add Tags on Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_exclude_tags'          => __( 'Exclude Products by Tags', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -78,6 +79,7 @@ function erp7sync_settings_layout() {
 		'erp7sync_product_import_ecommerce_description' => __( 'Import eCommerce Description', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_exclude_categories'    => __( 'Exclude Products by Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_exclude_template_ids'  => __( 'Exclude Products by Odoo ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_product_import_ready_field'           => __( 'Only import products marked ready in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 	) );
 
 	$add( 'Products', 'Product Sync', $export, array(
@@ -97,6 +99,7 @@ function erp7sync_settings_layout() {
 	$add( 'Products', 'Inventory', $import, array(
 		'erp7sync_inventory_sync_enabled'        => __( 'Enable Inventory Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_update_stocks'  => __( 'Enable Stock Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_realtime_stock_enabled'        => __( 'Real-Time Stock', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_update_price'   => __( 'Enable Price Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		// One control saves both stock_update_frequency and price_update_frequency.
 		'erp7sync_inventory_sync_frequency'      => array( __( 'Sync Frequency', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'stock_update_frequency' ),
@@ -105,6 +108,13 @@ function erp7sync_settings_layout() {
 		'erp7sync_inventory_sync_categories'     => __( 'Sync Inventory by Category', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_inventory_sync_warehouses'     => __( 'Select Warehouses', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_inventory_update_stock_status' => __( 'Update Stock Status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		// Rendered on this screen but stored by WooCommerce, under its own
+		// option name — so it says where its value lives rather than letting
+		// support look for an erp7sync option that does not exist.
+		'erp7sync_hide_out_of_stock_items'       => array(
+			__( 'Hide Out of Stock Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			'woocommerce_hide_out_of_stock_items',
+		),
 		'erp7sync_inventory_backorder_status'    => __( 'Backorder Status', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_stock_override_manage_stock'   => __( 'Override Manage Stock', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_stock_let_odoo_decide'         => __( 'Let Odoo Decide Availability', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -198,6 +208,7 @@ function erp7sync_settings_layout() {
 
 	$add( 'Customers', '', __( 'Customer export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), array(
 		'erp7sync_customer_export_enabled'              => __( 'Enable Customer Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_customer_match_by_phone'              => __( 'Match Customers by Phone', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_customer_update_to_odoo_on_wc_update' => __( 'Update Odoo when customer is updated', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_customer_export_roles'                => __( 'Customer roles to export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_customer_export_guest'                => __( 'Export guest customers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),

@@ -595,6 +595,50 @@ class ERP7Sync_Dashboard {
 		);
 	}
 
+	/**
+	 * Free access granted by support: what the store has, and until when.
+	 *
+	 * Deliberately quiet while there is time left and insistent in the last
+	 * week, which is when the date starts to matter to the merchant.
+	 *
+	 * @param int $until Timestamp the grant runs out.
+	 */
+	private function render_comp_access_card( $until ) {
+		$days    = erp7sync_comp_access_days_left( $until );
+		$ending  = $days <= 7;
+		$plans_url = admin_url( 'admin.php?page=wc-odoo-settings&tab=features' );
+		?>
+		<div class="erp7sync-dash-upsell erp7sync-dash-upsell--comp<?php echo $ending ? ' erp7sync-dash-upsell--comp-ending' : ''; ?>">
+			<div class="erp7sync-dash-upsell__info">
+				<span class="erp7sync-dash-upsell__eyebrow"><?php esc_html_e( 'Free access', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				<h3 class="erp7sync-dash-upsell__title">
+					<?php
+					printf(
+						/* translators: %s: the date the granted free access ends */
+						esc_html__( 'Every paid feature, free until %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( erp7sync_comp_access_date( $until ) )
+					);
+					?>
+				</h3>
+				<p class="erp7sync-dash-upsell__sub">
+					<?php
+					printf(
+						/* translators: %d: whole days of free access left */
+						esc_html( _n( '%d day left. Subscribe before it ends to keep unlimited syncing, inventory and price sync.', '%d days left. Subscribe before it ends to keep unlimited syncing, inventory and price sync.', $days, 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ),
+						(int) $days
+					);
+					?>
+				</p>
+			</div>
+			<div class="erp7sync-dash-upsell__cta">
+				<a class="button button-primary" href="<?php echo esc_url( $plans_url ); ?>">
+					<?php esc_html_e( 'See plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+				</a>
+			</div>
+		</div>
+		<?php
+	}
+
 	private function render_upgrade_card() {
 		$usage   = function_exists( 'erp7sync_get_usage' ) ? erp7sync_get_usage() : null;
 		$buckets = ( is_array( $usage ) && ! empty( $usage['buckets'] ) && is_array( $usage['buckets'] ) ) ? $usage['buckets'] : array();
@@ -604,6 +648,14 @@ class ERP7Sync_Dashboard {
 		// subscription flag (which fails open when the validator is missing).
 		if ( is_array( $usage ) ) {
 			if ( ! empty( $usage['unlimited'] ) ) {
+				// Unlimited because support granted it, not because the store is
+				// paying: the upsell stays away, but the dashboard says when the
+				// access ends. Without this the first sign of the grant running
+				// out is a store back on the free allowance, wondering why.
+				$erp7sync_uc_comp = function_exists( 'erp7sync_comp_access_until' ) ? erp7sync_comp_access_until( $usage ) : 0;
+				if ( $erp7sync_uc_comp > 0 ) {
+					$this->render_comp_access_card( $erp7sync_uc_comp );
+				}
 				return;
 			}
 		} elseif ( function_exists( 'erp7sync_has_active_subscription' ) && erp7sync_has_active_subscription() ) {

@@ -965,6 +965,361 @@ function erp7sync_backfill_odoo_template_ids( $batch = 100 ) {
 }
 
 /**
+ * The meta keys that make up a product's link to Odoo.
+ *
+ * One list, so the bulk action, the product screen and the tests cannot drift
+ * apart about what "unlinked" means.
+ *
+ * Three families, and the third is the one that is easy to miss:
+ *
+ *  - the mapping itself, in both the current and the legacy spelling;
+ *  - the sync status that says this record came from Odoo;
+ *  - the skip-unchanged fingerprints. erp7sync_purge_odoo_record_links() makes
+ *    the point for the store-wide case: without clearing them a product can be
+ *    skipped as "already exported" to a database that has never seen it. The
+ *    import side is worse — _erp7sync_odoo_payload_hash is read before an
+ *    import writes anything, so leaving it behind means the re-link we are
+ *    telling the merchant to run never happens and the feature does nothing.
+ *
+ * NOT cleared, deliberately: _odoo_barcode, _odoo_standard_price,
+ * _odoo_category_id, _odoo_product_type and the image/gallery keys. Those are
+ * values imported FROM Odoo rather than the link to it, and dropping them buys
+ * a re-download of every image for no gain. Nor _exclude_from_odoo, which is
+ * the merchant's own instruction and has nothing to do with the link —
+ * erp7sync_purge_odoo_record_links() preserves it for the same reason.
+ *
+ * @return string[]
+ */
+function erp7sync_odoo_link_meta_keys() {
+	return array(
+		// The mapping, current and legacy spellings. Most of the product code
+		// writes the _odoo_* pair directly; the order-import path writes the
+		// _erp7sync_* twins. Both have to go or the survivor re-points a lookup.
+		'_odoo_product_id',
+		'_erp7sync_product_id',
+		'_odoo_variation_id',
+		'_erp7sync_variation_id',
+		// Sync status.
+		'_odoo_synced',
+		'_odoo_synced_date',
+		'_odoo_sync_error',
+		'_odoo_sync_error_date',
+		'_erp7sync_imported',
+		'_erp7sync_import_source',
+		'_erp7sync_imported_from_order_id',
+		'_erp7sync_awaiting_price',
+		// Skip-unchanged fingerprints.
+		'_erp7sync_odoo_payload_hash',
+		'_erp7sync_odoo_write_date',
+		'_erp7sync_export_hash',
+		'_erp7sync_export_hash_pending',
+		'_erp7sync_export_sent_values',
+		'_erp7sync_exported_image_id',
+	);
+}
+
+/**
+ * Forget a product's link to Odoo, so the next import can re-make it.
+ *
+ * The mapping meta is what every later stock, price and order-line lookup
+ * resolves against. A wrong value silently targets an unrelated Odoo record and
+ * an empty one is skipped, and neither can be corrected from here: the right
+ * Odoo id is not knowable locally. So the link is removed rather than rewritten
+ * — the same choice, for the same reason, as erp7sync_repair_variation_odoo_ids().
+ *
+ * What makes that safe is the importer, which matches an existing product by
+ * SKU before it looks at any stored id, and for a variable product will even
+ * find a parent through one of its variations' SKUs.
+ *
+ * Two things the caller has to tell the merchant, because this function cannot:
+ *
+ *  - the product receives no stock and no price until a product import runs.
+ *    Both inventory paths select on _odoo_synced and then require
+ *    _odoo_product_id, and the variation path has no SKU fallback at all;
+ *  - on a store that exports to Odoo, a product with no mapping whose SKU Odoo
+ *    does not recognise is CREATED there as a new record. Unlinking something
+ *    that was never really linked can therefore duplicate it in Odoo.
+ *
+ * @param int $product_id Parent product id.
+ * @return array{ok:bool,reason:string,products:int,variations:int,skuless:int[]}
+ */
+function erp7sync_unlink_product_from_odoo( $product_id ) {
+	$result = array( 'ok' => false, 'reason' => '', 'products' => 0, 'variations' => 0, 'skuless' => array() );
+
+	$product_id = absint( $product_id );
+	$product    = $product_id && function_exists( 'wc_get_product' ) ? wc_get_product( $product_id ) : null;
+	if ( ! $product ) {
+		$result['reason'] = 'not_a_product';
+		return $result;
+	}
+
+	// A run in flight is writing the very mapping this would remove. Checked
+	// through the queue rather than a status flag, because the flags have
+	// proven easy to clear by accident.
+	if ( function_exists( 'erp7sync_product_flow_busy' ) ) {
+		$busy = erp7sync_product_flow_busy();
+		if ( '' !== $busy ) {
+			$result['reason'] = 'busy';
+			return $result;
+		}
+	}
+
+	$targets = array( $product_id );
+	foreach ( (array) $product->get_children() as $erp7sync_child_id ) {
+		$targets[] = (int) $erp7sync_child_id;
+	}
+
+	$keys = erp7sync_odoo_link_meta_keys();
+
+	$erp7sync_clear = static function () use ( $targets, $keys, $product_id, &$result ) {
+		global $wpdb;
+
+		foreach ( $targets as $erp7sync_target ) {
+			$erp7sync_hit = false;
+
+			// Export baselines are written one meta key per field
+			// (_erp7sync_exported_price, _erp7sync_exported_stock, and whatever
+			// a future field adds), so they cannot be named in a list. Read the
+			// keys this product actually has rather than guessing at them.
+			$erp7sync_dynamic = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT DISTINCT meta_key FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key LIKE %s",
+					$erp7sync_target,
+					$wpdb->esc_like( '_erp7sync_exported_' ) . '%'
+				)
+			);
+
+			foreach ( array_merge( $keys, (array) $erp7sync_dynamic ) as $erp7sync_key ) {
+				// delete_post_meta(), never a bulk DELETE: a raw query leaves
+				// WordPress's meta cache holding the value just removed, and
+				// the import that follows would read ids that no longer exist.
+				if ( metadata_exists( 'post', $erp7sync_target, $erp7sync_key ) ) {
+					delete_post_meta( $erp7sync_target, $erp7sync_key );
+					$erp7sync_hit = true;
+				}
+			}
+
+			if ( ! $erp7sync_hit ) {
+				continue;
+			}
+			if ( (int) $erp7sync_target === (int) $product_id ) {
+				$result['products']++;
+			} else {
+				$result['variations']++;
+			}
+		}
+	};
+
+	// Belt and braces. Deleting meta does not itself fire the product-save
+	// hooks, but anything this grows into that touches the CRUD layer would,
+	// and on a store with export-on-save that would push the product to Odoo as
+	// a side effect of unlinking it — the guard whose comment records one test
+	// run rewriting 118 Odoo stock records.
+	if ( function_exists( 'erp7sync_without_product_export' ) ) {
+		erp7sync_without_product_export( $erp7sync_clear );
+	} else {
+		$erp7sync_clear();
+	}
+
+	// A variation with no SKU can never be re-linked: the importer skips
+	// SKU-less variations outright, so it is not matched and not recreated.
+	// Reported rather than refused — the parent and its other variations are
+	// still worth unlinking — but the caller must be able to say which.
+	foreach ( (array) $product->get_children() as $erp7sync_child_id ) {
+		$erp7sync_child = wc_get_product( $erp7sync_child_id );
+		// 'edit' context, because the default context lets a variation inherit
+		// its parent's SKU. The importer matches on the variation's OWN SKU, so
+		// an inherited one is not something it can find this variation by.
+		if ( $erp7sync_child && '' === trim( (string) $erp7sync_child->get_sku( 'edit' ) ) ) {
+			$result['skuless'][] = (int) $erp7sync_child_id;
+		}
+	}
+
+	$result['ok'] = true;
+
+	if ( class_exists( 'ERP7Sync_Logger' ) ) {
+		$erp7sync_logger = new ERP7Sync_Logger();
+		// activity(), not info(): a plain info row only reaches the database
+		// when the store has turned logging up to debug, and a merchant-driven
+		// action that stops a product syncing has to be visible to whoever
+		// looks at the log afterwards.
+		$erp7sync_logger->activity(
+			sprintf(
+				/* translators: 1: product name, 2: product id, 3: number of variations */
+				__( 'Removed the Odoo link from "%1$s" (#%2$d) and %3$d variation(s). It will be linked again by the next product import, and receives no stock or price until then.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$product->get_name(),
+				$product_id,
+				$result['variations']
+			),
+			'product'
+		);
+	}
+
+	return $result;
+}
+
+/**
+ * The meta keys that make up an order's link to Odoo.
+ *
+ * Both spellings: orders written by current builds carry _erp7sync_*, older
+ * ones carry the _odoo_* twins, and erp7sync_get_post_meta() reads either — so
+ * clearing one family and leaving the other behind would leave the link
+ * working through the survivor.
+ *
+ * NOT included, deliberately: _erp7sync_previous_status and
+ * _erp7sync_status_before_save. Those are WooCommerce status bookkeeping that
+ * happens to live under our prefix; they say nothing about an Odoo record, and
+ * removing them changes how a later status change is judged. Nor the line-item
+ * mappings (_erp7sync_sale_line_id and friends on order items), which are read
+ * by the credit-note matcher — and that already falls back to SKU when an id
+ * is missing, so clearing them would buy nothing and lose a match.
+ *
+ * @return string[]
+ */
+function erp7sync_odoo_order_link_meta_keys() {
+	return array(
+		'_erp7sync_order_id',
+		'_odoo_order_id',
+		'_erp7sync_order_name',
+		'_odoo_order_name',
+		'_erp7sync_synced',
+		'_odoo_synced',
+		'_erp7sync_synced_date',
+		'_odoo_synced_date',
+		'_erp7sync_sync_error',
+		'_odoo_sync_error',
+		'_erp7sync_sync_error_date',
+		'_odoo_sync_error_date',
+		'_erp7sync_syncing',
+		'_odoo_syncing',
+		'_erp7sync_invoice_id',
+		'_odoo_invoice_id',
+		'_erp7sync_refund_id',
+		'_odoo_refund_id',
+		'_erp7sync_refund_synced',
+		'_odoo_refund_synced',
+		'_erp7sync_refund_synced_date',
+		'_odoo_refund_synced_date',
+		'_erp7sync_refund_sync_error',
+		'_odoo_refund_sync_error',
+		'_erp7sync_refund_imported',
+		'_erp7sync_imported',
+		'_odoo_imported',
+		'_erp7sync_import_source',
+		'_odoo_import_source',
+	);
+}
+
+/**
+ * Forget an order's link to Odoo.
+ *
+ * This is NOT the product case, and the difference is worth stating before
+ * anyone reuses the pattern. A product re-links itself: the importer matches on
+ * SKU, so a cleared mapping is rebuilt by the next import and the worst case is
+ * a product that waits. An order has no such key. Clearing _erp7sync_order_id
+ * does not orphan a lookup — it makes the plugin believe the sale was never
+ * sent, so the next export can create a SECOND sales order in Odoo for the same
+ * money. Auto-export of orders is on by default, which means that can happen
+ * without anyone pressing anything.
+ *
+ * Nothing here can prevent that; it is the consequence the merchant is asking
+ * for. What this does instead is make it recoverable: the Odoo order id and
+ * name are written to the log BEFORE they are removed, so whoever has to
+ * reconnect the two records by hand can still find out which they were. The
+ * caller gets the same pair back, and a flag saying whether auto-export is on,
+ * so the warning it shows can be specific rather than general.
+ *
+ * @param int $order_id WooCommerce order id.
+ * @return array{ok:bool,reason:string,cleared:int,odoo_order_id:string,odoo_order_name:string,auto_export:bool}
+ */
+function erp7sync_unlink_order_from_odoo( $order_id ) {
+	$result = array(
+		'ok'              => false,
+		'reason'          => '',
+		'cleared'         => 0,
+		'odoo_order_id'   => '',
+		'odoo_order_name' => '',
+		'auto_export'     => (bool) get_option( 'erp7sync_auto_export_orders', true ),
+	);
+
+	$order_id = absint( $order_id );
+	// wc_get_order(), never the posts table: orders live in their own tables
+	// under HPOS and a post-meta read would silently find nothing there.
+	$order = $order_id && function_exists( 'wc_get_order' ) ? wc_get_order( $order_id ) : null;
+	if ( ! $order || ! is_a( $order, 'WC_Abstract_Order' ) ) {
+		$result['reason'] = 'not_an_order';
+		return $result;
+	}
+
+	if ( function_exists( 'erp7sync_order_flow_busy' ) ) {
+		$busy = erp7sync_order_flow_busy();
+		if ( '' !== $busy ) {
+			$result['reason'] = 'busy';
+			return $result;
+		}
+	}
+
+	// Read the link before removing it; this is the only record of it that will
+	// survive, and without it reconnecting the two sides by hand is guesswork.
+	foreach ( array( '_erp7sync_order_id', '_odoo_order_id' ) as $erp7sync_id_key ) {
+		$erp7sync_val = (string) $order->get_meta( $erp7sync_id_key, true );
+		if ( '' !== $erp7sync_val ) {
+			$result['odoo_order_id'] = $erp7sync_val;
+			break;
+		}
+	}
+	foreach ( array( '_erp7sync_order_name', '_odoo_order_name' ) as $erp7sync_name_key ) {
+		$erp7sync_val = (string) $order->get_meta( $erp7sync_name_key, true );
+		if ( '' !== $erp7sync_val ) {
+			$result['odoo_order_name'] = $erp7sync_val;
+			break;
+		}
+	}
+
+	$erp7sync_clear = static function () use ( $order, &$result ) {
+		foreach ( erp7sync_odoo_order_link_meta_keys() as $erp7sync_key ) {
+			if ( '' === (string) $order->get_meta( $erp7sync_key, true ) ) {
+				continue;
+			}
+			$order->delete_meta_data( $erp7sync_key );
+			$result['cleared']++;
+		}
+		if ( $result['cleared'] ) {
+			$order->save();
+		}
+	};
+
+	// Saving an order fires WooCommerce's own machinery and ours. The wrapper
+	// suppresses the sale-time behaviour (stock moves, customer emails) and
+	// bumps the importing-orders counter, which erp7sync_order_export_blocked_reason()
+	// already treats as "do not export" — so unlinking an order cannot be the
+	// thing that pushes it to Odoo.
+	if ( function_exists( 'erp7sync_without_order_side_effects' ) ) {
+		erp7sync_without_order_side_effects( $erp7sync_clear );
+	} else {
+		$erp7sync_clear();
+	}
+
+	$result['ok'] = true;
+
+	if ( class_exists( 'ERP7Sync_Logger' ) ) {
+		$erp7sync_logger = new ERP7Sync_Logger();
+		$erp7sync_logger->activity(
+			sprintf(
+				/* translators: 1: WooCommerce order id, 2: Odoo order id, 3: Odoo order reference */
+				__( 'Removed the Odoo link from order #%1$d. It was linked to Odoo order id %2$s (%3$s) — noted here because nothing else will remember it. Exporting this order again will create a new order in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$order_id,
+				'' !== $result['odoo_order_id'] ? $result['odoo_order_id'] : '-',
+				'' !== $result['odoo_order_name'] ? $result['odoo_order_name'] : '-'
+			),
+			'order'
+		);
+	}
+
+	return $result;
+}
+
+/**
  * Record one item's sync in plain language, for the Logs tab.
  *
  * These are the lines a store owner reads: "Order #1042 exported to Odoo",
@@ -1605,6 +1960,164 @@ function erp7sync_order_line_tax_field( $item ) {
 	}
 	$mapped = erp7sync_order_item_mapped_tax_ids( $item );
 	return array( 'tax_rates' => $rates ) + ( null === $mapped ? array() : array( 'odoo_tax_ids' => $mapped ) );
+}
+
+/**
+ * Does an order's discount travel to Odoo as a line of its own?
+ *
+ * Both the export and the "Update Odoo Order" button have to answer this the
+ * same way: the answer decides whether a product line carries a discount
+ * percentage or goes out at its full price with a compensating line beside it.
+ * Answered in two places it drifted, and a line added later would then have the
+ * discount taken off twice — or not at all.
+ *
+ * A named discount product wins over the switch, as the Orders tab promises.
+ *
+ * @param array|null $settings Unified settings, read when not supplied.
+ * @return bool True when the discount is its own line.
+ */
+function erp7sync_order_discount_as_own_line( $settings = null ) {
+	if ( ! is_array( $settings ) ) {
+		$settings = get_option( 'erp7sync_integration_settings', array() );
+		$settings = is_array( $settings ) ? $settings : array();
+	}
+	if ( '' !== trim( (string) ( $settings['order_default_discount_product'] ?? '' ) ) ) {
+		return true;
+	}
+	return 'yes' !== ( $settings['order_map_discount_to_product_line'] ?? 'no' );
+}
+
+/**
+ * Which of the two order-screen update buttons this order may use.
+ *
+ * Asked by the metabox to decide what to show and by each AJAX handler to
+ * decide what to allow, so a button can never be shown that the handler would
+ * refuse, nor a hidden one reached by a hand-made request.
+ *
+ * Both need an order already linked to Odoo: one with no sale order has
+ * nothing to update in either direction — the ordinary export is what it
+ * wants — and each follows its own direction switch on the Orders tab.
+ *
+ * @param WC_Order|int|null $order    Order or id.
+ * @param array|null        $settings Unified settings, read when not supplied.
+ * @return array{odoo:bool,wc:bool,odoo_order_id:int}
+ */
+function erp7sync_order_update_buttons( $order, $settings = null ) {
+	$none = array(
+		'odoo'          => false,
+		'wc'            => false,
+		'odoo_order_id' => 0,
+	);
+
+	if ( ! is_object( $order ) ) {
+		$order = $order ? wc_get_order( absint( $order ) ) : false;
+	}
+	if ( ! is_a( $order, 'WC_Order' ) ) {
+		return $none;
+	}
+
+	$odoo_order_id = absint( erp7sync_get_order_meta( $order, '_erp7sync_order_id', true ) );
+	if ( $odoo_order_id <= 0 ) {
+		return $none;
+	}
+
+	if ( ! is_array( $settings ) ) {
+		$settings = get_option( 'erp7sync_integration_settings', array() );
+		$settings = is_array( $settings ) ? $settings : array();
+	}
+
+	return array(
+		'odoo'          => 'yes' === ( $settings['order_wc_to_odoo_enabled'] ?? 'no' ),
+		'wc'            => 'yes' === ( $settings['order_odoo_to_wc_enabled'] ?? 'no' ),
+		'odoo_order_id' => $odoo_order_id,
+	);
+}
+
+/**
+ * May an Odoo sale order be changed from WooCommerce?
+ *
+ * Returns '' when it may, or the reason it may not, phrased for an admin to
+ * read. A cancelled order is not the order the shop is looking at any more, and
+ * a locked one Odoo will refuse to write anyway — better to say so before
+ * sending anything than to show the merchant Odoo's own error.
+ *
+ * Odoo 17+ reports locking in a `locked` boolean with the state left at 'sale';
+ * up to 16 it moves the state to 'done'. Both are covered. When `locked` could
+ * not be read, Odoo still refuses the write and that error is reported.
+ *
+ * @param string $state  sale.order state.
+ * @param bool   $locked Whether Odoo reports the order locked.
+ * @return string Empty when the order may be changed.
+ */
+function erp7sync_odoo_order_update_blocked_reason( $state, $locked = false ) {
+	$state = is_string( $state ) ? strtolower( trim( $state ) ) : '';
+
+	if ( '' === $state ) {
+		return __( 'the sale order could not be read from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+	if ( 'cancel' === $state ) {
+		return __( 'the sale order is cancelled in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+	if ( $locked || 'done' === $state ) {
+		return __( 'the sale order is locked in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+	return '';
+}
+
+/**
+ * Which of an order's WooCommerce lines have no line in Odoo yet.
+ *
+ * Matched on the Odoo product id and by count, not one id per line: an order
+ * with two lines of the same product, and one such line in Odoo, is missing
+ * one — an exact id match would call it complete and leave the shortfall.
+ *
+ * Lines Odoo has that WooCommerce does not are left alone and not reported.
+ * The export adds shipping, discount and fee lines of its own, and someone may
+ * have added a line in Odoo by hand; none of that is this function's business,
+ * which only ever answers "what is missing".
+ *
+ * A WooCommerce line whose Odoo product is not known comes back under 'unknown'
+ * rather than 'missing'. It may well already be in Odoo under an id this store
+ * never recorded, and adding it blind would duplicate it.
+ *
+ * @param array $wc_lines   line_items from prepare_order_data(), keyed as given.
+ * @param array $odoo_lines sale.order.line rows carrying product_id.
+ * @return array{missing:int[],unknown:int[]} Keys of $wc_lines.
+ */
+function erp7sync_missing_odoo_order_lines( array $wc_lines, array $odoo_lines ) {
+	$have = array();
+	foreach ( $odoo_lines as $odoo_line ) {
+		if ( ! is_array( $odoo_line ) || ! isset( $odoo_line['product_id'] ) ) {
+			continue;
+		}
+		// Odoo sends a many2one as [id, label]; a bare id arrives from JSON-2.
+		$product_id = is_array( $odoo_line['product_id'] )
+			? absint( $odoo_line['product_id'][0] ?? 0 )
+			: absint( $odoo_line['product_id'] );
+		if ( $product_id > 0 ) {
+			$have[ $product_id ] = isset( $have[ $product_id ] ) ? $have[ $product_id ] + 1 : 1;
+		}
+	}
+
+	$missing = array();
+	$unknown = array();
+	foreach ( $wc_lines as $key => $wc_line ) {
+		$product_id = is_array( $wc_line ) ? absint( $wc_line['product_id'] ?? 0 ) : 0;
+		if ( $product_id <= 0 ) {
+			$unknown[] = $key;
+			continue;
+		}
+		if ( ! empty( $have[ $product_id ] ) ) {
+			--$have[ $product_id ];
+			continue;
+		}
+		$missing[] = $key;
+	}
+
+	return array(
+		'missing' => $missing,
+		'unknown' => $unknown,
+	);
 }
 
 /**
@@ -4145,10 +4658,21 @@ function erp7sync_connector_request( $method, $path, $body = null, $timeout = 15
 	}
 
 	$decoded = json_decode( wp_remote_retrieve_body( $response ), true );
+
+	// 'code' here has always been the HTTP status, and callers compare it as a
+	// number, so it keeps that meaning. The connector also sends a reason of its
+	// own at the top level of the body - 'no_automation', 'odoo_version' - which
+	// this function used to drop on the floor: every caller looked for it under
+	// 'data', where it has never been, so a store told exactly why its Odoo
+	// could not be set up showed the merchant a generic sentence instead. It is
+	// carried through beside the rest, under a name that cannot collide with the
+	// status, along with the detail that goes with it.
 	return array(
 		'code'    => (int) wp_remote_retrieve_response_code( $response ),
 		'data'    => is_array( $decoded ) && array_key_exists( 'data', $decoded ) ? $decoded['data'] : null,
 		'message' => is_array( $decoded ) && isset( $decoded['message'] ) ? (string) $decoded['message'] : '',
+		'reason'  => is_array( $decoded ) && isset( $decoded['code'] ) && ! is_array( $decoded['code'] ) ? (string) $decoded['code'] : '',
+		'detail'  => is_array( $decoded ) && isset( $decoded['detail'] ) && ! is_array( $decoded['detail'] ) ? (string) $decoded['detail'] : '',
 	);
 }
 
@@ -4429,6 +4953,62 @@ function erp7sync_render_billing_history( $rows, $args = array() ) {
 			. ' <span aria-hidden="true">&rarr;</span></a>';
 	}
 	return $html;
+}
+
+/**
+ * When this store's unlimited access was granted rather than bought.
+ *
+ * Support can give a store every paid feature for a number of days, with no
+ * subscription and no card. The service reports it beside the usage summary as
+ * comp_until, and the store looks "paid" to everything that asks — which is
+ * right, except that nothing told the merchant the access ends, or when.
+ *
+ * Zero whenever there is no grant, which is also the answer for a connector too
+ * old to send the field and for a date that has passed: both leave every screen
+ * reading exactly as it did before.
+ *
+ * @param array|null $usage Usage summary, or null to read the cached one.
+ * @return int Unix timestamp the grant runs out, or 0.
+ */
+function erp7sync_comp_access_until( $usage = null ) {
+	if ( ! is_array( $usage ) ) {
+		$usage = function_exists( 'erp7sync_get_usage_cached' ) ? erp7sync_get_usage_cached() : null;
+	}
+	if ( ! is_array( $usage ) || empty( $usage['unlimited'] ) || empty( $usage['comp_until'] ) ) {
+		return 0;
+	}
+	$erp7sync_until = strtotime( (string) $usage['comp_until'] );
+	if ( ! $erp7sync_until || $erp7sync_until <= time() ) {
+		return 0;
+	}
+	return (int) $erp7sync_until;
+}
+
+/**
+ * The granted access as a date a merchant reads, in the site's own format.
+ *
+ * @param int $until Timestamp from erp7sync_comp_access_until().
+ * @return string Formatted date, or '' when there is no grant.
+ */
+function erp7sync_comp_access_date( $until ) {
+	$until = (int) $until;
+	return $until > 0 ? date_i18n( get_option( 'date_format' ), $until ) : '';
+}
+
+/**
+ * Whole days left on a granted access, rounded up.
+ *
+ * Rounded up so a grant with six hours on it says "1 day", not "0 days".
+ *
+ * @param int $until Timestamp from erp7sync_comp_access_until().
+ * @return int Days left, or 0 when there is no grant.
+ */
+function erp7sync_comp_access_days_left( $until ) {
+	$until = (int) $until;
+	if ( $until <= time() ) {
+		return 0;
+	}
+	return (int) ceil( ( $until - time() ) / DAY_IN_SECONDS );
 }
 
 /**
@@ -9545,6 +10125,133 @@ function erp7sync_product_import_exclude_conditions() {
 }
 
 /**
+ * A string safe to send to Odoo as a field name, or '' when it is not one.
+ *
+ * The name is typed by a merchant and goes straight into a domain, so it has
+ * to look like an Odoo field and nothing else. Odoo's own rule: lower case,
+ * starting with a letter, then letters, digits and underscores — which is what
+ * both a hand-written field and a Studio one (x_studio_…) look like.
+ *
+ * Anything else reads as "not set" rather than being cleaned up into something
+ * the merchant did not type. Guessing at a name and asking Odoo for it is how
+ * a search gets refused and a whole import lost.
+ *
+ * @param mixed $raw Candidate name.
+ * @return string
+ */
+function erp7sync_odoo_field_name( $raw ) {
+	$raw = is_string( $raw ) ? trim( $raw ) : '';
+
+	return preg_match( '/^[a-z][a-z0-9_]*$/', $raw ) ? $raw : '';
+}
+
+/**
+ * The Odoo field a template must have set before the import takes it.
+ *
+ * Free text, because the field belongs to the merchant's own Odoo: it is a
+ * boolean they added themselves to say a product is finished enough for the
+ * website. Empty on every store that has not set one, which is what keeps an
+ * upgrade from changing what anybody imports.
+ *
+ * @return string Field name, or '' when the store imports everything.
+ */
+function erp7sync_product_import_ready_field() {
+	$raw = erp7sync_get_setting( 'product_import_ready_field', '' );
+	if ( '' === $raw || null === $raw ) {
+		$raw = get_option( 'erp7sync_product_import_ready_field', '' );
+	}
+
+	return erp7sync_odoo_field_name( $raw );
+}
+
+/**
+ * Whether product.template in this Odoo has a field, as far as we can tell.
+ *
+ * Three answers, not two: a field Odoo does not have fails the entire search
+ * it appears in, so "we could not ask" has to be distinguishable from "it is
+ * not there". Asked once and kept for twelve hours — this is consulted on
+ * every import run, and the answer does not change between them.
+ *
+ * Asked of Odoo directly rather than of erp7sync_get_odoo_fields(): that cache
+ * is a filtered subset, and a field missing from it is not a field missing
+ * from Odoo.
+ *
+ * @param string $field Field name.
+ * @return bool|null True present, false absent, null unknown.
+ */
+function erp7sync_odoo_has_product_template_field( $field ) {
+	$field = erp7sync_odoo_field_name( $field );
+	if ( '' === $field ) {
+		return null;
+	}
+
+	$key    = 'erp7sync_tpl_field_' . md5( $field );
+	$cached = get_transient( $key );
+	if ( false !== $cached ) {
+		return 'yes' === $cached;
+	}
+
+	$api = function_exists( 'erp7sync_make_api_json2' ) ? erp7sync_make_api_json2() : null;
+	if ( ! $api || ! is_callable( array( $api, 'call_method' ) ) ) {
+		return null;
+	}
+
+	$result = $api->call_method( 'product.template', 'fields_get', array( array( $field ), array( 'type' ) ) );
+
+	if ( is_wp_error( $result ) ) {
+		// Unknown, and deliberately not cached: remembering a timeout for
+		// twelve hours as "this field is gone" would stop a store importing
+		// anything for half a day over a network blip.
+		return null;
+	}
+
+	$has = is_array( $result ) && isset( $result[ $field ] );
+	set_transient( $key, $has ? 'yes' : 'no', 12 * HOUR_IN_SECONDS );
+
+	return $has;
+}
+
+/**
+ * The condition that keeps unfinished products off the website.
+ *
+ * Everything else about narrowing an import is an exclusion — a category, a
+ * template id, a tag — and none of those describe "this product is ready".
+ * Stores answer that with a boolean of their own, and this reads it.
+ *
+ * @return array Odoo domain terms; empty when the store imports everything.
+ */
+function erp7sync_product_import_include_conditions() {
+	$field = erp7sync_product_import_ready_field();
+	if ( '' === $field ) {
+		return array();
+	}
+
+	// The name is checked against Odoo when it is saved, so a field that is
+	// missing now was removed afterwards. Importing everything instead would
+	// publish the drafts this setting exists to hold back — on a live shop,
+	// with placeholder prices — so the run brings back nothing and says why.
+	// Unknown is not absent: a failed check trusts the saved name and lets
+	// Odoo refuse the search itself, loudly, if the field really has gone.
+	if ( false === erp7sync_odoo_has_product_template_field( $field ) ) {
+		if ( class_exists( 'ERP7Sync_Logger' ) ) {
+			$logger = new ERP7Sync_Logger();
+			$logger->error(
+				sprintf(
+					/* translators: %s: Odoo field name saved in the settings */
+					erp7sync_log_text( 'Product import stopped: Odoo has no field "%s" on product.template any more. It is the field named under "Only import products marked ready in Odoo", so nothing was imported rather than importing products that were being held back. Clear that setting, or add the field back in Odoo.' ),
+					$field
+				),
+				'product'
+			);
+		}
+
+		return array( array( 'id', '=', 0 ) );
+	}
+
+	return array( array( $field, '=', true ) );
+}
+
+/**
  * Whether product tags travel in this direction.
  *
  * Off by default, both ways. Tags are the one taxonomy a store is most likely
@@ -9701,6 +10408,109 @@ function erp7sync_product_extra_tags( $direction ) {
 	$raw = erp7sync_get_setting( $key, '' );
 
 	return erp7sync_parse_tag_list( $raw );
+}
+
+/**
+ * The Odoo field holding a product's other categories, when the store has one.
+ *
+ * An Odoo product belongs to one category, `categ_id`. A store whose products
+ * belong to several keeps the rest in a many2many that someone added to their
+ * Odoo - it is not a field Odoo ships with, so it cannot be assumed and is
+ * named here instead.
+ *
+ * Empty for every store that has not set it, which is the behaviour this
+ * plugin has always had: the main category and nothing else.
+ *
+ * @return string Field name, or '' when none is configured.
+ */
+function erp7sync_product_import_extra_category_field() {
+	$erp7sync_field = sanitize_key( (string) erp7sync_get_setting( 'product_import_extra_category_field', '' ) );
+
+	// categ_id is already read, and is not a many2many: naming it would ask
+	// Odoo for the same field twice and tell the import it had extras it has not.
+	return ( 'categ_id' === $erp7sync_field ) ? '' : $erp7sync_field;
+}
+
+/**
+ * Whether a customer may be found in Odoo by the number they ordered with.
+ *
+ * Off unless the store turned it on. A phone number is a weaker identifier
+ * than an email address - two people can share a line - so no store gets this
+ * without asking for it, and one that has not asked keeps matching on email
+ * exactly as it always has.
+ *
+ * @return bool
+ */
+function erp7sync_customer_match_by_phone() {
+	return 'yes' === erp7sync_get_setting( 'customer_match_by_phone', 'no' );
+}
+
+/**
+ * Just the digits of a phone number.
+ *
+ * "+33 6 12-34-56-78" and "0033612345678" are one number to the person who
+ * gave it and two strings to Odoo, so nothing can be compared until the
+ * separators are gone.
+ *
+ * @param mixed $raw A number as a shop or Odoo spells it.
+ * @return string
+ */
+function erp7sync_phone_digits( $raw ) {
+	return preg_replace( '/\D+/', '', (string) $raw );
+}
+
+/**
+ * The part of a number worth comparing, or '' when there is too little of it.
+ *
+ * Six digits is the floor. "000" and "123" are what people type to get past a
+ * required field, and matching on one would hand a customer's order to whoever
+ * else gave up on the same box. Nine digits from the end is what survives a
+ * country code that the shop writes and Odoo does not, or the other way round.
+ *
+ * @param mixed $raw A number as a shop or Odoo spells it.
+ * @return string
+ */
+function erp7sync_phone_suffix( $raw ) {
+	$digits = erp7sync_phone_digits( $raw );
+	if ( strlen( $digits ) < 6 ) {
+		return '';
+	}
+	return strlen( $digits ) > 9 ? substr( $digits, -9 ) : $digits;
+}
+
+/**
+ * Every spelling of a number worth asking an exact-match column for.
+ *
+ * Odoo's phone column holds whatever was typed into it, so the only way to
+ * find "0612345678" from "+33 6 12 34 56 78" without the sanitized column is
+ * to ask for each plausible spelling at once.
+ *
+ * @param mixed $raw A number as a shop spells it.
+ * @return string[] Empty when the number is too short to identify anybody.
+ */
+function erp7sync_phone_variants( $raw ) {
+	$text   = trim( (string) $raw );
+	$suffix = erp7sync_phone_suffix( $text );
+	if ( '' === $suffix ) {
+		return array();
+	}
+
+	$out = array( $text, erp7sync_phone_digits( $text ), $suffix, '0' . $suffix );
+	if ( 0 === strpos( $suffix, '0' ) ) {
+		// 612345678 stored as 0612345678, and the other way round.
+		$out[] = substr( $suffix, 1 );
+	}
+
+	return array_values(
+		array_unique(
+			array_filter(
+				$out,
+				static function ( $value ) {
+					return '' !== $value;
+				}
+			)
+		)
+	);
 }
 
 /**
@@ -9988,6 +10798,46 @@ function erp7sync_products_excluded_on_their_page_count() {
 }
 
 /**
+ * How often the inventory sync may be told to run.
+ *
+ * One list, read by the dropdown that offers these and by the save handler
+ * that accepts them. Two lists drift, and a frequency that renders but is
+ * refused on save looks to a merchant like a setting that will not stick.
+ *
+ * Shortest first, which is the order a frequency list is read in. Every key
+ * has to be a schedule WordPress actually knows — wp_schedule_event() refuses
+ * one it does not, so an option that is not registered would be choosable and
+ * then never run.
+ *
+ * @return array<string,string> Schedule name => label.
+ */
+function erp7sync_inventory_sync_frequencies() {
+	return array(
+		'every_15_minutes' => __( 'Every 15 minutes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'hourly'           => __( 'Hourly', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'twicedaily'       => __( 'Twice Daily', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'daily'            => __( 'Daily', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+	);
+}
+
+/**
+ * A sync frequency this plugin will act on, or the fallback.
+ *
+ * The default is the caller's to pass: the inventory screen falls back to
+ * hourly, the product import to daily, and a full-catalogue read every hour is
+ * the wrong default for all but a small store.
+ *
+ * @param mixed  $value   Submitted or stored value.
+ * @param string $default Frequency to use when the value is not one.
+ * @return string
+ */
+function erp7sync_sanitize_sync_frequency( $value, $default = 'hourly' ) {
+	$value = is_string( $value ) ? trim( $value ) : '';
+
+	return array_key_exists( $value, erp7sync_inventory_sync_frequencies() ) ? $value : $default;
+}
+
+/**
  * Odoo product.template ids the merchant has told the import to leave alone.
  *
  * Entered as free text, because the alternative — a picker over a catalogue of
@@ -10143,6 +10993,9 @@ function erp7sync_product_import_settings_fingerprint() {
 		'product_import_update_price',
 		'product_import_update_stocks',
 		'product_import_categories',
+		// Changes which categories a product gets, so a product already
+		// imported has to be rewritten when it changes.
+		'product_import_extra_category_field',
 		'product_import_attributes',
 		'product_import_attributes_as',
 		'product_import_include_description',
@@ -11083,6 +11936,13 @@ function erp7sync_settings_for_support( $with_layout = true ) {
 
 	// Where the store runs, which is half of most support answers and is not
 	// stored in any option.
+	// A WooCommerce setting the plugin's own Inventory screen renders. The
+	// sweep above only collects erp7sync% options, so without this support
+	// would see the field named in the settings layout and no value against
+	// it — and this is the answer to "stock syncs but sold-out products are
+	// still on the shop", which is a question support actually gets.
+	$safe['woocommerce_hide_out_of_stock_items'] = (string) get_option( 'woocommerce_hide_out_of_stock_items', 'no' );
+
 	$safe['_plugin_version'] = defined( 'ERP7SYNC_VERSION' ) ? ERP7SYNC_VERSION : '';
 	$safe['_wc_version']     = defined( 'WC_VERSION' ) ? WC_VERSION : '';
 	$safe['_wp_version']     = get_bloginfo( 'version' );

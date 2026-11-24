@@ -1376,6 +1376,9 @@ abstract class ERP7Sync_API_Base {
 			'first_name' => sanitize_text_field( $customer->get_first_name() ),
 			'last_name' => sanitize_text_field( $customer->get_last_name() ),
 			'phone' => sanitize_text_field( $customer->get_billing_phone() ),
+			// Same fallback for the customer export itself: without it, a
+			// customer who has no real email is created again on every sync.
+			'match_customer_by_phone' => function_exists( 'erp7sync_customer_match_by_phone' ) && erp7sync_customer_match_by_phone(),
 			'company' => sanitize_text_field( $customer->get_billing_company() ),
 			'address' => array(
 				'street' => sanitize_text_field( $customer->get_billing_address_1() ),
@@ -2017,6 +2020,10 @@ abstract class ERP7Sync_API_Base {
 			'customer_id' => absint( $order->get_customer_id() ),
 			'customer_email' => sanitize_email( $customer_email ),
 			'customer_export_enabled' => $customer_export_enabled, // Pass customer export setting.
+			// Lets the connector find a customer by the number they ordered
+			// with when their email matches nobody. A connector that predates
+			// this ignores it and matches on email only, as before.
+			'match_customer_by_phone' => function_exists( 'erp7sync_customer_match_by_phone' ) && erp7sync_customer_match_by_phone(),
 			'customer_export_guest' => $customer_export_guest, // Pass guest customer export setting.
 			'status' => sanitize_text_field( $order->get_status() ),
 			'order_date' => $date_order, // Try different field name.
@@ -2538,6 +2545,30 @@ abstract class ERP7Sync_API_Base {
 					);
 				}
 			}
+		}
+
+		/**
+		 * The finished Odoo domain for a product import.
+		 *
+		 * Every import path arrives here, so this is the one place a store can
+		 * narrow what it takes without the plugin being edited. Until this
+		 * there was no filter at all: the settings offer exclusions — category,
+		 * template id, tag — and a rule they cannot express had nowhere to go.
+		 *
+		 * @param array $conditions Odoo domain terms.
+		 */
+		$erp7sync_filtered = apply_filters( 'erp7sync_product_import_conditions', $conditions );
+		// A filter that returns something other than a list of terms would
+		// otherwise reach Odoo as a malformed domain and lose the whole import,
+		// which is a steep price for a third-party snippet returning the wrong
+		// thing. Ignored rather than obeyed.
+		if ( is_array( $erp7sync_filtered ) ) {
+			$conditions = $erp7sync_filtered;
+		} else {
+			$this->logger->warning(
+				erp7sync_log_text( 'A filter on erp7sync_product_import_conditions returned something that is not a list of conditions. It was ignored.' ),
+				'api'
+			);
 		}
 
 		$this->logger->info(

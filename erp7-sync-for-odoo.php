@@ -3,7 +3,7 @@
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
- * Version: 2.3.8
+ * Version: 2.3.9
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Domain Path: /languages
@@ -24,7 +24,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.3.8' );
+define( 'ERP7SYNC_VERSION', '2.3.9' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -371,6 +371,9 @@ class ERP7Sync_Integration {
 		add_action( 'wp_ajax_erp7sync_create_invoice', array( $this, 'ajax_create_invoice' ) );
 		// AJAX handler for getting last sync time (for real-time updates)
 		add_action( 'wp_ajax_erp7sync_get_last_sync_time', array( $this, 'ajax_get_last_sync_time' ) );
+		// Push this order to Odoo, or read it back, without touching its status.
+		add_action( 'wp_ajax_erp7sync_update_odoo_order', array( $this, 'ajax_update_odoo_order' ) );
+		add_action( 'wp_ajax_erp7sync_update_wc_order', array( $this, 'ajax_update_wc_order' ) );
 		// Enqueue scripts for order edit page
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_order_edit_scripts' ) );
 
@@ -877,6 +880,249 @@ class ERP7Sync_Integration {
 		}
 	}
 
+
+	/**
+	 * AJAX: add to the Odoo sale order the lines WooCommerce has and it does not.
+	 *
+	 * The reason this exists at all: an export cannot do it. sync_order() only
+	 * refreshes contacts on an order that already carries an Odoo id, and both
+	 * export buttons skip such an order entirely, so a line dropped during the
+	 * first export could never be recovered from WooCommerce.
+	 *
+	 * Deliberately not a status change. The merchant asked to push the order
+	 * again without moving it through Processing or Completed to trigger a sync,
+	 * so this runs on its own and leaves the WooCommerce order untouched.
+	 */
+	public function ajax_update_odoo_order() {
+		check_ajax_referer( 'erp7sync_order_update', 'nonce' );
+
+		if ( ! current_user_can( 'edit_shop_orders' ) ) {
+			wp_send_json_error( array( 'message' => __( 'You do not have permission to perform this action.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		$order_id = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0;
+		$order    = $order_id ? wc_get_order( $order_id ) : false;
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Order not found.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		$allowed       = erp7sync_order_update_buttons( $order );
+		$odoo_order_id = $allowed['odoo_order_id'];
+		if ( $odoo_order_id <= 0 ) {
+			wp_send_json_error( array( 'message' => __( 'This order is not in Odoo yet. Export it first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+		if ( ! $allowed['odoo'] ) {
+			wp_send_json_error( array( 'message' => __( 'WooCommerce → Odoo is switched off in the Orders settings, so nothing was sent.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		// One at a time. Two clicks a second apart would each read the sale order
+		// before the other's write landed, and each would add the same lines.
+		$lock_key = 'erp7sync_order_update_' . $order_id;
+		if ( get_transient( $lock_key ) ) {
+			wp_send_json_error( array( 'message' => __( 'This order is already being updated. Give it a moment and reload.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+		set_transient( $lock_key, true, 120 );
+
+		try {
+			$api        = new ERP7Sync_API();
+			$reflection = new ReflectionClass( $api );
+			$get_backend = $reflection->getMethod( 'get_backend' );
+			$get_backend->setAccessible( true );
+			$backend = $get_backend->invoke( $api );
+
+			if ( ! $backend || ! method_exists( $backend, 'add_missing_lines_to_odoo_order' ) ) {
+				delete_transient( $lock_key );
+				wp_send_json_error( array( 'message' => __( 'This Odoo connection cannot update order lines.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			}
+
+			$result = $backend->add_missing_lines_to_odoo_order( $order, $odoo_order_id );
+			delete_transient( $lock_key );
+
+			if ( is_wp_error( $result ) ) {
+				wp_send_json_error( array( 'message' => $result->get_error_message() ) );
+			}
+
+			$added   = absint( $result['added'] ?? 0 );
+			$skipped = isset( $result['skipped'] ) && is_array( $result['skipped'] ) ? $result['skipped'] : array();
+
+			if ( $added > 0 ) {
+				$message = sprintf(
+					/* translators: 1: number of lines added, 2: Odoo sale order name. */
+					_n( 'Added %1$d missing line to %2$s.', 'Added %1$d missing lines to %2$s.', $added, 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$added,
+					(string) ( $result['sale_order'] ?? '' )
+				);
+			} else {
+				$message = sprintf(
+					/* translators: %s: Odoo sale order name. */
+					__( '%s already has every line this order has. Nothing was changed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					(string) ( $result['sale_order'] ?? '' )
+				);
+			}
+			if ( ! empty( $skipped ) ) {
+				$message .= ' ' . implode( ' ', $skipped );
+			}
+
+			wp_send_json_success(
+				array(
+					'message' => $message,
+					'added'   => $added,
+				)
+			);
+		} catch ( Exception $e ) {
+			delete_transient( $lock_key );
+			wp_send_json_error(
+				array(
+					/* translators: %s: error message. */
+					'message' => sprintf( __( 'Could not update the Odoo order: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $e->getMessage() ),
+				)
+			);
+		}
+	}
+
+	/**
+	 * AJAX: re-read the Odoo sale order and apply it to the WooCommerce order.
+	 *
+	 * The same two things a repeated import callback applies to an order
+	 * WooCommerce already has — the status and the import field mappings — and
+	 * for the same reason: line items and addresses are left alone so that
+	 * re-reading an order can never rewrite what the shop sold.
+	 *
+	 * Both follow the Orders settings. The status moves only when "Sync order
+	 * status" is on and the direction rules allow that move, so this cannot drag
+	 * a Completed order backwards.
+	 */
+	public function ajax_update_wc_order() {
+		check_ajax_referer( 'erp7sync_order_update', 'nonce' );
+
+		if ( ! current_user_can( 'edit_shop_orders' ) ) {
+			wp_send_json_error( array( 'message' => __( 'You do not have permission to perform this action.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		$order_id = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0;
+		$order    = $order_id ? wc_get_order( $order_id ) : false;
+		if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Order not found.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		$allowed       = erp7sync_order_update_buttons( $order );
+		$odoo_order_id = $allowed['odoo_order_id'];
+		if ( $odoo_order_id <= 0 ) {
+			wp_send_json_error( array( 'message' => __( 'This order has no Odoo sale order to read.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+		if ( ! $allowed['wc'] ) {
+			wp_send_json_error( array( 'message' => __( 'Odoo → WooCommerce is switched off in the Orders settings, so nothing was read.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		// Read the state, and whatever the import mappings name. An unknown
+		// field fails the whole read in Odoo, so only the fields the rules
+		// actually carry are asked for, and each is already sanitised to
+		// [a-z0-9_] where the rule was saved.
+		$fields = array( 'state', 'name' );
+		if ( function_exists( 'erp7sync_fm_active_rules' ) ) {
+			foreach ( erp7sync_fm_active_rules( 'import', 'order', 'sale.order' ) as $rule ) {
+				$field = (string) ( $rule['odoo_field'] ?? '' );
+				if ( '' !== $field && preg_match( '/^[a-z][a-z0-9_]*$/', $field ) ) {
+					$fields[] = $field;
+				}
+			}
+		}
+		$fields = array_values( array_unique( $fields ) );
+
+		try {
+			$api        = new ERP7Sync_API();
+			$reflection = new ReflectionClass( $api );
+			$get_backend = $reflection->getMethod( 'get_backend' );
+			$get_backend->setAccessible( true );
+			$backend = $get_backend->invoke( $api );
+
+			if ( ! $backend || ! method_exists( $backend, 'call_method' ) ) {
+				wp_send_json_error( array( 'message' => __( 'This Odoo connection cannot read sale orders.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			}
+
+			$read = $backend->call_method( 'sale.order', 'read', array( array( $odoo_order_id ), $fields ) );
+			if ( is_wp_error( $read ) ) {
+				wp_send_json_error( array( 'message' => $read->get_error_message() ) );
+			}
+			$odoo_order = ( is_array( $read ) && isset( $read[0] ) && is_array( $read[0] ) ) ? $read[0] : array();
+			if ( empty( $odoo_order ) ) {
+				wp_send_json_error( array( 'message' => __( 'Odoo returned no sale order for this id. It may have been deleted.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			}
+
+			$logger = new ERP7Sync_Logger();
+			$sale_order = (string) ( $odoo_order['name'] ?? $odoo_order_id );
+
+			// Nothing here may bounce back to Odoo: a status change fires the
+			// export hooks, and the order already exists there.
+			$applied = erp7sync_without_order_side_effects(
+				function () use ( $order, $odoo_order, $logger ) {
+					$status_updated = function_exists( 'erp7sync_apply_odoo_order_status' )
+						? erp7sync_apply_odoo_order_status( $order, (string) ( $odoo_order['state'] ?? '' ), $logger, 'order-update' )
+						: false;
+
+					$mapped = 0;
+					if ( function_exists( 'erp7sync_fm_apply_import' ) ) {
+						$mapped = (int) erp7sync_fm_apply_import( $order, $odoo_order, 'sale.order', 'order' );
+						if ( $mapped > 0 ) {
+							$order->save();
+						}
+					}
+
+					return array(
+						'status_updated' => (bool) $status_updated,
+						'mapped'         => $mapped,
+					);
+				}
+			);
+
+			$parts = array();
+			if ( ! empty( $applied['status_updated'] ) ) {
+				$parts[] = sprintf(
+					/* translators: %s: new WooCommerce order status. */
+					__( 'status set to %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					wc_get_order_status_name( $order->get_status() )
+				);
+			}
+			if ( ! empty( $applied['mapped'] ) ) {
+				$parts[] = sprintf(
+					/* translators: %d: number of mapped fields written. */
+					_n( '%d mapped field written', '%d mapped fields written', (int) $applied['mapped'], 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					(int) $applied['mapped']
+				);
+			}
+
+			$message = empty( $parts )
+				/* translators: %s: Odoo sale order name. */
+				? sprintf( __( 'Read %s. Nothing needed changing.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $sale_order )
+				/* translators: 1: Odoo sale order name, 2: list of what changed. */
+				: sprintf( __( 'Updated from %1$s: %2$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $sale_order, implode( ', ', $parts ) );
+
+			$logger->info(
+				sprintf(
+					erp7sync_log_text( 'Order #%1$s: updated from Odoo sale order %2$s on request (%3$s).' ),
+					$order->get_order_number(),
+					$sale_order,
+					empty( $parts ) ? 'no change' : implode( ', ', $parts )
+				),
+				'order'
+			);
+
+			wp_send_json_success(
+				array(
+					'message' => $message,
+					'changed' => ! empty( $parts ),
+				)
+			);
+		} catch ( Exception $e ) {
+			wp_send_json_error(
+				array(
+					/* translators: %s: error message. */
+					'message' => sprintf( __( 'Could not update the WooCommerce order: %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $e->getMessage() ),
+				)
+			);
+		}
+	}
+
 	/**
 	 * AJAX handler to get last sync time for real-time updates
 	 */
@@ -944,6 +1190,12 @@ class ERP7Sync_Integration {
 			! empty( $odoo_order_id ) && 
 			empty( $odoo_invoice_id ) &&
 			( in_array( $status_key, $order_invoice_create_for, true ) || in_array( $current_status, $order_invoice_create_for, true ) );
+
+		// One button per direction, from the same helper the AJAX handlers ask,
+		// so a button is never shown that the handler would then refuse.
+		$erp7sync_updates         = erp7sync_order_update_buttons( $order, $unified_settings );
+		$erp7sync_can_update_odoo = $erp7sync_updates['odoo'];
+		$erp7sync_can_update_wc   = $erp7sync_updates['wc'];
 
 		?>
 		<div class="odoo-order-info erp7sync-metabox">
@@ -1028,6 +1280,33 @@ class ERP7Sync_Integration {
 				</p>
 			<?php endif; ?>
 
+			<?php if ( $erp7sync_can_update_odoo || $erp7sync_can_update_wc ) : ?>
+				<div class="erp7sync-order-update">
+					<?php if ( $erp7sync_can_update_odoo ) : ?>
+						<p class="erp7sync-plain-row">
+							<button type="button" id="erp7sync-update-odoo-order" class="button" data-order-id="<?php echo esc_attr( $order_id ); ?>">
+								<span class="dashicons dashicons-upload erp7sync-icon-inline" aria-hidden="true"></span>
+								<?php esc_html_e( 'Update Odoo Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</button>
+						</p>
+					<?php endif; ?>
+
+					<?php if ( $erp7sync_can_update_wc ) : ?>
+						<p class="erp7sync-plain-row">
+							<button type="button" id="erp7sync-update-wc-order" class="button" data-order-id="<?php echo esc_attr( $order_id ); ?>">
+								<span class="dashicons dashicons-download erp7sync-icon-inline" aria-hidden="true"></span>
+								<?php esc_html_e( 'Update WC Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+							</button>
+						</p>
+					<?php endif; ?>
+
+					<p id="erp7sync-order-update-message" class="erp7sync-inline-message"></p>
+					<p class="description">
+						<?php esc_html_e( 'Neither button changes this order\'s status. "Update Odoo Order" adds lines the sale order is missing and never edits or removes one it already has; "Update WC Order" re-reads the sale order and applies the status and field mappings your Orders settings allow.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</p>
+				</div>
+			<?php endif; ?>
+
 			<?php if ( 'yes' === $odoo_synced ) : ?>
 				<p class="erp7sync-status-row erp7sync-status-row--synced">
 					<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
@@ -1097,6 +1376,31 @@ class ERP7Sync_Integration {
 			ERP7SYNC_VERSION . '.' . (string) filemtime( $invoice_js ),
 			true
 		);
+		$erp7sync_update_js = ERP7SYNC_PLUGIN_DIR . 'assets/js/order-update-metabox.js';
+		if ( file_exists( $erp7sync_update_js ) ) {
+			wp_enqueue_script(
+				'erp7sync-order-update-metabox',
+				ERP7SYNC_PLUGIN_URL . 'assets/js/order-update-metabox.js',
+				array( 'jquery' ),
+				ERP7SYNC_VERSION . '.' . (string) filemtime( $erp7sync_update_js ),
+				true
+			);
+			wp_localize_script(
+				'erp7sync-order-update-metabox',
+				'erp7syncOrderUpdate',
+				array(
+					'nonce'   => wp_create_nonce( 'erp7sync_order_update' ),
+					'strings' => array(
+						'working'       => __( 'Working…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						'update_odoo'   => __( 'Update Odoo Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						'update_wc'     => __( 'Update WC Order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						'failed'        => __( 'The update did not run.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						'connect_error' => __( 'Error: could not reach the server. Nothing was changed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					),
+				)
+			);
+		}
+
 		wp_localize_script(
 			'erp7sync-invoice-metabox',
 			'erp7syncInvoice',

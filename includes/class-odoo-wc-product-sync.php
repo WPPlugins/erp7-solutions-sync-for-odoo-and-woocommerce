@@ -71,6 +71,14 @@ class ERP7Sync_Product_Sync {
 			add_filter( 'manage_edit-product_columns', array( $this, 'add_odoo_id_column' ) );
 			add_action( 'manage_product_posts_custom_column', array( $this, 'render_odoo_id_column' ), 10, 2 );
 			add_action( 'admin_head-edit.php', array( $this, 'print_odoo_id_column_style' ) );
+
+			// Beside the column that shows the link, the action that removes it.
+			// A wrong mapping points stock and order lines at the wrong Odoo
+			// record, and until now the only way to clear one was SQL against
+			// wp_postmeta — which is not something to talk a merchant through.
+			add_filter( 'bulk_actions-edit-product', array( $this, 'add_unlink_bulk_action' ) );
+			add_filter( 'handle_bulk_actions-edit-product', array( $this, 'handle_unlink_bulk_action' ), 10, 3 );
+			add_action( 'admin_notices', array( $this, 'print_unlink_bulk_notice' ) );
 		}
 
 		$this->api = new ERP7Sync_API();
@@ -532,6 +540,21 @@ class ERP7Sync_Product_Sync {
 			$odoo_category_details = isset( $odoo_product_data['categ_id_details'] ) && is_array( $odoo_product_data['categ_id_details'] )
 				? $odoo_product_data['categ_id_details']
 				: array();
+			// The product's other Odoo categories, when the store named the field
+			// holding them and the connector is new enough to send them. Absent
+			// means "not asked, or not known" — which is not the same as an empty
+			// list, and is why this is never defaulted to one: an import that
+			// assumed "none" would take back categories it assigned last time.
+			$odoo_extra_category_details = isset( $odoo_product_data['extra_categ_details'] ) && is_array( $odoo_product_data['extra_categ_details'] )
+				? $odoo_product_data['extra_categ_details']
+				: array();
+
+			// A store that never named an extra category field knows there are
+			// none, so the usual removal applies. One that did, and got nothing
+			// back, knows only that nobody answered.
+			$odoo_extra_known = ! function_exists( 'erp7sync_product_import_extra_category_field' )
+				|| '' === erp7sync_product_import_extra_category_field()
+				|| array_key_exists( 'extra_categ_details', (array) $odoo_product_data );
 			$odoo_category_id = 0;
 			if ( ! empty( $odoo_category_details['id'] ) ) {
 				$odoo_category_id = absint( $odoo_category_details['id'] );
@@ -1132,7 +1155,7 @@ class ERP7Sync_Product_Sync {
 			// Handle categories if setting allows.
 			if ( erp7sync_get_setting( 'product_import_categories', 'no' ) === 'yes' ) {
 				if ( ! empty( $odoo_category_details ) && ! empty( $odoo_category_details['id'] ) ) {
-					$this->import_product_category_from_details( $product_id, $odoo_category_details );
+					$this->import_product_category_from_details( $product_id, $odoo_category_details, $odoo_extra_category_details, $odoo_extra_known );
 				} elseif ( $odoo_category_id ) {
 					// Do not query Odoo for category details in callback flow.
 					$this->logger->warning(
@@ -1579,7 +1602,67 @@ class ERP7Sync_Product_Sync {
 	}
 
 	/**
-	 * Import product category using callback payload details.
+	 * Build one category's chain in WooCommerce and return its term ids.
+	 *
+	 * Odoo names a category by its whole path - "Furniture / Office" - and that
+	 * path is the only thing that says where it belongs, so every level is
+	 * created or matched in order, each under the one before it. Only the leaf
+	 * carries the Odoo id: the parents are Odoo categories too, but this payload
+	 * does not name their ids, and a wrong id is worse than none.
+	 *
+	 * @param array $category_details One {id, name, parent_id, complete_name}.
+	 * @return int[] Term ids, outermost first. Empty when the details are unusable.
+	 */
+	private function import_category_chain( $category_details ) {
+		if ( empty( $category_details ) || ! is_array( $category_details ) ) {
+			return array();
+		}
+
+		$odoo_category_id = isset( $category_details['id'] ) ? absint( $category_details['id'] ) : 0;
+		$category_name = isset( $category_details['name'] ) ? sanitize_text_field( (string) $category_details['name'] ) : '';
+		$complete_name = isset( $category_details['complete_name'] ) ? sanitize_text_field( (string) $category_details['complete_name'] ) : $category_name;
+
+		if ( $odoo_category_id <= 0 || '' === $category_name ) {
+			return array();
+		}
+
+		$names_chain = preg_split( '/\s*\/\s*/', $complete_name );
+		$names_chain = array_values( array_filter( array_map( 'trim', $names_chain ) ) );
+
+		if ( empty( $names_chain ) ) {
+			$names_chain = array( $category_name );
+		}
+
+		$term_ids = array();
+		$parent_term_id = 0;
+
+		foreach ( $names_chain as $index => $name ) {
+			$name = sanitize_text_field( $name );
+			if ( empty( $name ) ) {
+				continue;
+			}
+
+			// Only the last item is the category this payload is about.
+			$current_odoo_id = ( $index === count( $names_chain ) - 1 ) ? $odoo_category_id : 0;
+
+			$term_id = $this->get_or_create_wc_category(
+				$current_odoo_id,
+				$name,
+				implode( ' / ', array_slice( $names_chain, 0, $index + 1 ) ),
+				$parent_term_id
+			);
+
+			if ( $term_id ) {
+				$term_ids[] = (int) $term_id;
+				$parent_term_id = (int) $term_id;
+			}
+		}
+
+		return $term_ids;
+	}
+
+	/**
+	 * Import product categories using callback payload details.
 	 *
 	 * Expected shape:
 	 * categ_id_details: {
@@ -1589,11 +1672,24 @@ class ERP7Sync_Product_Sync {
 	 *   complete_name: "Furniture / Office"
 	 * }
 	 *
+	 * An Odoo product belongs to one category. A store whose products belong to
+	 * several names the Odoo field holding the rest, and they arrive the same
+	 * way in $extra_details - every one of them placed in its own chain, so a
+	 * product in "Mujer / Chalecos" and "Rebajas" ends up in both, each under
+	 * the right parent.
+	 *
 	 * @param int   $product_id WooCommerce product ID.
-	 * @param array $category_details Category details from callback payload.
+	 * @param array $category_details Main category details from callback payload.
+	 * @param array $extra_details    The product's other categories, same shape.
+	 * @param bool  $extra_known      Whether the payload could say anything about
+	 *                                the extra categories at all. False when this
+	 *                                store asked for them and the connector sent
+	 *                                none — an older connector, or an Odoo that
+	 *                                does not have the field. Then nothing is
+	 *                                removed, because "not told" is not "none".
 	 * @return void
 	 */
-	private function import_product_category_from_details($product_id, $category_details)
+	private function import_product_category_from_details($product_id, $category_details, $extra_details = array(), $extra_known = true)
 	{
 		if (empty($category_details) || !is_array($category_details)) {
 			return;
@@ -1601,7 +1697,6 @@ class ERP7Sync_Product_Sync {
 
 		$odoo_category_id = isset($category_details['id']) ? absint($category_details['id']) : 0;
 		$category_name = isset($category_details['name']) ? sanitize_text_field((string) $category_details['name']) : '';
-		$complete_name = isset($category_details['complete_name']) ? sanitize_text_field((string) $category_details['complete_name']) : $category_name;
 
 		if ($odoo_category_id <= 0 || '' === $category_name) {
 			$this->logger->warning(
@@ -1611,38 +1706,27 @@ class ERP7Sync_Product_Sync {
 			return;
 		}
 
-		// 🔥 Build full hierarchy from complete_name
-		$names_chain = preg_split('/\s*\/\s*/', $complete_name);
-		$names_chain = array_values(array_filter(array_map('trim', $names_chain)));
+		// The main category first, so when two of them share a parent the parent
+		// is created under the main one's path rather than an extra's.
+		$term_ids = $this->import_category_chain( $category_details );
 
-		if (empty($names_chain)) {
-			$names_chain = array($category_name);
-		}
+		$erp7sync_paths = array( isset( $category_details['complete_name'] ) ? (string) $category_details['complete_name'] : $category_name );
 
-		$term_ids = array();
-		$parent_term_id = 0;
-
-		foreach ($names_chain as $index => $name) {
-			$name = sanitize_text_field($name);
-			if (empty($name)) {
-				continue;
-			}
-
-			// Only last item gets real Odoo ID
-			$current_odoo_id = ($index === count($names_chain) - 1) ? $odoo_category_id : 0;
-
-			$term_id = $this->get_or_create_wc_category(
-				$current_odoo_id,
-				$name,
-				implode(' / ', array_slice($names_chain, 0, $index + 1)),
-				$parent_term_id
-			);
-
-			if ($term_id) {
-				$term_ids[] = (int) $term_id;
-				$parent_term_id = (int) $term_id;
+		if ( is_array( $extra_details ) ) {
+			foreach ( $extra_details as $erp7sync_extra ) {
+				$erp7sync_chain = $this->import_category_chain( $erp7sync_extra );
+				if ( empty( $erp7sync_chain ) ) {
+					continue;
+				}
+				$term_ids = array_merge( $term_ids, $erp7sync_chain );
+				$erp7sync_paths[] = isset( $erp7sync_extra['complete_name'] )
+					? (string) $erp7sync_extra['complete_name']
+					: (string) ( $erp7sync_extra['name'] ?? '' );
 			}
 		}
+
+		// A shared parent appears in more than one chain; it is one term.
+		$term_ids = array_values( array_unique( array_map( 'absint', $term_ids ) ) );
 
 		if (empty($term_ids)) {
 			return;
@@ -1669,7 +1753,17 @@ class ERP7Sync_Product_Sync {
 			return;
 		}
 
-		$stale = array_values(array_diff($previous, $term_ids));
+		// Removal is only safe when this import knows what the product's
+		// categories ARE. A store that named an extra category field and got
+		// nothing back was not told the product has none; it was not told
+		// anything. Stripping on that would undo last run's work every time the
+		// connector was older than the plugin or the field name had a typo.
+		$stale = $extra_known ? array_values(array_diff($previous, $term_ids)) : array();
+		if ( ! $extra_known ) {
+			// Keep what was assigned before, so the next run that CAN read the
+			// field still knows which terms are this import's to take back.
+			$term_ids = array_values( array_unique( array_merge( $term_ids, $previous ) ) );
+		}
 		if (!empty($stale)) {
 			wp_remove_object_terms($product_id, $stale, 'product_cat');
 			$this->logger->info(
@@ -1688,10 +1782,19 @@ class ERP7Sync_Product_Sync {
 
 		$this->remove_default_category_if_categorised($product_id, $term_ids);
 
+		// Still the MAIN category, whatever else the product is in. Everything
+		// downstream reads this as "the Odoo category of this product" —
+		// category exclusion among them — so its meaning must not change.
 		update_post_meta($product_id, '_odoo_category_id', $odoo_category_id);
 
 		$this->logger->info(
-			sprintf(erp7sync_log_text( 'Assigned category chain "%s" to product %d' ), $complete_name, $product_id),
+			sprintf(
+				count( $erp7sync_paths ) > 1
+					? erp7sync_log_text( 'Assigned category chains "%1$s" to product %2$d' )
+					: erp7sync_log_text( 'Assigned category chain "%1$s" to product %2$d' ),
+				implode( '", "', array_map( 'sanitize_text_field', $erp7sync_paths ) ),
+				$product_id
+			),
 			'product-import'
 		);
 	}
@@ -3534,6 +3637,138 @@ class ERP7Sync_Product_Sync {
 			sprintf( 'Product import: linked WooCommerce #%d to Odoo template %d', $product_id, $odoo_id ),
 			'product-import'
 		);
+	}
+
+	/**
+	 * Offer "Remove Odoo link" in the products list bulk menu.
+	 *
+	 * @param array $actions Existing bulk actions.
+	 * @return array
+	 */
+	public function add_unlink_bulk_action( $actions ) {
+		if ( ! is_array( $actions ) ) {
+			return $actions;
+		}
+		$actions['erp7sync_unlink_odoo'] = __( 'Remove Odoo link', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		return $actions;
+	}
+
+	/**
+	 * Remove the Odoo link from the selected products.
+	 *
+	 * WordPress has already checked the bulk nonce before this filter runs, so
+	 * what is left to check is who is asking.
+	 *
+	 * @param string $redirect Redirect URL.
+	 * @param string $action   Bulk action being performed.
+	 * @param array  $post_ids Selected product ids.
+	 * @return string
+	 */
+	public function handle_unlink_bulk_action( $redirect, $action, $post_ids ) {
+		if ( 'erp7sync_unlink_odoo' !== $action ) {
+			return $redirect;
+		}
+		if ( ! current_user_can( 'edit_products' ) ) {
+			return $redirect;
+		}
+		if ( ! function_exists( 'erp7sync_unlink_product_from_odoo' ) ) {
+			return $redirect;
+		}
+
+		$unlinked   = 0;
+		$variations = 0;
+		$skuless    = 0;
+		$busy       = false;
+
+		foreach ( (array) $post_ids as $post_id ) {
+			$result = erp7sync_unlink_product_from_odoo( (int) $post_id );
+			if ( ! $result['ok'] ) {
+				// One blocked product means a sync is running, and the rest
+				// would be blocked for the same reason. Stop and say so rather
+				// than reporting a half-done run.
+				if ( 'busy' === $result['reason'] ) {
+					$busy = true;
+					break;
+				}
+				continue;
+			}
+			$unlinked   += $result['products'];
+			$variations += $result['variations'];
+			$skuless    += count( $result['skuless'] );
+		}
+
+		return add_query_arg(
+			array(
+				'erp7sync_unlinked'   => $unlinked,
+				'erp7sync_unlinked_v' => $variations,
+				'erp7sync_unlinked_s' => $skuless,
+				'erp7sync_unlink_busy' => $busy ? 1 : 0,
+			),
+			$redirect
+		);
+	}
+
+	/**
+	 * Say what the bulk unlink did, and what has to happen next.
+	 *
+	 * The "next" half is not decoration. An unlinked product receives no stock
+	 * and no price until a product import re-links it, so a notice that only
+	 * counts what was removed would leave the merchant with a quietly frozen
+	 * catalogue and no idea why.
+	 *
+	 * @return void
+	 */
+	public function print_unlink_bulk_notice() {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only notice; values are counts this plugin put in its own redirect, and are cast to int.
+		if ( ! isset( $_REQUEST['erp7sync_unlinked'] ) && empty( $_REQUEST['erp7sync_unlink_busy'] ) ) {
+			return;
+		}
+
+		if ( ! empty( $_REQUEST['erp7sync_unlink_busy'] ) ) {
+			printf(
+				'<div class="notice notice-error is-dismissible"><p>%s</p></div>',
+				esc_html__( 'Nothing was unlinked: a product or inventory sync is running. Wait for it to finish, or press Stop, then try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			);
+			return;
+		}
+
+		$unlinked   = isset( $_REQUEST['erp7sync_unlinked'] ) ? absint( $_REQUEST['erp7sync_unlinked'] ) : 0;
+		$variations = isset( $_REQUEST['erp7sync_unlinked_v'] ) ? absint( $_REQUEST['erp7sync_unlinked_v'] ) : 0;
+		$skuless    = isset( $_REQUEST['erp7sync_unlinked_s'] ) ? absint( $_REQUEST['erp7sync_unlinked_s'] ) : 0;
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+
+		if ( ! $unlinked && ! $variations ) {
+			printf(
+				'<div class="notice notice-warning is-dismissible"><p>%s</p></div>',
+				esc_html__( 'None of the selected products were linked to Odoo, so there was nothing to remove.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			);
+			return;
+		}
+
+		$message = sprintf(
+			/* translators: 1: number of products, 2: number of variations */
+			esc_html__( 'Removed the Odoo link from %1$d product(s) and %2$d variation(s).', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			$unlinked,
+			$variations
+		);
+		$next = esc_html__( 'Run a product import to link them again. Until you do, they receive no stock or price from Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+
+		printf(
+			'<div class="notice notice-success is-dismissible"><p><strong>%s</strong> %s</p></div>',
+			$message, // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped above.
+			$next // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped above.
+		);
+
+		if ( $skuless ) {
+			printf(
+				'<div class="notice notice-warning is-dismissible"><p>%s</p></div>',
+				sprintf(
+					/* translators: %d: number of variations with no SKU */
+					esc_html__( '%d variation(s) have no SKU. A product import matches variations by SKU, so those cannot be linked again automatically — give them a SKU that matches Odoo before importing.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$skuless
+				)
+			);
+		}
 	}
 
 	/**

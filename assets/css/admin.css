@@ -423,6 +423,25 @@
     margin-top: 3px;
 }
 
+/* The two order-update buttons, set apart from the ids above them. Each button
+   is its own row rather than a pair side by side: the order metabox sits in the
+   narrow sidebar, and on a phone it is narrower still. */
+.erp7sync-order-update {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid #e0e0e0;
+}
+
+.erp7sync-order-update .button {
+    width: 100%;
+    text-align: center;
+}
+
+.erp7sync-order-update .erp7sync-inline-message {
+    margin-left: 0;
+    word-wrap: break-word;
+}
+
 .erp7sync-order-header {
     margin: 15px 0;
     padding: 12px;
@@ -1668,6 +1687,27 @@
 
     .wc-odoo-settings .form-table .regular-text {
         width: 100%;
+    }
+
+    /* The same 25em input outside a form-table - the Odoo URL, database name
+       and notification address sit in cards, not tables - ran 400px wide and
+       was clipped at the side of a phone screen with the end of what you typed
+       out of sight. */
+    .wc-odoo-settings .regular-text,
+    .wc-odoo-settings input[type="email"],
+    .wc-odoo-settings input[type="url"] {
+        max-width: 100%;
+    }
+
+    /* Rows of buttons and controls that were told never to shrink. On a phone
+       "Delete Connection" sat off the side of the screen, unreachable, because
+       the row it is in could not wrap and the row it sits beside could not give
+       up any width. */
+    .wc-odoo-settings .erp7sync-connection-panel__actions,
+    .wc-odoo-settings .erp7sync-toggle-row__controls {
+        flex-wrap: wrap;
+        flex-shrink: 1;
+        min-width: 0;
     }
 
     .wc-odoo-settings .erp7sync-flex-row .button {
@@ -3501,7 +3541,41 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 
 @media (max-width: 782px) {
     .wc-odoo-settings .erp7sync-setting-row { align-items: flex-start; }
-    .wc-odoo-settings .erp7sync-setting-row__control { flex-wrap: wrap; justify-content: flex-end; }
+    .wc-odoo-settings .erp7sync-setting-row__control {
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        /* flex-shrink: 0 on the base rule meant a control wider than the row
+           kept its full width, so flex-wrap above never had anything to wrap:
+           the export and import date pairs are 399px on their own, which left
+           the label one word per line AND put the end date off the side of a
+           375px screen, where nobody could reach it. Shrinking lets the pair
+           break onto two lines instead. */
+        flex-shrink: 1;
+        min-width: 0;
+    }
+    /* A date pair reads badly squeezed beside its description even once it
+       wraps - the description ends up a column three words wide. A row whose
+       control holds date fields gets the stacked treatment instead: label and
+       description across the full width, the dates on their own line under
+       them. Same idea as erp7sync-setting-row--stacked, applied by what the
+       row contains rather than by a class, so every date range gets it. */
+    .wc-odoo-settings .erp7sync-setting-row:has(.erp7sync-setting-row__control input[type="date"]) {
+        flex-wrap: wrap;
+    }
+    .wc-odoo-settings .erp7sync-setting-row__text:has(~ .erp7sync-setting-row__control input[type="date"]) {
+        flex: 1 1 100%;
+    }
+    .wc-odoo-settings .erp7sync-setting-row__control:has(input[type="date"]) {
+        flex: 1 1 100%;
+        justify-content: flex-start;
+        margin-top: 10px;
+    }
+
+    /* Date fields have an intrinsic width of their own and ignore a percentage,
+       so they are told outright not to outgrow the row they sit in. */
+    .wc-odoo-settings .erp7sync-setting-row__control input[type="date"] {
+        max-width: 100%;
+    }
 }
 
 /* A disclosure whose summary IS a settings row: same label/description layout,

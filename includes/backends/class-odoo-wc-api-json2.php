@@ -467,9 +467,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param int    $retry_count Current retry count.
 	 * @param int    $queue       1 to send X-Queue: 1 (async job on connector).
 	 * @param string $request_context Optional. When `order_import`, logs outbound Node/connector request to WC logs.
+	 * @param bool   $retry_transport Whether a timeout or dropped connection may be replayed. False for a
+	 *                                call that changes Odoo and must not be sent twice; see write_record_once().
 	 * @return array|bool|WP_Error Result (array or bool on success), or WP_Error on failure.
 	 */
-	private function json2_request( $model, $method, $payload = array(), $retry_count = 0, $queue = 0, $request_context = '' ) {
+	private function json2_request( $model, $method, $payload = array(), $retry_count = 0, $queue = 0, $request_context = '', $retry_transport = true ) {
 		// Same retry limit as Legacy.
 		if ( $retry_count > 3 ) {
 			$this->logger->error( erp7sync_log_text( 'JSON-2 request failed after max retries' ), 'api' );
@@ -544,7 +546,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 			// Retry transport errors (timeouts, connection resets, DNS hiccups) with
 			// exponential backoff: 1s, 2s, 4s.
-			if ( $retry_count < 3 ) {
+			//
+			// Not for a caller that asked not to be replayed. A timeout says
+			// nothing about whether Odoo ran the call: replaying a write that
+			// did land applies it twice, which for an order line means the line
+			// appears two, three or four times. Reads stay replayable.
+			if ( $retry_count < 3 && $retry_transport ) {
 				$delay = min( 2 ** $retry_count, 8 );
 				$this->logger->warning(
 					sprintf(
@@ -559,7 +566,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				);
 				sleep( $delay );
 
-				return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+				return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context, $retry_transport );
 			}
 
 			$this->logger->error( sprintf( erp7sync_log_text( 'JSON-2 request failed: %s' ), $error_message ), 'api' );
@@ -578,7 +585,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( $retry_count > 0 ) {
 				sleep( min( $retry_count, 2 ) );
 			}
-			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context, $retry_transport );
 		}
 
 		// 403 is an answer, not an auth failure — do not re-authenticate.
@@ -654,7 +661,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				'api'
 			);
 			sleep( $delay );
-			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+			return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context, $retry_transport );
 		}
 
 		// Retry transient upstream errors with exponential backoff before giving up.
@@ -679,7 +686,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					'api'
 				);
 				sleep( $delay );
-				return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context );
+				return $this->json2_request( $model, $method, $payload, $retry_count + 1, $queue, $request_context, $retry_transport );
 			}
 		}
 
@@ -1652,6 +1659,207 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * Which phone columns this Odoo actually has.
+	 *
+	 * phone_sanitized comes from the phone_validation module, which is not
+	 * guaranteed, and Odoo 19 dropped res.partner.mobile. A search naming a
+	 * column that is not there is refused outright, so this is asked of Odoo
+	 * once and remembered rather than guessed from the version.
+	 *
+	 * @return array{sanitized:bool,mobile:bool}
+	 */
+	private function get_partner_phone_fields() {
+		$cached = get_transient( 'erp7sync_partner_phone_fields' );
+		if ( is_array( $cached ) ) {
+			return $cached;
+		}
+
+		$fields = array(
+			'sanitized' => false,
+			'mobile'    => false,
+		);
+
+		$known = $this->call_method(
+			'ir.model.fields',
+			'search_read',
+			array(
+				array(
+					array( 'model', '=', 'res.partner' ),
+					array( 'name', 'in', array( 'phone_sanitized', 'mobile' ) ),
+				),
+				array(
+					'fields' => array( 'name' ),
+					'limit'  => 10,
+				),
+			)
+		);
+
+		if ( is_wp_error( $known ) || ! is_array( $known ) ) {
+			// A failed probe is remembered only briefly: a connection that is down
+			// for a minute must not cost phone matching for the next six hours, and
+			// must not cost one extra call per order either.
+			set_transient( 'erp7sync_partner_phone_fields', $fields, 5 * MINUTE_IN_SECONDS );
+			return $fields;
+		}
+
+		foreach ( $known as $row ) {
+			$name = is_array( $row ) ? ( $row['name'] ?? '' ) : '';
+			if ( 'phone_sanitized' === $name ) {
+				$fields['sanitized'] = true;
+			}
+			if ( 'mobile' === $name ) {
+				$fields['mobile'] = true;
+			}
+		}
+
+		set_transient( 'erp7sync_partner_phone_fields', $fields, 6 * HOUR_IN_SECONDS );
+		return $fields;
+	}
+
+	/**
+	 * The rows of res.partner matching a domain, with every phone column read back.
+	 *
+	 * @param array $conditions Odoo domain terms, ANDed.
+	 * @param array $fields     From get_partner_phone_fields().
+	 * @return array
+	 */
+	private function search_partner_phone_rows( $conditions, $fields ) {
+		$read = array( 'id', 'phone' );
+		if ( $fields['mobile'] ) {
+			$read[] = 'mobile';
+		}
+		if ( $fields['sanitized'] ) {
+			$read[] = 'phone_sanitized';
+		}
+
+		$rows = $this->call_method(
+			'res.partner',
+			'search_read',
+			array(
+				$conditions,
+				array(
+					'fields' => $read,
+					// Enough to tell one match from several, which is all this
+					// decides. A number on twenty contacts is ambiguous either way.
+					'limit'  => 20,
+				),
+			)
+		);
+
+		if ( is_wp_error( $rows ) ) {
+			// Matching on the phone is a fallback. A failure here means the order
+			// creates a contact, which is what used to happen every time.
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Customer phone lookup failed, so the order will create a contact: %s' ), $rows->get_error_message() ), 'customer' );
+			return array();
+		}
+
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
+	 * The one Odoo customer carrying this number, or 0.
+	 *
+	 * Customers only, never their invoice or delivery contacts: the order export
+	 * copies the number onto those children, so a lookup without parent_id =
+	 * false matches a child, takes it for the customer, and grows the contact
+	 * chain on every order.
+	 *
+	 * @param mixed $raw_phone The number the order carried.
+	 * @return int Odoo partner id, or 0 when there is no single answer.
+	 */
+	protected function find_partner_id_by_phone( $raw_phone ) {
+		$ids = $this->partner_ids_with_phone( $raw_phone );
+
+		if ( 1 === count( $ids ) ) {
+			return $ids[0];
+		}
+
+		if ( count( $ids ) > 1 ) {
+			// Never pick. A couple, a household and an office share a line, and
+			// attaching one person's order to the other is invisible to the
+			// merchant and cannot be undone, while a duplicate is visible and
+			// mergeable. Logged with both ids so support can merge them in Odoo,
+			// which is the only place that decision can be made correctly.
+			$this->logger->warning( sprintf( erp7sync_log_text( 'A phone number matches more than one Odoo customer (%s), so a new contact was created rather than guessing which of them ordered. Merge them in Odoo to have the number match.' ), implode( ', ', $ids ) ), 'customer' );
+		}
+
+		return 0;
+	}
+
+	/**
+	 * Every Odoo customer carrying this number.
+	 *
+	 * Separate from find_partner_id_by_phone() because two questions are asked
+	 * of it: "who is this customer" wants the single answer, while "may I write
+	 * this number onto that contact" needs to know whether anybody else has it
+	 * already.
+	 *
+	 * @param mixed $raw_phone A number as a shop spells it.
+	 * @return int[] Odoo partner ids, customers only, re-checked on digits.
+	 */
+	private function partner_ids_with_phone( $raw_phone ) {
+		$suffix = erp7sync_phone_suffix( $raw_phone );
+		if ( '' === $suffix ) {
+			return array();
+		}
+
+		$fields = $this->get_partner_phone_fields();
+		$rows   = array();
+
+		// Odoo's own E.164 column is the only thing that finds a contact whose
+		// number Odoo stored with spaces or brackets.
+		if ( $fields['sanitized'] ) {
+			$rows = $this->search_partner_phone_rows(
+				array(
+					array( 'phone_sanitized', 'like', '%' . $suffix ),
+					array( 'parent_id', '=', false ),
+				),
+				$fields
+			);
+		}
+
+		// Without it, the exact spellings are all that can be asked for.
+		if ( empty( $rows ) ) {
+			$variants = erp7sync_phone_variants( $raw_phone );
+			if ( ! empty( $variants ) ) {
+				$rows = $this->search_partner_phone_rows(
+					array(
+						array( 'phone', 'in', $variants ),
+						array( 'parent_id', '=', false ),
+					),
+					$fields
+				);
+				if ( empty( $rows ) && $fields['mobile'] ) {
+					$rows = $this->search_partner_phone_rows(
+						array(
+							array( 'mobile', 'in', $variants ),
+							array( 'parent_id', '=', false ),
+						),
+						$fields
+					);
+				}
+			}
+		}
+
+		// The sanitized search is a suffix match on a string, so it also accepts a
+		// longer number that happens to end the same way. Every row is re-checked
+		// on its digits alone before it counts.
+		$ids = array();
+		foreach ( $rows as $row ) {
+			if ( ! is_array( $row ) || empty( $row['id'] ) ) {
+				continue;
+			}
+			foreach ( array( 'phone', 'mobile', 'phone_sanitized' ) as $field ) {
+				if ( isset( $row[ $field ] ) && erp7sync_phone_suffix( $row[ $field ] ) === $suffix ) {
+					$ids[] = absint( $row['id'] );
+					break;
+				}
+			}
+		}
+		return array_values( array_unique( array_filter( $ids ) ) );
+	}
+
+	/**
 	 * JSON-2: Create or update a single customer.
 	 *
 	 * @param array $customer_data Prepared data.
@@ -1692,29 +1900,113 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $existing_ids;
 		}
 
+		// Email found nobody. A shop whose customers check out with a phone number
+		// and an address that does not reach them - something@noemail, or whatever
+		// the form accepted - got a new Odoo contact on every order, so one person
+		// became five and none of them held the whole history.
+		//
+		// After email, never instead of it: a number is the weaker identifier, so
+		// it never overrides an address that matched. Only when the shop asked.
+		$matched_by_phone = false;
+		if ( empty( $existing_ids )
+			&& ! empty( $customer_data['phone'] )
+			&& function_exists( 'erp7sync_customer_match_by_phone' )
+			&& erp7sync_customer_match_by_phone() ) {
+			$erp7sync_by_phone = $this->find_partner_id_by_phone( $customer_data['phone'] );
+			if ( $erp7sync_by_phone ) {
+				$existing_ids     = array( $erp7sync_by_phone );
+				$matched_by_phone = true;
+				// activity(), not info(): info rows are only kept when the store
+				// has turned debug logging on, and this is the plugin deciding
+				// which person an order belongs to on weaker evidence than an
+				// email address. That is the first thing support is asked about,
+				// so it has to be in the log a merchant actually sees.
+				$this->logger->activity( sprintf( erp7sync_log_text( 'Customer %s: matched Odoo contact %d by phone number, because the email address is in no contact.' ), $email, $erp7sync_by_phone ), 'customer' );
+			}
+		}
+
 		// Build customer name from first_name and last_name
 		$customer_name = trim( $customer_data['first_name'] . ' ' . $customer_data['last_name'] );
 		
 		// If customer already exists, read current name to preserve it if order doesn't have a name
-		$existing_name = '';
+		$existing_name  = '';
+		$existing_phone = '';
 		if ( ! empty( $existing_ids ) ) {
 			$partner_id = absint( $existing_ids[0] );
-			$existing_partner = $this->call_method( 'res.partner', 'read', array( array( $partner_id ), array( 'name' ) ) );
+			// The number comes back in the read that already fetches the name, so
+			// knowing what this contact holds costs no extra call to Odoo.
+			$existing_partner = $this->call_method( 'res.partner', 'read', array( array( $partner_id ), array( 'name', 'phone' ) ) );
 			if ( ! is_wp_error( $existing_partner ) && ! empty( $existing_partner[0]['name'] ) ) {
 				$existing_name = $existing_partner[0]['name'];
+			}
+			if ( ! is_wp_error( $existing_partner ) && ! empty( $existing_partner[0]['phone'] ) ) {
+				$existing_phone = (string) $existing_partner[0]['phone'];
 			}
 		}
 		
 		// Only update name if order provides a valid name, otherwise preserve existing name.
 		// Note: Odoo 19 res.partner has no 'company_name' field; omit to avoid API error.
-		$vals = array(
-			'email' => $email,
-			'phone' => $customer_data['phone'],
-		);
+		$vals = array();
+
+		// The address the order carried is the one already known not to reach
+		// them, which is the whole reason the number had to find them. Writing it
+		// over the address Odoo holds would lose the only one that does. On every
+		// other path the email is what matched, so it is written as before.
+		if ( ! $matched_by_phone ) {
+			$vals['email'] = $email;
+		}
+
+		// Whether this order may write its number onto the contact.
+		//
+		// Matched BY the number: it already matches, and rewriting it in the
+		// order's spelling only churns the contact and loses the formatting the
+		// merchant chose.
+		//
+		// Matched by email onto a contact with no number of its own: writing
+		// this one looks harmless and is how the next order finds them - unless
+		// another contact already holds it. Then the number is on two contacts,
+		// and a number on two contacts matches neither, so the store silently
+		// loses phone matching for both people. Only asked when the contact has
+		// no number yet, so it is one lookup once per contact, never per order.
+		$erp7sync_order_phone = trim( (string) ( $customer_data['phone'] ?? '' ) );
+		$erp7sync_write_phone = true;
+		if ( $matched_by_phone ) {
+			$erp7sync_write_phone = false;
+		} elseif ( ! empty( $existing_ids )
+			&& '' === $existing_phone
+			&& '' !== $erp7sync_order_phone
+			&& function_exists( 'erp7sync_customer_match_by_phone' )
+			&& erp7sync_customer_match_by_phone() ) {
+			$erp7sync_holders = array_diff( $this->partner_ids_with_phone( $erp7sync_order_phone ), array( absint( $existing_ids[0] ) ) );
+			if ( ! empty( $erp7sync_holders ) ) {
+				$erp7sync_write_phone = false;
+				// Also activity(): a merchant who sees the number missing from the
+				// contact needs to be able to find out why it was left off.
+				$this->logger->activity(
+					sprintf(
+						erp7sync_log_text( 'Customer %1$s: the number on this order already belongs to Odoo contact %2$s, so it was not copied onto contact %3$d as well - a number on two contacts matches neither.' ),
+						$email,
+						implode( ', ', $erp7sync_holders ),
+						absint( $existing_ids[0] )
+					),
+					'customer'
+				);
+			}
+		}
+		if ( $erp7sync_write_phone ) {
+			$vals['phone'] = $customer_data['phone'];
+		}
 		
 		// Set name: use order name if valid, otherwise preserve existing name (or use email as fallback for new customers)
 		// If skip_name_update is true, always preserve existing name for existing customers
-		if ( $skip_name_update && ! empty( $existing_ids ) && ! empty( $existing_name ) ) {
+		if ( $matched_by_phone && ! empty( $existing_name ) ) {
+			// Found BY the number, so the Odoo record is the one that identifies
+			// them. The billing name is whatever was typed into a checkout, and
+			// replacing a real contact's name with it is not something the
+			// merchant can see happen.
+			$vals['name'] = $existing_name;
+			$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: keeping the name Odoo holds, "%s", because this contact was found by their phone number.' ), $email, $existing_name ), 'customer' );
+		} elseif ( $skip_name_update && ! empty( $existing_ids ) && ! empty( $existing_name ) ) {
 			// For mapped customers, preserve existing name from Odoo
 			$vals['name'] = $existing_name;
 			$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: Preserving existing name "%s" (mapped customer, skipping name update)' ), $email, $existing_name ), 'customer' );
@@ -2300,16 +2592,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// line used to need a discount product configured, and without one the
 		// discount was simply lost; it now falls back to a service product created
 		// on demand, exactly as shipping and fees do.
-		$order_map_discount_to_product_line = ( $unified_settings['order_map_discount_to_product_line'] ?? 'no' ) === 'yes';
 		// A named discount product wins, as the Orders tab says and the queued
 		// export already does: the coupon goes to Odoo as its own line. This
 		// path kept discounting the product lines whenever the switch was still
 		// on underneath, so the store got neither what the screen promised nor
 		// a discount line (QA 19 Oct, A8).
-		if ( '' !== trim( (string) $order_default_discount_product ) ) {
-			$order_map_discount_to_product_line = false;
-		}
-		$erp7sync_discount_as_line = ! $order_map_discount_to_product_line;
+		//
+		// Answered by the shared helper, because "Update Odoo Order" has to
+		// price a line it adds later exactly as this export priced its siblings.
+		// Two copies of the rule would take a discount off twice, or not at all.
+		$erp7sync_discount_as_line          = erp7sync_order_discount_as_own_line( $unified_settings );
+		$order_map_discount_to_product_line = ! $erp7sync_discount_as_line;
 		$order_default_shipping_product = $unified_settings['order_default_shipping_product'] ?? '';
 		$default_tax_id = $unified_settings['default_tax'] ?? '';
 		$shipping_tax_id = $unified_settings['shipping_tax'] ?? '';
@@ -5842,6 +6135,38 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * Write a record, and never send the same write twice.
+	 *
+	 * update_record() above is replayed by the transport when a request times
+	 * out, which is right for a write that sets a field to a known value: doing
+	 * it twice leaves the same result. It is wrong for a write that ADDS
+	 * something — `order_line` with (0, 0, vals) commands appends lines, so a
+	 * replay after a timeout that Odoo had in fact applied appends them again.
+	 *
+	 * A timeout here comes back as an error with the work possibly done. The
+	 * caller must re-read Odoo to find out, and must not simply try again.
+	 *
+	 * @param string    $model Odoo model.
+	 * @param int|int[] $ids   Record id(s).
+	 * @param array     $data  Values to write.
+	 * @return array|bool|WP_Error
+	 */
+	public function write_record_once( $model, $ids, $data ) {
+		if ( empty( $data ) || ! is_array( $data ) ) {
+			return new WP_Error( 'invalid_data', __( 'Data is required to update a record.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		$record_ids = is_array( $ids ) ? array_map( 'absint', $ids ) : array( absint( $ids ) );
+
+		// Straight to the transport, so that call_method() keeps the signature
+		// every subclass and test double already overrides. Only the replay
+		// behaviour differs from update_record() above.
+		$payload = $this->prepare_json2_payload( 'write', array( array( $record_ids, $data ) ), array() );
+
+		return $this->json2_request( $model, 'write', $payload, 0, 0, '', false );
+	}
+
+	/**
 	 * Delete records.
 	 *
 	 * @param string    $model Odoo model name.
@@ -6387,6 +6712,193 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 		return 0;
+	}
+
+
+	/**
+	 * Add the lines an exported order has in WooCommerce but not in Odoo.
+	 *
+	 * The export cannot do this. Once an order carries an Odoo id, sync_order()
+	 * only refreshes its contacts and tax, and the connector adopts an order
+	 * that already has lines and stops — both deliberately, so that re-exporting
+	 * cannot duplicate an order. The cost is that a line dropped during the
+	 * first export (a zero quantity, a product that had been deleted from
+	 * WooCommerce and could not be found in Odoo) stays missing for good, and
+	 * the merchant's only recourse was to type it into Odoo by hand.
+	 *
+	 * This adds the shortfall and nothing else. It never edits and never
+	 * removes a line already in Odoo, so a line that has been invoiced or
+	 * delivered cannot be rewritten from here, and a second click adds nothing.
+	 *
+	 * A line is priced as its siblings were: price_unit before any coupon, with
+	 * the coupon either on a line of its own or in this line's Disc.% field,
+	 * whichever the store's discount setting chose for this order. Taxes follow
+	 * the line's own mapping, then the store's default tax, then Odoo's product
+	 * default — the same ladder the export walks.
+	 *
+	 * @param WC_Order $order         WooCommerce order.
+	 * @param int      $odoo_order_id Odoo sale.order id.
+	 * @return array|WP_Error {added:int, skipped:string[], sale_order:string} or WP_Error.
+	 */
+	public function add_missing_lines_to_odoo_order( $order, $odoo_order_id ) {
+		$odoo_order_id = absint( $odoo_order_id );
+		if ( ! is_a( $order, 'WC_Order' ) || $odoo_order_id <= 0 ) {
+			return new WP_Error( 'erp7sync_no_order', __( 'This order is not linked to a sale order in Odoo yet.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// What state is the sale order in? Asked before anything is built, so a
+		// cancelled or locked order costs one read and a clear answer.
+		$header = $this->call_method( 'sale.order', 'read', array( array( $odoo_order_id ), array( 'state', 'name' ) ) );
+		if ( is_wp_error( $header ) ) {
+			return $header;
+		}
+		$header_row = ( is_array( $header ) && isset( $header[0] ) && is_array( $header[0] ) ) ? $header[0] : array();
+		$odoo_state = isset( $header_row['state'] ) ? (string) $header_row['state'] : '';
+		$sale_order = isset( $header_row['name'] ) ? (string) $header_row['name'] : (string) $odoo_order_id;
+
+		$blocked = erp7sync_odoo_order_update_blocked_reason( $odoo_state );
+		if ( '' !== $blocked ) {
+			return new WP_Error(
+				'erp7sync_order_not_updatable',
+				/* translators: 1: Odoo sale order name, 2: why it cannot be changed. */
+				sprintf( __( 'Nothing was changed: %1$s cannot be updated because %2$s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $sale_order, $blocked )
+			);
+		}
+
+		// The lines WooCommerce has, built by the export's own builder so that
+		// prices, quantities and per-line VAT are decided exactly once.
+		try {
+			$payload = $this->prepare_order_data( $order );
+		} catch ( Exception $e ) {
+			return new WP_Error( 'erp7sync_prepare_failed', $e->getMessage() );
+		}
+		$wc_lines = ( isset( $payload['line_items'] ) && is_array( $payload['line_items'] ) ) ? $payload['line_items'] : array();
+		if ( empty( $wc_lines ) ) {
+			return new WP_Error( 'erp7sync_no_lines', __( 'This order has no product lines to send.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// A line the store has never synced carries no Odoo product id; the
+		// export leaves it at 0 for the connector to resolve. Resolve it here by
+		// SKU, because an unresolved line cannot be compared against Odoo's and
+		// would be added blind on every click.
+		foreach ( $wc_lines as $key => $wc_line ) {
+			if ( absint( $wc_line['product_id'] ?? 0 ) > 0 ) {
+				continue;
+			}
+			$sku = trim( (string) ( $wc_line['sku'] ?? '' ) );
+			if ( '' === $sku ) {
+				continue;
+			}
+			$found = $this->find_product_in_odoo_by_sku( $sku );
+			if ( ! is_wp_error( $found ) && absint( $found ) > 0 ) {
+				$wc_lines[ $key ]['product_id'] = absint( $found );
+			}
+		}
+
+		$odoo_lines = $this->search_then_read(
+			'sale.order.line',
+			array( array( 'order_id', '=', $odoo_order_id ) ),
+			array( 'id', 'product_id' )
+		);
+		if ( is_wp_error( $odoo_lines ) ) {
+			return $odoo_lines;
+		}
+
+		$diff    = erp7sync_missing_odoo_order_lines( $wc_lines, is_array( $odoo_lines ) ? $odoo_lines : array() );
+		$skipped = array();
+		foreach ( $diff['unknown'] as $key ) {
+			$skipped[] = sprintf(
+				/* translators: %s: order line name. */
+				__( '"%s" was left alone: it has no Odoo product yet, so it cannot be told apart from a line Odoo may already hold. Sync the product first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				(string) ( $wc_lines[ $key ]['name'] ?? '' )
+			);
+		}
+
+		if ( empty( $diff['missing'] ) ) {
+			return array(
+				'added'      => 0,
+				'skipped'    => $skipped,
+				'sale_order' => $sale_order,
+			);
+		}
+
+		$erp7sync_settings = $this->get_unified_settings();
+		$discount_as_line  = erp7sync_order_discount_as_own_line( $erp7sync_settings );
+		$tax_field         = $this->get_tax_field_name_for_sale_order_line();
+		$default_tax_id    = absint( $erp7sync_settings['default_tax'] ?? 0 );
+		$commands          = array();
+		$added             = array();
+
+		foreach ( $diff['missing'] as $key ) {
+			$wc_line  = $wc_lines[ $key ];
+			$quantity = max( 1, absint( $wc_line['quantity'] ?? 1 ) );
+			// Before any coupon: what every product line of this order carries.
+			$unit_price = (float) ( $wc_line['price_before_discount'] ?? $wc_line['price'] ?? 0 );
+			$paid_price = (float) ( $wc_line['price'] ?? $unit_price );
+
+			$vals = array(
+				'product_id'      => absint( $wc_line['product_id'] ),
+				'name'            => (string) ( $wc_line['name'] ?? '' ),
+				'product_uom_qty' => $quantity,
+				'price_unit'      => $unit_price,
+			);
+
+			// With no discount line on this order the coupon belongs on the line,
+			// as the export puts it there. Both at once would take it off twice.
+			if ( ! $discount_as_line && $unit_price > 0 && $paid_price < $unit_price ) {
+				$vals['discount'] = round( ( ( $unit_price - $paid_price ) / $unit_price ) * 100, 4 );
+			}
+
+			$mapped_tax_ids = array();
+			if ( isset( $wc_line['odoo_tax_ids'] ) && is_array( $wc_line['odoo_tax_ids'] ) ) {
+				$mapped_tax_ids = array_values( array_filter( array_map( 'absint', $wc_line['odoo_tax_ids'] ) ) );
+			}
+			if ( empty( $mapped_tax_ids ) && $default_tax_id > 0 ) {
+				$mapped_tax_ids = array( $default_tax_id );
+			}
+			if ( ! empty( $mapped_tax_ids ) && $tax_field ) {
+				$vals[ $tax_field ] = array( array( 6, 0, $mapped_tax_ids ) );
+			}
+
+			$commands[] = array( 0, 0, $vals );
+			$added[]    = (string) $vals['name'];
+		}
+
+		// One write, and never replayed. (0, 0, vals) APPENDS to order_line, so
+		// a retry after a timeout Odoo had already applied would append the same
+		// lines a second time. write_record_once() returns the error instead and
+		// leaves the re-reading to whoever clicked.
+		$write = $this->write_record_once( 'sale.order', $odoo_order_id, array( 'order_line' => $commands ) );
+		if ( is_wp_error( $write ) ) {
+			$this->logger->error(
+				sprintf(
+					erp7sync_log_text( 'Order %1$d: could not add %2$d missing line(s) to %3$s: %4$s' ),
+					$order->get_id(),
+					count( $commands ),
+					$sale_order,
+					$write->get_error_message()
+				),
+				'order'
+			);
+			return $write;
+		}
+
+		$this->logger->success(
+			sprintf(
+				erp7sync_log_text( 'Order #%1$s: added %2$d missing line(s) to Odoo sale order %3$s (%4$s).' ),
+				$order->get_order_number(),
+				count( $commands ),
+				$sale_order,
+				implode( ', ', $added )
+			),
+			'order'
+		);
+
+		return array(
+			'added'      => count( $commands ),
+			'skipped'    => $skipped,
+			'sale_order' => $sale_order,
+		);
 	}
 
 	/**
@@ -9454,6 +9966,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// only downloads what is new. Ignored by a connector that predates it.
 			'image_checksums' => ! $include_images && function_exists( 'erp7sync_deferred_image_import_enabled' ) && erp7sync_deferred_image_import_enabled(),
 		);
+
+		// The Odoo field holding a product's other categories, when this store
+		// has one. A connector that predates this ignores it and sends the main
+		// category only, exactly as before.
+		$erp7sync_category_field = function_exists( 'erp7sync_product_import_extra_category_field' )
+			? erp7sync_product_import_extra_category_field()
+			: '';
+		if ( '' !== $erp7sync_category_field ) {
+			$body['category_field'] = $erp7sync_category_field;
+		}
 
 		// Fields the field mapping rules import. A connector that predates this
 		// ignores it and the mapped fields simply are not read.

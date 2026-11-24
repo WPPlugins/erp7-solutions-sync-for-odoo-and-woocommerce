@@ -452,6 +452,30 @@
     border-left-color: #b32d2e;
 }
 
+/* Free access granted by support: green while there is time, amber in the
+   last week, so the card changes tone exactly when the date starts to matter. */
+.erp7sync-dash-upsell--comp {
+    background: linear-gradient(135deg, #eef7f0 0%, #fff 55%);
+    border-color: #b7dcc0;
+    border-left-color: #2a8a43;
+}
+
+.erp7sync-dash-upsell--comp .erp7sync-dash-upsell__eyebrow {
+    background: #e4f3e8;
+    color: #2a8a43;
+}
+
+.erp7sync-dash-upsell--comp-ending {
+    background: linear-gradient(135deg, #fdf6e9 0%, #fff 55%);
+    border-color: #efd08a;
+    border-left-color: #b26a00;
+}
+
+.erp7sync-dash-upsell--comp-ending .erp7sync-dash-upsell__eyebrow {
+    background: #fdf1dc;
+    color: #b26a00;
+}
+
 .erp7sync-dash-upsell__eyebrow {
     display: inline-block;
     padding: 2px 10px;
