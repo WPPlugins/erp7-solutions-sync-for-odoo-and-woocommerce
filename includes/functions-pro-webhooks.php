@@ -525,6 +525,46 @@ function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $up
 }
 
 /**
+ * Drop the "waiting for a price" marker once the product is live.
+ *
+ * The import creates a new product as a draft when it has no price yet and
+ * marks it with `_erp7sync_awaiting_price`; the price sync above publishes it
+ * and clears the mark. Nothing cleared the mark when the product went live some
+ * other way — a merchant publishing it, a bulk edit, or a later import finding
+ * the Odoo product active — and that mark is exactly what gives the price sync
+ * permission to publish a draft. So the permission outlived the hold: a product
+ * published by hand kept it for ever, and a merchant who later took that
+ * product off the storefront on purpose found the next price run putting it
+ * back, with nothing on any screen saying why.
+ *
+ * Any live status ends the hold, since there is nothing left to publish. The
+ * trash does not: a held draft restored from it is still waiting for its price.
+ *
+ * @param string  $new_status Status being moved to.
+ * @param string  $old_status Status being moved from.
+ * @param WP_Post $post       Post being moved.
+ */
+function erp7sync_clear_awaiting_price_marker( $new_status, $old_status, $post ) {
+	if ( $new_status === $old_status || ! in_array( $new_status, array( 'publish', 'private' ), true ) ) {
+		return;
+	}
+	if ( ! $post instanceof WP_Post || 'product' !== $post->post_type ) {
+		return;
+	}
+	if ( 'yes' !== (string) get_post_meta( $post->ID, '_erp7sync_awaiting_price', true ) ) {
+		return;
+	}
+	// delete_post_meta(), not a bulk DELETE, so the post-meta cache is
+	// invalidated: the price sync reads this through the product object.
+	delete_post_meta( $post->ID, '_erp7sync_awaiting_price' );
+}
+
+// On the status transition rather than on a product save, so it catches every
+// way a product goes live: the editor, Quick Edit, a bulk edit, an import
+// update, the REST API, WP-CLI.
+add_action( 'transition_post_status', 'erp7sync_clear_awaiting_price_marker', 10, 3 );
+
+/**
  * Normalize middleware webhook JSON to flat success / data / message.
  *
  * Supports:

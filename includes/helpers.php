@@ -674,8 +674,14 @@ function erp7sync_sync_flow_running( $flow ) {
 		// Rows still in flight on the run's API queue are running too. The start
 		// buttons already refuse on them, so reading the flag alone left the widget
 		// showing nothing while the buttons said a sync was running.
+		//
+		// In flight, not merely present. Rows a dead run abandoned used to keep
+		// this true for ever, so once the watchdog had cleared the run flag the
+		// buttons went on refusing anyway and the merchant had no way to start a
+		// sync at all — the one thing left to try when the schedule has stopped
+		// working. erp7sync_queue_work_in_progress() decides it on movement.
 		$erp7sync_rt_queue = function_exists( 'erp7sync_realtime_queue_type' ) ? erp7sync_realtime_queue_type() : '';
-		return '' !== $erp7sync_rt_queue && erp7sync_queue_outstanding( $erp7sync_rt_queue ) > 0;
+		return '' !== $erp7sync_rt_queue && erp7sync_queue_work_in_progress( $erp7sync_rt_queue );
 	}
 
 	return $flagged;
@@ -804,6 +810,174 @@ function erp7sync_queue_outstanding( $queue_type ) {
 		$total += (int) $queue->count_by_status( $queue_type, $status );
 	}
 	return $total;
+}
+
+/**
+ * Whether a queue type's outstanding rows are still work in progress.
+ *
+ * erp7sync_queue_outstanding() answers "are there rows", which is a different
+ * question. A row that never finishes keeps that count above zero for ever — a
+ * callback that never arrived, rows left in flight when a flow was switched
+ * off, a worker killed between reserving and reporting — and everything that
+ * reads the count as "this flow is busy" then waits on a run that will never
+ * end. That is how one row silenced a store's hourly inventory and price sync
+ * for five days: the stall watchdog returned early on the count, so the run
+ * flag it exists to clear stayed set, and both the inventory sync and the
+ * product sync logged "already running" every hour with nothing on any screen
+ * saying why.
+ *
+ * So this asks whether the queue is MOVING, by two independent signals, either
+ * of which means the work is live:
+ *
+ *  - Something happened on this type recently. The newest of created_at,
+ *    available_at, reserved_at and processed_at across every row of the type,
+ *    finished ones included, is the last time the queue did anything at all. A
+ *    run grinding through 20,000 pending rows queued hours ago sets
+ *    processed_at on each row it finishes, so it still reads as live even
+ *    though every row still waiting is old.
+ *  - The outstanding set changed since the previous pass. This covers a flow
+ *    whose rows are deleted rather than marked when they finish, where no
+ *    timestamp survives to prove the work happened. It also means the first
+ *    look after any change always reads as live: a wedge is only ever declared
+ *    by a second look that finds the queue identical.
+ *
+ * Only a queue that fails both — untouched for the whole window, and the same
+ * rows as last time — stops counting as in progress. Callers that then finalise
+ * a run keep their own protections on top; see reconcile_stalled_realtime_run().
+ *
+ * @param string $queue_type One of the ERP7Sync_Api_Queue::TYPE_* values.
+ * @return bool True while the type has work that counts as in progress.
+ */
+function erp7sync_queue_work_in_progress( $queue_type ) {
+	global $wpdb;
+
+	$queue_type = sanitize_text_field( (string) $queue_type );
+	if ( '' === $queue_type || ! class_exists( 'ERP7Sync_Api_Queue' ) ) {
+		return false;
+	}
+
+	// Spelled out as ERP7Sync_Api_Queue spells it, so the two can never read
+	// different tables.
+	$table = $wpdb->prefix . 'odoo_api_queue';
+
+	// One pass over the type's rows for both signals: the outstanding set as a
+	// signature, and the last time anything on the type moved. The (type,
+	// status) index covers the filter, and this runs once per dispatcher pass
+	// per flow — the four count queries it replaces cost more.
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Live queue state; caching would defeat the point.
+	$row = $wpdb->get_row(
+		$wpdb->prepare(
+			"SELECT
+				SUM( CASE WHEN status IN (%s, %s, %s, %s) THEN 1 ELSE 0 END ) AS rows_out,
+				SUM( CASE WHEN status IN (%s, %s, %s, %s) THEN attempts ELSE 0 END ) AS tries,
+				MAX( CASE WHEN status IN (%s, %s, %s, %s) THEN id ELSE 0 END ) AS top_id,
+				MAX( GREATEST( created_at, available_at, COALESCE( reserved_at, created_at ), COALESCE( processed_at, created_at ) ) ) AS last_moved
+			FROM {$table} WHERE type = %s",
+			ERP7Sync_Api_Queue::STATUS_PENDING,
+			ERP7Sync_Api_Queue::STATUS_PROCESSING,
+			ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK,
+			ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED,
+			ERP7Sync_Api_Queue::STATUS_PENDING,
+			ERP7Sync_Api_Queue::STATUS_PROCESSING,
+			ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK,
+			ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED,
+			ERP7Sync_Api_Queue::STATUS_PENDING,
+			ERP7Sync_Api_Queue::STATUS_PROCESSING,
+			ERP7Sync_Api_Queue::STATUS_AWAITING_WEBHOOK,
+			ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED,
+			$queue_type
+		),
+		ARRAY_A
+	);
+
+	$outstanding = is_array( $row ) ? (int) $row['rows_out'] : 0;
+	if ( $outstanding < 1 ) {
+		// Nothing waiting, so nothing to remember about it either.
+		erp7sync_forget_queue_progress( $queue_type );
+		return false;
+	}
+
+	// Signal one: has anything on this type moved inside the window.
+	//
+	// Generous on purpose. A row may legitimately sit untouched while the
+	// connector works its own queue against Odoo's rate limit, and the flows
+	// that time such a row out allow it fifteen minutes before they do. The
+	// window has to be comfortably longer than that, or this would call a run
+	// dead while the service is still working on it. Filterable for a store
+	// with an unusually slow connector, never below fifteen minutes.
+	$window = (int) apply_filters( 'erp7sync_queue_wedged_seconds', 30 * MINUTE_IN_SECONDS, $queue_type );
+	$window = max( 15 * MINUTE_IN_SECONDS, $window );
+
+	// Site-local wall clock: the queue's datetime columns are written with
+	// current_time( 'mysql' ), and a UTC comparison here would be wrong by the
+	// site's offset in whichever direction the offset runs.
+	$now        = strtotime( current_time( 'mysql' ) );
+	$last_moved = ( is_array( $row ) && ! empty( $row['last_moved'] ) ) ? (int) strtotime( (string) $row['last_moved'] ) : 0;
+	if ( $last_moved > 0 && ( $now - $last_moved ) < $window ) {
+		erp7sync_remember_queue_progress( $queue_type, $row );
+		return true;
+	}
+
+	// Signal two: did the outstanding set change since the last look. A row
+	// reserved, retried, finished or added moves at least one of the three.
+	$signature = sprintf( '%d:%d:%d', $outstanding, (int) $row['tries'], (int) $row['top_id'] );
+	$known     = get_option( 'erp7sync_queue_progress', array() );
+	$known     = is_array( $known ) ? $known : array();
+	$previous  = isset( $known[ $queue_type ] ) ? (string) $known[ $queue_type ] : '';
+
+	erp7sync_remember_queue_progress( $queue_type, $row, $signature );
+
+	// An unrecognised queue has not been watched yet, so there is nothing to
+	// compare against and no basis for calling it dead.
+	return '' === $previous || $previous !== $signature;
+}
+
+/**
+ * Record a queue type's outstanding set, for the next pass to compare against.
+ *
+ * Written only when it has changed: erp7sync_queue_work_in_progress() is asked
+ * several times per request on some screens, and an option write per call would
+ * be pure cost.
+ *
+ * @param string      $queue_type Queue type.
+ * @param array|null  $row        Aggregate row from erp7sync_queue_work_in_progress().
+ * @param string      $signature  Pre-computed signature, when the caller has one.
+ * @return void
+ */
+function erp7sync_remember_queue_progress( $queue_type, $row, $signature = '' ) {
+	if ( '' === $signature ) {
+		if ( ! is_array( $row ) ) {
+			return;
+		}
+		$signature = sprintf( '%d:%d:%d', (int) $row['rows_out'], (int) $row['tries'], (int) $row['top_id'] );
+	}
+
+	$known = get_option( 'erp7sync_queue_progress', array() );
+	$known = is_array( $known ) ? $known : array();
+	if ( isset( $known[ $queue_type ] ) && (string) $known[ $queue_type ] === $signature ) {
+		return;
+	}
+	$known[ $queue_type ] = $signature;
+	update_option( 'erp7sync_queue_progress', $known, false );
+}
+
+/**
+ * Drop what was remembered about a queue type that has nothing outstanding.
+ *
+ * Without this the next run of that flow would be compared against the set the
+ * last run ended with, and a first batch that happened to match it would read
+ * as a queue that had not moved.
+ *
+ * @param string $queue_type Queue type.
+ * @return void
+ */
+function erp7sync_forget_queue_progress( $queue_type ) {
+	$known = get_option( 'erp7sync_queue_progress', array() );
+	if ( ! is_array( $known ) || ! isset( $known[ $queue_type ] ) ) {
+		return;
+	}
+	unset( $known[ $queue_type ] );
+	update_option( 'erp7sync_queue_progress', $known, false );
 }
 
 /**
@@ -1211,6 +1385,31 @@ function erp7sync_odoo_order_link_meta_keys() {
 }
 
 /**
+ * The meta keys that remember a link this store severed on purpose.
+ *
+ * Deliberately shaped unlike the live keys above, and deliberately not in that
+ * list. Anything that reads like a link — _erp7sync_order_id, _odoo_order_id,
+ * _erp7sync_synced — is read by the exporter, the credit-note matcher, the
+ * invoice flow and the orders list column, so a surviving link-shaped key
+ * would leave the order half-linked: the very failure clearing both spellings
+ * at once exists to prevent. These three are read by exactly two things, the
+ * duplicate guard in the importers (erp7sync_order_unlinked_from_odoo()) and
+ * the Re-link button, and by nothing else.
+ *
+ * They are also not cleared by a later unlink, so an order unlinked twice
+ * still remembers the last Odoo order it was pointing at.
+ *
+ * @return string[]
+ */
+function erp7sync_unlinked_order_meta_keys() {
+	return array(
+		'_erp7sync_unlinked_odoo_order_id',
+		'_erp7sync_unlinked_odoo_order_name',
+		'_erp7sync_unlinked_at',
+	);
+}
+
+/**
  * Forget an order's link to Odoo.
  *
  * This is NOT the product case, and the difference is worth stating before
@@ -1229,10 +1428,21 @@ function erp7sync_odoo_order_link_meta_keys() {
  * caller gets the same pair back, and a flag saying whether auto-export is on,
  * so the warning it shows can be specific rather than general.
  *
- * @param int $order_id WooCommerce order id.
- * @return array{ok:bool,reason:string,cleared:int,odoo_order_id:string,odoo_order_name:string,auto_export:bool}
+ * The other direction is the one $remember covers. An order that came FROM
+ * Odoo has its _erp7sync_order_id read by the importers as their only
+ * duplicate check, so clearing it does not merely let the order be exported
+ * again — it lets the scheduled import create a SECOND WooCommerce order for
+ * the same Odoo sale, unattended, the next time anyone edits it in Odoo. So by
+ * default the Odoo id is left behind as a tombstone the importers read, and
+ * the order is not brought back. $remember = false is the old behaviour
+ * exactly: nothing is remembered, and the next import re-creates the order.
+ *
+ * @param int  $order_id WooCommerce order id.
+ * @param bool $remember Leave a tombstone so the importers do not bring this
+ *                       Odoo order back as a new WooCommerce order.
+ * @return array{ok:bool,reason:string,cleared:int,odoo_order_id:string,odoo_order_name:string,auto_export:bool,remembered:bool}
  */
-function erp7sync_unlink_order_from_odoo( $order_id ) {
+function erp7sync_unlink_order_from_odoo( $order_id, $remember = true ) {
 	$result = array(
 		'ok'              => false,
 		'reason'          => '',
@@ -1240,6 +1450,7 @@ function erp7sync_unlink_order_from_odoo( $order_id ) {
 		'odoo_order_id'   => '',
 		'odoo_order_name' => '',
 		'auto_export'     => (bool) get_option( 'erp7sync_auto_export_orders', true ),
+		'remembered'      => false,
 	);
 
 	$order_id = absint( $order_id );
@@ -1276,7 +1487,7 @@ function erp7sync_unlink_order_from_odoo( $order_id ) {
 		}
 	}
 
-	$erp7sync_clear = static function () use ( $order, &$result ) {
+	$erp7sync_clear = static function () use ( $order, &$result, $remember ) {
 		foreach ( erp7sync_odoo_order_link_meta_keys() as $erp7sync_key ) {
 			if ( '' === (string) $order->get_meta( $erp7sync_key, true ) ) {
 				continue;
@@ -1284,7 +1495,18 @@ function erp7sync_unlink_order_from_odoo( $order_id ) {
 			$order->delete_meta_data( $erp7sync_key );
 			$result['cleared']++;
 		}
-		if ( $result['cleared'] ) {
+
+		// The tombstone is written in the same save that destroys the link, so
+		// there is no moment — and no half-finished save — where the order is
+		// unlinked and nothing remembers which Odoo order it was.
+		if ( $remember && '' !== $result['odoo_order_id'] ) {
+			$order->update_meta_data( '_erp7sync_unlinked_odoo_order_id', $result['odoo_order_id'] );
+			$order->update_meta_data( '_erp7sync_unlinked_odoo_order_name', $result['odoo_order_name'] );
+			$order->update_meta_data( '_erp7sync_unlinked_at', current_time( 'mysql' ) );
+			$result['remembered'] = true;
+		}
+
+		if ( $result['cleared'] || $result['remembered'] ) {
 			$order->save();
 		}
 	};
@@ -1306,10 +1528,158 @@ function erp7sync_unlink_order_from_odoo( $order_id ) {
 		$erp7sync_logger = new ERP7Sync_Logger();
 		$erp7sync_logger->activity(
 			sprintf(
-				/* translators: 1: WooCommerce order id, 2: Odoo order id, 3: Odoo order reference */
-				__( 'Removed the Odoo link from order #%1$d. It was linked to Odoo order id %2$s (%3$s) — noted here because nothing else will remember it. Exporting this order again will create a new order in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				/* translators: 1: WooCommerce order id, 2: Odoo order id, 3: Odoo order reference, 4: a sentence about re-import */
+				__( 'Removed the Odoo link from order #%1$d. It was linked to Odoo order id %2$s (%3$s) — noted here because nothing else will remember it. Exporting this order again will create a new order in Odoo. %4$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 				$order_id,
 				'' !== $result['odoo_order_id'] ? $result['odoo_order_id'] : '-',
+				'' !== $result['odoo_order_name'] ? $result['odoo_order_name'] : '-',
+				$result['remembered']
+					? __( 'That Odoo order will not be imported into WooCommerce again; the order screen has a "Re-link" button if you change your mind.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					: __( 'That Odoo order was not remembered, so an order import can bring it in again as a new WooCommerce order.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			),
+			'order'
+		);
+	}
+
+	return $result;
+}
+
+/**
+ * The WooCommerce order whose link to this Odoo order was severed on purpose.
+ *
+ * This is the importers' second duplicate check, and the only one that can see
+ * a deliberately unlinked order: the first one reads _erp7sync_order_id /
+ * _odoo_order_id, which the unlink destroyed. Without it the scheduled import
+ * creates a second WooCommerce order for the same Odoo sale — the import
+ * domain is "changed since the cursor", so it happens unattended the next time
+ * anyone touches the order in Odoo.
+ *
+ * Status is deliberately not passed, which means wc_get_orders() uses its own
+ * default and TRASHED orders are not found. That is the escape hatch, and it
+ * is the documented way back: trash the WooCommerce order and the next import
+ * brings a fresh copy.
+ *
+ * @param int|string $odoo_order_id Odoo sale order id.
+ * @return WC_Order|WC_Abstract_Order|null The order carrying the tombstone, newest first, or null.
+ */
+function erp7sync_order_unlinked_from_odoo( $odoo_order_id ) {
+	$erp7sync_needle = trim( (string) $odoo_order_id );
+	if ( '' === $erp7sync_needle || '0' === $erp7sync_needle || ! function_exists( 'wc_get_orders' ) ) {
+		return null;
+	}
+
+	// Newest first: if several orders were unlinked from the same Odoo order
+	// over time, the most recent decision is the one that stands.
+	$erp7sync_found = wc_get_orders(
+		array(
+			'limit'      => 1,
+			'orderby'    => 'ID',
+			'order'      => 'DESC',
+			'meta_query' => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Same shape as the duplicate check beside it.
+				array(
+					'key'     => '_erp7sync_unlinked_odoo_order_id',
+					'value'   => $erp7sync_needle,
+					'compare' => '=',
+				),
+			),
+			'return'     => 'ids',
+		)
+	);
+
+	if ( empty( $erp7sync_found ) ) {
+		return null;
+	}
+
+	$erp7sync_order = wc_get_order( absint( $erp7sync_found[0] ) );
+
+	return $erp7sync_order ? $erp7sync_order : null;
+}
+
+/**
+ * Point an unlinked order back at the Odoo order it came from.
+ *
+ * The way back from an unlink that should not have happened. Only the id and
+ * the reference are restored, not the sync flags: whether this order and the
+ * Odoo one still agree is not something a button can know, so the order reads
+ * as linked but not yet synced and the next ordinary sync settles it.
+ *
+ * @param int $order_id WooCommerce order id.
+ * @return array{ok:bool,reason:string,odoo_order_id:string,odoo_order_name:string}
+ */
+function erp7sync_relink_order_to_odoo( $order_id ) {
+	$result = array(
+		'ok'              => false,
+		'reason'          => '',
+		'odoo_order_id'   => '',
+		'odoo_order_name' => '',
+	);
+
+	$order_id = absint( $order_id );
+	$order    = $order_id && function_exists( 'wc_get_order' ) ? wc_get_order( $order_id ) : null;
+	if ( ! $order || ! is_a( $order, 'WC_Abstract_Order' ) ) {
+		$result['reason'] = 'not_an_order';
+		return $result;
+	}
+
+	if ( function_exists( 'erp7sync_order_flow_busy' ) ) {
+		$erp7sync_busy = erp7sync_order_flow_busy();
+		if ( '' !== $erp7sync_busy ) {
+			$result['reason'] = 'busy';
+			return $result;
+		}
+	}
+
+	$result['odoo_order_id']   = (string) $order->get_meta( '_erp7sync_unlinked_odoo_order_id', true );
+	$result['odoo_order_name'] = (string) $order->get_meta( '_erp7sync_unlinked_odoo_order_name', true );
+
+	if ( '' === $result['odoo_order_id'] ) {
+		$result['reason'] = 'not_unlinked';
+		return $result;
+	}
+
+	// Something has linked this order to a different Odoo order since it was
+	// unlinked — an export, most likely. Overwriting that id would point the
+	// order at a record it is no longer the counterpart of, so refuse and let
+	// someone look.
+	$erp7sync_live = (string) $order->get_meta( '_erp7sync_order_id', true );
+	if ( '' === $erp7sync_live ) {
+		$erp7sync_live = (string) $order->get_meta( '_odoo_order_id', true );
+	}
+	if ( '' !== $erp7sync_live && $erp7sync_live !== $result['odoo_order_id'] ) {
+		$result['reason'] = 'linked_elsewhere';
+		return $result;
+	}
+
+	$erp7sync_restore = static function () use ( $order, $result ) {
+		$order->update_meta_data( '_erp7sync_order_id', $result['odoo_order_id'] );
+		if ( '' !== $result['odoo_order_name'] ) {
+			$order->update_meta_data( '_erp7sync_order_name', $result['odoo_order_name'] );
+		}
+		foreach ( erp7sync_unlinked_order_meta_keys() as $erp7sync_key ) {
+			$order->delete_meta_data( $erp7sync_key );
+		}
+		$order->save();
+	};
+
+	// Same wrapper as the unlink, for the same reason: saving an order fires
+	// WooCommerce's sale-time behaviour and ours, and restoring a link must not
+	// be the thing that emails the customer or pushes the order to Odoo.
+	if ( function_exists( 'erp7sync_without_order_side_effects' ) ) {
+		erp7sync_without_order_side_effects( $erp7sync_restore );
+	} else {
+		$erp7sync_restore();
+	}
+
+	$result['ok'] = true;
+
+	if ( class_exists( 'ERP7Sync_Logger' ) ) {
+		$erp7sync_logger = new ERP7Sync_Logger();
+		$erp7sync_logger->activity(
+			sprintf(
+				/* translators: 1: WooCommerce order id, 2: Odoo order id, 3: Odoo order reference */
+				__( 'Order #%1$d is linked to Odoo order id %2$s (%3$s) again. It reads as linked but not yet synced, and order imports will treat it as an order WooCommerce already has.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$order_id,
+				$result['odoo_order_id'],
 				'' !== $result['odoo_order_name'] ? $result['odoo_order_name'] : '-'
 			),
 			'order'
@@ -2650,8 +3020,27 @@ function erp7sync_finalize_completed_syncs() {
 			continue;
 		}
 
-		$done   = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_COMPLETED );
-		$failed = (int) $queue->count_by_status( $queue_type, ERP7Sync_Api_Queue::STATUS_FAILED );
+		// Rows of THIS run, the same way the live progress bar counts them.
+		//
+		// The recount below used the whole queue table. Most flows hide that,
+		// because each run deletes the previous run's finished rows before it
+		// queues anything — the media import does not, since its rows are
+		// queued one product at a time by the product import and there is no
+		// single place that opens the run. So a store importing fifteen
+		// products was told "Importing media 15/15", then 30/30, then 45/45,
+		// one run's worth added each time, until the queue's own two-hour
+		// cleanup caught up. Reported from testing after five runs showed 75.
+		//
+		// A flow with no start stamp counts the whole queue as before:
+		// count_by_status_since() falls back on an empty or unusable value.
+		$erp7sync_run_since = (string) get_option( $config['prefix'] . '_started_at', '' );
+		$erp7sync_tally     = function ( $status ) use ( $queue, $queue_type, $erp7sync_run_since ) {
+			return '' !== $erp7sync_run_since && method_exists( $queue, 'count_by_status_since' )
+				? (int) $queue->count_by_status_since( $queue_type, $status, $erp7sync_run_since )
+				: (int) $queue->count_by_status( $queue_type, $status );
+		};
+		$done   = $erp7sync_tally( ERP7Sync_Api_Queue::STATUS_COMPLETED );
+		$failed = $erp7sync_tally( ERP7Sync_Api_Queue::STATUS_FAILED );
 
 		// The counters the run itself recorded win over a recount of the queue.
 		//
@@ -6933,7 +7322,13 @@ function erp7sync_product_flow_busy( $except = '' ) {
 		if ( $type === $except ) {
 			continue;
 		}
-		if ( erp7sync_queue_outstanding( $type ) > 0 ) {
+		// Work that is moving, not rows that exist. This counted outstanding rows,
+		// so one row that never finished blocked every scheduled product-side run
+		// from then on: a store's log filled with "erp7sync_sync_products skipped:
+		// inventory_sync is still running" every hour for five days, next to the
+		// inventory sync refusing for the same reason. The order side already
+		// reads its queues this way (erp7sync_order_flow_busy).
+		if ( erp7sync_queue_work_in_progress( $type ) ) {
 			return $type;
 		}
 	}
@@ -7107,6 +7502,76 @@ function erp7sync_deferred_image_import_enabled() {
  */
 function erp7sync_image_import_run() {
 	return (bool) get_option( 'erp7sync_image_import_run', false );
+}
+
+/**
+ * The products a stock and price run reads from Odoo.
+ *
+ * Shared by the hourly run (ERP7Sync_Pro_Cron::sync_inventory_and_price) and
+ * the "Import Inventories/Prices" button (ERP7Sync_Pro_Settings), which had a
+ * copy of this query each. Both asked for published products only — and the
+ * product import deliberately holds a NEW product back as a draft when Odoo has
+ * no price for it yet, precisely so that this run can price it and publish it.
+ * So the run could not see the products it exists to rescue: a store whose
+ * catalogue arrived without prices was left with every simple product in draft
+ * for good, and pressing the button by hand did not help either, because it
+ * asked the same question. One test import left fifteen products there.
+ *
+ * A held product is recognised by the marker the import leaves on it, not by
+ * being a draft: a draft the shop made itself is still left out of the run, as
+ * it always has been.
+ *
+ * get_posts(), not wc_get_products(): WC_Product_Query silently drops a raw
+ * meta_query, so this returned EVERY published product rather than only the
+ * synced ones — inventory runs then worked through products that had never
+ * been synced to Odoo at all.
+ *
+ * @return int[] Product ids, published ones first.
+ */
+function erp7sync_inventory_sync_product_ids() {
+	$erp7sync_live = get_posts(
+		array(
+			'post_type'      => 'product',
+			'post_status'    => 'publish',
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'no_found_rows'  => true,
+			'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Selects the synced set; this is the filter.
+				array(
+					'key'     => '_odoo_synced',
+					'value'   => 'yes',
+					'compare' => '=',
+				),
+			),
+		)
+	);
+
+	$erp7sync_held = get_posts(
+		array(
+			'post_type'      => 'product',
+			'post_status'    => 'draft',
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'no_found_rows'  => true,
+			'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Selects the held set; this is the filter.
+				'relation' => 'AND',
+				array(
+					'key'     => '_odoo_synced',
+					'value'   => 'yes',
+					'compare' => '=',
+				),
+				array(
+					'key'     => '_erp7sync_awaiting_price',
+					'value'   => 'yes',
+					'compare' => '=',
+				),
+			),
+		)
+	);
+
+	$erp7sync_ids = array_merge( array_map( 'absint', (array) $erp7sync_live ), array_map( 'absint', (array) $erp7sync_held ) );
+
+	return array_values( array_unique( array_filter( $erp7sync_ids ) ) );
 }
 
 /**
@@ -7315,7 +7780,11 @@ function erp7sync_queue_product_import_extras( $product_id, $template_id, $odoo_
 	}
 
 	$api_queue = new ERP7Sync_Api_Queue();
-	$row_id    = $api_queue->enqueue(
+	// Read before the insert: the stamp bounds the run's rows, and the counts
+	// take created_at >= stamp. Taken afterwards it can land a second late, and
+	// the first row of the run then falls outside the run's own window.
+	$erp7sync_stamp = current_time( 'mysql' );
+	$row_id         = $api_queue->enqueue(
 		ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT_EXTRAS,
 		array(
 			'product_id'  => $product_id,
@@ -7329,7 +7798,7 @@ function erp7sync_queue_product_import_extras( $product_id, $template_id, $odoo_
 		// These rows arrive one product at a time from the import, so there is no
 		// single place that opens the run — the flag's own transition is it.
 		if ( ! get_option( 'erp7sync_product_import_extras_running' ) ) {
-			update_option( 'erp7sync_product_import_extras_started_at', current_time( 'mysql' ), false );
+			update_option( 'erp7sync_product_import_extras_started_at', $erp7sync_stamp, false );
 		}
 		// Lights up the global sync widget. Cleared generically by
 		// erp7sync_finalize_completed_syncs() once the queue drains.
@@ -9417,7 +9886,7 @@ function erp7sync_get_odoo_fields( $model = 'product.template', $force = false )
 	$result = $api->call_method(
 		$model,
 		'fields_get',
-		array( array(), array( 'attributes' => array( 'string', 'type', 'readonly', 'store' ) ) )
+		array( array(), array( 'attributes' => array( 'string', 'type', 'readonly', 'store', 'relation' ) ) )
 	);
 	if ( is_wp_error( $result ) || ! is_array( $result ) ) {
 		return array();
@@ -9428,8 +9897,9 @@ function erp7sync_get_odoo_fields( $model = 'product.template', $force = false )
 	$allowed  = array( 'char', 'text', 'html', 'integer', 'float', 'monetary', 'boolean', 'date', 'datetime', 'selection', 'many2one' );
 	$fields   = array();
 	$writable = array();
-	$types    = array();
-	$binary   = array();
+	$types     = array();
+	$binary    = array();
+	$many2many = array();
 	foreach ( $result as $name => $meta ) {
 		$type = is_array( $meta ) ? ( $meta['type'] ?? '' ) : '';
 		if ( ! in_array( $type, $allowed, true ) ) {
@@ -9438,6 +9908,18 @@ function erp7sync_get_odoo_fields( $model = 'product.template', $force = false )
 			// uploads those, and writing one is discarded.
 			if ( 'binary' === $type && ! preg_match( '/^image_(1024|512|256|128)$/', (string) $name ) ) {
 				$binary[ (string) $name ] = is_array( $meta ) ? ( $meta['string'] ?? $name ) : $name;
+			}
+			// Many2many fields are kept apart too, for the Extra Category Field
+			// box: a merchant should be able to pick the field holding their
+			// other categories out of the ones their own Odoo has, rather than
+			// knowing its technical name. They are still not offered as mapping
+			// rules, for the reason above - the mapper writes a value, and a
+			// many2many is a set of records.
+			if ( 'many2many' === $type ) {
+				$many2many[ (string) $name ] = array(
+					'label'    => is_array( $meta ) ? ( $meta['string'] ?? $name ) : $name,
+					'relation' => is_array( $meta ) ? (string) ( $meta['relation'] ?? '' ) : '',
+				);
 			}
 			continue;
 		}
@@ -9495,6 +9977,7 @@ function erp7sync_get_odoo_fields( $model = 'product.template', $force = false )
 				'writable'    => array_intersect_key( $writable, $fields ),
 				'types'       => array_intersect_key( $types, $fields ),
 				'binary'      => $binary,
+				'many2many'   => $many2many,
 			),
 			$lifetime
 		);
@@ -10414,12 +10897,18 @@ function erp7sync_product_extra_tags( $direction ) {
  * The Odoo field holding a product's other categories, when the store has one.
  *
  * An Odoo product belongs to one category, `categ_id`. A store whose products
- * belong to several keeps the rest in a many2many that someone added to their
- * Odoo - it is not a field Odoo ships with, so it cannot be assumed and is
- * named here instead.
+ * belong to several keeps the rest in a many2many: `public_categ_ids` where the
+ * eCommerce app is installed, which is the Categories box on a product's
+ * eCommerce tab, or a field their own module added. Which one it is cannot be
+ * assumed, so it is named here, and the connector asks Odoo which table that
+ * field's ids belong to before reading them.
  *
  * Empty for every store that has not set it, which is the behaviour this
  * plugin has always had: the main category and nothing else.
+ *
+ * A store that only wants Odoo's own eCommerce categories ticks the switch
+ * instead of knowing the field name; a field typed in the box wins over it,
+ * because somebody typed it on purpose.
  *
  * @return string Field name, or '' when none is configured.
  */
@@ -10428,7 +10917,70 @@ function erp7sync_product_import_extra_category_field() {
 
 	// categ_id is already read, and is not a many2many: naming it would ask
 	// Odoo for the same field twice and tell the import it had extras it has not.
-	return ( 'categ_id' === $erp7sync_field ) ? '' : $erp7sync_field;
+	if ( 'categ_id' === $erp7sync_field ) {
+		$erp7sync_field = '';
+	}
+
+	if ( '' === $erp7sync_field && erp7sync_product_import_ecommerce_categories() ) {
+		return ERP7SYNC_ODOO_ECOMMERCE_CATEGORY_FIELD;
+	}
+
+	return $erp7sync_field;
+}
+
+/**
+ * Whether the categories picked on a product's eCommerce tab come across.
+ *
+ * Off unless the store turns it on, so an existing store imports exactly the
+ * categories it imports today. It is the same mechanism as the Extra Category
+ * Field box - these categories are a many2many like any other - but a merchant
+ * should not have to know `public_categ_ids` to ask for the categories they can
+ * see on their own product form.
+ *
+ * @return bool
+ */
+function erp7sync_product_import_ecommerce_categories() {
+	return 'yes' === erp7sync_get_setting( 'product_import_ecommerce_categories', 'no' );
+}
+
+/**
+ * The many2many fields of an Odoo model, for the Extra Category Field picker.
+ *
+ * Read from the field list the mapping screens already cache, and never asked
+ * of Odoo here: this runs while a settings screen renders, and a store that has
+ * not connected Odoo - or has not opened field mapping yet - must not make the
+ * page wait on a call. An empty list simply means there is nothing to offer
+ * yet, and the box stays a box.
+ *
+ * @param string $model Odoo model.
+ * @return array<string, array{label: string, relation: string}>
+ */
+function erp7sync_get_odoo_many2many_fields( $model = 'product.template' ) {
+	if ( ! function_exists( 'erp7sync_odoo_fields_cache_key' ) ) {
+		return array();
+	}
+
+	$erp7sync_cached      = get_transient( erp7sync_odoo_fields_cache_key( (string) $model ) );
+	$erp7sync_fingerprint = function_exists( 'erp7sync_odoo_connection_fingerprint' ) ? erp7sync_odoo_connection_fingerprint() : null;
+	if ( ! is_array( $erp7sync_cached ) || empty( $erp7sync_cached['many2many'] ) || ! is_array( $erp7sync_cached['many2many'] ) ) {
+		return array();
+	}
+	// A list read from another Odoo offers fields this one does not have, which
+	// is the same reason the mapping picker checks this.
+	if ( null !== $erp7sync_fingerprint && ( $erp7sync_cached['fingerprint'] ?? null ) !== $erp7sync_fingerprint ) {
+		return array();
+	}
+
+	$erp7sync_out = array();
+	foreach ( $erp7sync_cached['many2many'] as $erp7sync_name => $erp7sync_meta ) {
+		$erp7sync_out[ (string) $erp7sync_name ] = array(
+			'label'    => (string) ( is_array( $erp7sync_meta ) ? ( $erp7sync_meta['label'] ?? $erp7sync_name ) : $erp7sync_meta ),
+			'relation' => (string) ( is_array( $erp7sync_meta ) ? ( $erp7sync_meta['relation'] ?? '' ) : '' ),
+		);
+	}
+	ksort( $erp7sync_out );
+
+	return $erp7sync_out;
 }
 
 /**
@@ -10996,6 +11548,7 @@ function erp7sync_product_import_settings_fingerprint() {
 		// Changes which categories a product gets, so a product already
 		// imported has to be rewritten when it changes.
 		'product_import_extra_category_field',
+		'product_import_ecommerce_categories',
 		'product_import_attributes',
 		'product_import_attributes_as',
 		'product_import_include_description',

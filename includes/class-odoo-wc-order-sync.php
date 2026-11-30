@@ -84,6 +84,7 @@ class ERP7Sync_Order_Sync {
 			// was visible in the list column and nowhere on the order itself.
 			add_action( 'add_meta_boxes', array( $this, 'add_order_metabox' ) );
 			add_action( 'wp_ajax_erp7sync_unlink_order', array( $this, 'ajax_unlink_order' ) );
+			add_action( 'wp_ajax_erp7sync_relink_order', array( $this, 'ajax_relink_order' ) );
 		}
 
 		$this->api = new ERP7Sync_API();
@@ -2129,12 +2130,24 @@ class ERP7Sync_Order_Sync {
 		}
 		$erp7sync_synced = (string) $order->get_meta( '_erp7sync_synced', true );
 
+		// What a deliberate unlink left behind. Shown whenever it is there,
+		// because it is the reason an Odoo order the merchant can see is not
+		// arriving in WooCommerce — and the order screen is where they come
+		// looking for that.
+		$erp7sync_gone_id   = (string) $order->get_meta( '_erp7sync_unlinked_odoo_order_id', true );
+		$erp7sync_gone_name = (string) $order->get_meta( '_erp7sync_unlinked_odoo_order_name', true );
+		$erp7sync_gone_when = (string) $order->get_meta( '_erp7sync_unlinked_at', true );
+
 		echo '<div class="erp7sync-order-metabox">';
 
 		if ( '' === $erp7sync_odoo_id ) {
 			echo '<p class="description" style="color:#646970;">'
 				. esc_html__( 'This order is not linked to Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
-				. '</p></div>';
+				. '</p>';
+			if ( '' !== $erp7sync_gone_id ) {
+				$this->render_order_relink( $order, $erp7sync_gone_id, $erp7sync_gone_name, $erp7sync_gone_when );
+			}
+			echo '</div>';
 			return;
 		}
 
@@ -2149,6 +2162,23 @@ class ERP7Sync_Order_Sync {
 			printf(
 				'<p class="sync-status success"><span class="dashicons dashicons-yes-alt"></span> %s</p>',
 				esc_html__( 'Synced', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			);
+		}
+
+		// A live link and a tombstone at once: the order was unlinked and
+		// something linked it again, probably an export. Said plainly rather
+		// than hidden, because the tombstone is still blocking an import.
+		if ( '' !== $erp7sync_gone_id ) {
+			printf(
+				'<p class="description" style="color:#646970;">%s</p>',
+				esc_html(
+					sprintf(
+						/* translators: 1: Odoo order id, 2: date and time */
+						__( 'Odoo order %1$s was unlinked from this order on %2$s and is still held back from order imports.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$erp7sync_gone_id,
+						'' !== $erp7sync_gone_when ? $erp7sync_gone_when : '-'
+					)
+				)
 			);
 		}
 
@@ -2169,6 +2199,10 @@ class ERP7Sync_Order_Sync {
 		?>
 		<hr style="margin:12px 0;">
 		<p>
+			<label for="erp7sync-unlink-remember" style="display:block;margin-bottom:8px;">
+				<input type="checkbox" id="erp7sync-unlink-remember" checked>
+				<?php esc_html_e( "Don't import this Odoo order again", 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</label>
 			<button type="button" class="button button-link-delete" id="erp7sync-unlink-order"
 				data-order="<?php echo esc_attr( (int) $order->get_id() ); ?>">
 				<?php esc_html_e( 'Remove Odoo link', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
@@ -2176,6 +2210,9 @@ class ERP7Sync_Order_Sync {
 			<span id="erp7sync-unlink-order-status" style="display:block;margin-top:6px;"></span>
 		</p>
 		<p class="description" style="color:#646970;"><?php echo esc_html( $erp7sync_warn ); ?></p>
+		<p class="description" style="color:#646970;">
+			<?php esc_html_e( 'Leave the box ticked and the Odoo id above is remembered, so an order import will not bring this sale back as a second WooCommerce order. Untick it and the next import re-creates the order.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+		</p>
 		<script>
 		jQuery( function ( $ ) {
 			$( '#erp7sync-unlink-order' ).on( 'click', function () {
@@ -2191,7 +2228,8 @@ class ERP7Sync_Order_Sync {
 					// plugin's own settings page, so on an order screen it does
 					// not exist and every call would come back -1.
 					nonce: <?php echo wp_json_encode( wp_create_nonce( 'erp7sync_nonce' ) ); ?>,
-					order_id: $btn.data( 'order' )
+					order_id: $btn.data( 'order' ),
+					remember: $( '#erp7sync-unlink-remember' ).is( ':checked' ) ? 1 : 0
 				} ).done( function ( res ) {
 					if ( res && res.success && res.data ) {
 						$out.text( res.data.message || '' );
@@ -2212,6 +2250,81 @@ class ERP7Sync_Order_Sync {
 	}
 
 	/**
+	 * Say which Odoo order was unlinked, and offer to point back at it.
+	 *
+	 * The way back from an unlink that should not have happened. Without it the
+	 * Odoo id lives only in the sync log and the order's own meta, and putting
+	 * it back means editing the database by hand.
+	 *
+	 * @param WC_Abstract_Order $order     The order being edited.
+	 * @param string            $odoo_id   Odoo order id the tombstone holds.
+	 * @param string            $odoo_name Odoo order reference, if it was known.
+	 * @param string            $when      When it was unlinked.
+	 * @return void
+	 */
+	private function render_order_relink( $order, $odoo_id, $odoo_name, $when ) {
+		printf(
+			'<hr style="margin:12px 0;"><p class="description" style="margin:8px 0;"><strong>%s:</strong><br><code>%s</code>%s</p>',
+			esc_html__( 'Unlinked from Odoo order', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			esc_html( $odoo_id ),
+			'' !== $odoo_name ? ' <code>' . esc_html( $odoo_name ) . '</code>' : ''
+		);
+
+		printf(
+			'<p class="description" style="color:#646970;">%s</p>',
+			esc_html(
+				sprintf(
+					/* translators: %s: date and time */
+					__( 'Unlinked on %s. Order imports leave this Odoo order alone, so it will not arrive as a second WooCommerce order. To import it as a fresh order instead, move this order to the trash.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'' !== $when ? $when : '-'
+				)
+			)
+		);
+
+		if ( ! current_user_can( 'edit_shop_orders' ) ) {
+			return;
+		}
+
+		?>
+		<p>
+			<button type="button" class="button" id="erp7sync-relink-order"
+				data-order="<?php echo esc_attr( (int) $order->get_id() ); ?>">
+				<?php esc_html_e( 'Re-link to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</button>
+			<span id="erp7sync-relink-order-status" style="display:block;margin-top:6px;"></span>
+		</p>
+		<script>
+		jQuery( function ( $ ) {
+			$( '#erp7sync-relink-order' ).on( 'click', function () {
+				var $btn = $( this ), $out = $( '#erp7sync-relink-order-status' );
+				$btn.prop( 'disabled', true );
+				$out.text( <?php echo wp_json_encode( __( 'Re-linking…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?> );
+				$.post( ajaxurl, {
+					action: 'erp7sync_relink_order',
+					// Minted here for the same reason the unlink button mints
+					// its own: window.erp7sync_ajax exists only on the plugin's
+					// settings page, not on an order screen.
+					nonce: <?php echo wp_json_encode( wp_create_nonce( 'erp7sync_nonce' ) ); ?>,
+					order_id: $btn.data( 'order' )
+				} ).done( function ( res ) {
+					if ( res && res.success && res.data ) {
+						$out.text( res.data.message || '' );
+						$btn.remove();
+					} else {
+						$out.text( ( res && res.data && res.data.message ) || <?php echo wp_json_encode( __( 'The Odoo link could not be restored.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?> );
+						$btn.prop( 'disabled', false );
+					}
+				} ).fail( function () {
+					$out.text( <?php echo wp_json_encode( __( 'The Odoo link could not be restored.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?> );
+					$btn.prop( 'disabled', false );
+				} );
+			} );
+		} );
+		</script>
+		<?php
+	}
+
+	/**
 	 * AJAX: remove one order's Odoo link.
 	 *
 	 * @return void
@@ -2228,7 +2341,19 @@ class ERP7Sync_Order_Sync {
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above.
 		$order_id = isset( $_POST['order_id'] ) ? absint( wp_unslash( $_POST['order_id'] ) ) : 0;
 
-		$result = erp7sync_unlink_order_from_odoo( $order_id );
+		// Remembering is the safe side, so only an explicit "no" turns it off:
+		// a request that does not mention it at all — an older screen still
+		// open in a tab, or another caller — gets the protection.
+		$remember = true;
+		if ( isset( $_POST['remember'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above.
+			$remember = ! in_array(
+				strtolower( trim( (string) wp_unslash( $_POST['remember'] ) ) ), // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above.
+				array( '0', 'false', 'no', 'off', '' ),
+				true
+			);
+		}
+
+		$result = erp7sync_unlink_order_from_odoo( $order_id, $remember );
 
 		if ( ! $result['ok'] ) {
 			$messages = array(
@@ -2248,9 +2373,61 @@ class ERP7Sync_Order_Sync {
 				$result,
 				array(
 					'message' => sprintf(
-						/* translators: 1: Odoo order id, 2: Odoo order reference */
-						__( 'Odoo link removed. It was Odoo order %1$s (%2$s) — recorded in Health → Sync Logs so it can be reconnected by hand.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						/* translators: 1: Odoo order id, 2: Odoo order reference, 3: a sentence about re-import */
+						__( 'Odoo link removed. It was Odoo order %1$s (%2$s) — recorded in Health → Sync Logs so it can be reconnected by hand. %3$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 						'' !== $result['odoo_order_id'] ? $result['odoo_order_id'] : '-',
+						'' !== $result['odoo_order_name'] ? $result['odoo_order_name'] : '-',
+						$result['remembered']
+							? __( 'Order imports will leave that Odoo order alone; reload this screen for the Re-link button.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+							: __( 'It was not remembered, so an order import can bring that Odoo order in again as a new WooCommerce order.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+					),
+				)
+			)
+		);
+	}
+
+	/**
+	 * AJAX: point an unlinked order back at the Odoo order it came from.
+	 *
+	 * @return void
+	 */
+	public function ajax_relink_order() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'edit_shop_orders' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+		if ( ! function_exists( 'erp7sync_relink_order_to_odoo' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Re-link helper unavailable.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above.
+		$order_id = isset( $_POST['order_id'] ) ? absint( wp_unslash( $_POST['order_id'] ) ) : 0;
+
+		$result = erp7sync_relink_order_to_odoo( $order_id );
+
+		if ( ! $result['ok'] ) {
+			$messages = array(
+				'busy'             => __( 'An order sync is running. Wait for it to finish, or press Stop, then try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'not_an_order'     => __( 'That order could not be found.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'not_unlinked'     => __( 'This order does not remember an Odoo order to go back to.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'linked_elsewhere' => __( 'This order is already linked to a different Odoo order, so it was left alone.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			);
+			wp_send_json_error(
+				array(
+					'message' => isset( $messages[ $result['reason'] ] ) ? $messages[ $result['reason'] ] : __( 'The Odoo link could not be restored.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'code'    => $result['reason'],
+				)
+			);
+		}
+
+		wp_send_json_success(
+			array_merge(
+				$result,
+				array(
+					'message' => sprintf(
+						/* translators: 1: Odoo order id, 2: Odoo order reference */
+						__( 'Linked to Odoo order %1$s (%2$s) again. It reads as linked but not yet synced; the next order sync settles that. Reload this screen to see it.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$result['odoo_order_id'],
 						'' !== $result['odoo_order_name'] ? $result['odoo_order_name'] : '-'
 					),
 				)
@@ -2295,12 +2472,17 @@ class ERP7Sync_Order_Sync {
 			return $redirect;
 		}
 
-		$unlinked = 0;
-		$busy     = false;
-		$exports  = false;
+		$unlinked   = 0;
+		$busy       = false;
+		$exports    = false;
+		$remembered = 0;
 
 		foreach ( (array) $order_ids as $order_id ) {
-			$result = erp7sync_unlink_order_from_odoo( (int) $order_id );
+			// Always remembered here. The bulk menu is one dropdown and has
+			// nowhere to put a per-order choice, so it takes the safe side:
+			// none of these Odoo orders is imported again, and an order that
+			// should come back is re-linked, or trashed, from its own screen.
+			$result = erp7sync_unlink_order_from_odoo( (int) $order_id, true );
 			if ( ! $result['ok'] ) {
 				// One blocked order means an order flow is running and the rest
 				// would block for the same reason. Stop, rather than report a
@@ -2314,14 +2496,18 @@ class ERP7Sync_Order_Sync {
 			if ( $result['cleared'] ) {
 				$unlinked++;
 			}
+			if ( $result['remembered'] ) {
+				$remembered++;
+			}
 			$exports = $exports || $result['auto_export'];
 		}
 
 		return add_query_arg(
 			array(
-				'erp7sync_o_unlinked' => $unlinked,
-				'erp7sync_o_busy'     => $busy ? 1 : 0,
-				'erp7sync_o_exports'  => $exports ? 1 : 0,
+				'erp7sync_o_unlinked'   => $unlinked,
+				'erp7sync_o_busy'       => $busy ? 1 : 0,
+				'erp7sync_o_exports'    => $exports ? 1 : 0,
+				'erp7sync_o_remembered' => $remembered,
 			),
 			$redirect
 		);
@@ -2352,8 +2538,9 @@ class ERP7Sync_Order_Sync {
 			return;
 		}
 
-		$unlinked = isset( $_REQUEST['erp7sync_o_unlinked'] ) ? absint( $_REQUEST['erp7sync_o_unlinked'] ) : 0;
-		$exports  = ! empty( $_REQUEST['erp7sync_o_exports'] );
+		$unlinked   = isset( $_REQUEST['erp7sync_o_unlinked'] ) ? absint( $_REQUEST['erp7sync_o_unlinked'] ) : 0;
+		$exports    = ! empty( $_REQUEST['erp7sync_o_exports'] );
+		$remembered = isset( $_REQUEST['erp7sync_o_remembered'] ) ? absint( $_REQUEST['erp7sync_o_remembered'] ) : 0;
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
 		if ( ! $unlinked ) {
@@ -2372,6 +2559,23 @@ class ERP7Sync_Order_Sync {
 				$unlinked
 			)
 		);
+
+		// The bulk action has no room to ask, so it says afterwards what it
+		// decided. An Odoo-originated order whose link is simply gone comes
+		// back as a second WooCommerce order on the next import, unattended,
+		// so the choice is made for the merchant and stated here.
+		if ( $remembered ) {
+			printf(
+				'<div class="notice notice-info is-dismissible"><p>%s</p></div>',
+				sprintf(
+					/* translators: %d: number of orders */
+					// "Those", not "each": an order with no Odoo id to remember
+					// gets no tombstone and so has no button either.
+					esc_html__( 'The Odoo order id is remembered for %d of them, so an order import will not bring those sales back into WooCommerce as new orders. Those orders have a "Re-link to Odoo" button on their own screens, and moving an order to the trash lets the next import bring in a fresh copy.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					$remembered
+				)
+			);
+		}
 
 		if ( $exports ) {
 			printf(

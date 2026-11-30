@@ -3,7 +3,7 @@
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
- * Version: 2.3.9
+ * Version: 2.3.10
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Domain Path: /languages
@@ -24,7 +24,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.3.9' );
+define( 'ERP7SYNC_VERSION', '2.3.10' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -33,6 +33,11 @@ define( 'ERP7SYNC_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
 // Human support channels, surfaced in the plugin row and the settings footer.
 define( 'ERP7SYNC_SUPPORT_EMAIL', 'support@techmarbles.com' );
 define( 'ERP7SYNC_SUPPORT_CALL_URL', 'https://calendly.com/techmarbles/woocommerce-odoo-support' );
+
+// The field behind the Categories box on a product's eCommerce tab in Odoo,
+// which the eCommerce app adds. Named once: the setting that switches those
+// categories on, and the help text that explains it, must mean the same field.
+define( 'ERP7SYNC_ODOO_ECOMMERCE_CATEGORY_FIELD', 'public_categ_ids' );
 
 /** Production connector API base URL. */
 if ( ! defined( 'ERP7SYNC_PRODUCTION_API_BASE_URL' ) ) {

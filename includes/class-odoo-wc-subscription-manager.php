@@ -120,6 +120,97 @@ class ERP7Sync_Subscription_Manager {
 		return false;
 	}
 
+	/**
+	 * The newest local subscription row, but only when it belongs to THIS site.
+	 *
+	 * The table records a contract, a plan, a price and dates. It has never
+	 * recorded which SITE any of that is for, and both local reads took the
+	 * newest row with no domain condition — so a database copied to a staging
+	 * host handed the copy the original's subscription. A merchant who cloned
+	 * their shop to test the integration saw an active subscription on the
+	 * dashboard, complete with real billing dates, while the service (asked
+	 * about the staging hostname, which it had never heard of) refused every
+	 * sync as Free Plan. Worse, checkout then refused too, with "this store
+	 * already has an active service subscription" — so the one screen that
+	 * could have sold them a subscription for the new domain would not.
+	 *
+	 * @param int $user_id WordPress user id, or 0 for any row.
+	 * @return array|false
+	 */
+	private function get_local_subscription_row( $user_id ) {
+		$this->ensure_subscription_table();
+		global $wpdb;
+		$table   = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
+		$user_id = (int) $user_id;
+		if ( $user_id > 0 ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Local subscription lookup.
+			$subscription = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM `{$table}` WHERE user_id = %d ORDER BY updated_at DESC LIMIT 1", $user_id ), ARRAY_A );
+		} else {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Local subscription lookup.
+			$subscription = $wpdb->get_row( "SELECT * FROM `{$table}` ORDER BY updated_at DESC LIMIT 1", ARRAY_A );
+		}
+		if ( ! $subscription ) {
+			return false;
+		}
+		if ( ! $this->local_subscription_is_this_site() ) {
+			$this->logger->info(
+				sprintf(
+					erp7sync_log_text( 'Ignoring a local subscription record: it was fetched for %1$s and this site is %2$s, so it belongs to another store. Subscribe this site to give it a subscription of its own.' ),
+					(string) get_option( 'erp7sync_billing_domain', '' ),
+					site_url()
+				),
+				'subscription'
+			);
+			return false;
+		}
+		return $subscription;
+	}
+
+	/**
+	 * Whether the local subscription data was fetched for the site reading it.
+	 *
+	 * erp7sync_billing_domain is written every time the service answers about a
+	 * subscription, so a mismatch is proof the rows are another site's. An
+	 * EMPTY one is proof of nothing: rows written before that option existed
+	 * carry none, and refusing those would take the subscription away from
+	 * stores that really have one the moment they upgrade. So only a domain
+	 * that is present AND different counts against the rows.
+	 *
+	 * @return bool
+	 */
+	private function local_subscription_is_this_site() {
+		$stored = $this->subscription_host( (string) get_option( 'erp7sync_billing_domain', '' ) );
+		if ( '' === $stored ) {
+			return true;
+		}
+		$current = $this->subscription_host( site_url() );
+		if ( '' === $current ) {
+			return true;
+		}
+		return $stored === $current;
+	}
+
+	/**
+	 * The comparable host of a domain or URL.
+	 *
+	 * www and the bare domain are one site, not two: a shop that moved between
+	 * them must not lose the subscription it is paying for.
+	 *
+	 * @param string $value Domain or URL.
+	 * @return string Lowercased host without a leading www., or ''.
+	 */
+	private function subscription_host( $value ) {
+		$value = trim( (string) $value );
+		if ( '' === $value ) {
+			return '';
+		}
+		if ( false === strpos( $value, '//' ) ) {
+			$value = 'https://' . $value;
+		}
+		$host = strtolower( (string) wp_parse_url( $value, PHP_URL_HOST ) );
+		return 0 === strpos( $host, 'www.' ) ? substr( $host, 4 ) : $host;
+	}
+
 	public function get_user_subscription( $user_id, $require_fresh = false ) {
 		return $this->get_subscription_for_domain( site_url(), $require_fresh, (int) $user_id );
 	}
@@ -137,16 +228,7 @@ class ERP7Sync_Subscription_Manager {
 				return $cached;
 			}
 			// Cache-only path: fall back to local DB without a blocking middleware call.
-			$this->ensure_subscription_table();
-			global $wpdb;
-			$table = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
-			if ( $user_id > 0 ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Local subscription lookup for cache-only path.
-				$subscription = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM `{$table}` WHERE user_id = %d ORDER BY updated_at DESC LIMIT 1", $user_id ), ARRAY_A );
-			} else {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Local subscription lookup for cache-only path.
-				$subscription = $wpdb->get_row( "SELECT * FROM `{$table}` ORDER BY updated_at DESC LIMIT 1", ARRAY_A );
-			}
+			$subscription = $this->get_local_subscription_row( $user_id );
 			if ( $subscription ) {
 				$this->sync_contract_id_to_user( $user_id, $subscription );
 				return $subscription;
@@ -185,16 +267,7 @@ class ERP7Sync_Subscription_Manager {
 
 		// Middleware unreachable (network error): fall back to local DB so a
 		// transient outage does not downgrade a paying site mid-session.
-		$this->ensure_subscription_table();
-		global $wpdb;
-		$table = esc_sql( erp7sync_db_table( 'odoo_subscriptions' ) );
-		if ( $user_id > 0 ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Local subscription lookup after middleware miss.
-			$subscription = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM `{$table}` WHERE user_id = %d ORDER BY updated_at DESC LIMIT 1", $user_id ), ARRAY_A );
-		} else {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Local subscription lookup after middleware miss.
-			$subscription = $wpdb->get_row( "SELECT * FROM `{$table}` ORDER BY updated_at DESC LIMIT 1", ARRAY_A );
-		}
+		$subscription = $this->get_local_subscription_row( $user_id );
 		if ( $subscription ) {
 			$this->sync_contract_id_to_user( $user_id, $subscription );
 			return $subscription;

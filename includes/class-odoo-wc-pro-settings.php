@@ -411,6 +411,7 @@ class ERP7Sync_Pro_Settings {
 					$unified_settings['product_import_batch_size'] = $batch_size;
 					$unified_settings['product_import_update'] = isset( $_POST['erp7sync_product_import_update'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_categories'] = isset( $_POST['erp7sync_product_import_categories'] ) ? 'yes' : 'no';
+					$unified_settings['product_import_ecommerce_categories'] = isset( $_POST['erp7sync_product_import_ecommerce_categories'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_extra_category_field'] = sanitize_key( wp_unslash( $_POST['erp7sync_product_import_extra_category_field'] ?? '' ) );
 					$unified_settings['product_import_tags']       = isset( $_POST['erp7sync_product_import_tags'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_inactive']   = isset( $_POST['erp7sync_product_import_inactive'] ) ? 'yes' : 'no';
@@ -611,7 +612,14 @@ class ERP7Sync_Pro_Settings {
 		$stock_override_manage_stock = ( $unified_settings['stock_override_manage_stock'] ?? 'no' ) === 'yes';
 		$stock_let_odoo_decide       = ( $unified_settings['stock_let_odoo_decide'] ?? 'no' ) === 'yes';
 		$import_categories = ( $unified_settings['product_import_categories'] ?? 'no' ) === 'yes';
-		$import_extra_category_field = erp7sync_product_import_extra_category_field();
+		$import_ecommerce_categories = ( $unified_settings['product_import_ecommerce_categories'] ?? 'no' ) === 'yes';
+		// The box shows what was typed into it, not the field the import ends up
+		// using: with the eCommerce switch on, the helper answers
+		// public_categ_ids, and showing that here would save it into the box the
+		// next time anyone pressed Save - turning the switch into a field name
+		// the merchant never typed and could not then turn off.
+		$import_extra_category_field = sanitize_key( (string) ( $unified_settings['product_import_extra_category_field'] ?? '' ) );
+		$import_many2many_fields     = function_exists( 'erp7sync_get_odoo_many2many_fields' ) ? erp7sync_get_odoo_many2many_fields( 'product.template' ) : array();
 		$import_tags       = ( $unified_settings['product_import_tags'] ?? 'no' ) === 'yes';
 		$import_extra_tags = implode( ', ', erp7sync_product_extra_tags( 'import' ) );
 		$import_skip_tags  = implode( ', ', erp7sync_product_excluded_tags( 'import' ) );
@@ -1054,15 +1062,39 @@ class ERP7Sync_Pro_Settings {
 					</tr>
 					<tr>
 						<th scope="row">
+							<label for="erp7sync_product_import_ecommerce_categories"><?php esc_html_e( 'Import eCommerce Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_product_import_ecommerce_categories" name="erp7sync_product_import_ecommerce_categories" value="1" <?php checked( $import_ecommerce_categories ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Also put products in the categories picked on their eCommerce tab in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'A product in Odoo has one ordinary category, and with the eCommerce app installed as many website categories as you pick on its eCommerce tab. Off, the main category is the only one that comes across, which is how every store starts. Needs Import Categories on, and the matching connector update.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
 							<label for="erp7sync_product_import_extra_category_field"><?php esc_html_e( 'Extra Category Field', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
 						</th>
 						<td>
 							<input type="text" id="erp7sync_product_import_extra_category_field" name="erp7sync_product_import_extra_category_field"
 								class="regular-text" style="width: 100%;"
 								value="<?php echo esc_attr( $import_extra_category_field ); ?>"
-								placeholder="<?php esc_attr_e( 'e.g. gama_categ_ids', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+								list="erp7sync_product_import_extra_category_field_options"
+								placeholder="<?php esc_attr_e( 'e.g. public_categ_ids', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>">
+							<?php if ( ! empty( $import_many2many_fields ) ) : ?>
+								<datalist id="erp7sync_product_import_extra_category_field_options">
+									<?php foreach ( $import_many2many_fields as $erp7sync_m2m_name => $erp7sync_m2m ) : ?>
+										<option value="<?php echo esc_attr( $erp7sync_m2m_name ); ?>" label="<?php echo esc_attr( '' !== $erp7sync_m2m['relation'] ? $erp7sync_m2m['label'] . ' - ' . $erp7sync_m2m['relation'] : $erp7sync_m2m['label'] ); ?>"></option>
+									<?php endforeach; ?>
+								</datalist>
+							<?php endif; ?>
 							<p class="description"><?php esc_html_e( 'An Odoo product belongs to one category. If yours belong to several, held in a second field on the product, name that field here and every category comes across, each in the right place in your category tree.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'Leave empty unless someone has added such a field to your Odoo: it is not one Odoo ships with. A name your Odoo does not have is ignored, and the main category still comes across. Needs Import Categories on.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php if ( ! empty( $import_many2many_fields ) ) : ?>
+								<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'Leave it empty if the switch above is all you need - that already asks for public_categ_ids. Name a field here only where your own Odoo keeps those categories somewhere else; the box offers the many-to-many fields read from your Odoo, so you can pick one rather than type it. A name your Odoo does not have is ignored, and the main category still comes across. Needs Import Categories on, and the matching connector update.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php else : ?>
+								<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'Leave it empty if the switch above is all you need - that already asks for public_categ_ids. Name a field here only where your own Odoo keeps those categories somewhere else. Open Settings -> Field mapping once and the box will offer the fields read from your Odoo instead. A name your Odoo does not have is ignored, and the main category still comes across. Needs Import Categories on, and the matching connector update.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php endif; ?>
 						</td>
 					</tr>
 					<tr>
@@ -1544,9 +1576,23 @@ class ERP7Sync_Pro_Settings {
 									? erp7sync_stock_push_refusal()
 									: '';
 								?>
+								<?php
+								// Real-time stock is switched on for one store at a
+								// time: a store whose Odoo passes every check still
+								// waits for the service to allow it. That answer came
+								// back inside an AJAX call, so it is read from the
+								// store's own record here — otherwise this page would
+								// offer the button again with nothing saying a request
+								// is already waiting.
+								$erp7sync_rt_access = ( ! $erp7sync_rt_on && function_exists( 'erp7sync_realtime_stock_access_notice' ) )
+									? erp7sync_realtime_stock_access_notice()
+									: '';
+								?>
 								<p class="description" id="erp7sync-realtime-stock-status">
 									<?php if ( $erp7sync_rt_on && '' !== $erp7sync_rt_refusal ) : ?>
 										<?php esc_html_e( 'Odoo is sending stock changes, but this store is ignoring them: Enable Inventory Sync and Enable Stock Sync both have to be on before a pushed quantity is written.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+									<?php elseif ( '' !== $erp7sync_rt_access ) : ?>
+										<?php echo esc_html( $erp7sync_rt_access ); ?>
 									<?php elseif ( $erp7sync_rt_on ) : ?>
 										<?php esc_html_e( 'Odoo is sending stock changes as they happen. The scheduled sync keeps running as a safety net.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 									<?php else : ?>
@@ -2047,17 +2093,33 @@ class ERP7Sync_Pro_Settings {
 				var $btn = $(this);
 				var $status = $('#erp7sync-realtime-stock-status');
 				var turningOn = $btn.attr('data-on') !== '1';
-				var busyText = turningOn
-					? '<?php echo esc_js( __( 'Setting Odoo up…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>'
-					: '<?php echo esc_js( __( 'Switching off…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>';
+				// The second press. The first only asked what would happen; this
+				// is the one that lets the plugin write to the merchant's Odoo.
+				var confirming = $btn.attr('data-confirm') === '1';
+				var busyText = !turningOn
+					? '<?php echo esc_js( __( 'Switching off…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>'
+					: (confirming
+						? '<?php echo esc_js( __( 'Adding the rule to Odoo…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>'
+						: '<?php echo esc_js( __( 'Checking your Odoo…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
 
 				$btn.prop('disabled', true).text(busyText);
 
 				$.post(ajaxurl, {
 					action: 'erp7sync_toggle_realtime_stock',
 					nonce: '<?php echo esc_js( wp_create_nonce( 'erp7sync_nonce' ) ); ?>',
-					enabled: turningOn ? '1' : '0'
+					enabled: turningOn ? '1' : '0',
+					confirm: confirming ? '1' : '0'
 				}).done(function(response) {
+					// Odoo is ready but nothing has been added to it yet. Say what
+					// would be added and let the merchant decide; the button becomes
+					// the one that agrees to it.
+					if (response && response.success && response.data && response.data.would_create) {
+						$btn.attr('data-confirm', '1').text('<?php echo esc_js( __( 'Add the rule to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>');
+						$status.text(response.data.message || '');
+						$btn.prop('disabled', false);
+						return;
+					}
+					$btn.removeAttr('data-confirm');
 					if (response && response.success) {
 						var nowOn = !!(response.data && response.data.enabled);
 						$btn.attr('data-on', nowOn ? '1' : '0').text(nowOn
@@ -5349,14 +5411,29 @@ class ERP7Sync_Pro_Settings {
 		}
 		$erp7sync_warehouses = array_values( array_filter( array_map( 'absint', $erp7sync_warehouses ) ) );
 
+		// Turning it on writes an automation rule and a server action into the
+		// merchant's own Odoo. That is a change to somebody else's production
+		// system, so the first press only asks what would happen; the merchant
+		// sees the answer and presses again to agree. Switching off is never
+		// made to confirm — it removes a rule rather than writing one, and
+		// nobody should have to agree their way out of a feature.
+		$erp7sync_confirmed = isset( $_POST['confirm'] )
+			&& '1' === sanitize_text_field( wp_unslash( $_POST['confirm'] ) );
+		$erp7sync_check_only = $erp7sync_enable && ! $erp7sync_confirmed;
+
+		$erp7sync_body = array(
+			'enabled'       => $erp7sync_enable,
+			'quantity_type' => (string) erp7sync_get_setting( 'inventory_sync_quantity_type', 'available' ),
+			'warehouses'    => $erp7sync_warehouses,
+		);
+		if ( $erp7sync_check_only ) {
+			$erp7sync_body['check_only'] = true;
+		}
+
 		$erp7sync_result = erp7sync_connector_request(
 			'POST',
 			'inventory/realtime-stock',
-			array(
-				'enabled'       => $erp7sync_enable,
-				'quantity_type' => (string) erp7sync_get_setting( 'inventory_sync_quantity_type', 'available' ),
-				'warehouses'    => $erp7sync_warehouses,
-			),
+			$erp7sync_body,
 			30
 		);
 
@@ -5396,17 +5473,68 @@ class ERP7Sync_Pro_Settings {
 				);
 			}
 
+			// Real-time stock is released store by store: a store whose Odoo
+			// passes every check but has not been allowed yet has its request
+			// recorded by the service, and that answer arrives here. It is kept
+			// so the next page load still says a request is waiting instead of
+			// offering the button as though nothing had happened.
+			//
+			// The refusal's own words arrive in 'detail'. They were written for
+			// the merchant, so unlike every other detail — which names Odoo
+			// internals and is only logged — this one is shown.
+			if ( 'operator_approval_required' === $erp7sync_reason ) {
+				erp7sync_set_realtime_stock_access( 'pending' );
+			} elseif ( 'operator_refused' === $erp7sync_reason ) {
+				erp7sync_set_realtime_stock_access( 'refused', $erp7sync_detail );
+			}
+
+			$erp7sync_gate_text = ( 'operator_approval_required' === $erp7sync_reason || 'operator_refused' === $erp7sync_reason )
+				? erp7sync_realtime_stock_access_notice()
+				: '';
+
 			wp_send_json_error(
 				array(
-					'message' => erp7sync_realtime_stock_reason_text(
-						$erp7sync_reason,
-						isset( $erp7sync_result['message'] ) ? (string) $erp7sync_result['message'] : ''
-					),
+					'message' => '' !== $erp7sync_gate_text
+						? $erp7sync_gate_text
+						: erp7sync_realtime_stock_reason_text(
+							$erp7sync_reason,
+							isset( $erp7sync_result['message'] ) ? (string) $erp7sync_result['message'] : ''
+						),
 					'code'    => $erp7sync_reason,
 				)
 			);
 			return;
 		}
+
+		// The check came back and a rule still has to be made. Nothing has been
+		// written to Odoo and nothing is switched on here either: the merchant
+		// is told what would be added and asked to agree. An older connector
+		// does not know how to be asked and will have created the rule already,
+		// in which case it reports the feature on and this never runs.
+		$erp7sync_data = isset( $erp7sync_result['data'] ) && is_array( $erp7sync_result['data'] )
+			? $erp7sync_result['data']
+			: array();
+		if ( $erp7sync_check_only && ! empty( $erp7sync_data['would_create'] ) ) {
+			// This store is allowed: the service only offers the rule to a store
+			// it has approved, or to one it never gated. Anything remembered
+			// from an earlier request is stale now, and leaving a "waiting for
+			// approval" line under a button that is asking to go ahead would be
+			// the most confusing pair of sentences on the screen.
+			erp7sync_set_realtime_stock_access( '' );
+			wp_send_json_success(
+				array(
+					'enabled'      => false,
+					'would_create' => true,
+					'message'      => __( 'Your Odoo is ready. To finish, the plugin has to add one automation rule and one server action to it, which is what lets Odoo tell this store when a quantity changes. Nothing has been added yet.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				)
+			);
+			return;
+		}
+
+		// Nothing was refused, so whatever this store was once waiting for has
+		// been settled — by an approval, or by a connector that does not gate
+		// the feature at all.
+		erp7sync_set_realtime_stock_access( '' );
 
 		// Only now is the local switch moved, so the page can never claim the
 		// feature is on while the store's Odoo knows nothing about it.
@@ -5532,27 +5660,11 @@ class ERP7Sync_Pro_Settings {
 			$api_queue->delete_completed_and_failed_for_type( ERP7Sync_Api_Queue::TYPE_INVENTORY_SYNC );
 		}
 		
-		// Get all synced products from WooCommerce.
-		// get_posts(), not wc_get_products(): WC_Product_Query silently drops a
-		// raw meta_query, so this returned EVERY published product rather than
-		// only the synced ones — inventory runs then worked through products
-		// that had never been synced to Odoo at all.
-		$erp7sync_synced_ids = get_posts(
-			array(
-				'post_type'      => 'product',
-				'post_status'    => 'publish',
-				'posts_per_page' => -1,
-				'fields'         => 'ids',
-				'no_found_rows'  => true,
-				'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Selects the synced set; this is the filter.
-					array(
-						'key'     => '_odoo_synced',
-						'value'   => 'yes',
-						'compare' => '=',
-					),
-				),
-			)
-		);
+		// Get all synced products from WooCommerce: the live ones, plus the
+		// drafts the import is holding until a price arrives. The hourly run
+		// asks the same helper, so a product the button prices is a product the
+		// schedule prices too.
+		$erp7sync_synced_ids = erp7sync_inventory_sync_product_ids();
 
 		$erp7sync_synced_total = count( $erp7sync_synced_ids );
 		$product_ids = array();

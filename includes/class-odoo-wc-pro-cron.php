@@ -409,8 +409,19 @@ class ERP7Sync_Pro_Cron {
 		// buttons still refused with "already running". The rows still in flight
 		// on the run's queue decide first; the processor is asked only about the
 		// runs that use it.
+		//
+		// Whether rows are MOVING, not whether rows exist. This asked
+		// erp7sync_queue_outstanding(), which counts by status with no age or
+		// progress check, so a single row that never finished held this run flag
+		// open for ever — and that is this watchdog's own failure reached by
+		// another route: a store logged "Inventory/Price sync skipped - real-time
+		// sync already running" every hour for five days, with the product sync
+		// refusing alongside it, because one row was waiting on a callback that
+		// was never going to arrive. erp7sync_queue_work_in_progress() says why a
+		// queue counts as alive, and what a run still working through an old
+		// backlog looks like.
 		$erp7sync_queue_type = function_exists( 'erp7sync_realtime_queue_type' ) ? erp7sync_realtime_queue_type() : '';
-		if ( '' !== $erp7sync_queue_type && function_exists( 'erp7sync_queue_outstanding' ) && erp7sync_queue_outstanding( $erp7sync_queue_type ) > 0 ) {
+		if ( '' !== $erp7sync_queue_type && function_exists( 'erp7sync_queue_work_in_progress' ) && erp7sync_queue_work_in_progress( $erp7sync_queue_type ) ) {
 			// Work is still moving; forget any earlier observation.
 			delete_option( 'erp7sync_realtime_sync_idle_since' );
 			return;
@@ -2889,27 +2900,11 @@ class ERP7Sync_Pro_Cron {
 		$warehouses = $unified_settings['inventory_sync_warehouses'] ?? array();
 		$quantity_type = $unified_settings['inventory_sync_quantity_type'] ?? 'available';
 
-		// Get all synced products.
-		// get_posts(), not wc_get_products(): WC_Product_Query silently drops a
-		// raw meta_query, so this returned EVERY published product rather than
-		// only the synced ones — inventory runs then worked through products
-		// that had never been synced to Odoo at all.
-		$erp7sync_synced_ids = get_posts(
-			array(
-				'post_type'      => 'product',
-				'post_status'    => 'publish',
-				'posts_per_page' => -1,
-				'fields'         => 'ids',
-				'no_found_rows'  => true,
-				'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Selects the synced set; this is the filter.
-					array(
-						'key'     => '_odoo_synced',
-						'value'   => 'yes',
-						'compare' => '=',
-					),
-				),
-			)
-		);
+		// Get all synced products: the live ones, plus the drafts the import is
+		// holding until this run gives them a price. The "Import
+		// Inventories/Prices" button asks the same helper, so the two cannot
+		// drift apart again.
+		$erp7sync_synced_ids = erp7sync_inventory_sync_product_ids();
 
 		// Back to product objects: everything downstream calls $product->get_id().
 		$products = array_values( array_filter( array_map( 'wc_get_product', $erp7sync_synced_ids ) ) );

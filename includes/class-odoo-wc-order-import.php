@@ -47,6 +47,35 @@ class ERP7Sync_Order_Import {
 	 */
 	private function create_order_from_order_for_wc_now( $odoo_order_id, $order, $logger ) {
 		try {
+			// An order whose Odoo link this store removed on purpose must not
+			// come back as a second WooCommerce order. The duplicate check
+			// below cannot see it — the unlink destroyed the very meta it reads
+			// — so the tombstone the unlink left behind is asked first.
+			//
+			// Returning here rather than falling into the "already exists"
+			// branch is the point: that branch applies Odoo's status and the
+			// import field mappings to the order it finds, and an order
+			// someone severed must not be written to at all.
+			$unlinked = function_exists( 'erp7sync_order_unlinked_from_odoo' )
+				? erp7sync_order_unlinked_from_odoo( $odoo_order_id )
+				: null;
+			if ( $unlinked ) {
+				$logger->info(
+					sprintf(
+						erp7sync_log_text( 'Order import (order_for_wc): Odoo order %1$d was unlinked from WC order %2$d on %3$s, leaving it alone' ),
+						$odoo_order_id,
+						$unlinked->get_id(),
+						(string) $unlinked->get_meta( '_erp7sync_unlinked_at', true )
+					),
+					'order-import'
+				);
+				return array(
+					'skipped'     => true,
+					'wc_order_id' => $unlinked->get_id(),
+					'reason'      => 'unlinked_here',
+				);
+			}
+
 			// Idempotency: skip if already imported (either sync-marker family).
 			$args = array(
 				'limit'      => 1,

@@ -33,6 +33,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	private $erp7sync_country_ids_by_code = array();
 
 	/**
+	 * The company hierarchy, id => parent id. Null until it has been worked
+	 * out, so several dropdowns in one request share the one answer instead of
+	 * asking Odoo each.
+	 *
+	 * @var array<int,int>|null
+	 */
+	protected $company_parents = null;
+
+	/**
 	 * A tick's existing contacts, looked up in one call: lowercase email =>
 	 * partner row, or false for an email this Odoo has no contact for.
 	 *
@@ -1795,7 +1804,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * already.
 	 *
 	 * @param mixed $raw_phone A number as a shop spells it.
-	 * @return int[] Odoo partner ids, customers only, re-checked on digits.
+	 * @return int[] Odoo partner ids, customers only, in the companies this
+	 *               store's lookups may match, re-checked on digits.
 	 */
 	private function partner_ids_with_phone( $raw_phone ) {
 		$suffix = erp7sync_phone_suffix( $raw_phone );
@@ -1806,13 +1816,38 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$fields = $this->get_partner_phone_fields();
 		$rows   = array();
 
+		// The companies this store's lookups may match, as every other
+		// res.partner lookup here asks for it. Worked out once and added to
+		// each of the three domains below, because they are three ways of
+		// asking the same question.
+		//
+		// Without it a number matched a contact belonging to a company the
+		// store does not work in, and an order was attached to a sister
+		// branch's customer who happens to share a line. It also made the
+		// ambiguity guard below count those contacts: a number held once here
+		// and once in another company looked like two matches, so it matched
+		// neither and the order got a duplicate contact instead.
+		$company = array();
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+			$multi_company = get_option( '_erp7sync_is_multi_company' );
+			if ( 1 == $multi_company ) {
+				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
+				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
+					$company[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
+				}
+			}
+		}
+
 		// Odoo's own E.164 column is the only thing that finds a contact whose
 		// number Odoo stored with spaces or brackets.
 		if ( $fields['sanitized'] ) {
 			$rows = $this->search_partner_phone_rows(
-				array(
-					array( 'phone_sanitized', 'like', '%' . $suffix ),
-					array( 'parent_id', '=', false ),
+				array_merge(
+					array(
+						array( 'phone_sanitized', 'like', '%' . $suffix ),
+						array( 'parent_id', '=', false ),
+					),
+					$company
 				),
 				$fields
 			);
@@ -1823,17 +1858,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$variants = erp7sync_phone_variants( $raw_phone );
 			if ( ! empty( $variants ) ) {
 				$rows = $this->search_partner_phone_rows(
-					array(
-						array( 'phone', 'in', $variants ),
-						array( 'parent_id', '=', false ),
+					array_merge(
+						array(
+							array( 'phone', 'in', $variants ),
+							array( 'parent_id', '=', false ),
+						),
+						$company
 					),
 					$fields
 				);
 				if ( empty( $rows ) && $fields['mobile'] ) {
 					$rows = $this->search_partner_phone_rows(
-						array(
-							array( 'mobile', 'in', $variants ),
-							array( 'parent_id', '=', false ),
+						array_merge(
+							array(
+								array( 'mobile', 'in', $variants ),
+								array( 'parent_id', '=', false ),
+							),
+							$company
 						),
 						$fields
 					);
@@ -4032,9 +4073,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Fallback: Try to find a default bank/cash journal
 		$this->logger->info( sprintf( erp7sync_log_text( 'No mapping found for payment gateway %s, searching for default bank journal...' ), $payment_gateway_id ), 'api' );
 		
+		// The invoice's company may be a branch, and a branch rarely has a bank
+		// journal of its own — the parent's is the one to use. Asking for the
+		// branch alone found nothing and fell through to the last resort below,
+		// journal id 1, which on a multi-company Odoo is somebody else's.
 		$journal_conditions = array(
 			array( 'type', 'in', array( 'bank', 'cash' ) ),
-			array( 'company_id', '=', $company_id ? $company_id : 1 ),
+			$this->company_lookup_condition( $company_id ? $company_id : 1 ),
 		);
 		
 		$journals = $this->search_read( 'account.journal', $journal_conditions, array( 'id', 'name', 'type' ), 1 );
@@ -4821,8 +4866,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( 1 == $multi_company ) {
 				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
 				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
-					$company_id = $company_condition['field_value'];
-					$conditions[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+					$conditions[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
 				}
 			}
 		}
@@ -5602,16 +5646,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array( array( $sku_field, '=', $sku ) );
 
 		// Add company condition if multi-company enabled (OPMC pattern)
-		// Include variants for the specific company OR variants visible to all companies (company_id = False)
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 			$multi_company = get_option( '_erp7sync_is_multi_company' );
 			if ( 1 == $multi_company ) {
 				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
 				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
-					// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
-					// This avoids complex OR domain structure that causes parsing errors
-					$company_id = $company_condition['field_value'];
-					$conditions[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+					// The helper decides which companies may match: the
+					// store's own, the ones above it, and the records no
+					// company owns. Passed through as it comes, so one place
+					// answers this for every lookup.
+					$conditions[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
 				}
 			}
 		}
@@ -6182,14 +6226,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	/**
 	 * Get sale order IDs for import (same flow as product import: uses search_records).
 	 *
-	 * @param array $conditions Search conditions (e.g. [ ['state', 'in', ['cancel','draft','sale','sent']] ]).
+	 * @param array $conditions Search conditions (e.g. [ ['state', 'in', ['cancel','done','draft','sale','sent']] ]).
 	 * @param int   $limit      Max number of IDs to return.
 	 * @param int   $offset     Pagination offset.
 	 * @return array|WP_Error Array of order IDs or WP_Error on failure.
 	 */
 	public function get_sale_order_ids_for_import( $conditions = array(), $limit = 50, $offset = 0 ) {
 		if ( empty( $conditions ) ) {
-			$conditions = array( array( 'state', 'in', array( 'cancel', 'draft', 'sale', 'sent' ) ) );
+			$conditions = array( array( 'state', 'in', array( 'cancel', 'done', 'draft', 'sale', 'sent' ) ) );
 		}
 		$limit  = (int) $limit;
 		$offset = (int) $offset;
@@ -7046,6 +7090,102 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * The company filter a configuration lookup should use.
+	 *
+	 * A branch company in Odoo owns its warehouse but shares its parent's
+	 * accounting: the journals, taxes and fiscal positions belong to the
+	 * company above it and are the branch's to use. Asking for company_id =
+	 * the selected company exactly found the branch's warehouse and left every
+	 * accounting dropdown empty, with nothing on screen saying why.
+	 *
+	 * So the filter accepts the selected company, every company above it, and
+	 * records belonging to no company at all — Odoo shares those with
+	 * everybody, and the old filter dropped them too, hiding a shared
+	 * pricelist or sales team from any store that had selected a company.
+	 *
+	 * Written as one `in` rather than an `or` on purpose: build_domain() drops
+	 * anything that is not a condition, so a bare '|' in the list would vanish
+	 * and leave an AND domain that matches nothing.
+	 *
+	 * @param int|string $company_id Selected company id.
+	 * @return array Condition for build_domain().
+	 */
+	protected function company_lookup_condition( $company_id ) {
+		$company_id = absint( $company_id );
+		$ids        = ERP7Sync_Company_Helper::company_and_ancestor_ids( $company_id, $this->company_parent_map() );
+
+		if ( empty( $ids ) ) {
+			$ids = array( $company_id );
+		}
+
+		// Odoo reads false in an `in` list as "and the ones with no company".
+		$ids[] = false;
+
+		return array( 'company_id', 'in', $ids );
+	}
+
+	/**
+	 * id => parent id for the companies this store can see.
+	 *
+	 * Taken from the company list the settings screen already caches, so the
+	 * dropdowns — which are served from that same cache — cost no extra call.
+	 * Only a store that has never fetched its companies pays for a read, and
+	 * that answer is kept for a day: a company hierarchy changes about as
+	 * often as the Odoo database itself.
+	 *
+	 * An empty map is the honest answer when the hierarchy cannot be read, and
+	 * company_lookup_condition() then filters by the selected company alone —
+	 * exactly what the plugin did before branches were understood, rather than
+	 * a guess at a parent.
+	 *
+	 * @return array id => parent id.
+	 */
+	protected function company_parent_map() {
+		if ( is_array( $this->company_parents ) ) {
+			return $this->company_parents;
+		}
+
+		if ( ! class_exists( 'ERP7Sync_Cache_Manager' ) ) {
+			$this->company_parents = array();
+			return $this->company_parents;
+		}
+
+		// The company list the settings screen caches is free to read and
+		// exactly as fresh as that list, so it comes first and is never kept a
+		// second time: a hierarchy remembered separately would outlive the list
+		// it was read from and go on hiding a branch added since.
+		$companies = ERP7Sync_Cache_Manager::peek_cache( 'companies' );
+		if ( is_array( $companies ) && ! empty( $companies ) ) {
+			$this->company_parents = ERP7Sync_Company_Helper::parent_map( $companies );
+			return $this->company_parents;
+		}
+
+		// Only an answer read from Odoo is worth keeping, and it is cleared
+		// with the company list it belongs to.
+		$cached = get_transient( ERP7Sync_Cache_Manager::COMPANY_PARENTS_TRANSIENT );
+		if ( is_array( $cached ) ) {
+			$this->company_parents = $cached;
+			return $this->company_parents;
+		}
+
+		// parent_id alone, not the whole company record: this is a lookup for
+		// the hierarchy, and a single company's row carries the id of its
+		// parent whether or not that parent's own row comes back.
+		$records = $this->search_read( 'res.company', array(), array( 'id', 'parent_id' ), 250 );
+		if ( is_wp_error( $records ) || ! is_array( $records ) ) {
+			// Not cached: a read that failed is worth retrying on the next
+			// request, unlike an answer.
+			$this->company_parents = array();
+			return $this->company_parents;
+		}
+
+		$this->company_parents = ERP7Sync_Company_Helper::parent_map( $records );
+		set_transient( ERP7Sync_Cache_Manager::COMPANY_PARENTS_TRANSIENT, $this->company_parents, DAY_IN_SECONDS );
+
+		return $this->company_parents;
+	}
+
+	/**
 	 * Fetch list of companies from Odoo.
 	 *
 	 * @return array|WP_Error Array of companies or WP_Error on failure.
@@ -7146,7 +7286,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array();
 
 		if ( ! empty( $company_id ) ) {
-			$conditions[] = array( 'company_id', '=', absint( $company_id ) );
+			$conditions[] = $this->company_lookup_condition( $company_id );
 		}
 
 		$records = $this->search_read( 'stock.warehouse', $conditions, array( 'id', 'name', 'company_id', 'lot_stock_id' ), 250 );
@@ -7185,7 +7325,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array();
 
 		if ( ! empty( $company_id ) ) {
-			$conditions[] = array( 'company_id', '=', absint( $company_id ) );
+			$conditions[] = $this->company_lookup_condition( $company_id );
 		}
 
 		$records = $this->search_read( 'crm.team', $conditions, array( 'id', 'name', 'company_id' ), 250 );
@@ -7218,7 +7358,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array( array( 'active', '=', 1 ) );
 
 		if ( ! empty( $company_id ) ) {
-			$conditions[] = array( 'company_id', '=', absint( $company_id ) );
+			$conditions[] = $this->company_lookup_condition( $company_id );
 		}
 
 		$records = $this->search_read( 'product.pricelist', $conditions, array( 'id', 'name', 'currency_id', 'company_id' ), 250 );
@@ -7387,7 +7527,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array( array( 'active', '=', 1 ) );
 
 		if ( ! empty( $company_id ) ) {
-			$conditions[] = array( 'company_id', '=', absint( $company_id ) );
+			$conditions[] = $this->company_lookup_condition( $company_id );
 		}
 
 		$records = $this->search_read( 'account.analytic.account', $conditions, array( 'id', 'name', 'company_id' ) );
@@ -7420,7 +7560,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array();
 
 		if ( ! empty( $company_id ) ) {
-			$conditions[] = array( 'company_id', '=', absint( $company_id ) );
+			$conditions[] = $this->company_lookup_condition( $company_id );
 		}
 
 		if ( ! empty( $usage ) ) {
@@ -7570,7 +7710,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array();
 
 		if ( ! empty( $company_id ) ) {
-			$conditions[] = array( 'company_id', '=', absint( $company_id ) );
+			$conditions[] = $this->company_lookup_condition( $company_id );
 		}
 
 		$records = $this->search_read( 'account.fiscal.position', $conditions, array( 'id', 'name', 'company_id' ), 250 );
@@ -7603,7 +7743,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array();
 
 		if ( ! empty( $company_id ) ) {
-			$conditions[] = array( 'company_id', '=', absint( $company_id ) );
+			$conditions[] = $this->company_lookup_condition( $company_id );
 		}
 
 		if ( ! empty( $type ) ) {
@@ -9427,16 +9567,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$conditions = array( array( $sku_field, '=', $sku ) );
 
 		// Add company condition if multi-company enabled (OPMC pattern)
-		// Include products for the specific company OR products visible to all companies (company_id = False)
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 			$multi_company = get_option( '_erp7sync_is_multi_company' );
 			if ( 1 == $multi_company ) {
 				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
 				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
-					// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
-					// This avoids complex OR domain structure that causes parsing errors
-					$company_id = $company_condition['field_value'];
-					$conditions[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+					// The helper decides which companies may match: the
+					// store's own, the ones above it, and the records no
+					// company owns. Passed through as it comes, so one place
+					// answers this for every lookup.
+					$conditions[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
 				}
 			}
 		}
@@ -9469,16 +9609,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		// Add company condition if multi-company enabled (OPMC pattern)
-		// Include variants for the specific company OR variants visible to all companies (company_id = False)
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 			$multi_company = get_option( '_erp7sync_is_multi_company' );
 			if ( 1 == $multi_company ) {
 				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
 				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
-					// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
-					// This avoids complex OR domain structure that causes parsing errors
-					$company_id = $company_condition['field_value'];
-					$domain[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+					// The helper decides which companies may match: the
+					// store's own, the ones above it, and the records no
+					// company owns. Passed through as it comes, so one place
+					// answers this for every lookup.
+					$domain[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
 				}
 			}
 		}
@@ -9516,16 +9656,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$domain = array( array( 'product_tmpl_id', '=', absint( $template_id ) ) );
 
 		// Add company condition if multi-company enabled (OPMC pattern)
-		// Include variants for the specific company OR variants visible to all companies (company_id = False)
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 			$multi_company = get_option( '_erp7sync_is_multi_company' );
 			if ( 1 == $multi_company ) {
 				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
 				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
-					// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
-					// This avoids complex OR domain structure that causes parsing errors
-					$company_id = $company_condition['field_value'];
-					$domain[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+					// The helper decides which companies may match: the
+					// store's own, the ones above it, and the records no
+					// company owns. Passed through as it comes, so one place
+					// answers this for every lookup.
+					$domain[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
 				}
 			}
 		}
@@ -10652,16 +10792,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$domain = array( array( 'product_tmpl_id', '=', absint( $template_id ) ) );
 
 				// Add company condition if multi-company enabled (OPMC pattern)
-				// Include variants for the specific company OR variants visible to all companies (company_id = False)
-				if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+						if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 					$multi_company = get_option( '_erp7sync_is_multi_company' );
 					if ( 1 == $multi_company ) {
 						$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
 						if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
-							// Use 'in' operator to match company_id = <saved_company_id> OR company_id = False
-							// This avoids complex OR domain structure that causes parsing errors
-							$company_id = $company_condition['field_value'];
-							$domain[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+							// The helper decides which companies may match: the
+							// store's own, the ones above it, and the records no
+							// company owns.
+							$domain[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
 						}
 					}
 				}

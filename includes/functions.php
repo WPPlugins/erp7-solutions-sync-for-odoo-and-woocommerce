@@ -632,7 +632,9 @@ if ( ! defined( 'ERP7SYNC_DB_VERSION' ) ) {
 	// variation id instead of the Odoo variant id (see erp7sync_repair_variation_odoo_ids).
 	// 4: subscriptions.contract_id widened from 64 to 191, so a Stripe checkout
 	// session id fits (see erp7sync_migrate_subscriptions_table).
-	define( 'ERP7SYNC_DB_VERSION', 4 );
+	// 5: one-shot clearing of _erp7sync_awaiting_price left on products that are
+	// already live (see erp7sync_repair_awaiting_price_markers).
+	define( 'ERP7SYNC_DB_VERSION', 5 );
 }
 
 /**
@@ -646,7 +648,88 @@ function erp7sync_maybe_upgrade_db() {
 	}
 	erp7sync_create_tables();
 	erp7sync_repair_variation_odoo_ids();
+	erp7sync_repair_awaiting_price_markers();
 	update_option( 'erp7sync_db_version', ERP7SYNC_DB_VERSION, false );
+}
+
+/**
+ * Clear `_erp7sync_awaiting_price` from products that are already live.
+ *
+ * The import marks a product it held back as a draft for want of a price, and
+ * that mark is what lets the price sync publish it. Until now only the price
+ * sync cleared it, so a product published any other way — by hand, by a bulk
+ * edit, by a later import — carried the mark for good, and the price sync would
+ * publish it again after a merchant deliberately took it off the storefront.
+ * Stores upgrading are already in that state: one test store had the mark on
+ * all fifteen of its published products.
+ *
+ * Only published and private products, matching
+ * erp7sync_clear_awaiting_price_marker(): a draft is left alone because it may
+ * genuinely still be waiting, and so is one in the trash, which comes back as a
+ * draft.
+ *
+ * Runs once, guarded by its own option so a later schema bump cannot repeat it.
+ *
+ * @return int Number of products cleared.
+ */
+function erp7sync_repair_awaiting_price_markers() {
+	if ( get_option( 'erp7sync_awaiting_price_markers_repaired' ) ) {
+		return 0;
+	}
+
+	global $wpdb;
+	$cleared  = 0;
+	$batch    = 500;
+	$max_runs = 200; // Hard stop: 100k products, far past any real catalogue.
+
+	for ( $run = 0; $run < $max_runs; $run++ ) {
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery -- one-off repair, no cache to use.
+		$post_ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT pm.post_id
+				FROM {$wpdb->postmeta} pm
+				INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+				WHERE pm.meta_key = %s
+					AND p.post_type = %s
+					AND p.post_status IN ( 'publish', 'private' )
+				LIMIT %d",
+				'_erp7sync_awaiting_price',
+				'product',
+				$batch
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery
+
+		if ( empty( $post_ids ) ) {
+			break;
+		}
+
+		foreach ( $post_ids as $post_id ) {
+			// delete_post_meta(), not a bulk DELETE, so the post-meta cache is
+			// invalidated — a stale cached value would outlive the repair.
+			delete_post_meta( (int) $post_id, '_erp7sync_awaiting_price' );
+			$cleared++;
+		}
+
+		if ( count( $post_ids ) < $batch ) {
+			break;
+		}
+	}
+
+	update_option( 'erp7sync_awaiting_price_markers_repaired', 1, false );
+
+	if ( $cleared > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
+		$logger = new ERP7Sync_Logger();
+		$logger->info(
+			sprintf(
+				erp7sync_log_text( 'Cleared the "waiting for a price" marker from %d published product(s); the price sync no longer republishes them after you unpublish one.' ),
+				$cleared
+			),
+			'upgrade'
+		);
+	}
+
+	return $cleared;
 }
 
 /**

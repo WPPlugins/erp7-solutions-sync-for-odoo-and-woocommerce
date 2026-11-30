@@ -1622,6 +1622,11 @@ class ERP7Sync_Product_Sync {
 		$category_name = isset( $category_details['name'] ) ? sanitize_text_field( (string) $category_details['name'] ) : '';
 		$complete_name = isset( $category_details['complete_name'] ) ? sanitize_text_field( (string) $category_details['complete_name'] ) : $category_name;
 
+		// The Odoo model this category came out of, when the connector says so.
+		// Older connectors send no model and could only ever read ordinary
+		// product categories, so their silence means product.category.
+		$erp7sync_model = isset( $category_details['model'] ) ? sanitize_text_field( (string) $category_details['model'] ) : '';
+
 		if ( $odoo_category_id <= 0 || '' === $category_name ) {
 			return array();
 		}
@@ -1649,7 +1654,8 @@ class ERP7Sync_Product_Sync {
 				$current_odoo_id,
 				$name,
 				implode( ' / ', array_slice( $names_chain, 0, $index + 1 ) ),
-				$parent_term_id
+				$parent_term_id,
+				$erp7sync_model
 			);
 
 			if ( $term_id ) {
@@ -1856,9 +1862,20 @@ class ERP7Sync_Product_Sync {
 	 * @param int    $parent_term_id Parent WooCommerce term ID.
 	 * @return int|false WooCommerce term ID or false on failure.
 	 */
-	private function get_or_create_wc_category($odoo_category_id, $category_name, $complete_name, $parent_term_id = 0)
+	private function get_or_create_wc_category($odoo_category_id, $category_name, $complete_name, $parent_term_id = 0, $odoo_model = '')
 	{
 		global $wpdb;
+
+		// Which Odoo model the id belongs to. An id identifies a category only
+		// together with its model: with the eCommerce app installed, website
+		// category 5 ("Activewear") and ordinary category 5 ("Deliveries") are
+		// different records that share a number, and matching on the number
+		// alone filed products under whichever one this store met first.
+		//
+		// A category recorded before this was stored knows no model, and every
+		// category this plugin could import then came from product.category, so
+		// that is what a missing marker means. Nothing has to be migrated.
+		$erp7sync_model = '' !== (string) $odoo_model ? (string) $odoo_model : 'product.category';
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Category lookup by Odoo ID term meta.
 
@@ -1892,6 +1909,14 @@ class ERP7Sync_Product_Sync {
 			foreach ($candidate_ids as $tid) {
 				$term = get_term($tid, 'product_cat');
 				if ($term && !is_wp_error($term)) {
+					// Same number, other model: not this category at all.
+					$erp7sync_term_model = (string) get_term_meta((int) $tid, '_erp7sync_category_model', true);
+					if ('' === $erp7sync_term_model) {
+						$erp7sync_term_model = 'product.category';
+					}
+					if ($erp7sync_term_model !== $erp7sync_model) {
+						continue;
+					}
 					$candidates[] = $term;
 				}
 			}
@@ -1966,9 +1991,31 @@ class ERP7Sync_Product_Sync {
 
 					$term_id = (int) $term->term_id;
 
+					// A term already spoken for by another Odoo model is not
+					// this category, however alike the names are. Taking it
+					// would overwrite the id that other model recorded and
+					// leave both categories pointing at one term.
+					//
+					// Only when this payload has an id of its own to record.
+					// The parents in a chain carry no id, and a parent is
+					// shared by whichever trees pass through it — skipping one
+					// would try to create a second term of the same name under
+					// the same parent, which WooCommerce refuses.
+					if ($odoo_category_id > 0) {
+						$erp7sync_held_model = (string) get_term_meta($term_id, '_erp7sync_category_model', true);
+						$erp7sync_held_id    = (int) get_term_meta($term_id, '_odoo_category_id', true);
+						if ('' === $erp7sync_held_model && $erp7sync_held_id > 0) {
+							$erp7sync_held_model = 'product.category';
+						}
+						if ('' !== $erp7sync_held_model && $erp7sync_held_model !== $erp7sync_model) {
+							continue;
+						}
+					}
+
 					// Attach Odoo ID if missing
 					if ($odoo_category_id > 0) {
 						update_term_meta($term_id, '_odoo_category_id', $odoo_category_id);
+						update_term_meta($term_id, '_erp7sync_category_model', $erp7sync_model);
 					}
 
 					return $term_id;
@@ -1990,6 +2037,25 @@ class ERP7Sync_Product_Sync {
 		);
 
 		if (is_wp_error($term_data)) {
+			// Two Odoo categories of the same name in the same place - one
+			// ordinary, one from the website tree - cannot both be a term here,
+			// because WooCommerce allows one name per parent. The product still
+			// belongs in that category, so the existing term is used rather
+			// than the product losing it; its Odoo id and model are left alone,
+			// so the category that recorded them keeps them.
+			$erp7sync_clash = $term_data->get_error_data('term_exists');
+			if ($erp7sync_clash) {
+				$this->logger->info(
+					sprintf(
+						erp7sync_log_text( 'Category "%1$s" already exists here under another Odoo category; the product is filed under the existing one (term %2$d).' ),
+						$category_name,
+						(int) $erp7sync_clash
+					),
+					'product-import'
+				);
+				return (int) $erp7sync_clash;
+			}
+
 			$this->logger->error(
 				sprintf(erp7sync_log_text( 'Failed creating category "%s": %s' ), $category_name, $term_data->get_error_message()),
 				'product-import'
@@ -1999,9 +2065,11 @@ class ERP7Sync_Product_Sync {
 
 		$term_id = (int) $term_data['term_id'];
 
-		// Save Odoo ID
+		// Save Odoo ID, and the model it belongs to, so the next import can tell
+		// this category from another model's category of the same number.
 		if ($odoo_category_id > 0) {
 			update_term_meta($term_id, '_odoo_category_id', $odoo_category_id);
+			update_term_meta($term_id, '_erp7sync_category_model', $erp7sync_model);
 		}
 
 		$this->logger->info(

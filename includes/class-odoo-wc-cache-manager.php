@@ -27,6 +27,13 @@ class ERP7Sync_Cache_Manager {
 	const CACHE_PREFIX = 'erp7sync_wc_cache_';
 
 	/**
+	 * Transient holding id => parent id for the Odoo companies, read from the
+	 * company list. Kept outside $cache_types because nothing shows it or
+	 * refreshes it on its own: it is cleared with the companies it came from.
+	 */
+	const COMPANY_PARENTS_TRANSIENT = 'erp7sync_company_parents';
+
+	/**
 	 * Option holding type => expiry timestamp, written by set_data().
 	 */
 	const EXPIRY_OPTION = 'erp7sync_wc_cache_expiry';
@@ -120,6 +127,14 @@ class ERP7Sync_Cache_Manager {
 
 		$cache_key = self::CACHE_PREFIX . $type;
 		$stored    = set_transient( $cache_key, $data, self::CACHE_EXPIRATION );
+
+		// Every company list Odoo answers passes through here, so this is
+		// where the plugin learns which company is a branch of which. A sync
+		// lookup needs that and cannot wait for an admin screen to ask Odoo
+		// again, so it is kept somewhere a cache flush cannot take it.
+		if ( 'companies' === $type && class_exists( 'ERP7Sync_Company_Helper' ) && method_exists( 'ERP7Sync_Company_Helper', 'remember_parent_map' ) ) {
+			ERP7Sync_Company_Helper::remember_parent_map( $data );
+		}
 
 		// Our own note of when this expires, for the Cache tab. WordPress only
 		// writes a `_transient_timeout_` option when transients live in the
@@ -249,6 +264,7 @@ class ERP7Sync_Cache_Manager {
 			if ( function_exists( 'erp7sync_flush_product_field_caches' ) ) {
 				erp7sync_flush_product_field_caches();
 			}
+			self::forget_company_hierarchy();
 			return true;
 		}
 
@@ -258,7 +274,25 @@ class ERP7Sync_Cache_Manager {
 
 		$cache_key = self::CACHE_PREFIX . $type;
 		delete_transient( $cache_key );
+		if ( 'companies' === $type ) {
+			self::forget_company_hierarchy();
+		}
 		return true;
+	}
+
+	/**
+	 * Forget which company is a branch of which.
+	 *
+	 * The hierarchy is worked out from the company list and kept beside it, so
+	 * it goes whenever that list does. A merchant who has just added a branch
+	 * in Odoo reaches for one of the clear buttons, and a stale hierarchy
+	 * would leave the tax and journal dropdowns looking exactly as wrong as
+	 * they did before it was pressed.
+	 *
+	 * @return void
+	 */
+	private static function forget_company_hierarchy() {
+		delete_transient( self::COMPANY_PARENTS_TRANSIENT );
 	}
 
 	/**

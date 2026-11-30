@@ -479,6 +479,7 @@ class ERP7Sync_Settings {
 		register_setting( 'erp7sync_order_settings', 'erp7sync_order_import_end_date', array( $this, 'sanitize_date' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_update_price', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_categories', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_ecommerce_categories', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_extra_category_field', 'sanitize_key' );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_attributes', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_stock_update_frequency', array( $this, 'sanitize_cron_interval' ) );
@@ -3368,9 +3369,16 @@ class ERP7Sync_Settings {
 				'key' => 'erp7sync_product_import_categories',
 				'default' => 'no',
 			),
+			// The categories picked on a product's eCommerce tab in Odoo. Off by
+			// default: a store imports exactly the categories it imports today
+			// until somebody asks for these as well.
+			'product_import_ecommerce_categories' => array(
+				'key' => 'erp7sync_product_import_ecommerce_categories',
+				'default' => 'no',
+			),
 			// The many2many on product.template holding a product's other Odoo
-			// categories. Empty by default: it is not a standard Odoo field, so
-			// a store that has not got one must ask for nothing.
+			// categories. Empty by default: which field it is depends on the
+			// store, so one that has not named it must ask for nothing.
 			'product_import_extra_category_field' => array(
 				'key' => 'erp7sync_product_import_extra_category_field',
 				'default' => '',
@@ -3606,6 +3614,13 @@ class ERP7Sync_Settings {
 			'order_sync_payment_method_as_line' => array(
 				'key' => 'erp7sync_order_sync_payment_method_as_line',
 				'default' => 'no',
+			),
+			// On by default, unlike most new settings: without it the Odoo order
+			// is short by the fee and nothing says so, which is the bug this was
+			// added for. A shop that keeps fees out of its ERP turns it off.
+			'order_export_fees' => array(
+				'key' => 'erp7sync_order_export_fees',
+				'default' => 'yes',
 			),
 			'order_default_discount_product' => array(
 				'key' => 'erp7sync_order_default_discount_product',
@@ -4855,6 +4870,20 @@ class ERP7Sync_Settings {
 		$company_id = isset( $args[0] ) && ! empty( $args[0] ) ? absint( $args[0] ) : 0;
 		$second_arg = isset( $args[1] ) ? $args[1] : '';
 
+		// Which companies this one may use records from: itself and every
+		// company above it. A branch company in Odoo owns its warehouse but
+		// shares its parent's journals, taxes and fiscal positions, so
+		// comparing the ids alone emptied every accounting dropdown for a
+		// branch while its own warehouse was found — which is exactly how the
+		// report arrived. Worked out once, not once per row.
+		$company_ids = array();
+		if ( $company_id > 0 && class_exists( 'ERP7Sync_Company_Helper' ) && method_exists( 'ERP7Sync_Company_Helper', 'company_and_ancestor_ids' ) ) {
+			$company_ids = ERP7Sync_Company_Helper::company_and_ancestor_ids( $company_id );
+		}
+		if ( empty( $company_ids ) ) {
+			$company_ids = array( $company_id );
+		}
+
 		foreach ( $cached_data as $item ) {
 			if ( ! is_array( $item ) || ! isset( $item['id'] ) ) {
 				continue;
@@ -4874,7 +4903,7 @@ class ERP7Sync_Settings {
 				// Only filter if we successfully extracted a company ID
 				// If company field is False/null, it might be a shared resource (no company restriction)
 				// In multi-company mode, we should only show items that match OR have no company set
-				if ( $item_company_id > 0 && $company_id !== $item_company_id ) {
+				if ( $item_company_id > 0 && ! in_array( $item_company_id, $company_ids, true ) ) {
 					continue;
 				}
 			}
@@ -7278,6 +7307,7 @@ class ERP7Sync_Settings {
 					'order_import_end_date' => $this->sanitize_date( wp_unslash( $_POST['erp7sync_order_import_end_date'] ?? '' ) ),
 					'order_sync_tax_included' => isset( $_POST['erp7sync_order_sync_tax_included'] ) ? 'yes' : 'no',
 					'order_sync_payment_method_as_line' => isset( $_POST['erp7sync_order_sync_payment_method_as_line'] ) ? 'yes' : 'no',
+					'order_export_fees' => isset( $_POST['erp7sync_order_export_fees'] ) ? 'yes' : 'no',
 					'order_default_discount_product' => sanitize_text_field( wp_unslash( $_POST['erp7sync_order_default_discount_product'] ?? '' ) ),
 					'order_map_discount_to_product_line' => isset( $_POST['erp7sync_order_map_discount_to_product_line'] ) ? 'yes' : 'no',
 					'order_line_tax_from_wc' => isset( $_POST['erp7sync_order_line_tax_from_wc'] ) ? 'yes' : 'no',
@@ -7510,6 +7540,7 @@ class ERP7Sync_Settings {
 		$order_import_end_date   = (string) ( $unified_settings['order_import_end_date'] ?? '' );
 		$order_sync_tax_included = ( $unified_settings['order_sync_tax_included'] ?? 'no' ) === 'yes';
 		$order_sync_payment_method_as_line = ( $unified_settings['order_sync_payment_method_as_line'] ?? 'no' ) === 'yes';
+		$order_export_fees = ( $unified_settings['order_export_fees'] ?? 'yes' ) === 'yes';
 		$order_default_discount_product = $unified_settings['order_default_discount_product'] ?? '';
 		$order_map_discount_to_product_line = ( $unified_settings['order_map_discount_to_product_line'] ?? 'no' ) === 'yes';
 		$order_line_tax_from_wc             = ( $unified_settings['order_line_tax_from_wc'] ?? 'no' ) === 'yes';
@@ -8276,6 +8307,17 @@ class ERP7Sync_Settings {
 							<label class="erp7sync-check-label">
 								<input type="checkbox" id="erp7sync_order_sync_payment_method_as_line" name="erp7sync_order_sync_payment_method_as_line" value="1" <?php checked( $order_sync_payment_method_as_line ); ?>>
 								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Add payment fees/gateways as separate order lines if applicable', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_order_export_fees"><?php esc_html_e( 'Send Fees to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label class="erp7sync-check-label">
+								<input type="checkbox" id="erp7sync_order_export_fees" name="erp7sync_order_export_fees" value="1" <?php checked( $order_export_fees ); ?>>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Shipping protection, gift wrap, handling and any other checkout fee reach Odoo as their own order lines, so the Odoo total matches what the customer paid. Turn it off and the sale order is the products alone, short by the fee.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
 						</td>
 					</tr>
@@ -9645,11 +9687,35 @@ class ERP7Sync_Settings {
 	public static function import_single_order_from_odoo( $odoo_order_id ) {
 		$logger = new ERP7Sync_Logger();
 		$api = new ERP7Sync_API();
-		$settings = new self();
 
 		$odoo_order_id = absint( $odoo_order_id );
 		if ( $odoo_order_id <= 0 ) {
 			return new WP_Error( 'invalid_id', __( 'Invalid Odoo order ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+
+		// An order this store deliberately unlinked must not be imported again
+		// as a second WooCommerce order. Asked before the duplicate check below
+		// — which reads the link meta the unlink destroyed — and before the
+		// order is fetched from Odoo, so a tombstoned order costs no connector
+		// call either.
+		$unlinked_order = function_exists( 'erp7sync_order_unlinked_from_odoo' )
+			? erp7sync_order_unlinked_from_odoo( $odoo_order_id )
+			: null;
+		if ( $unlinked_order ) {
+			$logger->info(
+				sprintf(
+					erp7sync_log_text( 'Order import: Odoo order %1$d was unlinked from WC order %2$d on %3$s, leaving it alone' ),
+					$odoo_order_id,
+					$unlinked_order->get_id(),
+					(string) $unlinked_order->get_meta( '_erp7sync_unlinked_at', true )
+				),
+				'order-import'
+			);
+			return array(
+				'skipped' => true,
+				'wc_order_id' => $unlinked_order->get_id(),
+				'reason' => 'unlinked_here',
+			);
 		}
 
 		// Check if order already exists (idempotent check)
@@ -9694,7 +9760,11 @@ class ERP7Sync_Settings {
 			return new WP_Error( 'invalid_data', __( 'Invalid order data from Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		// Import using existing method
+		// Import using existing method. Built here rather than at the top: this
+		// constructor registers the whole settings screen and builds the
+		// dashboard, and none of the returns above need any of it.
+		$settings = new self();
+
 		return $settings->import_single_order_data( $odoo_order_id, $order_data['data'], $api, $logger );
 	}
 
@@ -9729,6 +9799,31 @@ class ERP7Sync_Settings {
 	private function import_single_order_data_now( $odoo_order_id, $odoo_order, $api, $logger ) {
 		unset( $api ); // Raw Odoo path no longer calls product import API; kept for callers / BC.
 		try {
+			// The bulk path needs the same guard as the single one, and for the
+			// same reason: the duplicate check below reads link meta that a
+			// deliberate unlink destroyed, so without this the scheduled import
+			// re-creates the order. Returning rather than falling into the
+			// "already exists" branch keeps the severed order unwritten to.
+			$unlinked_order = function_exists( 'erp7sync_order_unlinked_from_odoo' )
+				? erp7sync_order_unlinked_from_odoo( $odoo_order_id )
+				: null;
+			if ( $unlinked_order ) {
+				$logger->info(
+					sprintf(
+						erp7sync_log_text( 'Bulk import: Odoo order %1$d was unlinked from WC order %2$d on %3$s, leaving it alone' ),
+						$odoo_order_id,
+						$unlinked_order->get_id(),
+						(string) $unlinked_order->get_meta( '_erp7sync_unlinked_at', true )
+					),
+					'order-import'
+				);
+				return array(
+					'skipped' => true,
+					'wc_order_id' => $unlinked_order->get_id(),
+					'reason' => 'unlinked_here',
+				);
+			}
+
 			// Check if order already exists (either sync-marker family).
 			$args = array(
 				'limit' => 1,
@@ -10186,7 +10281,7 @@ class ERP7Sync_Settings {
 			}
 
 			$api        = new ERP7Sync_API();
-			$conditions = array( array( 'state', 'in', array( 'cancel', 'draft', 'sale', 'sent' ) ) );
+			$conditions = array( array( 'state', 'in', array( 'cancel', 'done', 'draft', 'sale', 'sent' ) ) );
 
 			// The manual "Import Orders" button must respect the same window
 			// as the scheduled import. Without this, the setting looks like it

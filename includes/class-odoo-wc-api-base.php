@@ -143,12 +143,21 @@ abstract class ERP7Sync_API_Base {
 		// immediately; otherwise we retry at most once per window.
 		$erp7sync_creds_changed = $this->credentials_changed_since_registration();
 
+		// A copied database carries the original's token and registration, so
+		// the copy kept presenting itself to the connector as the store it was
+		// cloned from. It then has no store record of its own — which is what
+		// left a staging site unable to buy a subscription for its own address
+		// — and it holds the original's webhook secret. Re-registering is what
+		// gives the copy an identity; the same forced path the credentials use.
+		$erp7sync_site_changed  = $this->site_changed_since_registration();
+		$erp7sync_must_register = $erp7sync_creds_changed || $erp7sync_site_changed;
+
 		// The throttle stops a persistently failing key adding a slow register to
 		// every API call — but it must never turn into a false "Connected". While
 		// throttled we still know the last attempt was rejected, so return that
 		// instead of falling through to /auth/login, which only sends the domain
 		// and therefore succeeds against the previously stored credentials.
-		if ( $erp7sync_creds_changed && false !== get_transient( 'erp7sync_force_register_throttle' ) ) {
+		if ( $erp7sync_must_register && false !== get_transient( 'erp7sync_force_register_throttle' ) ) {
 			$erp7sync_last_error = get_transient( 'erp7sync_last_register_error' );
 			if ( ! empty( $erp7sync_last_error ) && is_array( $erp7sync_last_error ) ) {
 				return new WP_Error(
@@ -159,9 +168,29 @@ abstract class ERP7Sync_API_Base {
 			}
 		}
 
-		if ( $erp7sync_creds_changed && false === get_transient( 'erp7sync_force_register_throttle' ) ) {
+		if ( $erp7sync_must_register && false === get_transient( 'erp7sync_force_register_throttle' ) ) {
 			set_transient( 'erp7sync_force_register_throttle', time(), 120 );
-			$this->logger->info( erp7sync_log_text( 'Odoo credentials changed since last registration; forcing re-register to push new key' ), 'api' );
+			if ( $erp7sync_site_changed ) {
+				// activity(), not info(): info is dropped unless the merchant has
+				// turned logging up to debug, and "this site is a copy of another
+				// one" is the single line that explains everything else support
+				// will be looking at. It happens once per copy, not per call.
+				$this->logger->activity(
+					sprintf(
+						/* translators: 1: host the database was registered for, 2: this site's address */
+						erp7sync_log_text( 'This database was registered for %1$s and this site is %2$s, so it is a copy of that store: registering it under its own address.' ),
+						$this->registered_site_host_on_file(),
+						get_site_url()
+					),
+					'api'
+				);
+				// A copy must not go on holding the original's webhook secret.
+				// Dropping it here means the registration below generates a new
+				// one and pushes it, so the connector learns it on the same call.
+				delete_option( 'erp7sync_order_sync_webhook_secret' );
+			} else {
+				$this->logger->info( erp7sync_log_text( 'Odoo credentials changed since last registration; forcing re-register to push new key' ), 'api' );
+			}
 			$this->token = '';
 			delete_option( 'erp7sync_api_token' );
 			$register_result = $this->register();
@@ -378,6 +407,9 @@ abstract class ERP7Sync_API_Base {
 				}
 				// Record which credentials were pushed so future authenticate() calls can detect changes.
 				update_option( 'erp7sync_registered_credentials_hash', $this->get_credentials_hash() );
+				// And which site pushed them, so a copy of this database can be
+				// told from the store it was copied from.
+				$this->remember_registered_site();
 				// These credentials work now — drop any remembered rejection.
 				delete_transient( 'erp7sync_last_register_error' );
 				delete_transient( 'erp7sync_suggested_database' );
@@ -472,6 +504,7 @@ abstract class ERP7Sync_API_Base {
 			if ( isset( $body['data']['odoo_uid'] ) ) {
 				update_option( 'erp7sync_odoo_uid', $body['data']['odoo_uid'] );
 			}
+			$this->remember_registered_site();
 			return true;
 		}
 
@@ -551,6 +584,104 @@ abstract class ERP7Sync_API_Base {
 
 		$registered_hash = get_option( 'erp7sync_registered_credentials_hash', '' );
 		return $current_hash !== $registered_hash;
+	}
+
+	/**
+	 * Whether this database was registered by a different site than the one
+	 * reading it — which is to say, whether it is a copy.
+	 *
+	 * Cloning a shop to a staging host copies the connector credentials with
+	 * everything else: the token the original was issued, the registered
+	 * credentials hash, the webhook secret. Nothing compared any of that
+	 * against the site using it, so the copy went on presenting itself to the
+	 * connector as the original. The connector therefore had no store record
+	 * for the new address — which is what left a staging site unable to be
+	 * sold a subscription of its own.
+	 *
+	 * The recorded host is new, so no copy that already exists has one. Were
+	 * an absent host the end of it, every clone already out there would go on
+	 * using the original's token for good and this would only ever catch
+	 * copies made after the update — which is no use to the store that
+	 * reported it. So an absent host falls back to erp7sync_billing_domain,
+	 * written for years whenever the service answered about a subscription,
+	 * and on a copy still holding the ORIGINAL's address. It is the same
+	 * evidence the subscription manager reads, and the two agree by
+	 * construction.
+	 *
+	 * Either way, only a value that is present AND different counts. A store
+	 * with neither recorded is proof of nothing and is left alone: treating
+	 * those as copies would put every store in the world through a
+	 * re-registration on upgrade. Those are adopted on the next successful
+	 * login instead.
+	 *
+	 * @return bool
+	 */
+	protected function site_changed_since_registration() {
+		$registered = $this->registered_site_host_on_file();
+		if ( '' === $registered ) {
+			return false;
+		}
+		$current = $this->comparable_site_host( get_site_url() );
+		if ( '' === $current ) {
+			return false;
+		}
+		return $registered !== $current;
+	}
+
+	/**
+	 * The host this database says it is registered under, '' if it says
+	 * nothing. Falls back to the billing domain for a copy made before the
+	 * host was recorded — see site_changed_since_registration().
+	 *
+	 * @return string
+	 */
+	protected function registered_site_host_on_file() {
+		$host = $this->comparable_site_host( (string) get_option( 'erp7sync_registered_site_host', '' ) );
+		if ( '' !== $host ) {
+			return $host;
+		}
+		return $this->comparable_site_host( (string) get_option( 'erp7sync_billing_domain', '' ) );
+	}
+
+	/**
+	 * Remember the site that is registered with the connector.
+	 *
+	 * Written on every successful login as well as on registration, so a store
+	 * that predates this records its host the next time it authenticates and a
+	 * copy made after that is caught. Not autoloaded: it is read on the auth
+	 * path, not on every page.
+	 */
+	protected function remember_registered_site() {
+		$host = $this->comparable_site_host( get_site_url() );
+		if ( '' === $host ) {
+			return;
+		}
+		if ( $host === $this->comparable_site_host( (string) get_option( 'erp7sync_registered_site_host', '' ) ) ) {
+			return;
+		}
+		update_option( 'erp7sync_registered_site_host', $host, false );
+	}
+
+	/**
+	 * The comparable host of a site URL.
+	 *
+	 * www and the bare domain are one site, not two: a shop that moved between
+	 * them has not been copied and must not be re-registered for it. Mirrors
+	 * the same comparison the subscription manager makes.
+	 *
+	 * @param string $value Host or URL.
+	 * @return string Lowercased host without a leading www., or ''.
+	 */
+	protected function comparable_site_host( $value ) {
+		$value = trim( (string) $value );
+		if ( '' === $value ) {
+			return '';
+		}
+		if ( false === strpos( $value, '//' ) ) {
+			$value = 'https://' . $value;
+		}
+		$host = strtolower( (string) wp_parse_url( $value, PHP_URL_HOST ) );
+		return 0 === strpos( $host, 'www.' ) ? substr( $host, 4 ) : $host;
 	}
 
 	/**
@@ -1952,6 +2083,72 @@ abstract class ERP7Sync_API_Base {
 			);
 		}
 
+		// Fee lines: WooCommerce "fee" items — handling, gift wrap, surcharges,
+		// shipping protection and anything else a plugin adds at checkout.
+		//
+		// These reached Odoo only by the direct JSON-RPC export. This payload is
+		// what checkout, status changes, the Export Orders button and the
+		// schedule all send, and it carried product lines, shipping and the
+		// coupon but never fees — so Odoo under-billed by the fee on every order
+		// carrying one, silently. A reported order: 294.99 booked in Odoo
+		// against the 302.36 the customer actually paid, the difference being
+		// 7.37 of shipping protection.
+		//
+		// The SKU is the one the direct export already uses, so a store
+		// exporting by both routes lands on a single Odoo product rather than
+		// growing two of everything. The connector creates it as a service when
+		// it is missing: a fee is not goods and must not collect stock moves.
+		//
+		// On unless the merchant turns it off. Most new settings default to the
+		// old behaviour; this one cannot, because the old behaviour is a store
+		// under-billing its own Odoo with nothing on any screen saying so.
+		$erp7sync_export_fees = ( $unified_settings['order_export_fees'] ?? 'yes' ) === 'yes';
+		if ( $erp7sync_export_fees && method_exists( $order, 'get_items' ) ) {
+			foreach ( $order->get_items( 'fee' ) as $erp7sync_fee_item ) {
+				$erp7sync_fee_total = round( (float) $erp7sync_fee_item->get_total(), 2 );
+
+				// A fee of nothing is not worth a line in Odoo. A negative one is
+				// a reduction the customer really received, and Odoo accepts it
+				// as a negative price, so it is kept.
+				if ( abs( $erp7sync_fee_total ) < 0.01 ) {
+					continue;
+				}
+
+				$erp7sync_fee_name = sanitize_text_field( (string) $erp7sync_fee_item->get_name() );
+				if ( '' === trim( $erp7sync_fee_name ) ) {
+					// WooCommerce allows a fee with no name. The money is real
+					// either way, so it still gets a line and a product to hang on.
+					$erp7sync_fee_name = __( 'Fee', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+				}
+
+				$line_items[] = array(
+					'product_id' => 0, // Resolved by the connector from the SKU below.
+					'product_template_id' => 0,
+					'odoo_variant_id' => 0,
+					'woo_product_id' => 0,
+					'woo_variation_id' => 0,
+					'variation_id' => 0,
+					'parent_id' => null,
+					'parent_name' => '',
+					'variation_attributes' => array(),
+					'all_parent_attributes' => array(),
+					'name' => $erp7sync_fee_name,
+					'sku' => sanitize_text_field( 'wc-fee-' . sanitize_title( $erp7sync_fee_name ) ),
+					'quantity' => 1,
+					'price' => erp7sync_format_price( $erp7sync_fee_total ),
+					'regular_price' => erp7sync_format_price( $erp7sync_fee_total ),
+					'stock_quantity' => 0,
+					'total' => erp7sync_format_price( $erp7sync_fee_total ),
+					'is_fee' => true,
+				)
+					// WooCommerce taxes a fee like anything else. A fee line
+					// arriving untaxed would close this gap and open a smaller
+					// one in its place, so the rate rides along as shipping's does.
+					+ ( null === erp7sync_order_item_tax_rates( $erp7sync_fee_item ) ? array() : array( 'tax_rates' => erp7sync_order_item_tax_rates( $erp7sync_fee_item ) ) )
+					+ ( null === erp7sync_order_item_mapped_tax_ids( $erp7sync_fee_item ) ? array() : array( 'odoo_tax_ids' => erp7sync_order_item_mapped_tax_ids( $erp7sync_fee_item ) ) );
+			}
+		}
+
 		// Add payment method as line item if enabled.
 		if ( $order_sync_payment_method_as_line ) {
 			$payment_method = $order->get_payment_method();
@@ -2537,10 +2734,11 @@ abstract class ERP7Sync_API_Base {
 			if ( 1 == $multi_company ) {
 				$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
 				if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
-					$company_id   = $company_condition['field_value'];
-					$conditions[] = array( $company_condition['field_key'], 'in', array( $company_id, false ) );
+					// The helper decides which companies may match: the store's
+					// own, the ones above it, and the records no company owns.
+					$conditions[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
 					$this->logger->info(
-						sprintf( erp7sync_log_text( 'Added company condition (company_id in [%d, false])' ), $company_id ),
+						sprintf( erp7sync_log_text( 'Added company condition (company_id in %s)' ), wp_json_encode( $company_condition['field_value'] ) ),
 						'api'
 					);
 				}

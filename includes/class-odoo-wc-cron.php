@@ -2125,7 +2125,7 @@ class ERP7Sync_Cron {
 			// Build conditions for fetching orders
 			// Fetch orders with multiple states: cancel, draft, sale, sent
 			$conditions = array(
-				array( 'state', 'in', array( 'cancel', 'draft', 'sale', 'sent' ) ),
+				array( 'state', 'in', array( 'cancel', 'done', 'draft', 'sale', 'sent' ) ),
 			);
 
 			// Add date filter if we have last sync date

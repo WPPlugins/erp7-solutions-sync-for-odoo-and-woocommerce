@@ -282,10 +282,101 @@ function erp7sync_realtime_stock_reason_text( $code, $fallback = '' ) {
 			return __( 'The service could not build an address for your Odoo to send to. Please contact support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 		case 'subscription_required':
 			return __( 'Real-time stock is part of the paid plan. The scheduled sync keeps working.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		case 'operator_approval_required':
+			// Not a fault, and said so: the store's Odoo passed every check, and
+			// the only thing left is us looking at it. A merchant who reads this
+			// as a failure goes looking for something to fix in Odoo.
+			return __( 'Your Odoo is ready, and your request for real-time stock has been sent. Real-time stock is switched on for one store at a time, so we look at each one before it starts pushing: we will be in touch, and after that you can turn it on and off here yourself. The scheduled sync keeps working meanwhile.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		case 'operator_refused':
+			return __( 'Real-time stock was not enabled for this store. The scheduled sync keeps working.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 	}
 
 	$fallback = trim( (string) $fallback );
 	return '' !== $fallback
 		? $fallback
 		: __( 'Odoo could not be set up for real-time stock.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+}
+
+/**
+ * Where this store stands with real-time stock, as the service last said.
+ *
+ * Real-time stock is released store by store: the merchant presses the button,
+ * their Odoo is checked, and if it passes and this store has not been allowed
+ * yet, the service records the request and answers with 'operator_approval_required'.
+ * That answer arrives once, inside an AJAX call — so it is kept here, or the
+ * merchant's next page load would show them the button as though they had never
+ * pressed it, with nothing saying a request is waiting.
+ *
+ * An option of its own rather than a setting: nobody configures this, the
+ * service owns it, and it has no place on a settings screen's save handler.
+ *
+ * @return array{status:string,reason:string,asked_at:int}
+ */
+function erp7sync_realtime_stock_access() {
+	$erp7sync_stored = get_option( 'erp7sync_realtime_stock_access', array() );
+	if ( ! is_array( $erp7sync_stored ) ) {
+		$erp7sync_stored = array();
+	}
+	return array(
+		'status'   => isset( $erp7sync_stored['status'] ) ? (string) $erp7sync_stored['status'] : '',
+		'reason'   => isset( $erp7sync_stored['reason'] ) ? (string) $erp7sync_stored['reason'] : '',
+		'asked_at' => isset( $erp7sync_stored['asked_at'] ) ? (int) $erp7sync_stored['asked_at'] : 0,
+	);
+}
+
+/**
+ * Remember what the service last said about this store's access.
+ *
+ * @param string $status One of 'pending', 'refused', 'allowed' or '' to forget.
+ * @param string $reason The words to show the merchant, when there are any.
+ * @return void
+ */
+function erp7sync_set_realtime_stock_access( $status, $reason = '' ) {
+	$status = (string) $status;
+	if ( '' === $status ) {
+		delete_option( 'erp7sync_realtime_stock_access' );
+		return;
+	}
+
+	$erp7sync_before = erp7sync_realtime_stock_access();
+	update_option(
+		'erp7sync_realtime_stock_access',
+		array(
+			'status'   => $status,
+			'reason'   => (string) $reason,
+			// The date the request was first made, kept across presses so the
+			// screen can say how long it has been waiting rather than resetting
+			// the clock every time the merchant looks.
+			'asked_at' => ( 'pending' === $status && $erp7sync_before['asked_at'] > 0 )
+				? $erp7sync_before['asked_at']
+				: time(),
+		),
+		false
+	);
+}
+
+/**
+ * What to tell the merchant under the button while the feature is off.
+ *
+ * Only the two states they have to act on, or wait through, say anything of
+ * their own; every other state falls through to the normal description.
+ *
+ * @return string
+ */
+function erp7sync_realtime_stock_access_notice() {
+	$erp7sync_access = erp7sync_realtime_stock_access();
+	if ( 'pending' === $erp7sync_access['status'] ) {
+		return erp7sync_realtime_stock_reason_text( 'operator_approval_required' );
+	}
+	if ( 'refused' === $erp7sync_access['status'] ) {
+		$erp7sync_words = trim( $erp7sync_access['reason'] );
+		return '' !== $erp7sync_words
+			? sprintf(
+				/* translators: %s: the reason the service gave, in its own words. */
+				__( 'Real-time stock was not enabled for this store: %s The scheduled sync keeps working.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				$erp7sync_words
+			)
+			: erp7sync_realtime_stock_reason_text( 'operator_refused' );
+	}
+	return '';
 }

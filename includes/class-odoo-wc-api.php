@@ -417,7 +417,7 @@ class ERP7Sync_API {
 	 * Get sale order IDs for import (same flow as product import: uses connector search).
 	 * Legacy: search_legacy (POST /odoo/search). JSON2: search_records. No custom endpoint needed.
 	 *
-	 * @param array $conditions Search conditions (e.g. [ ['state', 'in', ['cancel','draft','sale','sent']] ]).
+	 * @param array $conditions Search conditions (e.g. [ ['state', 'in', ['cancel','done','draft','sale','sent']] ]).
 	 * @param int   $limit      Max number of IDs to return.
 	 * @param int   $offset     Pagination offset.
 	 * @return array|WP_Error Array of order IDs or WP_Error on failure.
@@ -452,12 +452,12 @@ class ERP7Sync_API {
 	 *
 	 * @param int   $limit  Max number of order IDs to return.
 	 * @param int   $offset Pagination offset.
-	 * @param array $states Sale order states (e.g. ['cancel', 'draft', 'sale', 'sent']).
+	 * @param array $states Sale order states (e.g. ['cancel', 'done', 'draft', 'sale', 'sent']).
 	 * @return array|WP_Error Array of order IDs or WP_Error on failure.
 	 */
 	public function fetch_orders_for_import( $limit = 50, $offset = 0, $states = array() ) {
 		if ( empty( $states ) ) {
-			$states = array( 'cancel', 'draft', 'sale', 'sent' );
+			$states = array( 'cancel', 'done', 'draft', 'sale', 'sent' );
 		}
 		if ( method_exists( $this->get_backend(), 'fetch_orders_for_import' ) ) {
 			$order_ids = $this->get_backend()->fetch_orders_for_import( $limit, $offset, $states );
