@@ -105,7 +105,7 @@ class ERP7Sync_Subscription_Frontend {
 				$this->set_card_notice( 'error', __( 'Stripe saved your card, but we couldn’t confirm it here yet. It will show up within a few minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			} else {
 				$data  = $result['data'];
-				$label = ! empty( $data['card'] ) && function_exists( 'erp7sync_card_label' ) ? erp7sync_card_label( $data['card'] ) : '';
+				$label = ! empty( $data['card'] ) && function_exists( 'erp7sync_card_label' ) && ! erp7sync_card_details_removed() ? erp7sync_card_label( $data['card'] ) : '';
 				$base  = '' !== $label
 					/* translators: %s: card, e.g. Visa •••• 4242 */
 					? sprintf( __( 'Card updated. Future payments use %s.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $label )

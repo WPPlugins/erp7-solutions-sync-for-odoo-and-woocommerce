@@ -460,11 +460,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
-		$job = $body['job'];
-		return array(
+		$job    = $body['job'];
+		$answer = array(
 			'state'         => isset( $job['state'] ) ? (string) $job['state'] : '',
 			'failed_reason' => isset( $job['failedReason'] ) ? (string) $job['failedReason'] : '',
 		);
+		// The callback carrying this job's result, from a connector that reports
+		// it: its delivery state, and the body once delivery failed for good.
+		if ( isset( $job['callback'] ) && is_array( $job['callback'] ) ) {
+			$callback           = $job['callback'];
+			$answer['callback'] = array(
+				'state'         => isset( $callback['state'] ) ? (string) $callback['state'] : '',
+				'attempts'      => isset( $callback['attempts'] ) ? (int) $callback['attempts'] : 0,
+				'failed_reason' => isset( $callback['failed_reason'] ) ? (string) $callback['failed_reason'] : '',
+				'body'          => isset( $callback['body'] ) && is_array( $callback['body'] ) ? $callback['body'] : null,
+			);
+		}
+		return $answer;
 	}
 
 	/**
@@ -1321,6 +1333,214 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'success' => true,
 			'odoo_id' => 0,
 		);
+	}
+
+	/**
+	 * The company an order was placed for, and the person under it.
+	 *
+	 * A checkout's "Company name" used to be dropped: the person became a
+	 * private customer and took the invoice, so a pharmacy got invoices in an
+	 * employee's name — no use for its books or for Peppol. With "Invoice the
+	 * billing company" on, the company is found by VAT number, then by name
+	 * ignoring case, or created; the person is found or added under it; and the
+	 * caller gives the company the invoice. The connector's queued export does
+	 * the same (services/companyPartner.js there), so both paths agree.
+	 *
+	 * The person is looked up under the company only. A private contact they
+	 * already have is left alone: it holds their private orders, and they may
+	 * still place some.
+	 *
+	 * @param WC_Order $order       Order.
+	 * @param string   $email       The customer's email.
+	 * @param string   $person_name First and last name.
+	 * @return array{company_id:int,person_id:int}|null|WP_Error Null when this is not a company order.
+	 */
+	private function resolve_order_company_partner( $order, $email, $person_name ) {
+		return $this->resolve_company_partner(
+			array(
+				'company'   => (string) $order->get_billing_company(),
+				'vat'       => function_exists( 'erp7sync_order_billing_vat' ) ? erp7sync_order_billing_vat( $order ) : '',
+				'address_1' => $order->get_billing_address_1(),
+				'address_2' => $order->get_billing_address_2(),
+				'city'      => $order->get_billing_city(),
+				'postcode'  => $order->get_billing_postcode(),
+				'country'   => $order->get_billing_country(),
+				'state'     => $order->get_billing_state(),
+				'phone'     => $order->get_billing_phone(),
+				'label'     => sprintf( 'Order %d', $order->get_id() ),
+			),
+			$email,
+			$person_name
+		);
+	}
+
+	/**
+	 * Find or create a company and the person under it, from a billing address.
+	 *
+	 * Shared by the order export and the Customers export, so a customer and
+	 * their orders land on the same company and the same contact in Odoo.
+	 *
+	 * @param array  $billing     Keys: company, vat (as typed), address_1, address_2,
+	 *                            city, postcode, country, state, phone, and label
+	 *                            ("Order 12", "Customer a@b.c") for the log.
+	 * @param string $email       The person's email.
+	 * @param string $person_name First and last name.
+	 * @return array{company_id:int,person_id:int}|null|WP_Error Null when the setting is off or there is no company name.
+	 */
+	private function resolve_company_partner( array $billing, $email, $person_name ) {
+		if ( ! function_exists( 'erp7sync_customer_company_from_billing' ) || ! erp7sync_customer_company_from_billing() ) {
+			return null;
+		}
+		$name = trim( preg_replace( '/\s+/', ' ', (string) ( $billing['company'] ?? '' ) ) );
+		if ( '' === $name ) {
+			return null;
+		}
+		$label = (string) ( $billing['label'] ?? '' );
+		// As Odoo compares it: upper case, without the spaces and dots a checkout lets through.
+		$vat = strtoupper( preg_replace( '/[\s.\-\/]+/', '', (string) ( $billing['vat'] ?? '' ) ) );
+
+		$company_scope = array();
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) && 1 == get_option( '_erp7sync_is_multi_company' ) ) {
+			$erp7sync_cid = ERP7Sync_Company_Helper::get_current_company_id();
+			if ( ! empty( $erp7sync_cid ) ) {
+				$company_scope = array( 'company_id' => (int) $erp7sync_cid );
+			}
+		}
+		// Top-level partners, not only those flagged is_company: Odoo 20 sets the
+		// flag itself (read-only there, true once a partner has a VAT number), so
+		// a company created without a VAT number stays false, and demanding the
+		// flag created it again on every order. Flagged rows are preferred.
+		$companies_only = array( array( 'parent_id', '=', false ) );
+		$companies_first = static function ( $rows ) {
+			$rows = is_array( $rows ) ? $rows : array();
+			usort(
+				$rows,
+				static function ( $a, $b ) {
+					return (int) ! empty( $b['is_company'] ) - (int) ! empty( $a['is_company'] );
+				}
+			);
+			return $rows;
+		};
+		// Odoo answers false for an empty VAT; a namesake with a different number is someone else.
+		$row_vat = static function ( $row ) {
+			return empty( $row['vat'] ) ? '' : strtoupper( preg_replace( '/[\s.\-\/]+/', '', (string) $row['vat'] ) );
+		};
+
+		$company = null;
+		if ( '' !== $vat ) {
+			$rows = $this->search_read( 'res.partner', array_merge( array( array( 'vat', '=', $vat ) ), $companies_only ), array( 'id', 'vat', 'is_company' ), 10 );
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
+			$rows = $companies_first( $rows );
+			if ( ! empty( $rows[0]['id'] ) ) {
+				$company = array( 'id' => absint( $rows[0]['id'] ), 'vat' => $row_vat( $rows[0] ) );
+			}
+		}
+		if ( ! $company ) {
+			$rows = $this->search_read( 'res.partner', array_merge( array( array( 'name', '=ilike', $name ) ), $companies_only ), array( 'id', 'vat', 'is_company' ), 10 );
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
+			$rows = $companies_first( $rows );
+			foreach ( $rows as $row ) {
+				if ( '' === $vat || '' === $row_vat( $row ) || $row_vat( $row ) === $vat ) {
+					$company = array( 'id' => absint( $row['id'] ), 'vat' => $row_vat( $row ) );
+					break;
+				}
+			}
+		}
+
+		if ( ! $company ) {
+			$vals = array_merge(
+				array(
+					'name'          => $name,
+					'is_company'    => true,
+					'customer_rank' => 1,
+					'street'        => (string) ( $billing['address_1'] ?? '' ),
+					'street2'       => (string) ( $billing['address_2'] ?? '' ),
+					'city'          => (string) ( $billing['city'] ?? '' ),
+					'zip'           => (string) ( $billing['postcode'] ?? '' ),
+				),
+				$company_scope
+			);
+			$country_code = (string) ( $billing['country'] ?? '' );
+			$country_id   = $country_code ? $this->get_country_id_by_code( $country_code ) : null;
+			if ( $country_id ) {
+				$vals['country_id'] = (int) $country_id;
+				$state_id = ! empty( $billing['state'] ) ? $this->get_state_id_by_code( $billing['state'], $country_id, $country_code ) : null;
+				if ( $state_id ) {
+					$vals['state_id'] = (int) $state_id;
+				}
+			}
+			$created = $this->create_record( 'res.partner', $vals );
+			if ( is_wp_error( $created ) ) {
+				return $created;
+			}
+			$company = array( 'id' => absint( $created ), 'vat' => '' );
+			$this->logger->info( sprintf( erp7sync_log_text( '%1$s: created company "%2$s" in Odoo as %3$d' ), $label, $name, $company['id'] ), 'api' );
+		}
+
+		// Written apart from the create: Odoo validates the number, and one it
+		// refuses must not stop the company, or the order, existing.
+		//
+		// A refused number is remembered for a day. Every failed call counts
+		// toward the connector's failing-store Slack digest and the store's alert
+		// email, and the company stays without a number after a refusal, so each
+		// later order offered the same typo again and failed again. A timeout,
+		// rate limit or 5xx says nothing about the number and is not remembered.
+		$erp7sync_refused_key = 'erp7sync_vat_refused_' . md5( $company['id'] . '|' . $vat );
+		if ( '' !== $vat && '' === $company['vat'] && get_transient( $erp7sync_refused_key ) ) {
+			$this->logger->info( sprintf( erp7sync_log_text( '%1$s: VAT number %2$s was refused by Odoo for company %3$d in the last day; not offered again' ), $label, $vat, $company['id'] ), 'api' );
+		} elseif ( '' !== $vat && '' === $company['vat'] ) {
+			$written = $this->update_record( 'res.partner', array( $company['id'] ), array( 'vat' => $vat ) );
+			if ( is_wp_error( $written ) ) {
+				$this->logger->warning( sprintf( erp7sync_log_text( '%1$s: Odoo did not accept VAT number %2$s for company %3$d (%4$s); the company was kept without it' ), $label, $vat, $company['id'], $written->get_error_message() ), 'api' );
+				$erp7sync_data   = $written->get_error_data();
+				$erp7sync_status = is_array( $erp7sync_data ) && isset( $erp7sync_data['status'] ) ? (int) $erp7sync_data['status'] : 0;
+				$erp7sync_brief  = 429 === $erp7sync_status || $erp7sync_status >= 500
+					|| preg_match( '/timed? ?out|socket hang up|ECONN|cURL error (6|7|28|35|52|56)|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Time/i', $written->get_error_message() );
+				if ( ! $erp7sync_brief ) {
+					set_transient( $erp7sync_refused_key, 1, DAY_IN_SECONDS );
+				}
+			}
+		}
+
+		$person_id = 0;
+		if ( '' !== (string) $email ) {
+			$rows = $this->search_read(
+				'res.partner',
+				array( array( 'parent_id', '=', $company['id'] ), array( 'type', '=', 'contact' ), array( 'email', '=ilike', $email ) ),
+				array( 'id' ),
+				1
+			);
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
+			$person_id = ! empty( $rows[0]['id'] ) ? absint( $rows[0]['id'] ) : 0;
+		}
+		if ( ! $person_id ) {
+			$created = $this->create_record(
+				'res.partner',
+				array_merge(
+					array(
+						'name'      => '' !== $person_name ? $person_name : (string) $email,
+						'email'     => (string) $email,
+						'phone'     => (string) ( $billing['phone'] ?? '' ),
+						'type'      => 'contact',
+						'parent_id' => $company['id'],
+					),
+					$company_scope
+				)
+			);
+			if ( is_wp_error( $created ) ) {
+				return $created;
+			}
+			$person_id = absint( $created );
+			$this->logger->info( sprintf( erp7sync_log_text( '%1$s: added %2$s as contact %3$d of company %4$d' ), $label, $email, $person_id, $company['id'] ), 'api' );
+		}
+
+		return array( 'company_id' => $company['id'], 'person_id' => $person_id );
 	}
 
 	/**
@@ -2186,6 +2406,58 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * Export a customer who has a billing company: filed under the company.
+	 *
+	 * The Customers export used to drop the company name and create the person
+	 * as a private contact, while their orders - with "Invoice the billing
+	 * company" on - went to the company and to a contact under it. Odoo then
+	 * held the same person twice and the customer list disagreed with the
+	 * orders. This finds or creates the company and the contact exactly as the
+	 * order export does.
+	 *
+	 * The company is the invoice address, so no separate invoice contact is
+	 * made. The shipping address goes under the person rather than the company:
+	 * Odoo keeps one delivery address per parent here, and colleagues at one
+	 * company would otherwise overwrite each other's.
+	 *
+	 * @param WC_Customer $customer      Customer.
+	 * @param array       $customer_data From prepare_customer_data().
+	 * @return array|WP_Error|null Null when this customer is not exported this way.
+	 */
+	private function sync_company_customer_json2( $customer, $customer_data ) {
+		$address = isset( $customer_data['address'] ) && is_array( $customer_data['address'] ) ? $customer_data['address'] : array();
+		$b2b     = $this->resolve_company_partner(
+			array(
+				'company'   => (string) ( $customer_data['company'] ?? '' ),
+				'vat'       => function_exists( 'erp7sync_customer_billing_vat' ) ? erp7sync_customer_billing_vat( $customer ) : '',
+				'address_1' => (string) ( $address['street'] ?? '' ),
+				'address_2' => (string) ( $address['street2'] ?? '' ),
+				'city'      => (string) ( $address['city'] ?? '' ),
+				'postcode'  => (string) ( $address['zip'] ?? '' ),
+				'country'   => (string) ( $address['country'] ?? '' ),
+				'state'     => (string) ( $address['state'] ?? '' ),
+				'phone'     => (string) ( $customer_data['phone'] ?? '' ),
+				'label'     => sprintf( 'Customer %s', (string) ( $customer_data['email'] ?? '' ) ),
+			),
+			(string) ( $customer_data['email'] ?? '' ),
+			trim( ( $customer_data['first_name'] ?? '' ) . ' ' . ( $customer_data['last_name'] ?? '' ) )
+		);
+		if ( null === $b2b || is_wp_error( $b2b ) ) {
+			return $b2b;
+		}
+
+		$addresses = $this->sync_customer_invoice_delivery_contacts( $b2b['person_id'], array_merge( $customer_data, array( 'address' => array() ) ) );
+		return array_merge(
+			array(
+				'success'         => true,
+				'odoo_id'         => $b2b['person_id'],
+				'odoo_company_id' => $b2b['company_id'],
+			),
+			$addresses
+		);
+	}
+
+	/**
 	 * Create or find invoice and delivery contacts for a customer from billing/shipping data; return their Odoo IDs.
 	 *
 	 * @param int   $partner_id    Odoo res.partner ID of the main customer.
@@ -2415,7 +2687,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 
 			$customer_data = $this->prepare_customer_data( $customer );
-			$result        = $this->sync_single_customer_json2( $customer_data );
+			// With "Invoice the billing company" on, a customer with a company
+			// is filed under it, as their orders are; otherwise as before.
+			$result = $this->sync_company_customer_json2( $customer, $customer_data );
+			if ( null === $result ) {
+				$result = $this->sync_single_customer_json2( $customer_data );
+			}
 
 			if ( is_wp_error( $result ) ) {
 				$results['errors'][] = $result->get_error_message();
@@ -2432,6 +2709,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 				if ( ! empty( $result['odoo_delivery_address_id'] ) ) {
 					update_user_meta( $customer->get_id(), '_odoo_default_delivery_id', absint( $result['odoo_delivery_address_id'] ) );
+				}
+				if ( ! empty( $result['odoo_company_id'] ) ) {
+					update_user_meta( $customer->get_id(), '_odoo_company_id', absint( $result['odoo_company_id'] ) );
 				}
 			}
 
@@ -2490,6 +2770,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$order->get_billing_email()
 			), 'api' );
 		}
+
+		// Set when the order was placed for a company the store invoices (see
+		// resolve_order_company_partner()); null for a private order.
+		$erp7sync_b2b = null;
 
 		// For mapped customers (guest orders), just find the customer ID without updating customer data
 		// Odoo will automatically use the existing customer name
@@ -2554,7 +2838,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				),
 			);
 
-			$partner = $this->sync_single_customer_json2( $customer_data );
+			$erp7sync_b2b = $this->resolve_order_company_partner( $order, $customer_email, trim( $first_name . ' ' . $last_name ) );
+			if ( is_wp_error( $erp7sync_b2b ) ) {
+				return $erp7sync_b2b;
+			}
+			$partner = $erp7sync_b2b
+				? array( 'odoo_id' => $erp7sync_b2b['person_id'] )
+				: $this->sync_single_customer_json2( $customer_data );
 		}
 		if ( is_wp_error( $partner ) ) {
 			return $partner;
@@ -2590,7 +2880,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'phone'   => $order->get_billing_phone(),
 		);
 		$has_billing = ( $billing_address['street'] !== '' || $billing_address['city'] !== '' || $billing_address['zip'] !== '' );
-		if ( $has_billing ) {
+		if ( $erp7sync_b2b ) {
+			// The company carries the billing address itself and takes the invoice.
+			$partner_invoice_id = $erp7sync_b2b['company_id'];
+		} elseif ( $has_billing ) {
 			$invoice_contact = $this->ensure_order_address_contact( $partner_id, 'invoice', $billing_address );
 			if ( ! is_wp_error( $invoice_contact ) ) {
 				$partner_invoice_id = $invoice_contact;
@@ -2611,7 +2904,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		);
 		$has_shipping = ( $shipping_address['street'] !== '' || $shipping_address['city'] !== '' || $shipping_address['zip'] !== '' );
 		if ( $has_shipping ) {
-			$delivery_contact = $this->ensure_order_address_contact( $partner_id, 'delivery', $shipping_address );
+			// A company's delivery addresses belong to the company, not to whichever
+			// of its people happened to place this order.
+			$delivery_contact = $this->ensure_order_address_contact( $erp7sync_b2b ? $erp7sync_b2b['company_id'] : $partner_id, 'delivery', $shipping_address );
 			if ( ! is_wp_error( $delivery_contact ) ) {
 				$partner_shipping_id = $delivery_contact;
 			} else {
@@ -2742,6 +3037,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// The team chosen under Sales Team Mapping. Only the connector path sent
 		// it, so orders exported from here landed in Odoo's default team.
 		$order_vals += $this->order_sales_team_vals( $unified_settings );
+		// The carrier the shipping method is mapped to, so the delivery Odoo
+		// creates from this order is picked and labelled by that carrier.
+		$order_vals += $this->order_carrier_vals( $order );
 		// The customer's note from checkout, then the coupons used, so whoever
 		// reads the order in Odoo sees both. Neither ever reached Odoo from this
 		// path (QA 19 Oct).
@@ -6272,19 +6570,32 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'attribute_line_ids',
 		);
 
-		// Only when tags are needed — to import them, or to refuse a product for
-		// carrying one. The per-product guard reads them from this payload, so
-		// without the field a callback would have nothing to judge. Reading a
-		// field this Odoo does not have fails the whole read, and product.tag
-		// arrived in Odoo 17.
-		$erp7sync_wants_tags = function_exists( 'erp7sync_product_tag_sync_enabled' )
-			&& ( erp7sync_product_tag_sync_enabled( 'import' ) || ! empty( erp7sync_product_excluded_tags( 'import' ) ) );
-		if ( $erp7sync_wants_tags
-			&& function_exists( 'erp7sync_odoo_supports_product_tags' ) && erp7sync_odoo_supports_product_tags() ) {
-			$fields[] = erp7sync_odoo_product_tag_field();
+		$erp7sync_tag_field = $this->product_import_tag_field();
+		if ( '' !== $erp7sync_tag_field ) {
+			$fields[] = $erp7sync_tag_field;
 		}
 
 		return $fields;
+	}
+
+	/**
+	 * The Odoo tag field a product import must read, or '' for none.
+	 *
+	 * Only when tags are needed — to import them, or to refuse a product for
+	 * carrying one. The per-product guard reads them from the payload, so
+	 * without the field a callback would have nothing to judge. Reading a field
+	 * this Odoo does not have fails the whole read, and product.tag arrived in
+	 * Odoo 17.
+	 *
+	 * @return string
+	 */
+	public function product_import_tag_field() {
+		$wants = function_exists( 'erp7sync_product_tag_sync_enabled' )
+			&& ( erp7sync_product_tag_sync_enabled( 'import' ) || ! empty( erp7sync_product_excluded_tags( 'import' ) ) );
+		if ( ! $wants || ! function_exists( 'erp7sync_odoo_supports_product_tags' ) || ! erp7sync_odoo_supports_product_tags() ) {
+			return '';
+		}
+		return erp7sync_odoo_product_tag_field();
 	}
 
 	/**
@@ -6697,6 +7008,32 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			)
 		);
 		return ! empty( $found );
+	}
+
+	/**
+	 * The carrier a new Odoo order ships with, as sale.order values.
+	 *
+	 * Empty when the order's shipping method is not mapped to a carrier, so
+	 * the order is created as it always was.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array
+	 */
+	protected function order_carrier_vals( $order ) {
+		$carrier = function_exists( 'erp7sync_order_shipping_carrier_id' ) ? erp7sync_order_shipping_carrier_id( $order ) : 0;
+		if ( $carrier <= 0 || ! class_exists( 'ERP7Sync_Cache_Manager' ) ) {
+			return array();
+		}
+		// Only a carrier Odoo still lists. Odoo refuses the whole order over a
+		// carrier it cannot find, and a mapping can outlive its carrier.
+		$known = ERP7Sync_Cache_Manager::get_data( 'shipping_carriers' );
+		foreach ( is_array( $known ) ? $known : array() as $item ) {
+			if ( isset( $item['id'] ) && absint( $item['id'] ) === $carrier ) {
+				return array( 'carrier_id' => $carrier );
+			}
+		}
+		$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: shipping carrier %2$d is not among the Odoo carriers; the order is sent without one. Refresh the carrier list under Health → Cache, or map the shipping method again.' ), $order->get_id(), $carrier ), 'order' );
+		return array();
 	}
 
 	/**
@@ -7306,6 +7643,35 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
+		return $this->prepare_success_response( $items );
+	}
+
+	/**
+	 * Fetch Odoo shipping carriers (delivery.carrier), for the shipping method
+	 * to carrier mapping on the Orders tab. The model comes with Odoo's
+	 * Delivery app; without it Odoo answers with an error and the list is
+	 * empty.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @return array|WP_Error
+	 */
+	public function get_shipping_carriers( $company_id = null ) {
+		$conditions = array();
+		if ( ! empty( $company_id ) ) {
+			$conditions[] = $this->company_lookup_condition( $company_id );
+		}
+		$records = $this->search_read( 'delivery.carrier', $conditions, array( 'id', 'name', 'company_id' ), 250 );
+		if ( is_wp_error( $records ) ) {
+			return $records;
+		}
+		$items = array();
+		foreach ( $records as $record ) {
+			$items[] = array(
+				'id'      => isset( $record['id'] ) ? absint( $record['id'] ) : 0,
+				'name'    => isset( $record['name'] ) ? sanitize_text_field( $record['name'] ) : '',
+				'company' => $this->format_many2one_value( isset( $record['company_id'] ) ? $record['company_id'] : null ),
+			);
+		}
 		return $this->prepare_success_response( $items );
 	}
 
@@ -10121,6 +10487,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// ignores it and the mapped fields simply are not read.
 		$extra_template = $this->mapped_import_fields( 'product.template' );
 		$extra_variant  = $this->mapped_import_fields( 'product.product' );
+		// The tags, asked for the same way. The connector's field list has never
+		// held them, so a batched import brought no tags at all, new products or
+		// updates. A connector that predates extra_fields still sends none.
+		$erp7sync_tag_field = $this->product_import_tag_field();
+		if ( '' !== $erp7sync_tag_field && ! in_array( $erp7sync_tag_field, $extra_template, true ) ) {
+			$extra_template[] = $erp7sync_tag_field;
+		}
 		if ( ! empty( $extra_template ) || ! empty( $extra_variant ) ) {
 			$body['extra_fields'] = array(
 				'template' => $extra_template,
@@ -11260,7 +11633,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$image_state     = ( $want_image || $want_media ) ? $this->collect_deferred_image_state( $template_ids ) : array();
-		$update_existing = 'yes' === erp7sync_get_setting( 'product_import_update', 'no' )
+		$update_existing = ( 'yes' === erp7sync_get_setting( 'product_import_update', 'no' ) && erp7sync_product_update_field_on( 'images' ) )
 			|| ( function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run() );
 		// One lookup for the batch says which templates have an image and which
 		// one; null when Odoo did not answer, and the write_date rule applies.
@@ -11524,20 +11897,51 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return string[]|WP_Error Names, in the order Odoo returned them.
 	 */
 	public function read_product_tag_names( array $ids ) {
+		// Held for the request, across instances: the importer builds a new API
+		// object per product, and a batch of products shares a handful of tags.
+		// The first miss reads the whole tag table, so a run of imports costs one
+		// Odoo call instead of one per product. Not kept longer, so a tag renamed
+		// in Odoo is right on the next run.
+		static $erp7sync_known = array();
+		static $erp7sync_table_read = false;
+
 		$ids = array_values( array_unique( array_filter( array_map( 'absint', $ids ) ) ) );
 		if ( empty( $ids ) ) {
 			return array();
 		}
 
-		$rows = $this->call_method( 'product.tag', 'read', array( $ids, array( 'id', 'name' ) ) );
-		if ( is_wp_error( $rows ) ) {
-			return $rows;
+		$missing = array_values( array_diff( $ids, array_keys( $erp7sync_known ) ) );
+		if ( ! empty( $missing ) && ! $erp7sync_table_read ) {
+			$rows = $this->call_method( 'product.tag', 'search_read', array( array(), array( 'fields' => array( 'id', 'name' ), 'limit' => 2000 ) ) );
+			if ( ! is_wp_error( $rows ) ) {
+				$erp7sync_table_read = true;
+				foreach ( (array) $rows as $row ) {
+					if ( isset( $row['id'], $row['name'] ) && '' !== (string) $row['name'] ) {
+						$erp7sync_known[ (int) $row['id'] ] = (string) $row['name'];
+					}
+				}
+			}
+			$missing = array_values( array_diff( $ids, array_keys( $erp7sync_known ) ) );
+		}
+
+		// Beyond the table read (a larger table, or a tag added since): ask for
+		// just those.
+		if ( ! empty( $missing ) ) {
+			$rows = $this->call_method( 'product.tag', 'read', array( $missing, array( 'id', 'name' ) ) );
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
+			foreach ( (array) $rows as $row ) {
+				if ( isset( $row['id'], $row['name'] ) && '' !== (string) $row['name'] ) {
+					$erp7sync_known[ (int) $row['id'] ] = (string) $row['name'];
+				}
+			}
 		}
 
 		$names = array();
-		foreach ( (array) $rows as $row ) {
-			if ( ! empty( $row['name'] ) ) {
-				$names[] = (string) $row['name'];
+		foreach ( $ids as $id ) {
+			if ( isset( $erp7sync_known[ $id ] ) ) {
+				$names[] = $erp7sync_known[ $id ];
 			}
 		}
 
@@ -11754,6 +12158,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( is_wp_error( $result ) ) {
 				return $result;
 			}
+			// Filled in once; from now on it is the store's product like any other.
+			delete_post_meta( $product->get_id(), '_erp7sync_created_from_odoo' );
 		}
 
 		if ( $want_gallery && '' !== $fields['gallery'] ) {
@@ -11892,7 +12298,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$template_id = absint( $template_id );
 
 		$force_images = function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run();
-		if ( ! $force_images && 'yes' !== erp7sync_get_setting( 'product_import_update', 'no' ) && has_post_thumbnail( $product_id ) ) {
+		$update_image = 'yes' === erp7sync_get_setting( 'product_import_update', 'no' ) && erp7sync_product_update_field_on( 'images' );
+		if ( ! $force_images && ! $update_image && has_post_thumbnail( $product_id ) ) {
 			return true;
 		}
 
@@ -11984,6 +12391,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return true|WP_Error
 	 */
 	protected function maybe_import_ecommerce_description( $product, $template_id, $field ) {
+		// A store that keeps its own descriptions keeps them here too. A product
+		// the import has just created is still filled in: it has no text of its
+		// own yet, only the sales description the import put there.
+		if ( ! erp7sync_product_update_field_on( 'description' )
+			&& '' !== trim( (string) $product->get_description() )
+			&& '' === (string) get_post_meta( $product->get_id(), '_erp7sync_created_from_odoo', true ) ) {
+			return true;
+		}
+
 		$rows = $this->call_method(
 			'product.template',
 			'read',
@@ -12048,6 +12464,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$product_id  = $product->get_id();
 		$max_images  = max( 1, (int) apply_filters( 'erp7sync_gallery_max_images', 20 ) );
 		$image_field = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
+
+		// A store that keeps its own images keeps its gallery; an empty one is
+		// still filled, as the main image is.
+		if ( ! erp7sync_product_update_field_on( 'images' ) && ! empty( $product->get_gallery_image_ids() ) ) {
+			return true;
+		}
 
 		// Cheap pass: ids, order and write stamps only — no image bytes.
 		$listing = $this->search_read(

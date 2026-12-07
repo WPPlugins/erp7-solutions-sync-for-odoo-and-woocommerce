@@ -4201,3 +4201,63 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
     font-size: 20px;
     line-height: 1;
 }
+
+/* Fields to Update: one pill per field, plum when ticked, as the plugin's tabs. */
+.erp7sync-update-fields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.erp7sync-update-fields label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border: 1px solid #dcdcde;
+    border-radius: 999px;
+    background: #fff;
+    cursor: pointer;
+    line-height: 1.4;
+}
+
+.erp7sync-update-fields input[type="checkbox"] {
+    margin: 0;
+}
+
+.erp7sync-update-fields label:has(input:checked) {
+    border-color: #714B67;
+    background: #f7f1f6;
+    color: #714B67;
+}
+
+#erp7sync-update-fields-row[hidden] {
+    display: none;
+}
+
+/* Shipping method → Odoo carrier mapping (Orders tab). Stacks on a phone so a
+   long zone and method name never pushes the page sideways. */
+.erp7sync-carrier-map {
+	border-collapse: collapse;
+	margin: 0 0 8px;
+	max-width: 100%;
+}
+.erp7sync-carrier-map td {
+	padding: 4px 12px 4px 0;
+	vertical-align: middle;
+}
+.erp7sync-carrier-map select {
+	max-width: 100%;
+}
+@media (max-width: 600px) {
+	.erp7sync-carrier-map,
+	.erp7sync-carrier-map tbody,
+	.erp7sync-carrier-map tr,
+	.erp7sync-carrier-map td {
+		display: block;
+		width: 100%;
+	}
+	.erp7sync-carrier-map td:first-child {
+		padding-top: 8px;
+	}
+}

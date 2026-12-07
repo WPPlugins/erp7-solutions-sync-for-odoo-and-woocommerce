@@ -2231,6 +2231,27 @@
             }).fail(function() {
                 $section.remove();
             });
+            // Removing the card details cannot be undone from the plugin, so it
+            // asks first; the row comes back redrawn without them.
+            $section.on('click', '[data-erp7sync-remove-card-details]', function() {
+                const $button = $(this);
+                if (!window.confirm($button.attr('data-confirm') || '')) {
+                    return;
+                }
+                $button.prop('disabled', true).attr('aria-busy', 'true');
+                $.post(erp7sync_ajax.ajax_url, {
+                    action: 'erp7sync_remove_card_details',
+                    nonce: erp7sync_ajax.nonce
+                }).done(function(response) {
+                    if (response && response.success && response.data && typeof response.data.html === 'string') {
+                        $section.find('.erp7sync-card-on-file__body').html(response.data.html);
+                    } else {
+                        $button.prop('disabled', false).removeAttr('aria-busy');
+                    }
+                }).fail(function() {
+                    $button.prop('disabled', false).removeAttr('aria-busy');
+                });
+            });
             // Stripe's page can take a moment to open; stop a second click
             // from asking for a second page.
             $section.on('submit', '.erp7sync-card-on-file__form', function() {

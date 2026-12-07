@@ -1610,6 +1610,15 @@ function erp7sync_apply_customer_import_data( $partner_id, array $partner, array
 
 		erp7sync_write_customer_address( $user_id, 'billing', $invoice_src, $first_name, $last_name, $email );
 		erp7sync_write_customer_address( $user_id, 'shipping', $delivery_src, $first_name, $last_name, '' );
+
+		// The company is part of the address. Written only when Odoo has one, as
+		// the other address fields are, so a company the customer typed at
+		// checkout is not blanked by a contact Odoo files as private.
+		$erp7sync_company = erp7sync_odoo_partner_company_name( $partner );
+		if ( '' !== $erp7sync_company ) {
+			update_user_meta( $user_id, 'billing_company', $erp7sync_company );
+			update_user_meta( $user_id, 'shipping_company', $erp7sync_company );
+		}
 	} else {
 		// Still the minimum WooCommerce needs to recognise the customer.
 		update_user_meta( $user_id, 'billing_email', $email );
@@ -1644,6 +1653,35 @@ function erp7sync_apply_customer_import_data( $partner_id, array $partner, array
 	}
 
 	return $user_id;
+}
+
+/**
+ * The company an Odoo contact belongs to, as WooCommerce's Company field means it.
+ *
+ * In Odoo a person's company is the contact they are filed under. Odoo 20 can
+ * file them as "Other" as well as "Contact", so both count. An invoice or
+ * delivery address is an address of whoever it sits under, which may be a
+ * private person, so it does not. A company contact is its own company.
+ *
+ * Not company_id: that is the company in the store's own Odoo that owns the
+ * record.
+ *
+ * @param array $partner res.partner record with parent_id, type, is_company, name.
+ * @return string The company name, or '' for a private customer.
+ */
+function erp7sync_odoo_partner_company_name( array $partner ) {
+	$type   = isset( $partner['type'] ) ? (string) $partner['type'] : 'contact';
+	$parent = isset( $partner['parent_id'] ) && is_array( $partner['parent_id'] ) ? $partner['parent_id'] : array();
+	if ( ! empty( $parent[0] ) ) {
+		if ( ! in_array( $type, array( 'contact', 'other', '' ), true ) ) {
+			return '';
+		}
+		return isset( $parent[1] ) ? sanitize_text_field( (string) $parent[1] ) : '';
+	}
+	if ( ! empty( $partner['is_company'] ) ) {
+		return isset( $partner['name'] ) ? sanitize_text_field( (string) $partner['name'] ) : '';
+	}
+	return '';
 }
 
 /**

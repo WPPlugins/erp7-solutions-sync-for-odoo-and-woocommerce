@@ -938,6 +938,17 @@ class ERP7Sync_Order_Sync {
 			}, 999 );
 		}
 
+		// A status that came from Odoo is not acted on in Odoo. The export is
+		// held back during an import, but the steps below are not exports: they
+		// invoice the order, pay its invoice or cancel it. Importing completed
+		// orders would invoice every one that was sold in the shop. After
+		// the previous status is stored above, so that a later save does not
+		// find this change and take it for one made here.
+		if ( function_exists( 'erp7sync_importing_orders' ) && erp7sync_importing_orders() > 0 ) {
+			$this->logger->info( sprintf( erp7sync_log_text( 'Order %1$d: status %2$s came from Odoo, so nothing is sent back' ), $order_id, $new_status ), 'order' );
+			return;
+		}
+
 		// Check if order sync is enabled (support both new and old setting keys).
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$this->debug_log( sprintf( '[ERP7 Sync] Unified settings keys: %s', implode( ', ', array_keys( $unified_settings ) ) ) );

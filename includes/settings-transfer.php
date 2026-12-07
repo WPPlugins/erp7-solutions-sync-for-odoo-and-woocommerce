@@ -58,6 +58,7 @@ function erp7sync_transfer_odoo_catalogues() {
 		'erp7sync_order_tax_rate_map'                => 'tax_templates',
 		'erp7sync_fiscal_position'                   => 'fiscal_positions',
 		'erp7sync_order_sales_team'                  => 'sales_teams',
+		'erp7sync_order_shipping_carrier_map'        => 'shipping_carriers',
 		// No cached catalogue: categories and templates are too many to list,
 		// so these are reported as needing a look rather than checked one by
 		// one. Saying "check these" beats fetching thousands of records to

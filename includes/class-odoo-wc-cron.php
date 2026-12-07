@@ -2587,6 +2587,10 @@ class ERP7Sync_Cron {
 	 * For each stale row the connector is asked what became of the job:
 	 *
 	 *  - still running        -> leave the row alone
+	 *  - its callback could not reach this site -> apply the result the
+	 *    connector hands back, as if the callback had arrived (a site behind a
+	 *    login or a firewall gets its results this way, a few minutes late)
+	 *  - its callback is still being tried -> leave the row alone
 	 *  - failed               -> mark the row failed with the connector's reason
 	 *  - finished or vanished -> release the row for retry; the request is
 	 *    re-sent, which is safe because every import and export path matches
@@ -2665,9 +2669,15 @@ class ERP7Sync_Cron {
 		$erp7sync_stalled     = array();
 		$erp7sync_checked     = 0;
 
+		// A batched job covers several rows; its result is applied once.
+		$erp7sync_applied = array();
+
 		foreach ( $rows as $row ) {
 			$row_id = (int) $row['id'];
 			$job_id = isset( $row['middleware_job_id'] ) ? trim( (string) $row['middleware_job_id'] ) : '';
+			if ( '' !== $job_id && isset( $erp7sync_applied[ $job_id ] ) ) {
+				continue;
+			}
 
 			// No job id means the send itself never completed; re-sending is the
 			// only way forward.
@@ -2707,6 +2717,23 @@ class ERP7Sync_Cron {
 				continue;
 			}
 
+			if ( 'completed' === $state || 'failed' === $state ) {
+				if ( $this->apply_undelivered_callback( $job_id, $status ) ) {
+					$erp7sync_applied[ $job_id ] = true;
+					$this->logger->info(
+						sprintf( erp7sync_log_text( 'Awaiting sweep: the result of job %s could not be delivered to this site, so it was fetched from the connector and applied (row %d)' ), $job_id, $row_id ),
+						'queue'
+					);
+					continue;
+				}
+				// The connector is still trying to deliver it: re-sending now would
+				// do the work twice. The next pass looks again.
+				$erp7sync_cb_state = isset( $status['callback']['state'] ) ? (string) $status['callback']['state'] : '';
+				if ( in_array( $erp7sync_cb_state, array( 'active', 'waiting', 'delayed', 'paused', 'prioritized', 'waiting-children' ), true ) ) {
+					continue;
+				}
+			}
+
 			if ( 'failed' === $state ) {
 				$reason = '' !== $status['failed_reason']
 					? $status['failed_reason']
@@ -2734,6 +2761,78 @@ class ERP7Sync_Cron {
 		}
 
 		$this->record_connector_stall( $erp7sync_stalled, $erp7sync_checked, $erp7sync_now );
+	}
+
+	/**
+	 * Apply a result the connector could not deliver to this site.
+	 *
+	 * Results normally arrive as a POST from the connector. A site behind a
+	 * staging login, a firewall or a broken /wp-json/ never receives it: an
+	 * import sat at "0 of 3" while every Odoo call succeeded, and this sweep
+	 * re-sent it until it gave up. A connector that has given up delivering
+	 * hands the body back with the job's status, asked for with this site's
+	 * own token, and it goes through the same handler as the POST would have.
+	 *
+	 * Only once delivery has failed for good, so a callback still on its way
+	 * is never applied twice, and only for the job this row is waiting on.
+	 *
+	 * @param string $job_id Connector job id the row holds.
+	 * @param array  $status get_middleware_job() answer.
+	 * @return bool True when the result was applied.
+	 */
+	private function apply_undelivered_callback( $job_id, array $status ) {
+		$callback = isset( $status['callback'] ) && is_array( $status['callback'] ) ? $status['callback'] : array();
+		$body     = isset( $callback['body'] ) && is_array( $callback['body'] ) ? $callback['body'] : null;
+		if ( 'failed' !== ( isset( $callback['state'] ) ? $callback['state'] : '' ) || null === $body ) {
+			return false;
+		}
+		$body_job = isset( $body['job_id'] ) ? (string) $body['job_id'] : '';
+		if ( '' === $body_job || $body_job !== (string) $job_id || ! function_exists( 'erp7sync_handle_order_sync_webhook' ) ) {
+			return false;
+		}
+		$secret = function_exists( 'erp7sync_ensure_order_sync_webhook_secret' )
+			? erp7sync_ensure_order_sync_webhook_secret()
+			: (string) get_option( 'erp7sync_order_sync_webhook_secret', '' );
+		if ( '' === $secret ) {
+			return false;
+		}
+
+		$this->warn_callbacks_blocked( isset( $callback['failed_reason'] ) ? (string) $callback['failed_reason'] : '' );
+
+		$request = new WP_REST_Request( 'POST', '/odoo-connector/v1/order-sync-callback' );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_header( 'X-Odoo-Webhook-Secret', $secret );
+		$request->set_body( wp_json_encode( $body ) );
+		$response = erp7sync_handle_order_sync_webhook( $request );
+		$code     = $response instanceof WP_REST_Response ? (int) $response->get_status() : 500;
+		return $code >= 200 && $code < 300;
+	}
+
+	/**
+	 * Say, once an hour, that results cannot reach this site and how to fix it.
+	 *
+	 * Fetching them keeps syncs moving, but minutes late, and the store owner
+	 * would otherwise never learn why. The usual cause is a staging login or a
+	 * security rule in front of the REST API.
+	 *
+	 * @param string $reason What the connector got when it tried, if it said.
+	 * @return void
+	 */
+	private function warn_callbacks_blocked( $reason ) {
+		if ( get_transient( 'erp7sync_callbacks_blocked_warned' ) ) {
+			return;
+		}
+		set_transient( 'erp7sync_callbacks_blocked_warned', 1, HOUR_IN_SECONDS );
+		$this->logger->warning(
+			sprintf(
+				/* translators: 1: what the connector's request got, 2: REST path, 3: plain-permalink form */
+				__( 'The OdooConnector service could not deliver sync results to this site (%1$s). They are being fetched instead, which takes a few minutes longer. To get them straight away, let POST requests to %2$s (or %3$s) through without a login or firewall block; they are checked against this site\'s webhook secret.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				'' !== $reason ? sanitize_text_field( $reason ) : __( 'no reason given', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				esc_url_raw( rest_url( 'odoo-connector/v1/' ) ),
+				esc_url_raw( add_query_arg( 'rest_route', '/odoo-connector/v1/', home_url( '/' ) ) )
+			),
+			'queue'
+		);
 	}
 
 	/**

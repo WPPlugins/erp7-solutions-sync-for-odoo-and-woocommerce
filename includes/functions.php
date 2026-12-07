@@ -13,6 +13,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 if ( defined( 'ERP7SYNC_PLUGIN_DIR' ) && file_exists( ERP7SYNC_PLUGIN_DIR . 'includes/helpers.php' ) ) {
 	require_once ERP7SYNC_PLUGIN_DIR . 'includes/helpers.php';
 }
+// "Download invoice" in My Account. Loaded with the functions because its hooks
+// run on the storefront, where the admin classes are not.
+if ( defined( 'ERP7SYNC_PLUGIN_DIR' ) && file_exists( ERP7SYNC_PLUGIN_DIR . 'includes/invoice-download.php' ) ) {
+	require_once ERP7SYNC_PLUGIN_DIR . 'includes/invoice-download.php';
+}
 
 /**
  * Production connector API base URL.

@@ -108,7 +108,7 @@ class ERP7Sync_Order_Import {
 				if ( $existing_order && function_exists( 'erp7sync_apply_odoo_order_status' ) ) {
 					$status_updated = erp7sync_apply_odoo_order_status(
 						$existing_order,
-						isset( $order['status'] ) ? $order['status'] : ( isset( $order['state'] ) ? $order['state'] : '' ),
+						erp7sync_order_for_wc_status_value( $order ),
 						$logger,
 						'order-import'
 					);
@@ -395,7 +395,12 @@ class ERP7Sync_Order_Import {
 				}
 			}
 
-			$status = isset( $order['status'] ) ? sanitize_text_field( $order['status'] ) : '';
+			// An Odoo state goes through the store's mapping; a WooCommerce
+			// status from the connector is checked as it always was below.
+			$status = sanitize_text_field( erp7sync_order_for_wc_status_value( $order ) );
+			if ( $status && ! in_array( str_replace( 'wc-', '', $status ), array( 'pending', 'processing', 'on-hold', 'completed', 'cancelled', 'refunded', 'failed' ), true ) ) {
+				$status = erp7sync_resolve_import_order_status( $status );
+			}
 			if ( $status ) {
 				$status = str_replace( 'wc-', '', $status );
 				if ( in_array( $status, array( 'pending', 'processing', 'on-hold', 'completed', 'cancelled', 'refunded', 'failed' ), true ) ) {

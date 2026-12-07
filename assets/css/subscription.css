@@ -971,6 +971,17 @@
 	font-size: 11.5px;
 	color: var(--e7s-muted);
 }
+.erp7sync-card-on-file__remove.button-link {
+	margin-left: 4px;
+	font-size: 11.5px;
+	color: #714B67;
+	text-decoration: underline;
+	white-space: nowrap;
+}
+.erp7sync-card-on-file__remove.button-link:hover,
+.erp7sync-card-on-file__remove.button-link:focus {
+	color: #5a3b52;
+}
 .erp7sync-card-on-file__hint .dashicons {
 	width: 14px;
 	height: 14px;

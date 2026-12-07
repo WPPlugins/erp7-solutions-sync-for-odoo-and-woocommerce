@@ -572,18 +572,10 @@ class ERP7Sync_Product_Sync {
 			}
 
 			// …or tagged with something the store does not want. Read from the
-			// payload rather than from Odoo: this guard runs on the callback
-			// path, where another API call is the thing to avoid.
+			// payload: this guard runs on the callback path too.
 			$erp7sync_tag_field = erp7sync_odoo_product_tag_field();
 			if ( ! empty( erp7sync_product_excluded_tags( 'import' ) ) && isset( $odoo_product_data[ $erp7sync_tag_field ] ) ) {
-				$erp7sync_incoming_tags = array();
-				foreach ( (array) $odoo_product_data[ $erp7sync_tag_field ] as $erp7sync_entry ) {
-					if ( is_array( $erp7sync_entry ) && isset( $erp7sync_entry[1] ) ) {
-						$erp7sync_incoming_tags[] = (string) $erp7sync_entry[1];
-					} elseif ( is_string( $erp7sync_entry ) ) {
-						$erp7sync_incoming_tags[] = $erp7sync_entry;
-					}
-				}
+				$erp7sync_incoming_tags = $this->payload_tag_names( (array) $odoo_product_data[ $erp7sync_tag_field ], $odoo_product_data['id'] ?? 0 );
 				if ( erp7sync_product_tags_excluded( $erp7sync_incoming_tags, 'import' ) ) {
 					$this->logger->info(
 						sprintf( erp7sync_log_text( 'Product %1$d excluded: tagged %2$s in Odoo' ), $odoo_product_data['id'] ?? 0, implode( ', ', $erp7sync_incoming_tags ) ),
@@ -626,8 +618,15 @@ class ERP7Sync_Product_Sync {
 			}
 			$variations_count   = is_array( $variations ) ? count( $variations ) : 0;
 
+			// One variant makes a variable product only when that variant has an
+			// attribute value to tell it apart (Size: Unica). An attribute line on
+			// its own is not enough: an attribute set to "never create variants"
+			// in Odoo (a brand, a spec used for website filters) is a line on the
+			// template and never a value on the variant. Counting it took the SKU
+			// off a simple product for a variation that could not be created, so
+			// every update emptied the SKU the store matches products on.
 			$is_variable = ( isset( $odoo_product_data['product_variant_count'] ) && (int) $odoo_product_data['product_variant_count'] > 1 )
-				|| ( $has_attribute_lines && $variations_count > 0 )
+				|| ( $has_attribute_lines && $variations_count > 0 && $this->variants_carry_attribute_values( $variations ) )
 				|| $variations_count > 1;
 
 			$sku_was_generated = false;
@@ -873,7 +872,17 @@ class ERP7Sync_Product_Sync {
 				$erp7sync_incoming_print = erp7sync_product_import_fingerprint( $odoo_product_data );
 				if ( '' !== $erp7sync_incoming_print ) {
 					$erp7sync_last_print = (string) get_post_meta( $existing_product_id, '_erp7sync_odoo_payload_hash', true );
-					if ( '' !== $erp7sync_last_print && $erp7sync_last_print === $erp7sync_incoming_print ) {
+					// A simple product that has no SKU while Odoo sends one is not
+					// up to date, whatever the fingerprint says. Imports before
+					// 2.3.11 emptied the SKU of one-variant products with an
+					// attribute line and recorded the fingerprint all the same, so
+					// without this a re-import would skip them and never put the
+					// SKU back. Not for a store that keeps its own SKUs: the import
+					// would not write one, so the product would be rewritten every run.
+					$erp7sync_sku_missing = ! $is_variable && '' !== (string) $sku
+						&& erp7sync_product_update_field_on( 'sku' )
+						&& '' === (string) get_post_meta( $existing_product_id, '_sku', true );
+					if ( '' !== $erp7sync_last_print && $erp7sync_last_print === $erp7sync_incoming_print && ! $erp7sync_sku_missing ) {
 						// Same reasoning as the update-disabled branch above: the
 						// match is worth keeping even when the product itself
 						// needs no write.
@@ -896,7 +905,7 @@ class ERP7Sync_Product_Sync {
 						// Cheap to call: it hashes the image it was handed and
 						// returns immediately when that matches what is stored.
 						if ( $include_images ) {
-							$this->maybe_set_featured_image_from_odoo( $existing_product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products );
+							$this->maybe_set_featured_image_from_odoo( $existing_product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products && erp7sync_product_update_field_on( 'images' ) );
 						}
 						$this->maybe_queue_ecommerce_extras( $existing_product_id, $odoo_id, $odoo_product_data );
 						return $existing_product_id;
@@ -924,8 +933,17 @@ class ERP7Sync_Product_Sync {
 				$product = new WC_Product();
 			}
 
-			// Set basic product data.
-			$product->set_name( $product_name );
+			// Which fields an update may change is the store's choice (Settings →
+			// Products → Update Products), so a name, text or category it edits in
+			// WooCommerce is not replaced on the next run. A new product has
+			// nothing of its own yet and takes every field from Odoo.
+			$erp7sync_writes = static function ( $field ) use ( $existing_product_id ) {
+				return ! $existing_product_id || erp7sync_product_update_field_on( $field );
+			};
+
+			if ( $erp7sync_writes( 'name' ) ) {
+				$product->set_name( $product_name );
+			}
 
 			// Which SKU the PARENT gets, which for a variable product is usually
 			// none at all.
@@ -966,7 +984,7 @@ class ERP7Sync_Product_Sync {
 			 */
 			$erp7sync_parent_sku = (string) apply_filters( 'erp7sync_import_parent_sku', $erp7sync_parent_sku, $sku, $is_variable, $odoo_product_data );
 
-			if ( '' !== $erp7sync_parent_sku && ( ! $existing_product_id || $update_products ) ) {
+			if ( '' !== $erp7sync_parent_sku && ( ! $existing_product_id || $update_products ) && $erp7sync_writes( 'sku' ) ) {
 				// Never replace an existing product's real SKU with an auto-generated one
 				// (matched-by-Odoo-ID products may carry a merchant-assigned SKU).
 				$current_sku = $existing_product_id ? (string) $product->get_sku() : '';
@@ -1023,10 +1041,10 @@ class ERP7Sync_Product_Sync {
 					$odoo_product_data,
 					'yes' === erp7sync_get_setting( 'product_import_internal_notes', 'no' )
 				);
-				if ( null !== $erp7sync_targets['long'] ) {
+				if ( null !== $erp7sync_targets['long'] && $erp7sync_writes( 'description' ) ) {
 					$product->set_description( wp_kses_post( $erp7sync_targets['long'] ) );
 				}
-				if ( null !== $erp7sync_targets['short'] ) {
+				if ( null !== $erp7sync_targets['short'] && $erp7sync_writes( 'short_description' ) ) {
 					$product->set_short_description( wp_kses_post( $erp7sync_targets['short'] ) );
 				}
 			}
@@ -1102,7 +1120,9 @@ class ERP7Sync_Product_Sync {
 				}
 			}
 
-			$product->set_status( $erp7sync_status );
+			if ( $erp7sync_writes( 'status' ) ) {
+				$product->set_status( $erp7sync_status );
+			}
 
 			// Save product.
 			$erp7sync_was_new = ! $existing_product_id;
@@ -1117,6 +1137,12 @@ class ERP7Sync_Product_Sync {
 			// reporting completed queue rows as creations for want of it.
 			if ( function_exists( 'erp7sync_count_import_outcome' ) ) {
 				erp7sync_count_import_outcome( $erp7sync_was_new ? 'created' : 'updated', $product_id );
+			}
+
+			// The eCommerce description arrives in a later step, which fills a new
+			// product even when the store keeps its own descriptions on update.
+			if ( $erp7sync_was_new && ! erp7sync_product_update_field_on( 'description' ) ) {
+				update_post_meta( $product_id, '_erp7sync_created_from_odoo', '1' );
 			}
 
 			// Store Odoo product ID (template ID) - always set for parent products
@@ -1144,16 +1170,16 @@ class ERP7Sync_Product_Sync {
 
 			// Additional Product Data: Images (featured image).
 			if ( $include_images ) {
-				$this->maybe_set_featured_image_from_odoo( $product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products );
+				$this->maybe_set_featured_image_from_odoo( $product_id, $odoo_id, $odoo_product_data, $existing_product_id, $update_products && $erp7sync_writes( 'images' ) );
 			}
 
 			// Tags: Odoo's, or the store's own additions, or both.
-			if ( function_exists( 'erp7sync_product_tag_sync_enabled' ) ) {
+			if ( function_exists( 'erp7sync_product_tag_sync_enabled' ) && $erp7sync_writes( 'tags' ) ) {
 				$this->import_product_tags( $product_id, $odoo_product_data );
 			}
 
 			// Handle categories if setting allows.
-			if ( erp7sync_get_setting( 'product_import_categories', 'no' ) === 'yes' ) {
+			if ( erp7sync_get_setting( 'product_import_categories', 'no' ) === 'yes' && $erp7sync_writes( 'categories' ) ) {
 				if ( ! empty( $odoo_category_details ) && ! empty( $odoo_category_details['id'] ) ) {
 					$this->import_product_category_from_details( $product_id, $odoo_category_details, $odoo_extra_category_details, $odoo_extra_known );
 				} elseif ( $odoo_category_id ) {
@@ -1298,6 +1324,50 @@ class ERP7Sync_Product_Sync {
 		}
 	}
 
+
+	/**
+	 * The tag names a product payload carries, for the skip list.
+	 *
+	 * Odoo sends tags as bare ids, which the skip list compared as names only
+	 * and so never refused a product. Ids become names through the tag names
+	 * held for the request: one Odoo read for a whole run, not one per product.
+	 *
+	 * @param array $entries Odoo tag field value: ids, [id, name] pairs or names.
+	 * @param int   $odoo_id Odoo template id, for the log.
+	 * @return string[]
+	 */
+	private function payload_tag_names( array $entries, $odoo_id ) {
+		$names = array();
+		$ids   = array();
+		foreach ( $entries as $entry ) {
+			if ( is_array( $entry ) && isset( $entry[1] ) ) {
+				$names[] = (string) $entry[1];
+			} elseif ( is_numeric( $entry ) ) {
+				$ids[] = (int) $entry;
+			} elseif ( is_string( $entry ) ) {
+				$names[] = $entry;
+			}
+		}
+
+		$api = ! empty( $ids ) && function_exists( 'erp7sync_make_api_json2' ) ? erp7sync_make_api_json2() : null;
+		if ( ! $api || ! is_callable( array( $api, 'read_product_tag_names' ) ) ) {
+			return $names;
+		}
+
+		$resolved = $api->read_product_tag_names( $ids );
+		if ( is_wp_error( $resolved ) ) {
+			// The Odoo search has already left these products out, so a failed
+			// read lets the product through rather than stopping an import over
+			// a backstop.
+			$this->logger->warning(
+				sprintf( erp7sync_log_text( 'Product %1$d: could not read Odoo tag names to check the skip list — %2$s' ), (int) $odoo_id, $resolved->get_error_message() ),
+				'product-import'
+			);
+			return $names;
+		}
+
+		return array_merge( $names, (array) $resolved );
+	}
 
 	/**
 	 * Set featured image for a Woo product from Odoo base64 image.
@@ -1602,6 +1672,25 @@ class ERP7Sync_Product_Sync {
 	}
 
 	/**
+	 * Which terms of one category chain the product goes in.
+	 *
+	 * Every level of the path is still created, so the tree in WooCommerce
+	 * keeps its shape. "Only the Selected Categories" then puts the product in
+	 * the last one alone, as it is in Odoo, rather than in each parent above it
+	 * as well. Parents this import assigned before are taken back like any
+	 * other category it no longer sends.
+	 *
+	 * @param int[] $chain Term ids, outermost first.
+	 * @return int[]
+	 */
+	private function categories_to_assign( array $chain ) {
+		if ( 'yes' === erp7sync_get_setting( 'product_import_selected_categories_only', 'no' ) ) {
+			return array_slice( $chain, -1 );
+		}
+		return $chain;
+	}
+
+	/**
 	 * Build one category's chain in WooCommerce and return its term ids.
 	 *
 	 * Odoo names a category by its whole path - "Furniture / Office" - and that
@@ -1714,7 +1803,7 @@ class ERP7Sync_Product_Sync {
 
 		// The main category first, so when two of them share a parent the parent
 		// is created under the main one's path rather than an extra's.
-		$term_ids = $this->import_category_chain( $category_details );
+		$term_ids = $this->categories_to_assign( $this->import_category_chain( $category_details ) );
 
 		$erp7sync_paths = array( isset( $category_details['complete_name'] ) ? (string) $category_details['complete_name'] : $category_name );
 
@@ -1724,7 +1813,7 @@ class ERP7Sync_Product_Sync {
 				if ( empty( $erp7sync_chain ) ) {
 					continue;
 				}
-				$term_ids = array_merge( $term_ids, $erp7sync_chain );
+				$term_ids = array_merge( $term_ids, $this->categories_to_assign( $erp7sync_chain ) );
 				$erp7sync_paths[] = isset( $erp7sync_extra['complete_name'] )
 					? (string) $erp7sync_extra['complete_name']
 					: (string) ( $erp7sync_extra['name'] ?? '' );
@@ -2395,7 +2484,40 @@ class ERP7Sync_Product_Sync {
 		return false;
 	}
 
-	private function create_product_variations( $product_id, $variations, $product_data, $update_stocks = true, $update_price = true, $attributes_as = 'global', $include_other_data = true ) {
+	/**
+	 * Does any of these Odoo variants carry an attribute value?
+	 *
+	 * Both import paths send a variant's values as
+	 * product_template_attribute_value_ids, and the connector also resolves
+	 * them into `attributes`. Either one is enough.
+	 *
+	 * A payload that sends none of these fields cannot say, so it answers yes
+	 * and the product is treated as it always was: only variants that were
+	 * read and came back without values make a simple product.
+	 *
+	 * @param array $variations Variant rows from the payload.
+	 * @return bool
+	 */
+	private function variants_carry_attribute_values( $variations ) {
+		$erp7sync_asked = false;
+		foreach ( (array) $variations as $erp7sync_variant ) {
+			if ( ! is_array( $erp7sync_variant ) ) {
+				continue;
+			}
+			foreach ( array( 'attributes', 'product_template_attribute_value_ids', 'product_template_variant_value_ids' ) as $erp7sync_key ) {
+				if ( ! array_key_exists( $erp7sync_key, $erp7sync_variant ) ) {
+					continue;
+				}
+				$erp7sync_asked = true;
+				if ( ! empty( $erp7sync_variant[ $erp7sync_key ] ) && is_array( $erp7sync_variant[ $erp7sync_key ] ) ) {
+					return true;
+				}
+			}
+		}
+		return ! $erp7sync_asked;
+	}
+
+	private function create_product_variations($product_id, $variations, $product_data, $update_stocks = true, $update_price = true, $attributes_as = 'global', $include_other_data = true ) {
 		if ( empty( $variations ) || ! is_array( $variations ) ) {
 			return 0;
 		}

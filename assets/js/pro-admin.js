@@ -4,6 +4,11 @@
     $(function() {
         var self = window.ERP7SyncAdmin || null;
 
+        // The fields an update may change only matter while updates are on.
+        $('#erp7sync_product_import_update').on('change', function() {
+            $('#erp7sync-update-fields-row').prop('hidden', !this.checked);
+        });
+
         $('#sync-all-products, #header-sync-products').on('click', function(e) {
             e.preventDefault();
             if (self && self.validateConnection && self.validateConnection()) {

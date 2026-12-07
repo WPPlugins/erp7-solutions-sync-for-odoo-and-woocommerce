@@ -5083,8 +5083,53 @@ function erp7sync_get_payment_method( $force_refresh = false ) {
 		set_transient( 'erp7sync_payment_method', 'unavailable', 2 * MINUTE_IN_SECONDS );
 		return null;
 	}
-	set_transient( 'erp7sync_payment_method', $result['data'], 10 * MINUTE_IN_SECONDS );
-	return $result['data'];
+	$status = erp7sync_card_details_removed() ? erp7sync_strip_card_details( $result['data'] ) : $result['data'];
+	set_transient( 'erp7sync_payment_method', $status, 10 * MINUTE_IN_SECONDS );
+	return $status;
+}
+
+/**
+ * Whether the store has removed its card details from the plugin.
+ *
+ * Removal is for good: nothing in the plugin shows them again. The card stays
+ * with Stripe and is charged as before. Shown until a store removes them, as
+ * they always were.
+ *
+ * @return bool
+ */
+function erp7sync_card_details_removed() {
+	return 'yes' === get_option( 'erp7sync_card_details_removed', 'no' );
+}
+
+/**
+ * Remove the card details from the plugin, and the copy it kept of them.
+ *
+ * @return void
+ */
+function erp7sync_remove_card_details() {
+	update_option( 'erp7sync_card_details_removed', 'yes', false );
+	delete_transient( 'erp7sync_payment_method' );
+}
+
+/**
+ * The connector's payment status without the card's details, for a store that
+ * removed them: whether something is on file and whether it needs attention,
+ * which is all the plan page then uses.
+ *
+ * @param array $status From the connector.
+ * @return array
+ */
+function erp7sync_strip_card_details( array $status ) {
+	if ( ! empty( $status['card'] ) ) {
+		$status['card'] = array( 'on_file' => true );
+	}
+	if ( ! empty( $status['payment_method'] ) && is_array( $status['payment_method'] ) ) {
+		$status['payment_method'] = array(
+			'type'    => isset( $status['payment_method']['type'] ) ? (string) $status['payment_method']['type'] : '',
+			'on_file' => true,
+		);
+	}
+	return $status;
 }
 
 /**
@@ -5131,6 +5176,7 @@ function erp7sync_render_payment_method( $status ) {
 	$failed  = isset( $status['payment_failed'] ) && is_array( $status['payment_failed'] ) ? $status['payment_failed'] : null;
 	$expires = ! $failed && ! empty( $status['expires_before_renewal'] );
 	$format  = get_option( 'date_format' );
+	$hidden  = erp7sync_card_details_removed();
 
 	$html = '';
 	if ( $failed ) {
@@ -5160,12 +5206,22 @@ function erp7sync_render_payment_method( $status ) {
 	$html .= '<span class="dashicons dashicons-' . ( $failed ? 'warning' : 'id-alt' ) . '" aria-hidden="true"></span>';
 	$html .= '<div class="erp7sync-card-on-file__details">';
 	if ( $card ) {
-		$html .= '<span class="erp7sync-card-on-file__card">' . esc_html( erp7sync_card_label( $card ) ) . '</span>';
+		$html .= '<span class="erp7sync-card-on-file__card">' . esc_html( $hidden ? __( 'Card on file', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : erp7sync_card_label( $card ) ) . '</span>';
 		$expiry = ( ! empty( $card['exp_month'] ) && ! empty( $card['exp_year'] ) )
 			? sprintf( '%02d/%d', (int) $card['exp_month'], (int) $card['exp_year'] )
 			: '';
 		if ( $failed ) {
 			$sub = __( 'Declined', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		} elseif ( $expires && $hidden ) {
+			// Still warned, so the renewal does not fail unannounced; only the
+			// expiry date is left out.
+			$renewal = ! empty( $status['renewal_at'] ) ? date_i18n( $format, (int) $status['renewal_at'] ) : '';
+			$sub     = '' !== $renewal
+				/* translators: %s: renewal date */
+				? sprintf( __( 'Expires before your %s renewal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $renewal )
+				: __( 'Expires before your next renewal', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		} elseif ( $hidden ) {
+			$sub = '';
 		} elseif ( $expires ) {
 			$renewal = ! empty( $status['renewal_at'] ) ? date_i18n( $format, (int) $status['renewal_at'] ) : '';
 			$sub     = '' !== $renewal
@@ -5181,7 +5237,8 @@ function erp7sync_render_payment_method( $status ) {
 			$html .= '<span class="erp7sync-card-on-file__sub">' . esc_html( $sub ) . '</span>';
 		}
 	} elseif ( $method ) {
-		$html .= '<span class="erp7sync-card-on-file__card">' . esc_html( erp7sync_payment_method_label( $method ) ) . '</span>';
+		// A Link email or a bank's last digits are details too.
+		$html .= '<span class="erp7sync-card-on-file__card">' . esc_html( $hidden ? __( 'Payment method on file', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : erp7sync_payment_method_label( $method ) ) . '</span>';
 		if ( $failed ) {
 			$html .= '<span class="erp7sync-card-on-file__sub">' . esc_html__( 'Declined', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</span>';
 		}
@@ -5202,7 +5259,14 @@ function erp7sync_render_payment_method( $status ) {
 		$html .= erp7sync_update_card_form( __( 'Update card and retry payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'button button-primary erp7sync-card-on-file__primary' );
 	}
 	$html .= '<p class="erp7sync-card-on-file__hint"><span class="dashicons dashicons-lock" aria-hidden="true"></span> '
-		. esc_html__( 'Card details are entered on Stripe and never stored on your site.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
+		. esc_html__( 'Card details are entered on Stripe and never stored on your site.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	if ( ( $card || $method ) && ! $hidden ) {
+		$html .= ' <button type="button" class="button-link erp7sync-card-on-file__remove" data-erp7sync-remove-card-details data-confirm="'
+			. esc_attr__( 'Remove your card details from the plugin? Your card stays saved with Stripe and keeps paying for your plan, but its details will not be shown here again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '">'
+			. esc_html__( 'Remove card details', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			. '</button>';
+	}
+	$html .= '</p>';
 	return $html;
 }
 
@@ -7729,7 +7793,7 @@ function erp7sync_import_image_fetch_needed( $product_id, $odoo_data ) {
 	if ( ! $product_id || ! has_post_thumbnail( $product_id ) ) {
 		return true;
 	}
-	if ( 'yes' !== erp7sync_get_setting( 'product_import_update', 'no' )
+	if ( ( 'yes' !== erp7sync_get_setting( 'product_import_update', 'no' ) || ! erp7sync_product_update_field_on( 'images' ) )
 		&& ! ( function_exists( 'erp7sync_image_import_run' ) && erp7sync_image_import_run() ) ) {
 		return false;
 	}
@@ -10998,6 +11062,60 @@ function erp7sync_customer_match_by_phone() {
 }
 
 /**
+ * Whether an order placed for a company is invoiced to that company in Odoo.
+ *
+ * With it on, an order whose "Company name" is filled in finds or creates the
+ * company in Odoo, files the person under it as its contact, and gives the
+ * company the invoice. Off unless the store turned it on: every store that
+ * has not asked keeps creating the person as a private customer, as before.
+ *
+ * @return bool
+ */
+function erp7sync_customer_company_from_billing() {
+	return 'yes' === erp7sync_get_setting( 'customer_company_from_billing', 'no' );
+}
+
+/**
+ * The VAT number an order carries, from the order field the store named.
+ *
+ * WooCommerce has no VAT field of its own, so each shop keeps it wherever its
+ * checkout plugin puts it — mrc_btw on one store, _billing_vat on another.
+ * Nothing is guessed: an unnamed field means no VAT number is sent.
+ *
+ * @param WC_Order $order Order.
+ * @return string The number as typed, or ''.
+ */
+function erp7sync_order_billing_vat( $order ) {
+	$key = trim( (string) erp7sync_get_setting( 'customer_vat_meta_key', '' ) );
+	if ( '' === $key || ! $order instanceof WC_Order ) {
+		return '';
+	}
+	$value = $order->get_meta( $key, true );
+	return is_scalar( $value ) ? sanitize_text_field( (string) $value ) : '';
+}
+
+/**
+ * The VAT number a customer account carries, from the same field the store
+ * named for orders.
+ *
+ * Checkout plugins that ask for a VAT number usually save it on the customer
+ * too, under the same key, so the Customers export can file the company with
+ * its number. Nothing is guessed: no named field, or nothing saved on the
+ * account, means no VAT number is sent.
+ *
+ * @param WC_Customer $customer Customer.
+ * @return string The number as typed, or ''.
+ */
+function erp7sync_customer_billing_vat( $customer ) {
+	$key = trim( (string) erp7sync_get_setting( 'customer_vat_meta_key', '' ) );
+	if ( '' === $key || ! $customer instanceof WC_Customer || ! $customer->get_id() ) {
+		return '';
+	}
+	$value = get_user_meta( $customer->get_id(), $key, true );
+	return is_scalar( $value ) ? sanitize_text_field( (string) $value ) : '';
+}
+
+/**
  * Just the digits of a phone number.
  *
  * "+33 6 12-34-56-78" and "0033612345678" are one number to the person who
@@ -11523,6 +11641,66 @@ function erp7sync_product_import_fingerprint( $data ) {
 }
 
 /**
+ * The product fields a store can choose to have updated from Odoo.
+ *
+ * Only what the import writes on an existing product and a merchant may want
+ * to own in WooCommerce. Variations, stock and price are not here: variations
+ * are the product's structure, and stock and price belong to the inventory
+ * sync, which has its own switches.
+ *
+ * @return array<string,string> Field key => label, in screen order.
+ */
+function erp7sync_product_update_field_choices() {
+	$td = 'erp7-solutions-sync-for-odoo-and-woocommerce';
+	return array(
+		'name'              => __( 'Name', $td ),
+		'sku'               => __( 'SKU', $td ),
+		'description'       => __( 'Description', $td ),
+		'short_description' => __( 'Short description', $td ),
+		'status'            => __( 'Published / draft status', $td ),
+		'images'            => __( 'Images', $td ),
+		'categories'        => __( 'Categories', $td ),
+		'tags'              => __( 'Tags', $td ),
+	);
+}
+
+/**
+ * The fields an update from Odoo may change on an existing product.
+ *
+ * A store that never saved the list gets every field, which is what an update
+ * has always done, except the name when it turned "Update Product Names" off
+ * before the list existed. A saved empty list means none.
+ *
+ * @return string[] Field keys, in screen order.
+ */
+function erp7sync_product_update_fields() {
+	$choices = array_keys( erp7sync_product_update_field_choices() );
+	$saved   = erp7sync_get_setting( 'product_import_update_fields', null );
+
+	if ( ! is_array( $saved ) ) {
+		if ( 'no' === erp7sync_get_setting( 'product_import_update_name', 'yes' ) ) {
+			return array_values( array_diff( $choices, array( 'name' ) ) );
+		}
+		return $choices;
+	}
+
+	return array_values( array_intersect( $choices, array_map( 'strval', $saved ) ) );
+}
+
+/**
+ * Whether an update from Odoo may change this field on an existing product.
+ *
+ * Says nothing about "Update Products" itself, which callers check as they
+ * always have; a new product is written in full whatever this says.
+ *
+ * @param string $field A key from erp7sync_product_update_field_choices().
+ * @return bool
+ */
+function erp7sync_product_update_field_on( $field ) {
+	return in_array( (string) $field, erp7sync_product_update_fields(), true );
+}
+
+/**
  * A fingerprint of the settings that decide what a product import writes.
  *
  * Scoped deliberately: unrelated settings — cron frequency, logging, export
@@ -11542,9 +11720,12 @@ function erp7sync_product_import_settings_fingerprint() {
 
 	$keys = array(
 		'product_import_update',
+		'product_import_update_name',
+		'product_import_update_fields',
 		'product_import_update_price',
 		'product_import_update_stocks',
 		'product_import_categories',
+		'product_import_selected_categories_only',
 		// Changes which categories a product gets, so a product already
 		// imported has to be rewritten when it changes.
 		'product_import_extra_category_field',
@@ -11693,6 +11874,38 @@ function erp7sync_resolve_import_order_status( $value ) {
 }
 
 /**
+ * What an order_for_wc import takes its status from: the Odoo state, when the
+ * store's mapping can place it, else the WooCommerce status the connector
+ * worked out.
+ *
+ * The connector sends both. Taking its status first meant the mapping on the
+ * Orders screen was never asked for these orders, so mapping "Sales Order" to
+ * Completed left them Processing. An older connector, or a state the mapping
+ * has no row for, still gets the connector's status.
+ *
+ * `effective_state` is the connector saying a confirmed order is finished: locked
+ * or fully delivered, which Odoo 17 and later no longer have a state for. It is
+ * not used while "Get shipping status from Odoo" is on. That check completes a
+ * shipped order with its tracking and the customer's email, and looks only at
+ * open orders, so an import completing it first would lose the customer both.
+ *
+ * @param array $order order_for_wc payload.
+ * @return string Odoo state or WooCommerce status, '' when there is neither.
+ */
+function erp7sync_order_for_wc_status_value( $order ) {
+	$state     = is_array( $order ) && isset( $order['state'] ) ? trim( (string) $order['state'] ) : '';
+	$status    = is_array( $order ) && isset( $order['status'] ) ? trim( (string) $order['status'] ) : '';
+	$effective = is_array( $order ) && isset( $order['effective_state'] ) ? trim( (string) $order['effective_state'] ) : '';
+	if ( '' !== $effective && 'yes' !== erp7sync_get_setting( 'order_shipment_import', 'no' ) ) {
+		$state = $effective;
+	}
+	if ( '' !== $state && '' !== erp7sync_resolve_import_order_status( $state ) ) {
+		return $state;
+	}
+	return $status;
+}
+
+/**
  * Apply an Odoo status change to an order WooCommerce already has.
  *
  * Both importers are create-or-skip: they find the order by its Odoo id and
@@ -11785,7 +11998,13 @@ function erp7sync_apply_odoo_order_status( $wc_order, $odoo_value, $logger = nul
 		&& (bool) $wc_order->get_data_store()->get_stock_reduced( $wc_order->get_id() );
 
 	if ( $send_emails ) {
-		$apply();
+		// The emails are wanted; sending the status back to Odoo still is not.
+		erp7sync_importing_orders( 1 );
+		try {
+			$apply();
+		} finally {
+			erp7sync_importing_orders( -1 );
+		}
 	} else {
 		// Also keeps the status write from firing the export hooks that would
 		// send this same order straight back to Odoo.
@@ -12991,4 +13210,88 @@ function erp7sync_deactivation_reasons() {
 function erp7sync_should_ask_why_deactivating() {
 	$token = get_option( 'erp7sync_api_token', '' );
 	return is_string( $token ) && '' !== $token;
+}
+
+/**
+ * Every WooCommerce shipping method, as "method_id:instance_id" => label, for
+ * the shipping method to carrier mapping on the Orders tab. Each zone's
+ * methods are listed with the zone's name, since two zones often have a
+ * "Flat rate" each that ship with different carriers.
+ *
+ * @return array<string,string>
+ */
+function erp7sync_shipping_method_choices() {
+	$choices = array();
+	if ( ! class_exists( 'WC_Shipping_Zones' ) || ! class_exists( 'WC_Shipping_Zone' ) ) {
+		return $choices;
+	}
+	$zones = array();
+	foreach ( WC_Shipping_Zones::get_zones() as $zone_data ) {
+		if ( isset( $zone_data['id'] ) ) {
+			$zones[] = new WC_Shipping_Zone( (int) $zone_data['id'] );
+		}
+	}
+	// Zone 0 holds the methods for places no other zone covers.
+	$zones[] = new WC_Shipping_Zone( 0 );
+	foreach ( $zones as $zone ) {
+		$zone_name = 0 === (int) $zone->get_id()
+			? __( 'Locations not covered by your other zones', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			: $zone->get_zone_name();
+		foreach ( $zone->get_shipping_methods() as $method ) {
+			$instance = isset( $method->instance_id ) ? absint( $method->instance_id ) : 0;
+			if ( ! $instance || empty( $method->id ) ) {
+				continue;
+			}
+			$title = method_exists( $method, 'get_title' ) ? (string) $method->get_title() : (string) $method->id;
+			$choices[ sanitize_key( $method->id ) . ':' . $instance ] = $zone_name . ' — ' . $title;
+		}
+	}
+	return $choices;
+}
+
+/**
+ * The shipping method to carrier mapping as it may be saved: keys of the form
+ * "method_id:instance_id", values positive Odoo carrier ids. "No carrier" and
+ * anything else are dropped.
+ *
+ * @param mixed $raw Posted map.
+ * @return array<string,int>
+ */
+function erp7sync_sanitize_shipping_carrier_map( $raw ) {
+	$clean = array();
+	foreach ( is_array( $raw ) ? $raw : array() as $key => $carrier ) {
+		$key = (string) $key;
+		if ( ! preg_match( '/^[a-z0-9_\-]+:[1-9][0-9]*$/', $key ) ) {
+			continue;
+		}
+		$carrier = is_scalar( $carrier ) && ctype_digit( (string) $carrier ) ? absint( $carrier ) : 0;
+		if ( $carrier > 0 ) {
+			$clean[ $key ] = $carrier;
+		}
+	}
+	return $clean;
+}
+
+/**
+ * The Odoo carrier an order ships with, from its first shipping method and
+ * the mapping on the Orders tab; 0 when the method is not mapped or the order
+ * has no shipping.
+ *
+ * @param WC_Order $order Order.
+ * @return int
+ */
+function erp7sync_order_shipping_carrier_id( $order ) {
+	if ( ! $order || ! is_callable( array( $order, 'get_shipping_methods' ) ) ) {
+		return 0;
+	}
+	$settings = get_option( 'erp7sync_integration_settings', array() );
+	$map      = erp7sync_sanitize_shipping_carrier_map( is_array( $settings ) && isset( $settings['order_shipping_carrier_map'] ) ? $settings['order_shipping_carrier_map'] : array() );
+	if ( empty( $map ) ) {
+		return 0;
+	}
+	foreach ( $order->get_shipping_methods() as $item ) {
+		$key = sanitize_key( (string) $item->get_method_id() ) . ':' . absint( $item->get_instance_id() );
+		return isset( $map[ $key ] ) ? (int) $map[ $key ] : 0;
+	}
+	return 0;
 }

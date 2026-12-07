@@ -410,7 +410,16 @@ class ERP7Sync_Pro_Settings {
 					$unified_settings['product_import_frequency'] = $product_sync_frequency;
 					$unified_settings['product_import_batch_size'] = $batch_size;
 					$unified_settings['product_import_update'] = isset( $_POST['erp7sync_product_import_update'] ) ? 'yes' : 'no';
+					// Only when the list was on the form: unticking every field sends
+					// no values at all, which must still save as "none".
+					if ( isset( $_POST['erp7sync_product_import_update_fields_sent'] ) ) {
+						$erp7sync_update_fields = isset( $_POST['erp7sync_product_import_update_fields'] ) ? array_map( 'sanitize_key', (array) wp_unslash( $_POST['erp7sync_product_import_update_fields'] ) ) : array();
+						$unified_settings['product_import_update_fields'] = array_values( array_intersect( array_keys( erp7sync_product_update_field_choices() ), $erp7sync_update_fields ) );
+						// Kept in step for anything that still reads the name switch.
+						$unified_settings['product_import_update_name'] = in_array( 'name', $unified_settings['product_import_update_fields'], true ) ? 'yes' : 'no';
+					}
 					$unified_settings['product_import_categories'] = isset( $_POST['erp7sync_product_import_categories'] ) ? 'yes' : 'no';
+					$unified_settings['product_import_selected_categories_only'] = isset( $_POST['erp7sync_product_import_selected_categories_only'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_ecommerce_categories'] = isset( $_POST['erp7sync_product_import_ecommerce_categories'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_extra_category_field'] = sanitize_key( wp_unslash( $_POST['erp7sync_product_import_extra_category_field'] ?? '' ) );
 					$unified_settings['product_import_tags']       = isset( $_POST['erp7sync_product_import_tags'] ) ? 'yes' : 'no';
@@ -1033,6 +1042,26 @@ class ERP7Sync_Pro_Settings {
 							</label>
 						</td>
 					</tr>
+					<tr id="erp7sync-update-fields-row"<?php echo $import_update ? '' : ' hidden'; ?>>
+						<th scope="row">
+							<span id="erp7sync-update-fields-label"><?php esc_html_e( 'Fields to Update', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+						</th>
+						<td>
+							<input type="hidden" name="erp7sync_product_import_update_fields_sent" value="1">
+							<div class="erp7sync-update-fields" role="group" aria-labelledby="erp7sync-update-fields-label">
+								<?php
+								$erp7sync_update_fields_on = erp7sync_product_update_fields();
+								foreach ( erp7sync_product_update_field_choices() as $erp7sync_field_key => $erp7sync_field_label ) :
+									?>
+									<label>
+										<input type="checkbox" name="erp7sync_product_import_update_fields[]" value="<?php echo esc_attr( $erp7sync_field_key ); ?>" <?php checked( in_array( $erp7sync_field_key, $erp7sync_update_fields_on, true ) ); ?>>
+										<?php echo esc_html( $erp7sync_field_label ); ?>
+									</label>
+								<?php endforeach; ?>
+							</div>
+							<p class="description" style="margin-top: 8px; color: #646970;"><?php esc_html_e( 'Only the ticked fields change when an existing product is updated from Odoo; untick a field to keep what you set in WooCommerce. New products always get every field. Stock and price follow the Inventory settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
 				</table>
 				<details class="erp7sync-advanced">
 					<summary><?php esc_html_e( 'Show advanced options — categories, variant attributes, eCommerce data, exclusions', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></summary>
@@ -1058,6 +1087,18 @@ class ERP7Sync_Pro_Settings {
 								<input type="checkbox" id="erp7sync_product_import_categories" name="erp7sync_product_import_categories" value="1" <?php checked( $import_categories ); ?>>
 								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Import product categories from Odoo to WooCommerce', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
 							</label>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_product_import_selected_categories_only"><?php esc_html_e( 'Only the Selected Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_product_import_selected_categories_only" name="erp7sync_product_import_selected_categories_only" value="1" <?php checked( ( $unified_settings['product_import_selected_categories_only'] ?? 'no' ) === 'yes' ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Put each product only in the categories selected in Odoo, not in the parent categories above them', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'The parent categories are still created, so your category tree keeps its shape. Off, a product in "Tools / Trowels" is also put in "Tools". Categories you add to a product in WooCommerce are never removed. Needs Import Categories on.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 						</td>
 					</tr>
 					<tr>
@@ -3179,6 +3220,9 @@ class ERP7Sync_Pro_Settings {
 					'customer_import_addresses' => isset( $_POST['erp7sync_customer_import_addresses'] ) ? 'yes' : 'no',
 					'customer_export_enabled' => isset( $_POST['erp7sync_customer_export_enabled'] ) ? 'yes' : 'no',
 					'customer_match_by_phone' => isset( $_POST['erp7sync_customer_match_by_phone'] ) ? 'yes' : 'no',
+					'customer_company_from_billing' => isset( $_POST['erp7sync_customer_company_from_billing'] ) ? 'yes' : 'no',
+					// A meta key: letters, digits, _ and -, as WordPress stores them.
+					'customer_vat_meta_key' => preg_replace( '/[^A-Za-z0-9_\-]/', '', sanitize_text_field( wp_unslash( $_POST['erp7sync_customer_vat_meta_key'] ?? '' ) ) ),
 					'customer_export_roles' => $export_roles,
 					'customer_update_to_odoo_on_wc_update' => isset( $_POST['erp7sync_customer_update_to_odoo_on_wc_update'] ) ? 'yes' : 'no',
 				);
@@ -3211,6 +3255,8 @@ class ERP7Sync_Pro_Settings {
 
 		$export_enabled = ( $unified_settings['customer_export_enabled'] ?? 'no' ) === 'yes';
 		$match_by_phone = erp7sync_customer_match_by_phone();
+		$company_from_billing = erp7sync_customer_company_from_billing();
+		$vat_meta_key = (string) ( $unified_settings['customer_vat_meta_key'] ?? '' );
 		$update_on_wc_update = ( $unified_settings['customer_update_to_odoo_on_wc_update'] ?? get_option( 'erp7sync_customer_update_to_odoo_on_wc_update', 'yes' ) ) === 'yes';
 		$export_roles = $unified_settings['customer_export_roles'] ?? array();
 		if ( ! is_array( $export_roles ) ) {
@@ -3497,6 +3543,28 @@ class ERP7Sync_Pro_Settings {
 							</label>
 							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'For shops whose customers order by phone and give an address that does not reach them. Without this, each of their orders makes another copy of the same customer in Odoo. Spaces, brackets and country codes are ignored, so +33 6 12 34 56 78 finds 0612345678.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'The email is always tried first. A number held by two customers in Odoo matches neither of them, and a new customer is created as before: two people really can share a line, and no sync should decide which of them placed the order.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_customer_company_from_billing"><?php esc_html_e( 'Invoice the billing company', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_customer_company_from_billing" name="erp7sync_customer_company_from_billing" value="1" <?php checked( $company_from_billing ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'When an order has a company name, make the invoice out to that company in Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'The company is found in Odoo by its VAT number, then by its name, or created. The person who ordered is added as a contact under it, and the company becomes the invoice address of the sales order. Orders without a company name go to Odoo as private customers, as before.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'Works with Customer export switched off. A customer who already exists in Odoo as a private person keeps that contact; their company orders go to their contact under the company. Orders already in Odoo are not changed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_customer_vat_meta_key"><?php esc_html_e( 'VAT number field', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<input type="text" class="regular-text" id="erp7sync_customer_vat_meta_key" name="erp7sync_customer_vat_meta_key" value="<?php echo esc_attr( $vat_meta_key ); ?>" placeholder="_billing_vat" style="max-width: 100%;">
+							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'The order field your checkout stores the VAT number in. Its value is set as the company\'s VAT number in Odoo, which Peppol e-invoicing needs. Leave empty to send no VAT number. If Odoo rejects a number as invalid, the company is kept without it and the log says so.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 						</td>
 					</tr>
 				</table>

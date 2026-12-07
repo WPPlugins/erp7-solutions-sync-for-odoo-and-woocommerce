@@ -2211,7 +2211,7 @@ abstract class ERP7Sync_API_Base {
 			unset( $line_item );
 		}
 
-		return array(
+		$erp7sync_order_data = array(
 			'woo_id' => $order_id,
 			'order_number' => $order_number,
 			'customer_id' => absint( $order->get_customer_id() ),
@@ -2221,6 +2221,12 @@ abstract class ERP7Sync_API_Base {
 			// with when their email matches nobody. A connector that predates
 			// this ignores it and matches on email only, as before.
 			'match_customer_by_phone' => function_exists( 'erp7sync_customer_match_by_phone' ) && erp7sync_customer_match_by_phone(),
+			// Invoice the order's billing company rather than the person. Not
+			// for an order mapped to one fixed Odoo customer, which keeps its
+			// mapping. A connector that predates this ignores it, as before.
+			'create_company_from_billing' => function_exists( 'erp7sync_customer_company_from_billing' )
+				&& erp7sync_customer_company_from_billing()
+				&& strtolower( (string) $customer_email ) === strtolower( (string) $billing_email ),
 			'customer_export_guest' => $customer_export_guest, // Pass guest customer export setting.
 			'status' => sanitize_text_field( $order->get_status() ),
 			'order_date' => $date_order, // Try different field name.
@@ -2278,6 +2284,8 @@ abstract class ERP7Sync_API_Base {
 				// Keep billing.email aligned with WooCommerce billing details.
 				'email' => sanitize_email( $billing_email ),
 				'phone' => sanitize_text_field( $order->get_billing_phone() ),
+				// From the order field named under "VAT number field"; '' when none.
+				'vat' => function_exists( 'erp7sync_order_billing_vat' ) ? erp7sync_order_billing_vat( $order ) : '',
 			),
 			'shipping' => array(
 				'first_name' => sanitize_text_field( $order->get_shipping_first_name() ),
@@ -2291,6 +2299,14 @@ abstract class ERP7Sync_API_Base {
 				'country' => sanitize_text_field( $order->get_shipping_country() ),
 			),
 		);
+		// The Odoo carrier its shipping method is mapped to (Orders tab). Sent only
+		// when there is one, so an unmapped order's payload is what it always was;
+		// the connector checks the carrier exists before writing it.
+		$erp7sync_carrier = function_exists( 'erp7sync_order_shipping_carrier_id' ) ? erp7sync_order_shipping_carrier_id( $order ) : 0;
+		if ( $erp7sync_carrier > 0 ) {
+			$erp7sync_order_data['carrier_id'] = $erp7sync_carrier;
+		}
+		return $erp7sync_order_data;
 	}
 
 	/**

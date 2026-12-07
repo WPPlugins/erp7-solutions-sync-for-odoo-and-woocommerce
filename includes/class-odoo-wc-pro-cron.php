@@ -3205,7 +3205,9 @@ class ERP7Sync_Pro_Cron {
 					// the contact's own.
 					// is_company, not company_type: Odoo 20 removed company_type, and
 					// is_company carries the same answer on every version.
-					array( 'id', 'name', 'email', 'phone', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'vat', 'is_company', 'child_ids' ),
+					// parent_id and type say which company a person is filed under,
+					// which becomes their WooCommerce company.
+					array( 'id', 'name', 'email', 'phone', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'vat', 'is_company', 'child_ids', 'parent_id', 'type' ),
 				)
 			);
 			if ( ! is_wp_error( $erp7sync_read ) && is_array( $erp7sync_read ) ) {

@@ -602,6 +602,21 @@ class ERP7Sync_API {
 	}
 
 	/**
+	 * Fetch Odoo shipping carriers (delivery.carrier). Here as well as on the
+	 * backend because the cache manager resolves entities against this class.
+	 *
+	 * @param int|null $company_id Company ID to filter by.
+	 * @return array|WP_Error
+	 */
+	public function get_shipping_carriers( $company_id = null ) {
+		$backend = $this->get_backend();
+		if ( ! method_exists( $backend, 'get_shipping_carriers' ) ) {
+			return new WP_Error( 'unsupported', __( 'Shipping carriers are not available on this connection.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		return $backend->get_shipping_carriers( $company_id );
+	}
+
+	/**
 	 * Fetch Odoo sales teams (crm.team).
 	 *
 	 * The cache manager resolves entities against THIS class, not the backend,

@@ -103,6 +103,7 @@ class ERP7Sync_Settings {
 		add_action( 'wp_ajax_erp7sync_dismiss_update_modal', array( $this, 'ajax_dismiss_update_modal' ) );
 		add_action( 'wp_ajax_erp7sync_billing_history', array( $this, 'ajax_billing_history' ) );
 		add_action( 'wp_ajax_erp7sync_payment_method', array( $this, 'ajax_payment_method' ) );
+		add_action( 'wp_ajax_erp7sync_remove_card_details', array( $this, 'ajax_remove_card_details' ) );
 		add_action( 'wp_ajax_erp7sync_plan_change_preview', array( $this, 'ajax_plan_change_preview' ) );
 		add_action( 'wp_ajax_erp7sync_get_active_syncs', array( $this, 'ajax_get_active_syncs' ) );
 		add_action( 'wp_ajax_erp7sync_stop_sync', array( $this, 'ajax_stop_sync' ) );
@@ -467,6 +468,8 @@ class ERP7Sync_Settings {
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_frequency', array( $this, 'sanitize_cron_interval' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_batch_size', array( $this, 'sanitize_int' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_update', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_update_name', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_update_fields', array( $this, 'sanitize_array' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_update_stocks', array( $this, 'sanitize_bool' ) );
 		// One window per direction. The shared erp7sync_order_sync_*_date pair is
 		// kept registered so a store that rolls back still has its value, and
@@ -479,6 +482,7 @@ class ERP7Sync_Settings {
 		register_setting( 'erp7sync_order_settings', 'erp7sync_order_import_end_date', array( $this, 'sanitize_date' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_update_price', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_categories', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_selected_categories_only', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_ecommerce_categories', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_extra_category_field', 'sanitize_key' );
 		register_setting( 'erp7sync_product_settings', 'erp7sync_product_import_attributes', array( $this, 'sanitize_bool' ) );
@@ -494,6 +498,8 @@ class ERP7Sync_Settings {
 		// Customer Settings (Export to Odoo).
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_export_enabled', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_match_by_phone', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_company_from_billing', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_vat_meta_key', array( $this, 'sanitize_text' ) );
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_export_roles', array( $this, 'sanitize_array' ) );
 
 		// Order Settings (Export to Odoo).
@@ -3347,6 +3353,12 @@ class ERP7Sync_Settings {
 				'key' => 'erp7sync_product_import_update',
 				'default' => 'no',
 			),
+			// On by default: a store that never saw this keeps getting Odoo's
+			// names on update, as it always has.
+			'product_import_update_name' => array(
+				'key' => 'erp7sync_product_import_update_name',
+				'default' => 'yes',
+			),
 			'inventory_sync_enabled' => array(
 				'key' => 'erp7sync_inventory_sync_enabled',
 				'default' => 'yes',
@@ -3367,6 +3379,12 @@ class ERP7Sync_Settings {
 			),
 			'product_import_categories' => array(
 				'key' => 'erp7sync_product_import_categories',
+				'default' => 'no',
+			),
+			// Off by default: a store keeps getting every category on the path,
+			// parents included, until it asks for the selected ones alone.
+			'product_import_selected_categories_only' => array(
+				'key' => 'erp7sync_product_import_selected_categories_only',
 				'default' => 'no',
 			),
 			// The categories picked on a product's eCommerce tab in Odoo. Off by
@@ -3434,6 +3452,17 @@ class ERP7Sync_Settings {
 			'customer_match_by_phone' => array(
 				'key' => 'erp7sync_customer_match_by_phone',
 				'default' => 'no',
+			),
+			// An order with a company name invoiced to that company in Odoo.
+			// Off by default: it changes who every such invoice is made out to.
+			'customer_company_from_billing' => array(
+				'key' => 'erp7sync_customer_company_from_billing',
+				'default' => 'no',
+			),
+			// The order field holding the customer's VAT number. Empty sends none.
+			'customer_vat_meta_key' => array(
+				'key' => 'erp7sync_customer_vat_meta_key',
+				'default' => '',
 			),
 			'customer_export_roles' => array(
 				'key' => 'erp7sync_customer_export_roles',
@@ -3571,6 +3600,10 @@ class ERP7Sync_Settings {
 				'key' => 'erp7sync_order_auto_confirm_shipment',
 				'default' => 'no',
 			),
+			'order_invoice_my_account' => array(
+				'key' => 'erp7sync_order_invoice_my_account',
+				'default' => 'no',
+			),
 			'order_force_invoice_date_to_order_date' => array(
 				'key' => 'erp7sync_order_force_invoice_date_to_order_date',
 				'default' => 'no',
@@ -3669,6 +3702,10 @@ class ERP7Sync_Settings {
 			'order_sales_team' => array(
 				'key' => 'erp7sync_order_sales_team',
 				'default' => '',
+			),
+			'order_shipping_carrier_map' => array(
+				'key' => 'erp7sync_order_shipping_carrier_map',
+				'default' => array(),
 			),
 			'order_tracking_sync' => array(
 				'key' => 'erp7sync_order_tracking_sync',
@@ -4649,6 +4686,19 @@ class ERP7Sync_Settings {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), 403 );
 		}
+		$status = function_exists( 'erp7sync_get_payment_method' ) ? erp7sync_get_payment_method() : null;
+		wp_send_json_success( array( 'html' => erp7sync_render_payment_method( $status ) ) );
+	}
+
+	/**
+	 * Remove the card details from the plugin for good, and redraw the row.
+	 */
+	public function ajax_remove_card_details() {
+		check_ajax_referer( 'erp7sync_nonce', 'nonce' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ), 403 );
+		}
+		erp7sync_remove_card_details();
 		$status = function_exists( 'erp7sync_get_payment_method' ) ? erp7sync_get_payment_method() : null;
 		wp_send_json_success( array( 'html' => erp7sync_render_payment_method( $status ) ) );
 	}
@@ -6034,6 +6084,38 @@ class ERP7Sync_Settings {
 		return $results;
 	}
 
+	/**
+	 * Shipping carrier options for the Orders tab, read from Odoo once and
+	 * then served from the cache like the other Odoo lists. A carrier with no
+	 * company is shared by all companies in Odoo, so it is always offered.
+	 *
+	 * @param int $company_id Company to filter by.
+	 * @return array<int,string> id => label
+	 */
+	private function get_cached_shipping_carrier_options( $company_id ) {
+		$results = array();
+		$items   = $this->get_cached_data_items( 'shipping_carriers' );
+		if ( empty( $items ) && class_exists( 'ERP7Sync_Cache_Manager' ) ) {
+			$fetched = ERP7Sync_Cache_Manager::get_data( 'shipping_carriers' );
+			if ( is_array( $fetched ) ) {
+				$items = $fetched;
+			}
+		}
+		foreach ( $items as $item ) {
+			$id = isset( $item['id'] ) ? absint( $item['id'] ) : 0;
+			if ( ! $id ) {
+				continue;
+			}
+			$item_company = $this->extract_many2one_id( isset( $item['company'] ) ? $item['company'] : null );
+			if ( $company_id && $item_company && $company_id !== $item_company ) {
+				continue;
+			}
+			/* translators: %d: Odoo carrier ID */
+			$results[ $id ] = isset( $item['name'] ) && '' !== $item['name'] ? $item['name'] : sprintf( __( 'Carrier #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $id );
+		}
+		return $results;
+	}
+
 	private function get_cached_warehouse_options( $company_id ) {
 		$results = array();
 		if ( ! $company_id ) {
@@ -7300,6 +7382,7 @@ class ERP7Sync_Settings {
 					'order_auto_validate' => isset( $_POST['erp7sync_order_auto_validate'] ) ? 'yes' : 'no',
 					'order_auto_confirm_shipment' => isset( $_POST['erp7sync_order_auto_confirm_shipment'] ) ? 'yes' : 'no',
 					'order_force_invoice_date_to_order_date' => isset( $_POST['erp7sync_order_force_invoice_date_to_order_date'] ) ? 'yes' : 'no',
+					'order_invoice_my_account' => isset( $_POST['erp7sync_order_invoice_my_account'] ) ? 'yes' : 'no',
 					'order_creation_state' => sanitize_text_field( wp_unslash( $_POST['erp7sync_order_creation_state'] ?? 'quotation' ) ),
 					'order_export_start_date' => $this->sanitize_date( wp_unslash( $_POST['erp7sync_order_export_start_date'] ?? '' ) ),
 					'order_export_end_date' => $this->sanitize_date( wp_unslash( $_POST['erp7sync_order_export_end_date'] ?? '' ) ),
@@ -7318,6 +7401,8 @@ class ERP7Sync_Settings {
 					'order_map_customer_by_tag' => isset( $_POST['erp7sync_order_map_customer_by_tag'] ) ? 'yes' : 'no',
 					'order_tag_customer_mappings' => isset( $_POST['erp7sync_order_tag_customer_mappings'] ) && is_array( $_POST['erp7sync_order_tag_customer_mappings'] ) ? $this->sanitize_tag_customer_mappings( wp_unslash( $_POST['erp7sync_order_tag_customer_mappings'] ) ) : array(), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized via sanitize_tag_customer_mappings().
 					'order_sales_team' => sanitize_text_field( wp_unslash( $_POST['erp7sync_order_sales_team'] ?? '' ) ),
+					'order_shipping_carrier_map' => erp7sync_sanitize_shipping_carrier_map( isset( $_POST['erp7sync_order_shipping_carrier_map'] ) ? wp_unslash( $_POST['erp7sync_order_shipping_carrier_map'] ) : array() ), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized by erp7sync_sanitize_shipping_carrier_map().
+
 					'order_tracking_sync' => isset( $_POST['erp7sync_order_tracking_sync'] ) ? 'yes' : 'no',
 					'order_tracking_note_line' => isset( $_POST['erp7sync_order_tracking_note_line'] ) ? 'yes' : 'no',
 					'order_tracking_validate' => isset( $_POST['erp7sync_order_tracking_validate'] ) ? 'yes' : 'no',
@@ -7475,6 +7560,7 @@ class ERP7Sync_Settings {
 		$order_auto_register_payment = ( $unified_settings['order_auto_register_payment'] ?? 'no' ) === 'yes';
 		$payment_gateway_journal_mapping = $unified_settings['payment_gateway_journal_mapping'] ?? array();
 		$order_force_invoice_date_to_order_date = ( $unified_settings['order_force_invoice_date_to_order_date'] ?? 'no' ) === 'yes';
+		$order_invoice_my_account = ( $unified_settings['order_invoice_my_account'] ?? 'no' ) === 'yes';
 		// Statuses worth offering. Invoicing a cancelled, failed, refunded or
 		// draft order is a mistake in every store we have seen, and listing them
 		// invites the tick. Filterable for the store that disagrees.
@@ -7581,6 +7667,9 @@ class ERP7Sync_Settings {
 		$selected_company = absint( $unified_settings['company'] ?? 0 );
 		$warehouse_options = $selected_company ? $this->get_cached_warehouse_options( $selected_company ) : array();
 		$sales_team_options = $this->get_cached_sales_team_options( $selected_company );
+		$shipping_carrier_map     = erp7sync_sanitize_shipping_carrier_map( $unified_settings['order_shipping_carrier_map'] ?? array() );
+		$shipping_method_choices  = erp7sync_shipping_method_choices();
+		$shipping_carrier_options = empty( $shipping_method_choices ) ? array() : $this->get_cached_shipping_carrier_options( $selected_company );
 
 		// Get progress.
 		$is_running = erp7sync_order_export_running();
@@ -8153,6 +8242,18 @@ class ERP7Sync_Settings {
 							</div>
 						</td>
 					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_order_invoice_my_account"><?php esc_html_e( 'Invoices in My Account', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label class="erp7sync-check-label">
+								<input type="checkbox" id="erp7sync_order_invoice_my_account" name="erp7sync_order_invoice_my_account" value="1" <?php checked( $order_invoice_my_account ); ?>>
+								<span class="description erp7sync-desc-inline"><?php esc_html_e( 'Let customers download their Odoo invoice from My Account', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description"><?php esc_html_e( 'A Download invoice button appears on orders that are in Odoo and invoiced, or completed — in the My Account orders list and on the order page. The PDF comes from your Odoo when the customer asks for it: the official one Odoo kept when the invoice was sent or printed there, or, for an invoice never sent from Odoo, the copy Odoo\'s portal shows, titled Proforma Invoice. Only the order\'s own logged-in customer can download it. Odoo\'s customer portal must not be switched off, because the PDF is read through the invoice\'s portal link.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
 					<tr id="erp7sync_register_payment_row" style="<?php echo $order_export_invoice ? '' : 'display: none;'; ?>">
 						<th scope="row">
 							<label for="erp7sync_order_mark_invoice_paid"><?php esc_html_e( 'Register Payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
@@ -8572,6 +8673,39 @@ class ERP7Sync_Settings {
 								<?php endif; ?>
 							</select>
 							<p class="description"><?php esc_html_e( 'Assign exported orders to an Odoo sales team. Odoo matches on the team id, so this must be chosen from the list — a typed name is ignored.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row"><?php esc_html_e( 'Shipping carriers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+						<td>
+							<?php if ( empty( $shipping_method_choices ) ) : ?>
+								<p class="description"><?php esc_html_e( 'No shipping methods are set up in WooCommerce yet. Add them under WooCommerce → Settings → Shipping, then map each one to an Odoo carrier here.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php else : ?>
+								<table class="erp7sync-carrier-map" role="presentation">
+									<?php foreach ( $shipping_method_choices as $erp7sync_method_key => $erp7sync_method_label ) : ?>
+										<?php $erp7sync_field_id = 'erp7sync_carrier_' . sanitize_html_class( str_replace( ':', '_', $erp7sync_method_key ) ); ?>
+										<tr>
+											<td><label for="<?php echo esc_attr( $erp7sync_field_id ); ?>"><?php echo esc_html( $erp7sync_method_label ); ?></label></td>
+											<td>
+												<select id="<?php echo esc_attr( $erp7sync_field_id ); ?>" name="erp7sync_order_shipping_carrier_map[<?php echo esc_attr( $erp7sync_method_key ); ?>]">
+													<option value=""><?php esc_html_e( 'No carrier', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+													<?php foreach ( $shipping_carrier_options as $erp7sync_carrier_id => $erp7sync_carrier_label ) : ?>
+														<option value="<?php echo esc_attr( $erp7sync_carrier_id ); ?>" <?php selected( (int) ( $shipping_carrier_map[ $erp7sync_method_key ] ?? 0 ), (int) $erp7sync_carrier_id ); ?>><?php echo esc_html( $erp7sync_carrier_label ); ?></option>
+													<?php endforeach; ?>
+													<?php if ( ! empty( $shipping_carrier_map[ $erp7sync_method_key ] ) && ! isset( $shipping_carrier_options[ $shipping_carrier_map[ $erp7sync_method_key ] ] ) ) : ?>
+														<?php /* A saved carrier Odoo no longer lists: shown so it can be seen and changed, and left off orders until it is. */ ?>
+														<option value="<?php echo esc_attr( $shipping_carrier_map[ $erp7sync_method_key ] ); ?>" selected><?php echo esc_html( sprintf( /* translators: %d: Odoo carrier ID */ __( 'Carrier #%d (not found in Odoo)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $shipping_carrier_map[ $erp7sync_method_key ] ) ); ?></option>
+													<?php endif; ?>
+												</select>
+											</td>
+										</tr>
+									<?php endforeach; ?>
+								</table>
+								<?php if ( empty( $shipping_carrier_options ) ) : ?>
+									<p class="description"><?php esc_html_e( 'No carriers were found in Odoo. Carriers come with Odoo\'s Delivery app; once it is installed, refresh the list under Health → Cache.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<?php endif; ?>
+							<?php endif; ?>
+							<p class="description"><?php esc_html_e( 'The Odoo carrier each shipping method ships with. Exported orders carry it, and Odoo puts it on the delivery, so the warehouse can pick and print labels by carrier. A method left on "No carrier" is exported as before.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 						</td>
 					</tr>
 					<tr>
