@@ -1632,13 +1632,13 @@ abstract class ERP7Sync_API_Base {
 
 		// Export requires a valid customer_email for Odoo mapping.
 		// (billing.email may be empty/invalid; we still pass it through as-is.)
-		if ( empty( $customer_email ) || ! is_email( $customer_email ) ) {
-			/*
-			 * Translators: %d: Order ID.
-			 */
-			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped,WordPress.Security.EscapeOutput.OutputNotEscaped -- Exception message, not output
-			// phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
-			throw new Exception( esc_html( sprintf( __( 'Order %d has invalid or missing email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id ) ) ); // phpcs:ignore WordPress.WP.I18n.MissingTranslatorsComment -- Translator comment in block above
+		// A store may let orders without one go by their phone number instead.
+		$by_phone_only = erp7sync_order_goes_by_phone( $order, $customer_email );
+		if ( $by_phone_only ) {
+			$billing_email  = '';
+			$customer_email = '';
+		} elseif ( empty( $customer_email ) || ! is_email( $customer_email ) ) {
+			throw new Exception( esc_html( erp7sync_order_no_customer_message( $order_id ) ) );
 		}
 
 		$line_items = array();
@@ -1962,11 +1962,9 @@ abstract class ERP7Sync_API_Base {
 			$order_number = $order_wc_number_prefix . $order_number . $order_wc_number_suffix;
 		}
 
-		// Handle invoice date if force_invoice_date_to_order_date is enabled.
-		$invoice_date = $date_order;
-		if ( $order_force_invoice_date_to_order_date ) {
-			$invoice_date = $date_order;
-		}
+		// A day rather than a moment, so it is the day the order was placed in the
+		// shop; $date_order is UTC, and near midnight that is another day.
+		$invoice_date = $order_date instanceof WC_DateTime ? $order_date->date( 'Y-m-d H:i:s' ) : $date_order;
 
 		// Add shipping as line item when order contains shipping lines (including free shipping).
 		$shipping_total       = (float) $order->get_shipping_total();
@@ -2221,6 +2219,9 @@ abstract class ERP7Sync_API_Base {
 			// with when their email matches nobody. A connector that predates
 			// this ignores it and matches on email only, as before.
 			'match_customer_by_phone' => function_exists( 'erp7sync_customer_match_by_phone' ) && erp7sync_customer_match_by_phone(),
+			// The store exports orders placed without an email, and this is one.
+			// A connector that predates this refuses the order, as before.
+			'allow_missing_email' => $by_phone_only,
 			// Invoice the order's billing company rather than the person. Not
 			// for an order mapped to one fixed Odoo customer, which keeps its
 			// mapping. A connector that predates this ignores it, as before.
@@ -2306,19 +2307,28 @@ abstract class ERP7Sync_API_Base {
 		if ( $erp7sync_carrier > 0 ) {
 			$erp7sync_order_data['carrier_id'] = $erp7sync_carrier;
 		}
+		// The mapped order fields, as the automatic export sends them. The
+		// connector keeps any of them from replacing what it works out itself; one
+		// that predates this ignores them, as before.
+		$erp7sync_custom = erp7sync_order_mapped_fields( $order, array() );
+		if ( ! empty( $erp7sync_custom ) ) {
+			$erp7sync_order_data['custom_fields'] = $erp7sync_custom;
+		}
 		return $erp7sync_order_data;
 	}
 
 	/**
-	 * Normalize datetime string for Odoo (no milliseconds, no timezone suffix).
+	 * A moment as Odoo stores it: in UTC, with no milliseconds or timezone suffix.
+	 *
+	 * Odoo reads every time it is given as UTC. Sent by the shop's own clock, an
+	 * order arrived early or late by the shop's offset.
 	 *
 	 * @param WC_DateTime|null $date Date object.
 	 * @return string Formatted date string.
 	 */
 	protected function format_odoo_datetime( $date ) {
 		if ( $date instanceof WC_DateTime ) {
-			// Use Woo date formatting then strip milliseconds/timezone artifacts if any.
-			$formatted = $date->date_i18n( 'Y-m-d H:i:s' );
+			$formatted = gmdate( 'Y-m-d H:i:s', $date->getTimestamp() );
 		} else {
 			$formatted = gmdate( 'Y-m-d H:i:s' );
 		}

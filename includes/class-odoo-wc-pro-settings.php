@@ -3220,6 +3220,7 @@ class ERP7Sync_Pro_Settings {
 					'customer_import_addresses' => isset( $_POST['erp7sync_customer_import_addresses'] ) ? 'yes' : 'no',
 					'customer_export_enabled' => isset( $_POST['erp7sync_customer_export_enabled'] ) ? 'yes' : 'no',
 					'customer_match_by_phone' => isset( $_POST['erp7sync_customer_match_by_phone'] ) ? 'yes' : 'no',
+					'order_export_without_email' => isset( $_POST['erp7sync_order_export_without_email'] ) ? 'yes' : 'no',
 					'customer_company_from_billing' => isset( $_POST['erp7sync_customer_company_from_billing'] ) ? 'yes' : 'no',
 					// A meta key: letters, digits, _ and -, as WordPress stores them.
 					'customer_vat_meta_key' => preg_replace( '/[^A-Za-z0-9_\-]/', '', sanitize_text_field( wp_unslash( $_POST['erp7sync_customer_vat_meta_key'] ?? '' ) ) ),
@@ -3255,6 +3256,7 @@ class ERP7Sync_Pro_Settings {
 
 		$export_enabled = ( $unified_settings['customer_export_enabled'] ?? 'no' ) === 'yes';
 		$match_by_phone = erp7sync_customer_match_by_phone();
+		$orders_without_email = erp7sync_order_export_without_email();
 		$company_from_billing = erp7sync_customer_company_from_billing();
 		$vat_meta_key = (string) ( $unified_settings['customer_vat_meta_key'] ?? '' );
 		$update_on_wc_update = ( $unified_settings['customer_update_to_odoo_on_wc_update'] ?? get_option( 'erp7sync_customer_update_to_odoo_on_wc_update', 'yes' ) ) === 'yes';
@@ -3543,6 +3545,18 @@ class ERP7Sync_Pro_Settings {
 							</label>
 							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'For shops whose customers order by phone and give an address that does not reach them. Without this, each of their orders makes another copy of the same customer in Odoo. Spaces, brackets and country codes are ignored, so +33 6 12 34 56 78 finds 0612345678.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'The email is always tried first. A number held by two customers in Odoo matches neither of them, and a new customer is created as before: two people really can share a line, and no sync should decide which of them placed the order.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_order_export_without_email"><?php esc_html_e( 'Export Orders Without an Email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<label style="display: inline-flex; align-items: center; gap: 8px;">
+								<input type="checkbox" id="erp7sync_order_export_without_email" name="erp7sync_order_export_without_email" value="1" <?php checked( $orders_without_email ); ?>>
+								<span class="description" style="display: inline; margin: 0;"><?php esc_html_e( 'Send orders placed without an email address to Odoo, using the phone number to find or create the customer.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+							</label>
+							<p class="description" style="margin-top: 4px; color: #646970;"><?php esc_html_e( 'For shops whose checkout does not ask for an email. An order with neither an email nor a phone number is still not exported. A number held by several customers in Odoo goes to the one with the name on the order; if none has it, a new customer is created.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 						</td>
 					</tr>
 					<tr>

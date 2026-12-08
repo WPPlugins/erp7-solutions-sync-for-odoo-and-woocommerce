@@ -498,6 +498,7 @@ class ERP7Sync_Settings {
 		// Customer Settings (Export to Odoo).
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_export_enabled', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_match_by_phone', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_customer_settings', 'erp7sync_order_export_without_email', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_company_from_billing', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_vat_meta_key', array( $this, 'sanitize_text' ) );
 		register_setting( 'erp7sync_customer_settings', 'erp7sync_customer_export_roles', array( $this, 'sanitize_array' ) );
@@ -505,6 +506,7 @@ class ERP7Sync_Settings {
 		// Order Settings (Export to Odoo).
 		register_setting( 'erp7sync_order_settings', 'erp7sync_order_export_on_checkout', array( $this, 'sanitize_bool' ) );
 		register_setting( 'erp7sync_order_settings', 'erp7sync_order_export_on_checkout', array( $this, 'sanitize_bool' ) );
+		register_setting( 'erp7sync_order_settings', 'erp7sync_order_resend_fields_on_status', array( $this, 'sanitize_bool' ) );
 
 		// Import Settings (Products from Odoo) - Legacy.
 		register_setting( 'erp7sync_import_settings', 'erp7sync_auto_import_products', array( $this, 'sanitize_bool' ) );
@@ -3453,6 +3455,12 @@ class ERP7Sync_Settings {
 				'key' => 'erp7sync_customer_match_by_phone',
 				'default' => 'no',
 			),
+			// An order placed without an email, exported by its phone number. Off
+			// by default: such orders have always been left out.
+			'order_export_without_email' => array(
+				'key' => 'erp7sync_order_export_without_email',
+				'default' => 'no',
+			),
 			// An order with a company name invoiced to that company in Odoo.
 			// Off by default: it changes who every such invoice is made out to.
 			'customer_company_from_billing' => array(
@@ -3706,6 +3714,12 @@ class ERP7Sync_Settings {
 			'order_shipping_carrier_map' => array(
 				'key' => 'erp7sync_order_shipping_carrier_map',
 				'default' => array(),
+			),
+			// Off by default: a store may edit the mapped fields in Odoo after the
+			// order arrives, and this writes them again.
+			'order_resend_fields_on_status' => array(
+				'key' => 'erp7sync_order_resend_fields_on_status',
+				'default' => 'no',
 			),
 			'order_tracking_sync' => array(
 				'key' => 'erp7sync_order_tracking_sync',
@@ -7349,6 +7363,7 @@ class ERP7Sync_Settings {
 					'order_import_batch_size' => absint( wp_unslash( $_POST['erp7sync_order_import_batch_size'] ?? 50 ) ),
 					'order_import_create_customer' => isset( $_POST['erp7sync_order_import_create_customer'] ) ? 'yes' : 'no',
 					'order_export_on_checkout' => isset( $_POST['erp7sync_order_export_on_checkout'] ) ? 'yes' : 'no',
+					'order_resend_fields_on_status' => isset( $_POST['erp7sync_order_resend_fields_on_status'] ) ? 'yes' : 'no',
 					'order_export_cron_enabled' => isset( $_POST['erp7sync_order_export_cron_enabled'] ) ? 'yes' : 'no',
 					'order_export_frequency' => in_array( sanitize_text_field( wp_unslash( $_POST['erp7sync_order_export_frequency'] ?? 'hourly' ) ), array( 'hourly', 'twicedaily', 'daily', 'weekly' ), true ) ? sanitize_text_field( wp_unslash( $_POST['erp7sync_order_export_frequency'] ?? 'hourly' ) ) : 'hourly',
 					'order_sync_enabled' => $order_sync_enabled,
@@ -7536,6 +7551,7 @@ class ERP7Sync_Settings {
 			? erp7sync_normalize_order_export_frequency( $unified_settings['order_export_frequency'] ?? 'hourly' )
 			: ( $unified_settings['order_export_frequency'] ?? 'hourly' );
 		$export_on_checkout = ( $unified_settings['order_export_on_checkout'] ?? 'no' ) === 'yes';
+		$resend_fields_on_status = ( $unified_settings['order_resend_fields_on_status'] ?? 'no' ) === 'yes';
 		$order_sync_enabled = ( $unified_settings['order_sync_enabled'] ?? 'no' ) === 'yes';
 		$order_use_wc_order_number = ( $unified_settings['order_use_wc_order_number'] ?? 'no' ) === 'yes';
 		$order_wc_number_prefix = $unified_settings['order_wc_number_prefix'] ?? '';
@@ -8053,6 +8069,19 @@ class ERP7Sync_Settings {
 							</label>
 						<?php endforeach; ?>
 					</fieldset>
+				</div>
+			</div>
+
+			<div class="erp7sync-setting-row">
+				<div class="erp7sync-setting-row__text">
+					<span class="erp7sync-setting-row__label"><?php esc_html_e( 'Update Odoo when the status changes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					<span class="erp7sync-setting-row__desc"><?php esc_html_e( 'Each time the status of an order already in Odoo changes, send the fields mapped under Field Mapping → Orders again, the status among them if you mapped it. Any status counts, including ones a payment plugin adds. A mapped field edited in Odoo is overwritten.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+				</div>
+				<div class="erp7sync-setting-row__control">
+					<label class="erp7sync-row-switch">
+						<input type="checkbox" id="erp7sync_order_resend_fields_on_status" name="erp7sync_order_resend_fields_on_status" value="1" <?php checked( $resend_fields_on_status ); ?>>
+						<span class="screen-reader-text"><?php esc_html_e( 'Update Odoo when the status changes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					</label>
 				</div>
 			</div>
 

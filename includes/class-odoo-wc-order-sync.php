@@ -45,6 +45,13 @@ class ERP7Sync_Order_Sync {
 	private static $queuing_orders = array();
 
 	/**
+	 * Orders being sent to Odoo right now in this request, by id.
+	 *
+	 * @var array<int, bool>
+	 */
+	private static $sending_orders = array();
+
+	/**
 	 * Log a debug message when log level permits.
 	 *
 	 * @param string $message Log message.
@@ -470,8 +477,8 @@ class ERP7Sync_Order_Sync {
 			$sync_error = erp7sync_get_order_meta( $order, '_erp7sync_sync_error', true );
 			$sync_error_date = erp7sync_get_order_meta( $order, '_erp7sync_sync_error_date', true );
 			if ( ! empty( $sync_error ) && ! empty( $sync_error_date ) ) {
-				$failed_ts = strtotime( $sync_error_date );
-				if ( $failed_ts && ( time() - $failed_ts ) < 300 ) {
+				$failed_ago = erp7sync_seconds_since( $sync_error_date );
+				if ( null !== $failed_ago && $failed_ago < 300 ) {
 					$this->logger->debug( "Order {$order_id} recently failed sync, skipping re-queue for 5 minutes.", 'order' );
 					unset( self::$queuing_orders[ $order_id ] );
 					return;
@@ -517,8 +524,8 @@ class ERP7Sync_Order_Sync {
 			}
 			
 			// Validate email before queueing
-			if ( empty( $email ) || ! is_email( $email ) ) {
-				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %s has invalid or missing email, skipping queue. Email: %s' ), $order_id, ( $email ? $email : 'empty' ) ), 'order' );
+			if ( ( empty( $email ) || ! is_email( $email ) ) && ! erp7sync_order_goes_by_phone( $order, $email ) ) {
+				$this->logger->warning( erp7sync_order_export_without_email() ? erp7sync_order_no_customer_message( $order_id ) : sprintf( erp7sync_log_text( 'Order %s has invalid or missing email, skipping queue. Email: %s' ), $order_id, ( $email ? $email : 'empty' ) ), 'order' );
 				unset( self::$queuing_orders[ $order_id ] );
 				return;
 			}
@@ -592,19 +599,29 @@ class ERP7Sync_Order_Sync {
 			return;
 		}
 
+		// Sending an order saves it, several times over.
+		if ( isset( self::$sending_orders[ $order_id ] ) ) {
+			return;
+		}
+
 		// Avoid re-queueing right after we synced (e.g. within last 60 seconds).
-		$synced_date = erp7sync_get_order_meta( $order, '_erp7sync_synced_date', true );
-		if ( $synced_date ) {
-			$synced_ts = strtotime( $synced_date );
-			if ( $synced_ts && ( time() - $synced_ts ) < 60 ) {
-				return;
-			}
+		$synced_ago = erp7sync_seconds_since( erp7sync_get_order_meta( $order, '_erp7sync_synced_date', true ) );
+		if ( null !== $synced_ago && $synced_ago < 60 ) {
+			return;
 		}
 
 		// Master switch: WC → Odoo must be enabled.
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		$order_wc_to_odoo_enabled = ( $unified_settings['order_wc_to_odoo_enabled'] ?? 'no' ) === 'yes';
 		if ( ! $order_wc_to_odoo_enabled ) {
+			return;
+		}
+
+		// Saved is not changed. WooCommerce, other plugins and this one save orders
+		// for their own reasons, and each save used to rewrite the order in Odoo.
+		// An order sent before this was remembered has none, and is sent as before.
+		$sent = (string) erp7sync_get_order_meta( $order, '_erp7sync_sent_fingerprint', true );
+		if ( '' !== $sent && erp7sync_order_fingerprint( $order ) === $sent ) {
 			return;
 		}
 
@@ -620,6 +637,24 @@ class ERP7Sync_Order_Sync {
 	 * @throws Exception If sync fails.
 	 */
 	public function sync_order( $order_id ) {
+		$sending = absint( $order_id );
+
+		self::$sending_orders[ $sending ] = true;
+		try {
+			return $this->sync_order_now( $order_id );
+		} finally {
+			unset( self::$sending_orders[ $sending ] );
+		}
+	}
+
+	/**
+	 * Sync a single order to Odoo. See sync_order().
+	 *
+	 * @param int $order_id Order ID.
+	 * @return bool True on success, false on failure.
+	 * @throws Exception If sync fails.
+	 */
+	private function sync_order_now( $order_id ) {
 		$this->logger->debug( "Starting sync for order ID: {$order_id}", 'order' );
 
 		// Validate order ID.
@@ -751,9 +786,9 @@ class ERP7Sync_Order_Sync {
 				}
 			}
 			
-			// Final validation: email must be valid
-			if ( empty( $email ) || ! is_email( $email ) ) {
-				throw new Exception( sprintf( 'Order %d has invalid or missing email', $order_id ) );
+			// Final validation: email must be valid, unless the order may go by its phone number.
+			if ( ( empty( $email ) || ! is_email( $email ) ) && ! erp7sync_order_goes_by_phone( $order, $email ) ) {
+				throw new Exception( erp7sync_order_export_without_email() ? erp7sync_order_no_customer_message( $order_id ) : sprintf( 'Order %d has invalid or missing email', $order_id ) );
 			}
 
 			// Validate order has items.
@@ -860,6 +895,11 @@ class ERP7Sync_Order_Sync {
 				$order->delete_meta_data( '_erp7sync_sync_error' );
 				$order->delete_meta_data( '_erp7sync_sync_error_date' );
 				$order->delete_meta_data( '_erp7sync_sync_error_date' );
+
+				// What was sent, so that the next save can tell whether it changed.
+				// From the order as it was read for sending: a change made in the
+				// shop meanwhile is not in it, and is sent.
+				$order->update_meta_data( '_erp7sync_sent_fingerprint', erp7sync_order_fingerprint( $order ) );
 
 				// Save all meta changes at once to avoid triggering hooks multiple times
 				// Use a flag to prevent our hooks from processing during this save
@@ -1953,14 +1993,14 @@ class ERP7Sync_Order_Sync {
 	}
 
 	/**
-	 * Format datetime for Odoo.
+	 * Format datetime for Odoo, which stores every time in UTC.
 	 *
 	 * @param WC_DateTime|null $date Date object.
 	 * @return string Formatted date string.
 	 */
 	private function format_odoo_datetime( $date ) {
 		if ( $date instanceof WC_DateTime ) {
-			return $date->date_i18n( 'Y-m-d H:i:s' );
+			return gmdate( 'Y-m-d H:i:s', $date->getTimestamp() );
 		}
 		return gmdate( 'Y-m-d H:i:s' );
 	}

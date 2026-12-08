@@ -147,6 +147,7 @@ function erp7sync_settings_layout() {
 		'erp7sync_order_export_on_checkout'               => __( 'Export orders to Odoo at checkout', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_checkout_export_statuses'               => __( 'Order statuses exported at checkout', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_export_order_status'                    => __( 'Order statuses exported to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_resend_fields_on_status'          => __( 'Update Odoo when the status changes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_export_cron_enabled'              => __( 'Enable scheduled order export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_export_frequency'                 => __( 'Scheduled export frequency', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_use_wc_order_number'              => __( 'Use the WooCommerce order number in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -216,6 +217,7 @@ function erp7sync_settings_layout() {
 	$add( 'Customers', '', __( 'Customer export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), array(
 		'erp7sync_customer_export_enabled'              => __( 'Enable Customer Export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_customer_match_by_phone'              => __( 'Match Customers by Phone', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_export_without_email'           => __( 'Export Orders Without an Email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_customer_company_from_billing'        => __( 'Invoice the billing company', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_customer_vat_meta_key'                => __( 'VAT number field', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_customer_update_to_odoo_on_wc_update' => __( 'Update Odoo when customer is updated', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),

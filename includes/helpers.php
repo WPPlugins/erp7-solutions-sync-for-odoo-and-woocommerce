@@ -1193,6 +1193,33 @@ function erp7sync_odoo_link_meta_keys() {
 }
 
 /**
+ * Start a duplicated product without the original's link to Odoo.
+ *
+ * WooCommerce's Duplicate copies all of a product's meta, the link among it. The
+ * copy then stood for the original's product in Odoo, and exporting it would
+ * have overwritten that one's name, price and stock. Runs once for the product
+ * and once for each of its variations, before the copy is saved.
+ *
+ * @param WC_Product $duplicate The copy.
+ */
+function erp7sync_duplicate_without_odoo_link( $duplicate ) {
+	if ( ! $duplicate instanceof WC_Product ) {
+		return;
+	}
+	$keys = erp7sync_odoo_link_meta_keys();
+	foreach ( $duplicate->get_meta_data() as $meta ) {
+		// One key per exported field, so they cannot be listed.
+		if ( 0 === strpos( (string) $meta->key, '_erp7sync_exported_' ) ) {
+			$keys[] = $meta->key;
+		}
+	}
+	foreach ( array_unique( $keys ) as $key ) {
+		$duplicate->delete_meta_data( $key );
+	}
+}
+add_action( 'woocommerce_product_duplicate_before_save', 'erp7sync_duplicate_without_odoo_link' );
+
+/**
  * Forget a product's link to Odoo, so the next import can re-make it.
  *
  * The mapping meta is what every later stock, price and order-line lookup
@@ -1366,6 +1393,7 @@ function erp7sync_odoo_order_link_meta_keys() {
 		'_odoo_sync_error_date',
 		'_erp7sync_syncing',
 		'_odoo_syncing',
+		'_erp7sync_sent_fingerprint',
 		'_erp7sync_invoice_id',
 		'_odoo_invoice_id',
 		'_erp7sync_refund_id',
@@ -2793,6 +2821,84 @@ function erp7sync_importing_orders( $delta = 0 ) {
 	static $running = 0;
 	$running = max( 0, $running + (int) $delta );
 	return $running;
+}
+
+/**
+ * Seconds since a time this plugin stored with current_time( 'mysql' ).
+ *
+ * Those are in the site's time zone, and PHP runs in UTC under WordPress: read
+ * with strtotime() and taken from time(), they are off by the site's offset. So
+ * the same clock is read for both.
+ *
+ * @param mixed $mysql_local Stored time.
+ * @return int|null Seconds, or null when there is no time to read.
+ */
+function erp7sync_seconds_since( $mysql_local ) {
+	$then = is_string( $mysql_local ) && '' !== $mysql_local ? strtotime( $mysql_local ) : false;
+
+	return false === $then ? null : strtotime( current_time( 'mysql' ) ) - $then;
+}
+
+/**
+ * A short code for everything in an order that Odoo could be sent.
+ *
+ * Two saves of an order with the same code changed nothing worth sending. All of
+ * the order counts, other plugins' fields too, because a field mapping can carry
+ * any of them; only what WooCommerce and this plugin keep for themselves is left
+ * out.
+ *
+ * @param WC_Order $order Order.
+ * @return string
+ */
+function erp7sync_order_fingerprint( $order ) {
+	$own = static function ( $key ) {
+		return 1 === preg_match( '/^_(erp7sync|odoo|edit)_/', (string) $key );
+	};
+	// Amounts are text or numbers depending on where the order came from, and
+	// "10.00" from the database is the 10 that was just calculated.
+	$plain = static function ( $value ) use ( &$plain ) {
+		if ( $value instanceof DateTimeInterface ) {
+			return $value->getTimestamp();
+		}
+		if ( is_object( $value ) ) {
+			$value = $value instanceof JsonSerializable ? $value->jsonSerialize() : get_object_vars( $value );
+		}
+		if ( is_array( $value ) ) {
+			return array_map( $plain, $value );
+		}
+		if ( is_bool( $value ) || null === $value ) {
+			return $value ? '1' : '';
+		}
+		return is_numeric( $value ) ? (string) round( (float) $value, 6 ) : (string) $value;
+	};
+	$meta = static function ( $object ) use ( $own, $plain ) {
+		$pairs = array();
+		foreach ( $object->get_meta_data() as $entry ) {
+			$data = $entry->get_data();
+			if ( ! $own( $data['key'] ) ) {
+				$pairs[] = array( $data['key'], $plain( $data['value'] ) );
+			}
+		}
+		return $pairs;
+	};
+
+	$types = array( 'line_item', 'shipping', 'fee', 'tax', 'coupon' );
+	$data  = array_diff_key(
+		$order->get_data(),
+		array_flip(
+			array(
+				'meta_data', 'line_items', 'shipping_lines', 'fee_lines', 'tax_lines', 'coupon_lines',
+				'date_modified', 'version', 'recorded_sales', 'recorded_coupon_usage_counts', 'order_stock_reduced',
+				'download_permissions_granted', 'new_order_email_sent',
+			)
+		)
+	);
+	$items = array();
+	foreach ( $order->get_items( $types ) as $id => $item ) {
+		$items[] = array( $id, $plain( array_diff_key( $item->get_data(), array( 'meta_data' => 1 ) ) ), $meta( $item ) );
+	}
+
+	return md5( (string) wp_json_encode( array( $plain( $data ), $meta( $order ), $items ) ) );
 }
 
 /**
@@ -9032,6 +9138,63 @@ function erp7sync_credit_note_line_items( $order, array $lines, $logger = null )
 }
 
 /**
+ * Keep our order searches filtered on stores using the older order storage.
+ *
+ * WooCommerce honours `meta_query` in wc_get_orders() only with HPOS on. With it
+ * off the argument is dropped without a word, and the search runs unfiltered:
+ * "orders not synced yet" was every order, so the scheduled export rewrote them
+ * all in Odoo each hour, and "the order with this Odoo id" was the newest one
+ * in the store. Put back here, where every search passes, rather than at each
+ * one, so the next search added is covered too.
+ *
+ * Only for searches on our own keys: another plugin's are left as WooCommerce
+ * has them.
+ *
+ * @param array $query      WP_Query arguments WooCommerce built.
+ * @param array $query_vars Arguments wc_get_orders() was given.
+ * @return array
+ */
+function erp7sync_keep_order_meta_query( $query, $query_vars ) {
+	$wanted = is_array( $query_vars ) && isset( $query_vars['meta_query'] ) ? $query_vars['meta_query'] : array();
+	if ( ! is_array( $wanted ) || ! erp7sync_meta_query_is_ours( $wanted ) ) {
+		return $query;
+	}
+	$query['meta_query'] = empty( $query['meta_query'] ) // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- What the caller asked for.
+		? $wanted
+		: array(
+			'relation' => 'AND',
+			$query['meta_query'],
+			$wanted,
+		);
+	return $query;
+}
+add_filter( 'woocommerce_order_data_store_cpt_get_orders_query', 'erp7sync_keep_order_meta_query', 10, 2 );
+
+/**
+ * Whether a meta_query searches this plugin's order meta and nothing else.
+ *
+ * @param array $clauses meta_query, or a group within one.
+ * @return bool
+ */
+function erp7sync_meta_query_is_ours( array $clauses ) {
+	$found = false;
+	foreach ( $clauses as $clause ) {
+		if ( ! is_array( $clause ) ) {
+			continue; // 'relation'.
+		}
+		if ( isset( $clause['key'] ) ) {
+			if ( ! is_string( $clause['key'] ) || ! preg_match( '/^_(erp7sync|odoo)_/', $clause['key'] ) ) {
+				return false;
+			}
+		} elseif ( ! erp7sync_meta_query_is_ours( $clause ) ) {
+			return false;
+		}
+		$found = true;
+	}
+	return $found;
+}
+
+/**
  * The order carrying a given Odoo id in a given meta key.
  *
  * @param string $key   Meta key.
@@ -9796,6 +9959,40 @@ function erp7sync_read_mapped_value( $type, $object_id, $key, $source = 'meta' )
 	}
 
 	return erp7sync_normalise_mapped_value( $value );
+}
+
+/**
+ * The Odoo fields a store's mapping fills in for an order, for export.
+ *
+ * The rows of the older mapping card first, then the Field Mapping rules, which
+ * never replace one of those.
+ *
+ * @param WC_Order $order    Order.
+ * @param string[] $reserved Odoo fields a mapping may not set.
+ * @return array<string,mixed> Odoo field => value.
+ */
+function erp7sync_order_mapped_fields( $order, array $reserved ) {
+	$reserved = array_flip( $reserved );
+	$fields   = array();
+
+	foreach ( erp7sync_get_field_map_for( 'order', 'export' ) as $row ) {
+		$odoo_field = (string) ( $row['odoo'] ?? '' );
+		if ( '' === $odoo_field || isset( $reserved[ $odoo_field ] ) ) {
+			continue;
+		}
+		$value = erp7sync_read_mapped_value( 'order', $order->get_id(), (string) ( $row['wc'] ?? '' ), (string) ( $row['source'] ?? 'meta' ) );
+		// null means the store has nothing for this field. Sending it would
+		// blank whatever Odoo already holds.
+		if ( null !== $value ) {
+			$fields[ $odoo_field ] = $value;
+		}
+	}
+
+	if ( function_exists( 'erp7sync_fm_export_fields' ) ) {
+		$fields += array_diff_key( erp7sync_fm_export_fields( $order, 'sale.order', 'order' ), $reserved );
+	}
+
+	return $fields;
 }
 
 /**
@@ -11059,6 +11256,49 @@ function erp7sync_get_odoo_many2many_fields( $model = 'product.template' ) {
  */
 function erp7sync_customer_match_by_phone() {
 	return 'yes' === erp7sync_get_setting( 'customer_match_by_phone', 'no' );
+}
+
+/**
+ * Whether orders placed without an email may go to Odoo.
+ *
+ * Off unless the store turned it on: such an order's customer is known by their
+ * phone number alone, which is weaker evidence than an email.
+ *
+ * @return bool
+ */
+function erp7sync_order_export_without_email() {
+	return 'yes' === erp7sync_get_setting( 'order_export_without_email', 'no' );
+}
+
+/**
+ * Whether an order's customer is to be found in Odoo by phone number alone.
+ *
+ * One answer for the queue, the direct export and the Export button, so an
+ * order one of them accepts is not refused by the next.
+ *
+ * @param WC_Order $order Order.
+ * @param mixed    $email The email the order would go by: the customer it is
+ *                        mapped to, or its billing email.
+ * @return bool
+ */
+function erp7sync_order_goes_by_phone( $order, $email ) {
+	return ! is_email( (string) $email )
+		&& erp7sync_order_export_without_email()
+		&& '' !== erp7sync_phone_suffix( $order->get_billing_phone() );
+}
+
+/**
+ * Why an order with nothing to identify its customer by is not exported.
+ *
+ * @param int $order_id Order id.
+ * @return string
+ */
+function erp7sync_order_no_customer_message( $order_id ) {
+	return erp7sync_order_export_without_email()
+		/* translators: %d: Order ID. */
+		? sprintf( __( 'Order %d has no email, and no phone number to find its customer by', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id )
+		/* translators: %d: Order ID. */
+		: sprintf( __( 'Order %d has invalid or missing email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_id );
 }
 
 /**

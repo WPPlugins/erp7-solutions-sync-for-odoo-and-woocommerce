@@ -1507,6 +1507,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$person_id = 0;
+		$phone     = (string) ( $billing['phone'] ?? '' );
 		if ( '' !== (string) $email ) {
 			$rows = $this->search_read(
 				'res.partner',
@@ -1518,26 +1519,43 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				return $rows;
 			}
 			$person_id = ! empty( $rows[0]['id'] ) ? absint( $rows[0]['id'] ) : 0;
+		} elseif ( '' !== erp7sync_phone_suffix( $phone ) ) {
+			// No email on the order: their number says which of the company's
+			// people they are. Compared on digits, as Odoo holds it however it was
+			// typed; one that two of them share is neither.
+			$rows = $this->search_read(
+				'res.partner',
+				array( array( 'parent_id', '=', $company['id'] ), array( 'type', '=', 'contact' ), array( 'phone', '!=', false ) ),
+				array( 'id', 'phone' ),
+				0
+			);
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
+			$erp7sync_same = array();
+			foreach ( $rows as $row ) {
+				if ( erp7sync_phone_suffix( $row['phone'] ?? '' ) === erp7sync_phone_suffix( $phone ) ) {
+					$erp7sync_same[] = absint( $row['id'] ?? 0 );
+				}
+			}
+			$person_id = 1 === count( $erp7sync_same ) ? $erp7sync_same[0] : 0;
 		}
 		if ( ! $person_id ) {
-			$created = $this->create_record(
-				'res.partner',
-				array_merge(
-					array(
-						'name'      => '' !== $person_name ? $person_name : (string) $email,
-						'email'     => (string) $email,
-						'phone'     => (string) ( $billing['phone'] ?? '' ),
-						'type'      => 'contact',
-						'parent_id' => $company['id'],
-					),
-					$company_scope
-				)
+			$person_vals = array(
+				'name'      => '' !== $person_name ? $person_name : ( '' !== (string) $email ? (string) $email : $phone ),
+				'phone'     => $phone,
+				'type'      => 'contact',
+				'parent_id' => $company['id'],
 			);
+			if ( '' !== (string) $email ) {
+				$person_vals['email'] = (string) $email;
+			}
+			$created = $this->create_record( 'res.partner', array_merge( $person_vals, $company_scope ) );
 			if ( is_wp_error( $created ) ) {
 				return $created;
 			}
 			$person_id = absint( $created );
-			$this->logger->info( sprintf( erp7sync_log_text( '%1$s: added %2$s as contact %3$d of company %4$d' ), $label, $email, $person_id, $company['id'] ), 'api' );
+			$this->logger->info( sprintf( erp7sync_log_text( '%1$s: added %2$s as contact %3$d of company %4$d' ), $label, '' !== (string) $email ? $email : $phone, $person_id, $company['id'] ), 'api' );
 		}
 
 		return array( 'company_id' => $company['id'], 'person_id' => $person_id );
@@ -1895,11 +1913,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * column that is not there is refused outright, so this is asked of Odoo
 	 * once and remembered rather than guessed from the version.
 	 *
-	 * @return array{sanitized:bool,mobile:bool}
+	 * @param bool $required Pass a failed probe on as an error, and do not settle
+	 *                       for one remembered from before.
+	 * @return array{sanitized:bool,mobile:bool}|WP_Error
 	 */
-	private function get_partner_phone_fields() {
+	private function get_partner_phone_fields( $required = false ) {
 		$cached = get_transient( 'erp7sync_partner_phone_fields' );
-		if ( is_array( $cached ) ) {
+		if ( is_array( $cached ) && ! ( $required && ! empty( $cached['unknown'] ) ) ) {
 			return $cached;
 		}
 
@@ -1927,7 +1947,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// A failed probe is remembered only briefly: a connection that is down
 			// for a minute must not cost phone matching for the next six hours, and
 			// must not cost one extra call per order either.
+			$fields['unknown'] = true;
 			set_transient( 'erp7sync_partner_phone_fields', $fields, 5 * MINUTE_IN_SECONDS );
+			if ( $required ) {
+				return is_wp_error( $known ) ? $known : new WP_Error( 'phone_lookup_failed', __( 'Odoo could not be asked for the customer\'s phone number.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
 			return $fields;
 		}
 
@@ -1950,10 +1974,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 *
 	 * @param array $conditions Odoo domain terms, ANDed.
 	 * @param array $fields     From get_partner_phone_fields().
-	 * @return array
+	 * @param bool  $required   Pass a failed lookup on as an error, rather than
+	 *                          answering "nobody".
+	 * @return array|WP_Error
 	 */
-	private function search_partner_phone_rows( $conditions, $fields ) {
-		$read = array( 'id', 'phone' );
+	private function search_partner_phone_rows( $conditions, $fields, $required = false ) {
+		$read = array( 'id', 'name', 'phone' );
 		if ( $fields['mobile'] ) {
 			$read[] = 'mobile';
 		}
@@ -1968,14 +1994,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				$conditions,
 				array(
 					'fields' => $read,
-					// Enough to tell one match from several, which is all this
-					// decides. A number on twenty contacts is ambiguous either way.
+					// Enough to tell one match from several, and to find a name
+					// among them.
 					'limit'  => 20,
 				),
 			)
 		);
 
 		if ( is_wp_error( $rows ) ) {
+			if ( $required ) {
+				return $rows;
+			}
 			// Matching on the phone is a fallback. A failure here means the order
 			// creates a contact, which is what used to happen every time.
 			$this->logger->warning( sprintf( erp7sync_log_text( 'Customer phone lookup failed, so the order will create a contact: %s' ), $rows->get_error_message() ), 'customer' );
@@ -1994,13 +2023,36 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * chain on every order.
 	 *
 	 * @param mixed $raw_phone The number the order carried.
-	 * @return int Odoo partner id, or 0 when there is no single answer.
+	 * @param bool  $required  The number is all there is to go by, so a lookup
+	 *                         that fails is an error. Read as "nobody", it would
+	 *                         create the customer again, and a number on two
+	 *                         contacts matches neither from then on.
+	 * @param string $name     Given only for an order with nothing but its
+	 *                         number: the customer's name, to tell apart
+	 *                         contacts sharing it. The same name on the same
+	 *                         number is not a guess, and without it a number
+	 *                         once on two contacts gained another with every
+	 *                         order. Of several with that name the oldest is
+	 *                         taken, so that every order lands on the same one.
+	 * @return int|WP_Error Odoo partner id, or 0 when there is no single answer.
 	 */
-	protected function find_partner_id_by_phone( $raw_phone ) {
-		$ids = $this->partner_ids_with_phone( $raw_phone );
+	protected function find_partner_id_by_phone( $raw_phone, $required = false, $name = '' ) {
+		$names = $this->partners_with_phone( $raw_phone, $required );
+		if ( is_wp_error( $names ) ) {
+			return $names;
+		}
 
+		$ids = array_keys( $names );
 		if ( 1 === count( $ids ) ) {
 			return $ids[0];
+		}
+
+		$wanted = $this->partner_name_key( $name );
+		if ( '' !== $wanted ) {
+			$same = array_keys( array_map( array( $this, 'partner_name_key' ), $names ), $wanted, true );
+			if ( ! empty( $same ) ) {
+				return min( $same );
+			}
 		}
 
 		if ( count( $ids ) > 1 ) {
@@ -2016,6 +2068,21 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * A name as a shop and Odoo would both write it: case and spacing aside.
+	 *
+	 * @param mixed $name Customer name.
+	 * @return string
+	 */
+	private function partner_name_key( $name ) {
+		$name = is_scalar( $name ) ? (string) $name : '';
+		if ( function_exists( 'normalizer_normalize' ) ) {
+			$name = (string) normalizer_normalize( $name );
+		}
+		$name = trim( (string) preg_replace( '/\s+/u', ' ', $name ) );
+		return function_exists( 'mb_strtolower' ) ? mb_strtolower( $name, 'UTF-8' ) : strtolower( $name );
+	}
+
+	/**
 	 * Every Odoo customer carrying this number.
 	 *
 	 * Separate from find_partner_id_by_phone() because two questions are asked
@@ -2024,17 +2091,21 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * already.
 	 *
 	 * @param mixed $raw_phone A number as a shop spells it.
-	 * @return int[] Odoo partner ids, customers only, in the companies this
-	 *               store's lookups may match, re-checked on digits.
+	 * @return array Odoo partner id => name, customers only, in the companies
+	 *               this store's lookups may match, re-checked on digits.
+	 *               WP_Error only when $required.
 	 */
-	private function partner_ids_with_phone( $raw_phone ) {
+	private function partners_with_phone( $raw_phone, $required = false ) {
 		$suffix = erp7sync_phone_suffix( $raw_phone );
 		if ( '' === $suffix ) {
 			return array();
 		}
 
-		$fields = $this->get_partner_phone_fields();
-		$rows   = array();
+		$fields = $this->get_partner_phone_fields( $required );
+		if ( is_wp_error( $fields ) ) {
+			return $fields;
+		}
+		$rows = array();
 
 		// The companies this store's lookups may match, as every other
 		// res.partner lookup here asks for it. Worked out once and added to
@@ -2069,8 +2140,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					),
 					$company
 				),
-				$fields
+				$fields,
+				$required
 			);
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
 		}
 
 		// Without it, the exact spellings are all that can be asked for.
@@ -2085,8 +2160,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						),
 						$company
 					),
-					$fields
+					$fields,
+					$required
 				);
+				if ( is_wp_error( $rows ) ) {
+					return $rows;
+				}
 				if ( empty( $rows ) && $fields['mobile'] ) {
 					$rows = $this->search_partner_phone_rows(
 						array_merge(
@@ -2096,8 +2175,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							),
 							$company
 						),
-						$fields
+						$fields,
+						$required
 					);
+					if ( is_wp_error( $rows ) ) {
+						return $rows;
+					}
 				}
 			}
 		}
@@ -2105,34 +2188,39 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// The sanitized search is a suffix match on a string, so it also accepts a
 		// longer number that happens to end the same way. Every row is re-checked
 		// on its digits alone before it counts.
-		$ids = array();
+		$names = array();
 		foreach ( $rows as $row ) {
 			if ( ! is_array( $row ) || empty( $row['id'] ) ) {
 				continue;
 			}
 			foreach ( array( 'phone', 'mobile', 'phone_sanitized' ) as $field ) {
 				if ( isset( $row[ $field ] ) && erp7sync_phone_suffix( $row[ $field ] ) === $suffix ) {
-					$ids[] = absint( $row['id'] );
+					$names[ absint( $row['id'] ) ] = $row['name'] ?? '';
 					break;
 				}
 			}
 		}
-		return array_values( array_unique( array_filter( $ids ) ) );
+		return $names;
 	}
 
 	/**
 	 * JSON-2: Create or update a single customer.
 	 *
-	 * @param array $customer_data Prepared data.
+	 * @param array $customer_data Prepared data. 'by_phone_only' marks an order
+	 *                             with no email, whose customer goes by the number.
 	 * @param bool  $skip_name_update If true, don't update name for existing customers (preserve Odoo name).
 	 * @return array|WP_Error
 	 */
 	protected function sync_single_customer_json2( $customer_data, $skip_name_update = false ) {
-		if ( empty( $customer_data['email'] ) ) {
+		$by_phone_only = ! empty( $customer_data['by_phone_only'] );
+		if ( ! $by_phone_only && empty( $customer_data['email'] ) ) {
 			return new WP_Error( 'missing_email', __( 'Customer email is required for Odoo sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
-		$email = $customer_data['email'];
+		// With no email the number stands in for it wherever a customer is named,
+		// in the log and as the name of one who gave none. It is never searched
+		// for, or written, as an email.
+		$email = $by_phone_only ? (string) $customer_data['phone'] : $customer_data['email'];
 		$conditions = array( array( 'email', '=', $email ) );
 
 		// Add company condition if multi-company enabled (OPMC pattern)
@@ -2149,8 +2237,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Answered already for the whole tick, when several customers go out
 		// together. Null means no batch ran — a single customer, or a batch
 		// call that failed — so ask for this one as before.
-		$existing_ids = null;
-		if ( is_array( $this->erp7sync_batch_partner_by_email ) ) {
+		$existing_ids = $by_phone_only ? array() : null;
+		if ( ! $by_phone_only && is_array( $this->erp7sync_batch_partner_by_email ) ) {
 			$erp7sync_hit = $this->erp7sync_batch_partner_by_email[ strtolower( trim( $email ) ) ] ?? false;
 			$existing_ids = ( $erp7sync_hit && ! empty( $erp7sync_hit['id'] ) ) ? array( (int) $erp7sync_hit['id'] ) : array();
 		}
@@ -2167,13 +2255,22 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// became five and none of them held the whole history.
 		//
 		// After email, never instead of it: a number is the weaker identifier, so
-		// it never overrides an address that matched. Only when the shop asked.
+		// it never overrides an address that matched. Only when the shop asked,
+		// or when the order has no email and the number is all there is.
 		$matched_by_phone = false;
 		if ( empty( $existing_ids )
 			&& ! empty( $customer_data['phone'] )
-			&& function_exists( 'erp7sync_customer_match_by_phone' )
-			&& erp7sync_customer_match_by_phone() ) {
-			$erp7sync_by_phone = $this->find_partner_id_by_phone( $customer_data['phone'] );
+			&& ( $by_phone_only || ( function_exists( 'erp7sync_customer_match_by_phone' ) && erp7sync_customer_match_by_phone() ) ) ) {
+			// A customer who gave no name is called by their number, below.
+			$erp7sync_name     = $by_phone_only ? trim( $customer_data['first_name'] . ' ' . $customer_data['last_name'] ) : '';
+			$erp7sync_by_phone = $this->find_partner_id_by_phone(
+				$customer_data['phone'],
+				$by_phone_only,
+				$by_phone_only && '' === $erp7sync_name ? $email : $erp7sync_name
+			);
+			if ( is_wp_error( $erp7sync_by_phone ) ) {
+				return $erp7sync_by_phone;
+			}
 			if ( $erp7sync_by_phone ) {
 				$existing_ids     = array( $erp7sync_by_phone );
 				$matched_by_phone = true;
@@ -2182,7 +2279,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				// which person an order belongs to on weaker evidence than an
 				// email address. That is the first thing support is asked about,
 				// so it has to be in the log a merchant actually sees.
-				$this->logger->activity( sprintf( erp7sync_log_text( 'Customer %s: matched Odoo contact %d by phone number, because the email address is in no contact.' ), $email, $erp7sync_by_phone ), 'customer' );
+				$this->logger->activity(
+					$by_phone_only
+						? sprintf( erp7sync_log_text( 'Customer %s: matched Odoo contact %d by phone number, because the order has no email address.' ), $email, $erp7sync_by_phone )
+						: sprintf( erp7sync_log_text( 'Customer %s: matched Odoo contact %d by phone number, because the email address is in no contact.' ), $email, $erp7sync_by_phone ),
+					'customer'
+				);
 			}
 		}
 
@@ -2213,7 +2315,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// them, which is the whole reason the number had to find them. Writing it
 		// over the address Odoo holds would lose the only one that does. On every
 		// other path the email is what matched, so it is written as before.
-		if ( ! $matched_by_phone ) {
+		if ( ! $matched_by_phone && ! $by_phone_only ) {
 			$vals['email'] = $email;
 		}
 
@@ -2238,7 +2340,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			&& '' !== $erp7sync_order_phone
 			&& function_exists( 'erp7sync_customer_match_by_phone' )
 			&& erp7sync_customer_match_by_phone() ) {
-			$erp7sync_holders = array_diff( $this->partner_ids_with_phone( $erp7sync_order_phone ), array( absint( $existing_ids[0] ) ) );
+			$erp7sync_holders = array_diff( array_keys( $this->partners_with_phone( $erp7sync_order_phone ) ), array( absint( $existing_ids[0] ) ) );
 			if ( ! empty( $erp7sync_holders ) ) {
 				$erp7sync_write_phone = false;
 				// Also activity(): a merchant who sees the number missing from the
@@ -2838,6 +2940,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				),
 			);
 
+			// An order with no email, in a store that exports those: its customer
+			// goes by the phone number.
+			if ( erp7sync_order_goes_by_phone( $order, $customer_email ) ) {
+				$customer_email                 = '';
+				$customer_data['email']         = '';
+				$customer_data['by_phone_only'] = true;
+			}
+
 			$erp7sync_b2b = $this->resolve_order_company_partner( $order, $customer_email, trim( $first_name . ' ' . $last_name ) );
 			if ( is_wp_error( $erp7sync_b2b ) ) {
 				return $erp7sync_b2b;
@@ -3080,56 +3190,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// this method computed — partner, dates, state and totals are derived
 		// from the order and a mapped field silently replacing one of them would
 		// corrupt the sale rather than annotate it.
-		if ( function_exists( 'erp7sync_get_field_map_for' ) ) {
-			$erp7sync_reserved = array_keys( $order_vals );
-			$erp7sync_custom   = array();
-
-			foreach ( erp7sync_get_field_map_for( 'order', 'export' ) as $erp7sync_row ) {
-				$erp7sync_odoo_field = (string) ( $erp7sync_row['odoo'] ?? '' );
-				if ( '' === $erp7sync_odoo_field || in_array( $erp7sync_odoo_field, $erp7sync_reserved, true ) ) {
-					continue;
-				}
-
-				$erp7sync_value = erp7sync_read_mapped_value(
-					'order',
-					$order->get_id(),
-					(string) ( $erp7sync_row['wc'] ?? '' ),
-					(string) ( $erp7sync_row['source'] ?? 'meta' )
-				);
-
-				// null means the store has nothing for this field. Sending it
-				// would blank whatever Odoo already holds.
-				if ( null === $erp7sync_value ) {
-					continue;
-				}
-				$erp7sync_custom[ $erp7sync_odoo_field ] = $erp7sync_value;
-			}
-
-			if ( ! empty( $erp7sync_custom ) ) {
-				$order_vals = array_merge( $order_vals, $erp7sync_custom );
-				$this->logger->info(
-					sprintf( erp7sync_log_text( 'Order %d: applying %d custom mapped field(s)' ), $order->get_id(), count( $erp7sync_custom ) ),
-					'api'
-				);
-			}
-		}
-
-		// Field mapping rules, the same engine products use. Applied after the
-		// older card's rows and under the same protection: a rule may annotate
-		// the sale, never replace a key this method derived from the order.
-		if ( function_exists( 'erp7sync_fm_export_fields' ) ) {
-			$erp7sync_fm_reserved = array_keys( $order_vals );
-			$erp7sync_fm_custom   = array_diff_key(
-				erp7sync_fm_export_fields( $order, 'sale.order', 'order' ),
-				array_flip( $erp7sync_fm_reserved )
+		$erp7sync_custom = erp7sync_order_mapped_fields( $order, array_keys( $order_vals ) );
+		if ( ! empty( $erp7sync_custom ) ) {
+			$order_vals = array_merge( $order_vals, $erp7sync_custom );
+			$this->logger->info(
+				sprintf( erp7sync_log_text( 'Order %d: applying %d mapped field(s)' ), $order->get_id(), count( $erp7sync_custom ) ),
+				'api'
 			);
-			if ( ! empty( $erp7sync_fm_custom ) ) {
-				$order_vals = array_merge( $order_vals, $erp7sync_fm_custom );
-				$this->logger->info(
-					sprintf( erp7sync_log_text( 'Order %d: applying %d mapped field(s)' ), $order->get_id(), count( $erp7sync_fm_custom ) ),
-					'api'
-				);
-			}
 		}
 
 		$order_line_values = array();
@@ -4896,6 +4963,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$meta_target      = $woo_variation_id ? $woo_variation_id : $woo_product_id;
 		if ( $meta_target > 0 ) {
 			update_post_meta( $meta_target, '_odoo_variation_id', $new_id );
+		} else {
+			// A line with no product of its own: on the line, or the next time
+			// this order is sent another product is made for it.
+			$item->update_meta_data( '_erp7sync_odoo_product_id', $new_id );
+			$item->save_meta_data();
 		}
 
 		// Also record the template id. Creating a product.product implicitly
@@ -4956,6 +5028,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$resolved = $this->resolve_variant_id_from_template( $odoo_template_id, $product, $woo_variation_id ? $woo_variation_id : $woo_product_id );
 			if ( $resolved ) {
 				return $resolved;
+			}
+		}
+
+		// A line with no product: the one made for it before (see
+		// create_missing_product_for_order_item()).
+		if ( ! $woo_product_id && ! $woo_variation_id ) {
+			$made_for_line = absint( $item->get_meta( '_erp7sync_odoo_product_id' ) );
+			if ( $made_for_line ) {
+				return $made_for_line;
 			}
 		}
 
