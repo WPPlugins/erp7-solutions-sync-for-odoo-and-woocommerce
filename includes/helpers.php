@@ -7745,6 +7745,50 @@ function erp7sync_inventory_sync_product_ids() {
 }
 
 /**
+ * Publish a product the import held back for want of a price, if it now has one.
+ *
+ * The import creates a new product as a draft when it has no price, and marks
+ * it with `_erp7sync_awaiting_price`. Every run that writes prices from Odoo
+ * calls this after setting the regular price, so the product goes live
+ * whichever run brings the price: the "Import Inventories/Prices" button and
+ * Odoo's callbacks, and the scheduled stock and price run. That last one used
+ * to write the price and stop, so a store's held products stayed drafts.
+ *
+ * Only products carrying the marker: a draft the shop made itself is left
+ * alone. The regular price, not get_price(): WooCommerce only derives the
+ * active price when the product is saved, so right after set_regular_price()
+ * get_price() still answers ''. Above zero, not merely set: Odoo answers 0.00
+ * for a product nobody has priced, and publishing on that put a free product
+ * on sale. The caller saves the product.
+ *
+ * @param WC_Product $product Product whose price was just written.
+ * @return bool Whether it was published.
+ */
+function erp7sync_publish_held_draft( $product ) {
+	if ( ! $product instanceof WC_Product || 'draft' !== $product->get_status() || 'yes' !== (string) $product->get_meta( '_erp7sync_awaiting_price' ) ) {
+		return false;
+	}
+	$erp7sync_now = $product->get_regular_price( 'edit' );
+	if ( '' === $erp7sync_now || null === $erp7sync_now || (float) $erp7sync_now <= 0 ) {
+		return false;
+	}
+	$product->set_status( 'publish' );
+	$product->delete_meta_data( '_erp7sync_awaiting_price' );
+	if ( class_exists( 'ERP7Sync_Logger' ) ) {
+		$erp7sync_log = new ERP7Sync_Logger();
+		$erp7sync_log->info(
+			sprintf(
+				'Product %1$d published: it now has a price (%2$s) from Odoo.',
+				$product->get_id(),
+				$erp7sync_now
+			),
+			'inventory'
+		);
+	}
+	return true;
+}
+
+/**
  * WooCommerce products already linked to an Odoo template, for images-only import.
  *
  * @return array<int, array{product_id:int, template_id:int}>

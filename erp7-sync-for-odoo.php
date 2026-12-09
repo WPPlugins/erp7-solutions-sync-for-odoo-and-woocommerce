@@ -3,7 +3,7 @@
  * Plugin Name: Odoo Integration for WooCommerce
  * Plugin URI: https://odooconnector.cloud
  * Description: Sync WooCommerce orders, products, and customers with Odoo ERP — including invoices, payments, and refunds — through the OdooConnector cloud service. Free monthly allowance included; subscribe for unlimited sync.
- * Version: 2.3.12
+ * Version: 2.3.13
  * Author: Smgom
  * Text Domain: erp7-solutions-sync-for-odoo-and-woocommerce
  * Domain Path: /languages
@@ -24,7 +24,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants.
-define( 'ERP7SYNC_VERSION', '2.3.12' );
+define( 'ERP7SYNC_VERSION', '2.3.13' );
 define( 'ERP7SYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'ERP7SYNC_PLUGIN_FILE', __FILE__ );
@@ -451,18 +451,14 @@ class ERP7Sync_Integration {
 				if ( class_exists( 'ERP7Sync_Cache_Manager' ) ) {
 					ERP7Sync_Cache_Manager::schedule_cache_refresh();
 				}
-				if ( class_exists( 'ERP7Sync_Product_Import' ) ) {
-					$this->product_importer = new ERP7Sync_Product_Import();
-				}
-				if ( class_exists( 'ERP7Sync_Realtime_Sync' ) ) {
-					$this->realtime_sync = new ERP7Sync_Realtime_Sync();
-				}
+				$this->init_background_workers();
 				if ( $this->api && $this->logger ) {
 					$this->init_sync_classes();
 				}
 			} elseif ( defined( 'DOING_CRON' ) && DOING_CRON && $this->api && $this->logger ) {
 				// Cron: sync classes always initialize; the middleware API itself
 				// enforces subscription status on each request.
+				$this->init_background_workers();
 				$this->init_sync_classes();
 			} elseif ( $this->api && $this->logger && ! $this->cron ) {
 				// Front-end / REST: full sync classes must load here too — the checkout
@@ -485,6 +481,28 @@ class ERP7Sync_Integration {
 			if ( $this->logger ) {
 				$this->logger->error( sprintf( erp7sync_log_text( 'ERP7 Sync: Error initializing classes: %s' ), $e->getMessage() ), 'bootstrap' );
 			}
+		}
+	}
+
+	/**
+	 * Create the background workers: the product import and the real-time sync.
+	 *
+	 * In admin, where they are started, and in cron, where their health check
+	 * runs. Each worker registers its health-check hook and interval when it is
+	 * created, and the health check is what finishes a batch whose first request
+	 * failed: a site behind a Basic-auth password, a host or security plugin that
+	 * blocks requests to the site itself, a timeout. Created in admin only, the
+	 * hook did nothing in cron, the batch never moved, and its run flag kept every
+	 * later stock, price and product sync from starting.
+	 *
+	 * @return void
+	 */
+	public function init_background_workers() {
+		if ( null === $this->product_importer && function_exists( 'erp7sync_ensure_class' ) && erp7sync_ensure_class( 'ERP7Sync_Product_Import' ) ) {
+			$this->product_importer = new ERP7Sync_Product_Import();
+		}
+		if ( null === $this->realtime_sync && function_exists( 'erp7sync_ensure_class' ) && erp7sync_ensure_class( 'ERP7Sync_Realtime_Sync' ) ) {
+			$this->realtime_sync = new ERP7Sync_Realtime_Sync();
 		}
 	}
 

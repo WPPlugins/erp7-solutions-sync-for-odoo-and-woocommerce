@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.12
+Stable tag: 2.3.13
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -215,6 +215,10 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 6. Odoo sync defaults: company, warehouse and price list — company, warehouse, price list, journals and tax, chosen from your own Odoo
 
 == Changelog ==
+
+= 2.3.13 =
+* Fixed - A new product the import holds as a draft until it has a price is now published by the scheduled stock and price sync. The import says it will publish such a product once Odoo gives it a price, but only the "Import Inventories/Prices" button and Odoo's price updates did; the scheduled run gave it the price, or did not find it at all if it had no SKU, and left it a draft. Products already stuck this way are published by the next scheduled run, as long as their price in Odoo is above 0. A draft you made yourself is left alone, as before. No connector update is needed
+* Fixed - One failed start of a stock, price or product sync no longer blocks every later one. Such a run hands its work to a background worker, which starts with a request from your site to itself. When that request fails - a site behind a Basic-auth password, a host or security plugin that blocks it, a timeout - a check that runs every five minutes is meant to pick the work up. That check did nothing, because the worker was only loaded on admin pages, so the run stayed "in progress" for good and every later sync was skipped with "real-time sync already running". The check now runs from the scheduled tasks, and finishes the work within a few minutes. A store stuck this way is freed by the first check after updating; nothing needs clearing by hand. No connector update is needed
 
 = 2.3.12 =
 * Fixed - The scheduled order export no longer sends orders it has already sent, on stores that use WooCommerce's older order storage. With High-Performance Order Storage off (WooCommerce -> Settings -> Advanced -> Features), WooCommerce ignores the kind of search the plugin used to leave those orders out, so every run took each order of the last 30 days for a new one and rewrote it in Odoo - hourly, on a store exporting every hour. Export Orders did the same. The searches now work with that storage on or off. Three other things were broken on these stores by the same cause and work now: importing orders from Odoo, which skipped every order; a credit note imported from Odoo, which could be refunded on the wrong order; and the shipping status check, which looked at shipped orders again. If order import is on, the next run brings in the Odoo orders it has been skipping: check the import date range on the Orders tab first. Stores with High-Performance Order Storage on are not affected. No connector update is needed
@@ -428,6 +432,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 * Fixed - Starting an image import on a large catalogue read the Odoo link back one product at a time — twenty thousand extra database queries inside a single admin request, long enough to be cut off before the run had queued anything
 
 == Upgrade Notice ==
+
+= 2.3.13 =
+Products held as drafts until they have a price are now published by the scheduled stock and price sync, and one failed start of a background sync no longer blocks every later sync. No connector update is needed.
 
 = 2.3.12 =
 Orders already in Odoo are no longer sent again and again, and arrive with the right time. If High-Performance Order Storage is off, order import brings in orders it was skipping: check its date range. New, off by default: orders without an email, and status changes to Odoo.

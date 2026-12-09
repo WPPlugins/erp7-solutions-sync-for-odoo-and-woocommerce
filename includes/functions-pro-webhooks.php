@@ -457,37 +457,10 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 			$product->set_sale_price( floatval( $odoo_data['sale_price'] ) );
 		}
 
-		// Publish a product the import held back for want of a price.
-		//
-		// The import creates a new product as a draft when it has no price,
-		// because price arrives here rather than there. This is where it
-		// arrives, so this is where the product goes live. Only products
-		// carrying that marker: a draft the shop made itself is left alone.
-		if ( 'draft' === $product->get_status() && 'yes' === (string) $product->get_meta( '_erp7sync_awaiting_price' ) ) {
-			// The regular price, not get_price(): WooCommerce only derives the
-			// active price when the product is saved, so immediately after
-			// set_regular_price() get_price() still answers ''. Reading it here
-			// left the product a draft for ever.
-			// Above zero, not merely set: Odoo answers 0.00 for a product nobody
-			// has priced, and publishing on that put a free product on sale.
-			// It stays a draft until a real price arrives.
-			$erp7sync_now = $product->get_regular_price( 'edit' );
-			if ( '' !== $erp7sync_now && null !== $erp7sync_now && (float) $erp7sync_now > 0 ) {
-				$product->set_status( 'publish' );
-				$product->delete_meta_data( '_erp7sync_awaiting_price' );
-				if ( class_exists( 'ERP7Sync_Logger' ) ) {
-					$erp7sync_log = new ERP7Sync_Logger();
-					$erp7sync_log->info(
-						sprintf(
-							'Product %1$d published: it now has a price (%2$s) from Odoo.',
-							$product->get_id(),
-							$erp7sync_now
-						),
-						'inventory'
-					);
-				}
-			}
-		}
+		// Publish a product the import held back for want of a price. The
+		// rule lives in erp7sync_publish_held_draft(), shared with the
+		// scheduled run's background worker.
+		erp7sync_publish_held_draft( $product );
 	}
 
 	// Same as the variation path above: skip the write when the payload matched

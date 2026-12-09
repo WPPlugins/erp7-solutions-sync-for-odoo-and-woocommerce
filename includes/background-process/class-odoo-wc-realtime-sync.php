@@ -448,6 +448,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 					$new_price = null;
 					$new_sale_price = null;
 					$has_sale_price = false;
+					$erp7sync_published = false;
 
 					// Update stock quantity only if stock sync is enabled.
 					if ( $update_stock && isset( $odoo_data['qty_available'] ) ) {
@@ -490,6 +491,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 						}
 
 						$needs_price_update = true;
+						$erp7sync_published = function_exists( 'erp7sync_publish_held_draft' ) && erp7sync_publish_held_draft( $product );
 					} elseif ( $update_price && ! isset( $odoo_data['list_price'] ) ) {
 						$this->add_log( $logs, sprintf( '  ⚠ Warning: list_price not found in Odoo data for product %d', $wc_product_id ), 'warning' );
 					} elseif ( ! $update_price ) {
@@ -564,6 +566,9 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 				}
 
 				// Log success with all updates in one message.
+				if ( ! empty( $erp7sync_published ) ) {
+					$update_messages[] = 'published: it now has a price';
+				}
 				if ( ! empty( $update_messages ) ) {
 					$this->add_log( $logs, sprintf( '  ✓ Inventory updated for product %d (%s)', $wc_product_id, implode( ', ', $update_messages ) ), 'info' );
 				} else {
@@ -922,7 +927,8 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 			WHERE pm.meta_key = '_odoo_product_id' 
 			AND pm.meta_value = %s 
 			AND p.post_type = 'product'
-			AND p.post_status = 'publish'
+			AND p.post_status IN ( 'publish', 'private', 'draft' )
+			ORDER BY FIELD( p.post_status, 'publish', 'private', 'draft' )
 			LIMIT 1",
 			$odoo_id
 		) );
