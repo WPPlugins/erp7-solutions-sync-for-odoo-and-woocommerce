@@ -1450,7 +1450,7 @@ class ERP7Sync_Settings {
 			<a class="erp7sync-billing-page__back" href="<?php echo esc_url( $plans ); ?>"><span aria-hidden="true">&larr;</span> <?php esc_html_e( 'Back to Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
 			<section class="erp7sync-billing-history erp7sync-billing-history--page erp7sync-plan-change" data-erp7sync-plan-change<?php echo '' === $pair['yearly'] ? ' data-erp7sync-unavailable' : ''; ?> aria-labelledby="erp7sync-plan-change-title">
 				<h2 id="erp7sync-plan-change-title" class="erp7sync-billing-page__title"><?php esc_html_e( 'Switch to yearly billing', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
-				<p class="erp7sync-billing-page__intro"><?php esc_html_e( 'Nothing changes about what syncs. You pay once a year instead of monthly, and the unused part of this month is credited.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<p class="erp7sync-billing-page__intro"><?php esc_html_e( 'Nothing changes about what syncs. You pay once a year instead of monthly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 				<div class="erp7sync-plan-change__body" aria-live="polite">
 					<?php if ( '' === $pair['yearly'] ) : ?>
 						<p class="erp7sync-card-on-file__note"><?php esc_html_e( 'Yearly billing isn’t available at the moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
@@ -1567,6 +1567,11 @@ class ERP7Sync_Settings {
 			/* translators: %d: number of free-trial days */
 			? sprintf( __( 'Start %d-day free trial', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $erp7sync_trial_days )
 			: __( 'Subscribe to OdooConnector service', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		// Beside "Pay with PayPal" the card button names its own way of paying,
+		// so the two read as a choice. A free trial keeps saying so.
+		$erp7sync_card_label = $erp7sync_trial_days > 0
+			? $erp7sync_subscribe_label
+			: __( 'Pay with Stripe', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 		$plan_price      = $erp7sync_from_row && isset( $subscription['price'] ) ? (float) $subscription['price'] : ( is_array( $plan ) ? (float) ( $plan['price'] ?? 0 ) : 0 );
 		$billing_period  = $erp7sync_from_row && ! empty( $subscription['billing_period'] ) ? $subscription['billing_period'] : ( is_array( $plan ) ? ( $plan['billing_period'] ?? 'month' ) : 'month' );
 
@@ -1905,6 +1910,43 @@ class ERP7Sync_Settings {
 				</div>
 			<?php endif; ?>
 			<?php
+			// A store paying by card can move the same plan to PayPal. PayPal's
+			// first charge falls when the card's paid period ends, and the card
+			// subscription is ended only once PayPal has been approved.
+			$erp7sync_paypal_move = ( ! $is_canceled && ! $is_terminated && current_user_can( 'manage_options' ) )
+				? erp7sync_paypal_move_slug( $subscription, $plans )
+				: '';
+			if ( '' !== $erp7sync_paypal_move ) :
+				?>
+				<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="erp7sync-yearly-offer erp7sync-paypal-move">
+					<span class="dashicons dashicons-money-alt" aria-hidden="true"></span>
+					<span class="erp7sync-yearly-offer__text"><?php esc_html_e( 'Rather pay with PayPal? Your plan stays the same, and PayPal’s first charge is when your current period ends.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					<input type="hidden" name="action" value="subscribe" />
+					<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $erp7sync_paypal_move ); ?>" />
+					<input type="hidden" name="gateway" value="paypal" />
+					<?php wp_nonce_field( 'odoo_subscribe_' . $erp7sync_paypal_move, 'odoo_subscribe_nonce' ); ?>
+					<button type="submit" class="erp7sync-yearly-offer__link erp7sync-paypal-move__button"><?php esc_html_e( 'Switch to PayPal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+				</form>
+			<?php endif; ?>
+			<?php
+			// And a store paying with PayPal can move back to card. The card is
+			// first charged when the PayPal period ends; the connector cancels
+			// PayPal once the card checkout is finished.
+			$erp7sync_card_move = ( ! $is_canceled && ! $is_terminated && current_user_can( 'manage_options' ) )
+				? erp7sync_card_move_slug( $subscription, $plans )
+				: '';
+			if ( '' !== $erp7sync_card_move ) :
+				?>
+				<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="erp7sync-yearly-offer erp7sync-paypal-move">
+					<span class="dashicons dashicons-id-alt" aria-hidden="true"></span>
+					<span class="erp7sync-yearly-offer__text"><?php esc_html_e( 'Rather pay by card? Your plan stays the same, and the card’s first charge is when your PayPal period ends.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					<input type="hidden" name="action" value="subscribe" />
+					<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $erp7sync_card_move ); ?>" />
+					<?php wp_nonce_field( 'odoo_subscribe_' . $erp7sync_card_move, 'odoo_subscribe_nonce' ); ?>
+					<button type="submit" class="erp7sync-yearly-offer__link erp7sync-paypal-move__button"><?php esc_html_e( 'Switch to card', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+				</form>
+			<?php endif; ?>
+			<?php
 			// Back from Stripe's card page: one notice, for this admin, once.
 			$erp7sync_card_notice = current_user_can( 'manage_options' ) ? get_transient( 'erp7sync_card_notice_' . get_current_user_id() ) : false;
 			if ( is_array( $erp7sync_card_notice ) && ! empty( $erp7sync_card_notice['message'] ) ) :
@@ -1944,7 +1986,7 @@ class ERP7Sync_Settings {
 				<?php elseif ( $is_terminated ) : ?>
 					<p class="erp7sync-pricing-card__hint"><?php esc_html_e( 'This service subscription was ended by the OdooConnector service and can no longer be reactivated. Subscribe again to continue using the paid service.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
 					<?php if ( is_array( $plan ) && '' !== $plan_slug ) : ?>
-						<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label ); ?>
+						<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label, $erp7sync_card_label ); ?>
 						<?php $this->render_trust_signals(); ?>
 					<?php elseif ( '' !== $erp7sync_no_plan ) : ?>
 						<?php
@@ -1956,13 +1998,35 @@ class ERP7Sync_Settings {
 					<?php endif; ?>
 				<?php elseif ( $has_active_subscription && $is_canceled ) : ?>
 					<p class="erp7sync-pricing-card__hint"><?php esc_html_e( 'Service subscription canceled; access continues until the prepaid term ends.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
-					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form">
-						<?php wp_nonce_field( 'odoo_reactivate_subscription', 'odoo_reactivate_subscription_nonce' ); ?>
-						<input type="hidden" name="action" value="reactivate_subscription" />
-						<button type="submit" class="button button-primary erp7sync-plan-cta"><?php esc_html_e( 'Resubscribe — keep my plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
-					</form>
+					<?php
+					// PayPal cannot reopen a cancelled subscription, so a PayPal store
+					// starts a new one for the same plan, by PayPal or by card. Either
+					// starts when the paid period ends.
+					$erp7sync_resub_slug = erp7sync_paypal_resubscribe_slug( $subscription, $plans );
+					if ( '' !== $erp7sync_resub_slug ) :
+						$erp7sync_resub_paypal = in_array( 'paypal', erp7sync_plan_gateways( $plans[ $erp7sync_resub_slug ] ), true );
+						?>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form">
+							<?php wp_nonce_field( 'odoo_subscribe_' . $erp7sync_resub_slug, 'odoo_subscribe_nonce' ); ?>
+							<input type="hidden" name="action" value="subscribe" />
+							<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $erp7sync_resub_slug ); ?>" />
+							<?php if ( $erp7sync_resub_paypal ) : ?>
+								<button type="submit" name="gateway" value="paypal" class="button button-primary erp7sync-plan-cta"><?php esc_html_e( 'Resubscribe with PayPal — keep my plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+								<button type="submit" class="button erp7sync-plan-cta erp7sync-plan-cta--paypal"><?php esc_html_e( 'Resubscribe by card instead', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+							<?php else : ?>
+								<button type="submit" class="button button-primary erp7sync-plan-cta"><?php esc_html_e( 'Resubscribe by card — keep my plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+							<?php endif; ?>
+						</form>
+						<p class="erp7sync-pricing-card__hint"><?php esc_html_e( 'Nothing is charged until your paid period ends.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					<?php else : ?>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form">
+							<?php wp_nonce_field( 'odoo_reactivate_subscription', 'odoo_reactivate_subscription_nonce' ); ?>
+							<input type="hidden" name="action" value="reactivate_subscription" />
+							<button type="submit" class="button button-primary erp7sync-plan-cta"><?php esc_html_e( 'Resubscribe — keep my plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+						</form>
+					<?php endif; ?>
 				<?php elseif ( is_array( $plan ) && '' !== $plan_slug ) : ?>
-					<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label ); ?>
+					<?php $this->render_subscribe_forms( $erp7sync_periods, $erp7sync_subscribe_label, $erp7sync_card_label ); ?>
 					<?php $this->render_trust_signals(); ?>
 				<?php elseif ( '' !== $erp7sync_no_plan ) : ?>
 					<?php $this->render_no_plan_alert( $erp7sync_no_plan, $erp7sync_retry_plans_url ); ?>
@@ -2115,20 +2179,33 @@ class ERP7Sync_Settings {
 	 * the plan that is bought.
 	 *
 	 * @param array  $periods 'month' / 'year' => plan slug.
-	 * @param string $label   Button text.
+	 * @param string $label      Button text.
+	 * @param string $card_label Card button text when a PayPal button sits beside it.
 	 */
-	private function render_subscribe_forms( $periods, $label ) {
+	private function render_subscribe_forms( $periods, $label, $card_label = '' ) {
+		$erp7sync_all_plans = function_exists( 'erp7sync_get_connector_pricing_plans' ) ? erp7sync_get_connector_pricing_plans() : array();
 		foreach ( (array) $periods as $period => $slug ) {
 			if ( '' === (string) $slug ) {
 				continue;
 			}
 			$switched = count( $periods ) > 1;
+			// A second button when the connector offers PayPal for this plan.
+			// It submits the same form, so the plan and nonce are the same ones.
+			$erp7sync_offers_paypal = in_array( 'paypal', erp7sync_plan_gateways( isset( $erp7sync_all_plans[ $slug ] ) ? $erp7sync_all_plans[ $slug ] : array() ), true );
 			?>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="odoo-plan-form"<?php echo $switched ? ' data-erp7sync-period="' . esc_attr( $period ) . '"' : ''; ?><?php echo $switched && 'year' === $period ? ' hidden' : ''; ?>>
 				<input type="hidden" name="action" value="subscribe" />
 				<input type="hidden" name="plan_slug" value="<?php echo esc_attr( $slug ); ?>" />
 				<?php wp_nonce_field( 'odoo_subscribe_' . $slug, 'odoo_subscribe_nonce' ); ?>
-				<button type="submit" class="button button-primary erp7sync-plan-cta"><?php echo esc_html( $label ); ?></button>
+				<?php if ( $erp7sync_offers_paypal && '' !== $card_label ) : ?>
+					<?php // Stripe's checkout offers the wallets too, which "Stripe" alone does not tell a merchant. ?>
+					<button type="submit" class="button button-primary erp7sync-plan-cta erp7sync-plan-cta--stripe"><span class="erp7sync-plan-cta__label"><?php echo esc_html( $card_label ); ?></span><span class="erp7sync-plan-cta__methods"><?php esc_html_e( 'Card, Apple Pay or Google Pay', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span></button>
+				<?php else : ?>
+					<button type="submit" class="button button-primary erp7sync-plan-cta"><?php echo esc_html( $label ); ?></button>
+				<?php endif; ?>
+				<?php if ( $erp7sync_offers_paypal ) : ?>
+					<button type="submit" name="gateway" value="paypal" class="button erp7sync-plan-cta erp7sync-plan-cta--paypal"><?php esc_html_e( 'Pay with PayPal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+				<?php endif; ?>
 			</form>
 			<?php
 		}
@@ -2140,6 +2217,16 @@ class ERP7Sync_Settings {
 	 * so this panel states exactly that — the single biggest hesitation
 	 * before entering card details.
 	 */
+	private function any_plan_offers_paypal() {
+		$plans = function_exists( 'erp7sync_get_connector_pricing_plans' ) ? erp7sync_get_connector_pricing_plans() : array();
+		foreach ( (array) $plans as $plan ) {
+			if ( in_array( 'paypal', erp7sync_plan_gateways( $plan ), true ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private function render_trust_signals() {
 		?>
 		<div class="erp7sync-trust">
@@ -2152,6 +2239,9 @@ class ERP7Sync_Settings {
 				<li><?php esc_html_e( 'PCI-DSS compliant processing · 256-bit TLS encryption.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
 				<li><?php esc_html_e( 'Cancel anytime from this page — access continues to the end of the paid period. No long-term contract.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
 				<li><?php esc_html_e( 'Promo codes are accepted at checkout.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+				<?php if ( $this->any_plan_offers_paypal() ) : ?>
+					<li><?php esc_html_e( 'Prefer PayPal? Pay with PayPal instead: you approve the subscription on PayPal’s own site. Promo codes apply to card payments only.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></li>
+				<?php endif; ?>
 			</ul>
 		</div>
 		<?php
@@ -3705,6 +3795,13 @@ class ERP7Sync_Settings {
 			),
 			'order_default_warehouse' => array(
 				'key' => 'erp7sync_order_default_warehouse',
+				'default' => '',
+			),
+			// The warehouse new orders ship from. A new key rather than
+			// order_default_warehouse: that one was hidden while nothing read it,
+			// so a store may hold a value it never meant to apply.
+			'order_ship_warehouse' => array(
+				'key' => 'erp7sync_order_ship_warehouse',
 				'default' => '',
 			),
 			'order_sales_team' => array(
@@ -7416,6 +7513,7 @@ class ERP7Sync_Settings {
 					'order_map_customer_by_tag' => isset( $_POST['erp7sync_order_map_customer_by_tag'] ) ? 'yes' : 'no',
 					'order_tag_customer_mappings' => isset( $_POST['erp7sync_order_tag_customer_mappings'] ) && is_array( $_POST['erp7sync_order_tag_customer_mappings'] ) ? $this->sanitize_tag_customer_mappings( wp_unslash( $_POST['erp7sync_order_tag_customer_mappings'] ) ) : array(), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized via sanitize_tag_customer_mappings().
 					'order_sales_team' => sanitize_text_field( wp_unslash( $_POST['erp7sync_order_sales_team'] ?? '' ) ),
+					'order_ship_warehouse' => (string) absint( wp_unslash( $_POST['erp7sync_order_ship_warehouse'] ?? 0 ) ) === '0' ? '' : (string) absint( wp_unslash( $_POST['erp7sync_order_ship_warehouse'] ?? 0 ) ),
 					'order_shipping_carrier_map' => erp7sync_sanitize_shipping_carrier_map( isset( $_POST['erp7sync_order_shipping_carrier_map'] ) ? wp_unslash( $_POST['erp7sync_order_shipping_carrier_map'] ) : array() ), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized by erp7sync_sanitize_shipping_carrier_map().
 
 					'order_tracking_sync' => isset( $_POST['erp7sync_order_tracking_sync'] ) ? 'yes' : 'no',
@@ -7661,6 +7759,7 @@ class ERP7Sync_Settings {
 		}
 		$order_default_warehouse = $unified_settings['order_default_warehouse'] ?? '';
 		$order_sales_team = $unified_settings['order_sales_team'] ?? '';
+		$order_ship_warehouse = (string) ( $unified_settings['order_ship_warehouse'] ?? '' );
 		$order_tracking_sync      = 'yes' === ( $unified_settings['order_tracking_sync'] ?? 'no' );
 		$order_tracking_source    = $unified_settings['order_tracking_source'] ?? 'auto';
 		$order_tracking_meta_keys = $unified_settings['order_tracking_meta_keys'] ?? '';
@@ -8682,6 +8781,27 @@ class ERP7Sync_Settings {
 						</td>
 					</tr>
 					<?php endif; ?>
+					<tr>
+						<th scope="row">
+							<label for="erp7sync_order_ship_warehouse"><?php esc_html_e( 'Warehouse that ships orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+						</th>
+						<td>
+							<select id="erp7sync_order_ship_warehouse" name="erp7sync_order_ship_warehouse" class="regular-text">
+								<option value=""><?php esc_html_e( 'Let Odoo choose', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+								<?php foreach ( $warehouse_options as $warehouse_id => $label ) : ?>
+									<option value="<?php echo esc_attr( $warehouse_id ); ?>" <?php selected( $order_ship_warehouse, (string) $warehouse_id ); ?>>
+										<?php echo esc_html( $label ); ?>
+									</option>
+								<?php endforeach; ?>
+								<?php if ( '' !== $order_ship_warehouse && ! isset( $warehouse_options[ (int) $order_ship_warehouse ] ) ) : ?>
+									<option value="<?php echo esc_attr( $order_ship_warehouse ); ?>" selected>
+										<?php echo esc_html( sprintf( /* translators: %s: previously saved warehouse id */ __( '%s (not found in Odoo)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $order_ship_warehouse ) ); ?>
+									</option>
+								<?php endif; ?>
+							</select>
+							<p class="description"><?php esc_html_e( 'The Odoo warehouse new orders are delivered from. Leave it on "Let Odoo choose" to keep Odoo\'s own choice: the salesperson\'s default warehouse, or else the company\'s first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+						</td>
+					</tr>
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_order_sales_team"><?php esc_html_e( 'Sales Team Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>

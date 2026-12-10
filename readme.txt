@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.13
+Stable tag: 2.3.14
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -108,8 +108,11 @@ runs, when an order reaches a status you chose to export, and when Odoo pushes
 a stock change to your store. The account screens also ask the service for your
 plan and usage figures.
 
-If you take a paid plan, the service passes the payment to Stripe. Card details
-are entered on Stripe's own pages; this plugin never receives or sends them.
+If you take a paid plan, the service passes the payment to Stripe, or to PayPal
+when you choose to pay with PayPal. Card details and PayPal sign-in are entered
+on Stripe's or PayPal's own pages; this plugin never receives or sends them.
+PayPal's terms: https://www.paypal.com/legalhub/useragreement-full and privacy
+policy: https://www.paypal.com/legalhub/privacy-full
 
 Terms: https://odooconnector.cloud/terms
 Privacy policy: https://odooconnector.cloud/privacy
@@ -215,6 +218,15 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 6. Odoo sync defaults: company, warehouse and price list — company, warehouse, price list, journals and tax, chosen from your own Odoo
 
 == Changelog ==
+
+= 2.3.14 =
+* Added - Pay with PayPal. The Plans tab offered card payment only, through Stripe, and some cards and countries cannot pay that way. When the OdooConnector service offers PayPal for a plan, the card button reads "Pay with Stripe", with "Card, Apple Pay or Google Pay" under its name, and a "Pay with PayPal" button appears under it; PayPal takes you to PayPal to approve the subscription and brings you back to the Plans tab. A free trial works the same way. Paying by card is unchanged and stays the default. A store already paying by card can move to PayPal: its card subscription keeps running until PayPal is approved, and PayPal's first charge falls when the card's paid period ends, so nothing is paid twice; if the PayPal approval is abandoned, the card subscription carries on. A store already paying by card is offered "Switch to PayPal" on the Plans tab. With PayPal, the payment method box says PayPal and its "Manage in PayPal" button opens PayPal's automatic payments page, switching to yearly is approved on PayPal and starts at the next renewal, and a cancelled PayPal subscription is resumed with "Resubscribe with PayPal" or "Resubscribe by card instead", without a charge until the paid period ends. A store paying with PayPal is offered "Switch to card" the same way: the card is first charged when the PayPal period ends, and PayPal is cancelled once the card is saved; if the card page is abandoned, PayPal carries on. Promo codes apply to card payments only. Needs the matching connector update; with an older connector no PayPal button is shown
+* Fixed - A refund that includes shipping now credits the shipping in Odoo too. Only the refunded products were sent, so a full refund of an order with shipping became a credit note short by the shipping and its tax: MXN 6,762.80 refunded in WooCommerce, 6,438.00 credited in Odoo. Refunded shipping and fees are now sent, and land on the credit note with the tax of the invoice's shipping or fee line. Refunds already credited are not changed; to correct one, add the shipping to its credit note in Odoo by hand. Needs the matching connector update; with an older connector the shipping is credited without its tax
+* Fixed - A customer who orders again with the same billing and shipping details no longer gets a new invoice and delivery contact in Odoo with every order. The plugin looked for a contact equal to the order's address on every field, exactly as Odoo stores it, and an empty second address line, a capital letter changed in Odoo or an address Odoo reformatted on save made it miss, so it added another pair each time. Contacts are now compared ignoring case, spacing and empty fields, and the contact made for an address is remembered, so the same address finds the same contact. A different address still gets a contact of its own, so earlier orders keep the address they were sent to. Contacts already duplicated stay in Odoo; merge them there (Contacts, select them, Action, Merge) if you want them gone. No connector update is needed
+* Added - "Warehouse that ships orders" under Orders: the Odoo warehouse new orders are delivered from. Odoo used to pick it itself (the salesperson's default warehouse, or the company's first), which a store with several warehouses, or one moved to an Odoo branch company, could not change. Left on "Let Odoo choose", nothing changes. The older, hidden "Default Warehouse to Sync Order Delivery" is still not applied. Orders exported by the scheduled export need the matching connector update; with an older connector Odoo keeps choosing for those.
+* Fixed - Exporting a product Odoo already has no longer tries to move it into the store's company. On a store held to one Odoo company, every export of a linked product sent that company along, so a product shared between companies (no company set) was moved into the store's, and one with stock moves in another company could not be exported at all: Odoo refused with "This product's company cannot be changed…", and prices and variants were not updated. A new product is still created in the store's company. No connector update is needed.
+* Fixed - Exporting a variable product Odoo already has no longer tries to move its variants into the store's company either. The fix above covered the product but not its variants: on a store held to one Odoo company, each variant was still sent with that company, and a product shared between companies with stock moves in another one failed on every variant with "This product's company cannot be changed…", so variant prices and SKUs were not updated. A variant now keeps the company of its product. An export whose variants Odoo refuses is now also reported as failed, with Odoo's reason, and the product is sent again by the next export; before, it counted as exported and the next export skipped it as "unchanged since last sync", so it was never retried. A product whose variants were refused before this update still counts as exported, so the export goes on skipping it until something in it changes: change and save it once to have it sent again. No connector update is needed.
+* Fixed - A logged-in customer whose account name differs from the name on the order's billing address no longer gets two invoice contacts with the same address in Odoo on their first order. The order export made one named after the account while syncing the customer, then one of its own named as the order was billed, and later orders kept using both. It now makes only the order's own contact, named as billed. The Customers export and a customer saving their address still keep the customer's own invoice and delivery contacts as before. Contacts already duplicated stay in Odoo; merge them there if you want them gone. Orders exported in the background by the service were not affected. No connector update is needed
 
 = 2.3.13 =
 * Fixed - A new product the import holds as a draft until it has a price is now published by the scheduled stock and price sync. The import says it will publish such a product once Odoo gives it a price, but only the "Import Inventories/Prices" button and Odoo's price updates did; the scheduled run gave it the price, or did not find it at all if it had no SKU, and left it a draft. Products already stuck this way are published by the next scheduled run, as long as their price in Odoo is above 0. A draft you made yourself is left alone, as before. No connector update is needed
@@ -432,6 +444,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 * Fixed - Starting an image import on a large catalogue read the Odoo link back one product at a time — twenty thousand extra database queries inside a single admin request, long enough to be cut off before the run had queued anything
 
 == Upgrade Notice ==
+
+= 2.3.14 =
+Pay for your plan with PayPal as well as by card. Refunds credit the shipping, returning customers keep their Odoo contacts, orders can ship from a chosen warehouse, and exports no longer change a product's company. PayPal, shipping refunds and the warehouse need the matching connector update.
 
 = 2.3.13 =
 Products held as drafts until they have a price are now published by the scheduled stock and price sync, and one failed start of a background sync no longer blocks every later sync. No connector update is needed.

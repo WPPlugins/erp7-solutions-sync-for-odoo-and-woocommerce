@@ -307,6 +307,11 @@ function erp7sync_get_connector_pricing_plans( $force = false ) {
 			// connector too old to send it leaves every plan unmarked, which is
 			// the same as a store that is subscribed to nothing.
 			'current'          => ! empty( $item['current'] ),
+			// How it can be paid for. An older connector sends nothing, which
+			// means card only, as it always was.
+			'gateways'         => ( isset( $item['gateways'] ) && is_array( $item['gateways'] ) )
+				? array_values( array_intersect( array( 'stripe', 'paypal' ), array_map( 'sanitize_key', array_map( 'strval', $item['gateways'] ) ) ) )
+				: array( 'stripe' ),
 		);
 	}
 

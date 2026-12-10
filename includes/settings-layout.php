@@ -175,6 +175,7 @@ function erp7sync_settings_layout() {
 		'erp7sync_order_map_to_single_customer'           => __( 'Map Orders to Single Odoo Customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_single_customer_type'             => __( 'Which orders to map to that customer', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_single_customer_email'            => __( 'Odoo Customer Email', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_order_ship_warehouse'                   => __( 'Warehouse that ships orders', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_sales_team'                       => __( 'Sales Team Mapping', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_shipping_carrier_map'             => __( 'Shipping carriers', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_order_tracking_sync'                    => __( 'Send shipment tracking to Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),

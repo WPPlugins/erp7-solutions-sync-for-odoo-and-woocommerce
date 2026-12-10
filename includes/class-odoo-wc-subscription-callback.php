@@ -49,6 +49,11 @@ class ERP7Sync_Subscription_Callback {
 			erp7sync_mark_subscription_recheck( 3 * MINUTE_IN_SECONDS );
 		}
 		delete_transient( 'erp7sync_subscription_' . md5( $domain ) );
+		// How the store pays and what it has paid change with a checkout too, a
+		// move from card to PayPal most of all; kept, they showed the old card.
+		delete_transient( 'erp7sync_payment_method' );
+		delete_transient( 'erp7sync_billing_history' );
+		delete_transient( 'erp7sync_billing_history_100' );
 		delete_transient( 'erp7sync_middleware_circuit_open' );
 		delete_transient( 'erp7sync_middleware_failures' );
 		if ( class_exists( 'ERP7Sync_SaaS_Validator' ) ) {
@@ -93,6 +98,10 @@ class ERP7Sync_Subscription_Callback {
 				break;
 			}
 		}
+		// The connector marks the return from approving a plan change (PayPal's
+		// switch to yearly) with switched=yes. The store was already paying, so
+		// it is told what changed rather than celebrated as a new subscriber.
+		$erp7sync_plan_change = isset( $_GET['switched'] ) && 'yes' === sanitize_text_field( wp_unslash( $_GET['switched'] ) );
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 		if ( empty( $hint_id ) ) {
 			return;
@@ -136,7 +145,9 @@ class ERP7Sync_Subscription_Callback {
 			set_transient( 'erp7sync_subscription_callback_notice_type', 'info', MINUTE_IN_SECONDS );
 			// Payment completed — celebrate on the next page load (the clean
 			// redirect strips query params, so a transient carries the outcome).
-			set_transient( 'erp7sync_checkout_outcome_' . get_current_user_id(), 'success', 2 * MINUTE_IN_SECONDS );
+			if ( ! $erp7sync_plan_change ) {
+				set_transient( 'erp7sync_checkout_outcome_' . get_current_user_id(), 'success', 2 * MINUTE_IN_SECONDS );
+			}
 			// Drop every cached "this store is free" verdict, otherwise the banners
 			// and the Plans tab keep rendering the pre-checkout state until the
 			// transients expire. Also clear the circuit breaker so the retries below
@@ -190,6 +201,28 @@ class ERP7Sync_Subscription_Callback {
 		// cache TTLs expire).
 		$this->clear_subscription_state_caches( $domain, $user_id );
 
+		$this->record_return_outcome( $status, $erp7sync_plan_change, $contract_id_from_response, $response );
+		wp_safe_redirect( $redirect_to );
+		exit;
+	}
+
+	/**
+	 * What the store is told on the page it lands on after the checkout return.
+	 *
+	 * @param string $status      Subscription status from the connector.
+	 * @param bool   $plan_change Whether this was the approval of a plan change.
+	 * @param string $contract_id Subscription id.
+	 * @param array  $response    Normalized subscription data from the connector.
+	 * @return void
+	 */
+	private function record_return_outcome( $status, $plan_change, $contract_id, $response ) {
+		if ( $plan_change ) {
+			// PayPal starts the new price at the next renewal; nothing is unlocked
+			// and no activation email is due.
+			set_transient( 'erp7sync_subscription_callback_notice', __( 'Plan change approved — your new plan starts at your next renewal. Until then nothing changes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), MINUTE_IN_SECONDS );
+			set_transient( 'erp7sync_subscription_callback_notice_type', 'success', MINUTE_IN_SECONDS );
+			return;
+		}
 		if ( 'active' === $status ) {
 			set_transient(
 				'erp7sync_subscription_callback_notice',
@@ -197,15 +230,13 @@ class ERP7Sync_Subscription_Callback {
 				MINUTE_IN_SECONDS
 			);
 			set_transient( 'erp7sync_subscription_callback_notice_type', 'success', MINUTE_IN_SECONDS );
-			$this->maybe_send_activation_email( $contract_id_from_response, $response );
+			$this->maybe_send_activation_email( $contract_id, $response );
 		} else {
 			set_transient( 'erp7sync_subscription_callback_notice', __( 'Payment received. Your subscription is being finalized.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), MINUTE_IN_SECONDS );
 			set_transient( 'erp7sync_subscription_callback_notice_type', 'info', MINUTE_IN_SECONDS );
 		}
 		// Payment completed — celebration modal on the next page load.
 		set_transient( 'erp7sync_checkout_outcome_' . get_current_user_id(), 'success', 2 * MINUTE_IN_SECONDS );
-		wp_safe_redirect( $redirect_to );
-		exit;
 	}
 
 	/**

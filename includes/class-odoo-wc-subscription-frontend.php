@@ -52,16 +52,18 @@ class ERP7Sync_Subscription_Frontend {
 			? (string) $result['data']['url']
 			: '';
 
-		// Only ever to Stripe's own checkout host: this is where a card is typed.
-		if ( '' === $url || 'checkout.stripe.com' !== wp_parse_url( $url, PHP_URL_HOST ) || 'https' !== wp_parse_url( $url, PHP_URL_SCHEME ) ) {
+		// Only ever to Stripe's own checkout host, where a card is typed, or to
+		// PayPal's own site for a store that pays with PayPal.
+		if ( ! erp7sync_is_billing_redirect_host( $url ) ) {
 			$this->set_card_notice( 'error', __( 'We couldn’t open the card page. Try again in a moment, or contact support if it keeps happening.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			wp_safe_redirect( $plans );
 			exit;
 		}
+		$erp7sync_card_host = (string) wp_parse_url( $url, PHP_URL_HOST );
 		add_filter(
 			'allowed_redirect_hosts',
-			static function ( $hosts ) {
-				$hosts[] = 'checkout.stripe.com';
+			static function ( $hosts ) use ( $erp7sync_card_host ) {
+				$hosts[] = $erp7sync_card_host;
 				return $hosts;
 			}
 		);
@@ -147,8 +149,29 @@ class ERP7Sync_Subscription_Frontend {
 			exit;
 		}
 
-		$result = erp7sync_connector_request( 'POST', 'billing/change-plan', array( 'plan_slug' => $pair['yearly'] ), 45 );
+		// A PayPal subscription changes plan once the buyer approves it on
+		// PayPal, which then sends them back here; the token lets the return in,
+		// as for a checkout. A Stripe one ignores the return URL.
+		$return_url = add_query_arg( 'erp7sync_cb', $this->subscription_manager->get_return_token(), $plans );
+		$result     = erp7sync_connector_request( 'POST', 'billing/change-plan', array( 'plan_slug' => $pair['yearly'], 'return_url' => $return_url ), 45 );
 		erp7sync_clear_subscription_caches( get_current_user_id() );
+
+		$approve = ( ! is_wp_error( $result ) && 200 === $result['code'] && is_array( $result['data'] ) && ! empty( $result['data']['confirmation_url'] ) )
+			? (string) $result['data']['confirmation_url']
+			: '';
+		if ( '' !== $approve && erp7sync_is_billing_redirect_host( $approve ) ) {
+			$erp7sync_approve_host = (string) wp_parse_url( $approve, PHP_URL_HOST );
+			add_filter(
+				'allowed_redirect_hosts',
+				static function ( $hosts ) use ( $erp7sync_approve_host ) {
+					$hosts[] = $erp7sync_approve_host;
+					return $hosts;
+				}
+			);
+			$this->set_card_notice( 'info', __( 'Your yearly plan starts at your next renewal, once PayPal confirms it.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			wp_safe_redirect( $approve );
+			exit;
+		}
 
 		if ( is_wp_error( $result ) ) {
 			$this->set_card_notice( 'error', __( 'We couldn’t reach the billing service, so nothing was changed. Try again in a moment.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -290,6 +313,11 @@ class ERP7Sync_Subscription_Frontend {
 			wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( __( 'Invalid plan selected.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
 			exit;
 		}
+		// PayPal when that button was pressed and the plan offers it; card otherwise.
+		$gateway = isset( $_POST['gateway'] ) ? erp7sync_requested_gateway( wp_unslash( $_POST['gateway'] ) ) : '';
+		if ( 'paypal' === $gateway && ! in_array( 'paypal', erp7sync_plan_gateways( $plan ), true ) ) {
+			$gateway = '';
+		}
 		$user_id = get_current_user_id();
 		// Ask the connector, never the local mirror. This gate decides whether the
 		// admin is allowed to pay at all, so it must not run on a cached or stale
@@ -316,8 +344,14 @@ class ERP7Sync_Subscription_Frontend {
 			// A genuinely active subscription still blocks, so nobody buys twice,
 			// and the connector cancels any existing row before creating the new
 			// one either way.
-			$erp7sync_is_real_sub = 0 === strpos( (string) $existing_contract_id, 'sub_' );
-			if ( 'active' === $existing_status && $erp7sync_is_real_sub && $existing_plan === $plan_name ) {
+			$erp7sync_is_real_sub = erp7sync_is_billed_subscription_id( $existing_contract_id );
+			// Moving the same plan from card to PayPal is not buying it twice:
+			// the connector starts PayPal when the card's paid period ends.
+			$erp7sync_moving_to_paypal = 'paypal' === $gateway && 0 === strpos( (string) $existing_contract_id, 'sub_' );
+			// And back: from PayPal to card, the card starting when PayPal's
+			// paid period ends.
+			$erp7sync_moving_to_card = 'paypal' !== $gateway && erp7sync_is_paypal_subscription_id( $existing_contract_id );
+			if ( 'active' === $existing_status && $erp7sync_is_real_sub && $existing_plan === $plan_name && ! $erp7sync_moving_to_paypal && ! $erp7sync_moving_to_card ) {
 				wp_safe_redirect( esc_url_raw( add_query_arg( array( 'notice' => 'subscription_exists', 'contract_id' => $existing_contract_id ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
 				exit;
 			}
@@ -329,7 +363,7 @@ class ERP7Sync_Subscription_Frontend {
 		}
 		set_transient( $transient_key, true, 30 );
 		$return_url = add_query_arg( array( 'notice' => 'subscription_created' ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) );
-		$result = $this->subscription_manager->create_subscription_for_user( $user_id, $plan_name, $plan_price, $plan_period, $plan_interval, $return_url, $plan_slug );
+		$result = $this->subscription_manager->create_subscription_for_user( $user_id, $plan_name, $plan_price, $plan_period, $plan_interval, $return_url, $plan_slug, $gateway );
 		delete_transient( $transient_key );
 		if ( is_wp_error( $result ) ) {
 			wp_safe_redirect( esc_url_raw( add_query_arg( array( 'error' => urlencode( $result->get_error_message() ) ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );

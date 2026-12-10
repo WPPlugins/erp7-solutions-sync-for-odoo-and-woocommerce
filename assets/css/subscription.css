@@ -307,6 +307,44 @@
 	border-color: var(--e7s-accent-dark);
 }
 
+/* "Switch to PayPal" is a form, so its button is made to read as the link
+   beside it in the yearly offer. */
+.erp7sync-paypal-move__button {
+	background: none;
+	border: 0;
+	padding: 0;
+	cursor: pointer;
+	font: inherit;
+}
+
+/* PayPal: a quiet outline under the card button, so card stays the default. */
+.erp7sync-pricing-wrap .erp7sync-plan-cta--paypal {
+	margin-top: 8px !important;
+	background: #fff;
+	border-color: var(--e7s-accent);
+	color: var(--e7s-accent);
+}
+
+/* The Stripe button beside PayPal: its name, and under it, smaller, the ways
+   it pays. WordPress gives .button a fixed line height, too short for two. */
+.erp7sync-pricing-wrap .erp7sync-plan-cta--stripe {
+	height: auto !important;
+	line-height: 1.3 !important;
+	padding: 8px 14px !important;
+}
+
+.erp7sync-plan-cta__label,
+.erp7sync-plan-cta__methods {
+	display: block;
+}
+
+.erp7sync-plan-cta__methods {
+	margin-top: 2px;
+	font-size: 12px;
+	font-weight: 400;
+	opacity: 0.85;
+}
+
 .erp7sync-plan-cta.loading {
 	opacity: 0.6;
 	pointer-events: none;

@@ -1132,36 +1132,52 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				// Variations should only have _odoo_variation_id
 				$is_variation = $product->is_type( 'variation' );
 				
+				// Odoo took the template but refused some variants. The links
+				// below are still right and are kept, but the product is not
+				// recorded as exported: with the hash stored, the next bulk export
+				// skipped it as "unchanged since last sync" and the refused
+				// variants were never sent again.
+				$erp7sync_variant_errors = ! empty( $result['variant_errors'] ) && is_array( $result['variant_errors'] ) ? $result['variant_errors'] : array();
+
 				if ( isset( $result['template_id'] ) && ! $is_variation ) {
 					update_post_meta( $product->get_id(), '_odoo_product_id', absint( $result['template_id'] ) );
 					update_post_meta( $product->get_id(), '_odoo_synced', 'yes' );
 					update_post_meta( $product->get_id(), '_odoo_synced_date', current_time( 'mysql' ) );
 
-					// Odoo has confirmed this push, so record it the same way the
-					// queued path does once its webhook lands.
-					//
-					// Only the queued path ever wrote this, and the dashboard
-					// counts exports by it — so a store exporting synchronously
-					// showed "0 exported" however many products it had sent, and
-					// the unchanged-payload check had no baseline to compare
-					// against either.
-					if ( function_exists( 'erp7sync_export_payload_hash' ) ) {
-						$erp7sync_sync_hash = erp7sync_export_payload_hash( $product_data );
-						if ( '' !== $erp7sync_sync_hash ) {
-							update_post_meta( $product->get_id(), '_erp7sync_export_hash', $erp7sync_sync_hash );
-							delete_post_meta( $product->get_id(), '_erp7sync_export_hash_pending' );
+					if ( $erp7sync_variant_errors ) {
+						// Odoo no longer holds what the last accepted export sent,
+						// so neither the hash nor the price and stock baselines may
+						// stand for it.
+						delete_post_meta( $product->get_id(), '_erp7sync_export_hash' );
+						delete_post_meta( $product->get_id(), '_erp7sync_export_hash_pending' );
+						delete_post_meta( $product->get_id(), '_erp7sync_export_sent_values' );
+					} else {
+						// Odoo has confirmed this push, so record it the same way the
+						// queued path does once its webhook lands.
+						//
+						// Only the queued path ever wrote this, and the dashboard
+						// counts exports by it — so a store exporting synchronously
+						// showed "0 exported" however many products it had sent, and
+						// the unchanged-payload check had no baseline to compare
+						// against either.
+						if ( function_exists( 'erp7sync_export_payload_hash' ) ) {
+							$erp7sync_sync_hash = erp7sync_export_payload_hash( $product_data );
+							if ( '' !== $erp7sync_sync_hash ) {
+								update_post_meta( $product->get_id(), '_erp7sync_export_hash', $erp7sync_sync_hash );
+								delete_post_meta( $product->get_id(), '_erp7sync_export_hash_pending' );
+							}
+						}
+						// Same reasoning for the per-field baselines the export uses
+						// to decide whether price and stock are worth sending again.
+						if ( function_exists( 'erp7sync_remember_exported_values' ) ) {
+							$erp7sync_sent = get_post_meta( $product->get_id(), '_erp7sync_export_sent_values', true );
+							if ( is_array( $erp7sync_sent ) && $erp7sync_sent ) {
+								erp7sync_remember_exported_values( $product->get_id(), $erp7sync_sent );
+								delete_post_meta( $product->get_id(), '_erp7sync_export_sent_values' );
+							}
 						}
 					}
-					// Same reasoning for the per-field baselines the export uses
-					// to decide whether price and stock are worth sending again.
-					if ( function_exists( 'erp7sync_remember_exported_values' ) ) {
-						$erp7sync_sent = get_post_meta( $product->get_id(), '_erp7sync_export_sent_values', true );
-						if ( is_array( $erp7sync_sent ) && $erp7sync_sent ) {
-							erp7sync_remember_exported_values( $product->get_id(), $erp7sync_sent );
-							delete_post_meta( $product->get_id(), '_erp7sync_export_sent_values' );
-						}
-					}
-					
+
 					// Clean up any incorrect _odoo_variation_id on parent products (should only be on variations)
 					if ( $product->is_type( 'variable' ) ) {
 						delete_post_meta( $product->get_id(), '_odoo_variation_id' );
@@ -1185,6 +1201,19 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							update_post_meta( $variation_result['woo_id'], '_odoo_synced_date', current_time( 'mysql' ) );
 						}
 					}
+				}
+
+				if ( $erp7sync_variant_errors ) {
+					$erp7sync_variant_message = sprintf(
+						/* translators: 1: product name, 2: product id, 3: what Odoo said for each variant */
+						__( 'Odoo refused some variants of %1$s (#%2$d): %3$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						$product->get_name(),
+						$product->get_id(),
+						implode( '; ', $erp7sync_variant_errors )
+					);
+					$this->logger->error( $erp7sync_variant_message, 'api' );
+					$results['errors'][] = $erp7sync_variant_message;
+					$results['success']  = false;
 				}
 
 				$results['data'][] = $result;
@@ -1584,34 +1613,41 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		$display_name = $name !== '' ? $name : ( 'invoice' === $type ? __( 'Invoice Address', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : __( 'Delivery Address', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 
-		// Match name + full address: only reuse when billing/shipping name and address are identical in Odoo; otherwise create new.
+		$country_id = ! empty( $country_code ) ? $this->get_country_id_by_code( $country_code ) : null;
+		// WC state is a string (code or name); Odoo uses state_id (many2one to res.country.state). Resolve WC → Odoo state ID only; never send WC state value to Odoo.
+		$state_id = ( $country_id && ! empty( $address['state'] ) )
+			? $this->get_state_id_by_code( trim( $address['state'] ), $country_id, $country_code )
+			: null;
+
+		// Same customer, same address: the same contact. Asking Odoo for a
+		// contact equal on every field made a new pair of contacts on each
+		// order (reported on Odoo 19, Mexico): Odoo's "=" is exact, so an empty
+		// street2 sent as '' against the false Odoo holds, a capital letter
+		// fixed in Odoo, or a street Odoo saved in its own format, and nothing
+		// matched. Now this customer's contacts of the type are read once and
+		// compared here, ignoring case, spacing and empty-versus-false; and the
+		// contact made for an address is remembered, so it is found again
+		// whatever Odoo did to it on save. A different address still gets a
+		// contact of its own, so an order already placed keeps pointing at the
+		// address it was sent to.
+		$want = array(
+			'name'       => $display_name,
+			'street'     => $street,
+			'street2'    => $street2,
+			'city'       => $city,
+			'zip'        => $zip,
+			'country_id' => $country_id ? (int) $country_id : 0,
+			'state_id'   => $state_id ? (int) $state_id : 0,
+		);
+		$remember_key = 'erp7sync_order_addr_' . (int) $parent_id;
+		$fingerprint  = md5( strtolower( wp_json_encode( array( $type, $display_name, $street, $street2, $city, $zip, $country_code, isset( $address['state'] ) ? trim( (string) $address['state'] ) : '' ) ) ) );
+		$remembered   = get_option( $remember_key, array() );
+		$remembered   = is_array( $remembered ) ? $remembered : array();
+
 		$domain = array(
 			array( 'parent_id', '=', (int) $parent_id ),
 			array( 'type', '=', $type ),
-			array( 'name', '=', $display_name ),
-			array( 'street', '=', $street ),
-			array( 'street2', '=', $street2 ),
-			array( 'city', '=', $city ),
-			array( 'zip', '=', $zip ),
 		);
-		$country_id = null;
-		if ( ! empty( $country_code ) ) {
-			$country_id = $this->get_country_id_by_code( $country_code );
-			if ( $country_id ) {
-				$domain[] = array( 'country_id', '=', $country_id );
-			}
-		}
-		// WC state is a string (code or name); Odoo uses state_id (many2one to res.country.state). Resolve WC → Odoo state ID only; never send WC state value to Odoo.
-		$state_id = null;
-		if ( $country_id && ! empty( $address['state'] ) ) {
-			$state_id = $this->get_state_id_by_code( trim( $address['state'] ), $country_id, $country_code );
-		}
-		// Match state_id from Odoo: same state ID, or both empty (order has no state → only reuse contact that has no state_id in Odoo).
-		if ( $state_id ) {
-			$domain[] = array( 'state_id', '=', (int) $state_id );
-		} else {
-			$domain[] = array( 'state_id', '=', false );
-		}
 		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
 			$multi_company = get_option( '_erp7sync_is_multi_company' );
 			if ( 1 == $multi_company ) {
@@ -1621,42 +1657,42 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 			}
 		}
+		$candidates = $this->search_read( 'res.partner', $domain, array( 'id', 'name', 'street', 'street2', 'city', 'zip', 'country_id', 'state_id' ), 200, 0, 'id asc' );
+		$candidates = is_wp_error( $candidates ) ? array() : (array) $candidates;
 
-		$existing = $this->search_records( 'res.partner', $domain, 1 );
-		if ( ! is_wp_error( $existing ) && ! empty( $existing ) ) {
-			$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Using existing %s contact ID %d for parent %d (address matches)' ), $type, (int) $existing[0], $parent_id ), 'api' );
-			return absint( $existing[0] );
-		}
+		$remember = static function ( $id ) use ( $remember_key, $remembered, $fingerprint ) {
+			$remembered[ $fingerprint ] = (int) $id;
+			update_option( $remember_key, $remembered, false );
+			return absint( $id );
+		};
 
-		// If we have state_id but no match, an existing contact may have the same address but state_id empty (e.g. created before state sync). Find and backfill state to avoid duplicates.
-		if ( $state_id ) {
-			$domain_without_state = array(
-				array( 'parent_id', '=', (int) $parent_id ),
-				array( 'type', '=', $type ),
-				array( 'name', '=', $display_name ),
-				array( 'street', '=', $street ),
-				array( 'street2', '=', $street2 ),
-				array( 'city', '=', $city ),
-				array( 'zip', '=', $zip ),
-				array( 'state_id', '=', false ),
-			);
-			if ( $country_id ) {
-				$domain_without_state[] = array( 'country_id', '=', (int) $country_id );
-			}
-			if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
-				$multi_company = get_option( '_erp7sync_is_multi_company' );
-				if ( 1 == $multi_company ) {
-					$company_condition = ERP7Sync_Company_Helper::get_company_condition( $multi_company );
-					if ( ! empty( $company_condition ) && isset( $company_condition['field_key'] ) ) {
-						$domain_without_state[] = array( $company_condition['field_key'], $company_condition['operator'], $company_condition['field_value'] );
-					}
+		// The contact made for this address before, if it still exists.
+		$known = isset( $remembered[ $fingerprint ] ) ? (int) $remembered[ $fingerprint ] : 0;
+		if ( $known ) {
+			foreach ( $candidates as $row ) {
+				if ( (int) ( $row['id'] ?? 0 ) === $known ) {
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Using existing %s contact ID %d for parent %d (address matches)' ), $type, $known, $parent_id ), 'api' );
+					return absint( $known );
 				}
 			}
-			$existing_no_state = $this->search_records( 'res.partner', $domain_without_state, 1 );
-			if ( ! is_wp_error( $existing_no_state ) && ! empty( $existing_no_state ) ) {
-				$this->update_record( 'res.partner', $existing_no_state[0], array( 'state_id' => (int) $state_id ) );
-				$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Backfilled state_id on existing %s contact ID %d for parent %d' ), $type, (int) $existing_no_state[0], $parent_id ), 'api' );
-				return absint( $existing_no_state[0] );
+		}
+
+		foreach ( $candidates as $row ) {
+			if ( $this->address_contact_matches( $row, $want ) ) {
+				$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Using existing %s contact ID %d for parent %d (address matches)' ), $type, (int) $row['id'], $parent_id ), 'api' );
+				return $remember( $row['id'] );
+			}
+		}
+
+		// The same address with no state yet (made before state sync): give it
+		// the state and reuse it, rather than adding a contact beside it.
+		if ( $state_id ) {
+			foreach ( $candidates as $row ) {
+				if ( $this->address_contact_matches( $row, array_merge( $want, array( 'state_id' => 0 ) ) ) ) {
+					$this->update_record( 'res.partner', $row['id'], array( 'state_id' => (int) $state_id ) );
+					$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Backfilled state_id on existing %s contact ID %d for parent %d' ), $type, (int) $row['id'], $parent_id ), 'api' );
+					return $remember( $row['id'] );
+				}
 			}
 		}
 
@@ -1695,7 +1731,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return $partner_id;
 		}
 		$this->logger->info( sprintf( erp7sync_log_text( 'Order address: Created %s contact ID %d for parent %d' ), $type, $partner_id, $parent_id ), 'api' );
-		return absint( $partner_id );
+		return $remember( $partner_id );
 	}
 
 	/**
@@ -1854,7 +1890,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 */
 	private function address_contact_matches( $row, $vals ) {
 		$text = static function ( $value ) {
-			return strtolower( trim( is_string( $value ) ? $value : '' ) );
+			return strtolower( trim( preg_replace( '/\s+/u', ' ', is_string( $value ) ? $value : '' ) ) );
 		};
 		$m2o = static function ( $value ) {
 			return is_array( $value ) ? absint( $value[0] ?? 0 ) : absint( $value );
@@ -2209,9 +2245,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param array $customer_data Prepared data. 'by_phone_only' marks an order
 	 *                             with no email, whose customer goes by the number.
 	 * @param bool  $skip_name_update If true, don't update name for existing customers (preserve Odoo name).
+	 * @param bool  $address_contacts False when the caller makes its own invoice and delivery
+	 *                                contacts (an order export), so none are made here.
 	 * @return array|WP_Error
 	 */
-	protected function sync_single_customer_json2( $customer_data, $skip_name_update = false ) {
+	protected function sync_single_customer_json2( $customer_data, $skip_name_update = false, $address_contacts = true ) {
 		$by_phone_only = ! empty( $customer_data['by_phone_only'] );
 		if ( ! $by_phone_only && empty( $customer_data['email'] ) ) {
 			return new WP_Error( 'missing_email', __( 'Customer email is required for Odoo sync.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -2453,7 +2491,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// If skip_name_update is true, don't update the customer - but still sync invoice/delivery addresses and return IDs.
 			if ( $skip_name_update ) {
 				$this->logger->info( sprintf( erp7sync_log_text( 'Customer %s: Skipping customer update (mapped customer, using existing ID: %d)' ), $email, $partner_id ), 'customer' );
-				$address_result = $this->sync_customer_invoice_delivery_contacts( $partner_id, $customer_data );
+				$address_result = $address_contacts ? $this->sync_customer_invoice_delivery_contacts( $partner_id, $customer_data ) : array();
 				return array_merge(
 					array(
 						'success' => true,
@@ -2496,7 +2534,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		// Sync default invoice and delivery (billing/shipping) contacts for this customer and get their Odoo IDs.
-		$address_result = $this->sync_customer_invoice_delivery_contacts( $partner_id, $customer_data );
+		$address_result = $address_contacts ? $this->sync_customer_invoice_delivery_contacts( $partner_id, $customer_data ) : array();
 
 		return array_merge(
 			array(
@@ -2952,9 +2990,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			if ( is_wp_error( $erp7sync_b2b ) ) {
 				return $erp7sync_b2b;
 			}
+			// The order makes its own invoice and delivery contacts below, named
+			// as it was billed and shipped. Letting the customer sync make its
+			// invoice contact too gave a customer whose account name differs from
+			// the billing name two contacts with the same address on their first
+			// order (seen on Odoo 20): one per name, and the order matcher, which
+			// compares the name, could not reuse the account's. The customer's own
+			// address contacts are still kept by the customer save and export.
 			$partner = $erp7sync_b2b
 				? array( 'odoo_id' => $erp7sync_b2b['person_id'] )
-				: $this->sync_single_customer_json2( $customer_data );
+				: $this->sync_single_customer_json2( $customer_data, false, false );
 		}
 		if ( is_wp_error( $partner ) ) {
 			return $partner;
@@ -3150,6 +3195,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// The carrier the shipping method is mapped to, so the delivery Odoo
 		// creates from this order is picked and labelled by that carrier.
 		$order_vals += $this->order_carrier_vals( $order );
+		// The warehouse the store chose to ship orders from.
+		$order_vals += $this->order_warehouse_vals( $unified_settings, $order );
 		// The customer's note from checkout, then the coupons used, so whoever
 		// reads the order in Odoo sees both. Neither ever reached Odoo from this
 		// path (QA 19 Oct).
@@ -4536,23 +4583,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// What goes out now describes the shop — an order, a refund, the lines
 		// and amounts — and names no Odoo field at all. The connector decides
 		// what Odoo sees.
-		$erp7sync_refund_lines = array();
-		foreach ( $refund->get_items() as $erp7sync_item ) {
-			$erp7sync_qty = abs( (float) $erp7sync_item->get_quantity() );
-			$erp7sync_total = abs( (float) $erp7sync_item->get_total() );
-			if ( $erp7sync_qty <= 0 && $erp7sync_total <= 0 ) {
-				continue;
-			}
-			$erp7sync_refund_lines[] = array(
-				'odoo_product_id' => $this->get_odoo_product_id(
-					$erp7sync_item->get_product_id(),
-					$erp7sync_item->get_variation_id()
-				),
-				'name'            => $erp7sync_item->get_name(),
-				'quantity'        => $erp7sync_qty > 0 ? $erp7sync_qty : 1,
-				'unit_amount'     => $erp7sync_qty > 0 ? ( $erp7sync_total / $erp7sync_qty ) : $erp7sync_total,
-			);
-		}
+		$erp7sync_refund_lines = $this->refund_lines( $refund, (string) ( $unified_settings['order_default_shipping_product'] ?? '' ) );
 
 		$erp7sync_refund_date = gmdate( 'Y-m-d' );
 		if ( ! empty( $refund_data['date_created'] ) ) {
@@ -4736,6 +4767,63 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param int $wc_variation_id WooCommerce variation ID (optional).
 	 * @return int|false Odoo product ID or false if not found.
 	 */
+	/**
+	 * The refunded lines, as the connector is told them.
+	 *
+	 * Products, shipping and fees. $refund->get_items() alone returns product
+	 * lines only, so refunded shipping never reached Odoo: a full refund of
+	 * MXN 6,762.80 became a credit note of 6,438.00, the shipping and its VAT
+	 * missing. Shipping and fees go marked with their kind and the SKU the
+	 * order export gave them, and name no Odoo product; the connector finds
+	 * the invoice's line and its taxes. Amounts are before tax, as for
+	 * products, since Odoo applies the invoice line's taxes.
+	 *
+	 * @param WC_Order_Refund $refund       The refund.
+	 * @param string          $shipping_sku The store's default shipping product SKU, if set.
+	 * @return array[]
+	 */
+	private function refund_lines( $refund, $shipping_sku = '' ) {
+		$lines = array();
+		foreach ( $refund->get_items( array( 'line_item', 'shipping', 'fee' ) ) as $item ) {
+			$qty   = abs( (float) $item->get_quantity() );
+			$total = abs( (float) $item->get_total() );
+			if ( $item instanceof WC_Order_Item_Product ) {
+				if ( $qty <= 0 && $total <= 0 ) {
+					continue;
+				}
+				$lines[] = array(
+					'odoo_product_id' => $this->get_odoo_product_id( $item->get_product_id(), $item->get_variation_id() ),
+					'name'            => $item->get_name(),
+					'quantity'        => $qty > 0 ? $qty : 1,
+					'unit_amount'     => $qty > 0 ? ( $total / $qty ) : $total,
+				);
+				continue;
+			}
+			// A shipping or fee line refunded for nothing has nothing to credit.
+			// One refunded upward (a negative fee given back) would be credited
+			// the wrong way round, so it is left to the refund's amount.
+			if ( $total < 0.005 || (float) $item->get_total() > 0 ) {
+				continue;
+			}
+			$is_shipping = $item instanceof WC_Order_Item_Shipping;
+			$name        = sanitize_text_field( (string) $item->get_name() );
+			$line        = array(
+				'kind'        => $is_shipping ? 'shipping' : 'fee',
+				'name'        => $name,
+				'quantity'    => 1,
+				'unit_amount' => $total,
+			);
+			if ( $is_shipping && '' !== trim( $shipping_sku ) ) {
+				$line['sku'] = sanitize_text_field( $shipping_sku );
+			} elseif ( ! $is_shipping ) {
+				// The SKU the order export makes for a fee, so the same product is found.
+				$line['sku'] = sanitize_text_field( 'wc-fee-' . sanitize_title( '' !== trim( $name ) ? $name : __( 'Fee', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ) );
+			}
+			$lines[] = $line;
+		}
+		return $lines;
+	}
+
 	private function get_odoo_product_id( $wc_product_id, $wc_variation_id = 0 ) {
 		if ( empty( $wc_product_id ) ) {
 			return false;
@@ -7114,6 +7202,42 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 		$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: shipping carrier %2$d is not among the Odoo carriers; the order is sent without one. Refresh the carrier list under Health → Cache, or map the shipping method again.' ), $order->get_id(), $carrier ), 'order' );
+		return array();
+	}
+
+	/**
+	 * The warehouse a new Odoo order ships from, as sale.order values.
+	 *
+	 * Empty when none is chosen, so Odoo picks as it always has. Only a
+	 * warehouse in the cached Odoo list, and in the store's company when it is
+	 * held to one: Odoo refuses the whole order over a warehouse of another
+	 * company, and the choice can outlive a change of company.
+	 *
+	 * @param array    $settings Unified settings.
+	 * @param WC_Order $order    Order, for the log.
+	 * @return array
+	 */
+	protected function order_warehouse_vals( $settings, $order ) {
+		$warehouse = absint( $settings['order_ship_warehouse'] ?? 0 );
+		if ( $warehouse <= 0 || ! class_exists( 'ERP7Sync_Cache_Manager' ) ) {
+			return array();
+		}
+		$company = 0;
+		if ( class_exists( 'ERP7Sync_Company_Helper' ) && 1 == get_option( '_erp7sync_is_multi_company' ) ) {
+			$company = absint( ERP7Sync_Company_Helper::get_current_company_id() );
+		}
+		$known = ERP7Sync_Cache_Manager::get_data( 'warehouses' );
+		foreach ( is_array( $known ) ? $known : array() as $item ) {
+			if ( ! isset( $item['id'] ) || absint( $item['id'] ) !== $warehouse ) {
+				continue;
+			}
+			$owner = isset( $item['company']['id'] ) ? absint( $item['company']['id'] ) : 0;
+			if ( $company && $owner && $owner !== $company ) {
+				break;
+			}
+			return array( 'warehouse_id' => $warehouse );
+		}
+		$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: warehouse %2$d is not among the Odoo warehouses of the store\'s company; Odoo picks the warehouse. Choose it again under Orders, or refresh the warehouse list under Health → Cache.' ), $order->get_id(), $warehouse ), 'order' );
 		return array();
 	}
 
@@ -10759,8 +10883,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$vals['list_price'] = erp7sync_effective_export_price( $product_data );
 		}
 
-		// Add company_id if multi-company enabled (OPMC pattern)
-		if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
+		// A new product goes to the store's company. One Odoo already has keeps
+		// the company it is in: a shared product (no company) with stock moves
+		// in another company cannot be moved, and Odoo refused the whole update,
+		// prices and variants included. Moving it silently was no better.
+		if ( ! $template_id && class_exists( 'ERP7Sync_Company_Helper' ) ) {
 			$multi_company = get_option( '_erp7sync_is_multi_company' );
 			if ( 1 == $multi_company ) {
 				$company_id = ERP7Sync_Company_Helper::get_current_company_id();
@@ -10884,6 +11011,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Handle variable products with variations.
 		if ( isset( $product_data['is_variable'] ) && $product_data['is_variable'] && ! empty( $product_data['variations'] ) ) {
 			$variation_results = array();
+			// Variant writes Odoo refused. The template write succeeded, so the
+			// export carries on, but the caller must not record the product as
+			// exported: the next run would skip it as unchanged and never retry.
+			$variant_errors = array();
 			$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Processing %d variations for template %d' ), count( $product_data['variations'] ), $template_id ), 'api' );
 
 			// Get product attributes for attribute-based matching.
@@ -10943,7 +11074,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( $variation_id ) {
 					// Step 3: Update matched variant with variation-level price (sale when set, else regular) and SKU.
 					// Proof data – variant UPDATE: for variant set lst_price only; do not set list_price.
-					// Example update payload: array( 'lst_price' => 29.99, 'default_code' => 'SKU-001', 'company_id' => 1 );
+					// Example update payload: array( 'lst_price' => 29.99, 'default_code' => 'SKU-001' );
 					$regular = isset( $variation_data['price'] ) ? (float) $variation_data['price'] : 0;
 					$sale    = isset( $variation_data['sale_price'] ) ? (float) $variation_data['sale_price'] : 0;
 					$variant_price = ( $sale > 0 ) ? $sale : $regular;
@@ -10966,17 +11097,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					if ( ! $erp7sync_variation_has_price ) {
 						unset( $variant_update_data['lst_price'] );
 					}
-					
-					// Add company_id if multi-company enabled (OPMC pattern)
-					if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
-						$multi_company = get_option( '_erp7sync_is_multi_company' );
-						if ( 1 == $multi_company ) {
-							$company_id = ERP7Sync_Company_Helper::get_current_company_id();
-							if ( ! empty( $company_id ) ) {
-								$variant_update_data['company_id'] = (int) $company_id;
-							}
-						}
-					}
+
+					// No company on a variant: it takes its template's. Sending the
+					// store's company asked Odoo to move a shared product, and one
+					// with stock moves in another company was refused on every
+					// variant. The same holds for the retry and by-index writes below.
 					
 					// Apply SKU to the configured mapping field (default_code or barcode).
 					$variant_update_data[ $sku_field ] = $variation_sku;
@@ -10988,6 +11113,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					
 					if ( is_wp_error( $update_result ) ) {
 						$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Failed to update variant %d: %s' ), $variation_id, $update_result->get_error_message() ), 'api' );
+						$variant_errors[] = sprintf( 'variant %s (%d): %s', $variation_sku, $variation_id, $update_result->get_error_message() );
 					} else {
 						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Updated variant %d with SKU (woo_id: %d, field: %s)' ), $variation_id, $woo_variation_id, $sku_field ), 'api' );
 						// The pricelist price is the one Odoo charges, so it is held back
@@ -11054,15 +11180,6 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					if ( ! $erp7sync_variation_has_price ) {
 						unset( $variant_update_data['lst_price'] );
 					}
-					if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
-						$multi_company = get_option( '_erp7sync_is_multi_company' );
-						if ( 1 == $multi_company ) {
-							$company_id = ERP7Sync_Company_Helper::get_current_company_id();
-							if ( ! empty( $company_id ) ) {
-								$variant_update_data['company_id'] = (int) $company_id;
-							}
-						}
-					}
 					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					if ( ! is_wp_error( $update_result ) ) {
@@ -11073,6 +11190,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$this->update_variant_pricelist_item( $variation_id, $variant_price );
 						}
 						$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => absint( $variation_id ) );
+					} else {
+						$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] Retry: failed to update variant %d: %s' ), $variation_id, $update_result->get_error_message() ), 'api' );
+						$variant_errors[] = sprintf( 'variant %s (%d): %s', $variation_sku, $variation_id, $update_result->get_error_message() );
 					}
 				}
 				$result['variations'] = $variation_results;
@@ -11145,15 +11265,6 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							if ( ! $erp7sync_variation_has_price ) {
 								unset( $variant_update_data['lst_price'] );
 							}
-							if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
-								$multi_company = get_option( '_erp7sync_is_multi_company' );
-								if ( 1 == $multi_company ) {
-									$company_id = ERP7Sync_Company_Helper::get_current_company_id();
-									if ( ! empty( $company_id ) ) {
-										$variant_update_data['company_id'] = (int) $company_id;
-									}
-								}
-							}
 							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
@@ -11166,6 +11277,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 								$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => $odoo_variant_id );
 							} else {
 								$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] By-index: failed to update variant %d: %s' ), $odoo_variant_id, $update_result->get_error_message() ), 'api' );
+								$variant_errors[] = sprintf( 'variant %s (%d): %s', $variation_sku, $odoo_variant_id, $update_result->get_error_message() );
 							}
 						}
 						$result['variations'] = $variation_results;
@@ -11201,15 +11313,6 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							if ( ! $erp7sync_variation_has_price ) {
 								unset( $variant_update_data['lst_price'] );
 							}
-							if ( class_exists( 'ERP7Sync_Company_Helper' ) ) {
-								$multi_company = get_option( '_erp7sync_is_multi_company' );
-								if ( 1 == $multi_company ) {
-									$company_id = ERP7Sync_Company_Helper::get_current_company_id();
-									if ( ! empty( $company_id ) ) {
-										$variant_update_data['company_id'] = (int) $company_id;
-									}
-								}
-							}
 							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
@@ -11222,6 +11325,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 								$variation_results[] = array( 'woo_id' => $woo_variation_id, 'variant_id' => $odoo_variant_id );
 							} else {
 								$this->logger->warning( sprintf( erp7sync_log_text( '[Variant] By-index: failed to update variant %d: %s' ), $odoo_variant_id, $update_result->get_error_message() ), 'api' );
+								$variant_errors[] = sprintf( 'variant %s (%d): %s', $variation_sku, $odoo_variant_id, $update_result->get_error_message() );
 							}
 						}
 						$result['variations'] = $variation_results;
@@ -11235,6 +11339,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 			if ( ! isset( $result['variations'] ) ) {
 				$result['variations'] = $variation_results;
+			}
+			if ( $variant_errors ) {
+				$result['variant_errors'] = $variant_errors;
 			}
 		} else {
 			// For simple products, sync main variant as well.

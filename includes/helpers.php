@@ -4937,6 +4937,145 @@ function erp7sync_plan_pair( $plans ) {
 }
 
 /**
+ * How a plan can be paid for, as the connector lists it.
+ *
+ * Card (Stripe) always. A connector too old to send `gateways` sold by card
+ * only, so a missing or empty list means exactly that.
+ *
+ * @param array $plan One plan from erp7sync_get_connector_pricing_plans().
+ * @return string[] 'stripe', and 'paypal' when offered.
+ */
+function erp7sync_plan_gateways( $plan ) {
+	$listed   = ( is_array( $plan ) && isset( $plan['gateways'] ) && is_array( $plan['gateways'] ) ) ? $plan['gateways'] : array();
+	$gateways = array( 'stripe' );
+	if ( in_array( 'paypal', $listed, true ) ) {
+		$gateways[] = 'paypal';
+	}
+	return $gateways;
+}
+
+/**
+ * The payment gateway a Subscribe button asked for: 'paypal', or '' for the
+ * card checkout every store had before. Anything else is treated as card.
+ *
+ * @param mixed $value Posted value.
+ * @return string
+ */
+function erp7sync_requested_gateway( $value ) {
+	return 'paypal' === sanitize_key( (string) $value ) ? 'paypal' : '';
+}
+
+/**
+ * Whether a contract id names a subscription that exists at a payment
+ * gateway: a Stripe subscription (sub_…) or a PayPal one (I-…). A Stripe
+ * Checkout Session (cs_…) is only a checkout that was started.
+ *
+ * @param string $contract_id Contract id.
+ * @return bool
+ */
+function erp7sync_is_billed_subscription_id( $contract_id ) {
+	$contract_id = (string) $contract_id;
+	return 0 === strpos( $contract_id, 'sub_' ) || 1 === preg_match( '/^I-[A-Z0-9]+$/', $contract_id );
+}
+
+/**
+ * Whether the browser may be sent to this URL to pay or change how it pays:
+ * Stripe's checkout or PayPal's own site, over https, and nowhere else.
+ *
+ * @param string $url URL from the connector.
+ * @return bool
+ */
+function erp7sync_is_billing_redirect_host( $url ) {
+	$url = (string) $url;
+	if ( '' === $url || 'https' !== wp_parse_url( $url, PHP_URL_SCHEME ) ) {
+		return false;
+	}
+	$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+	return in_array( $host, array( 'checkout.stripe.com', 'www.paypal.com', 'www.sandbox.paypal.com' ), true );
+}
+
+/**
+ * The plan a store paying by card may move to PayPal, or '' when it may not.
+ *
+ * Offered only to a healthy Stripe subscription (not cancelled, failing or
+ * already on PayPal) whose own plan the connector offers with PayPal. The
+ * store keeps its plan; only how it pays changes, from the end of the period
+ * it has already paid for.
+ *
+ * @param array|false $subscription The store's subscription, as the connector reports it.
+ * @param array       $plans        Slug => plan, from erp7sync_get_connector_pricing_plans().
+ * @return string Plan slug.
+ */
+function erp7sync_paypal_move_slug( $subscription, $plans ) {
+	if ( ! is_array( $subscription ) || 'active' !== ( isset( $subscription['status'] ) ? (string) $subscription['status'] : '' ) ) {
+		return '';
+	}
+	if ( 0 !== strpos( isset( $subscription['contract_id'] ) ? (string) $subscription['contract_id'] : '', 'sub_' ) ) {
+		return '';
+	}
+	$slug = isset( $subscription['plan_id'] ) ? sanitize_key( (string) $subscription['plan_id'] ) : '';
+	if ( '' === $slug || ! isset( $plans[ $slug ] ) ) {
+		return '';
+	}
+	return in_array( 'paypal', erp7sync_plan_gateways( $plans[ $slug ] ), true ) ? $slug : '';
+}
+
+/**
+ * Whether a subscription id is a PayPal subscription (I-…).
+ *
+ * @param string $id Contract id from the connector.
+ * @return bool
+ */
+function erp7sync_is_paypal_subscription_id( $id ) {
+	return 1 === preg_match( '/^I-[A-Z0-9]+$/', (string) $id );
+}
+
+/**
+ * The plan a store paying with PayPal may move back to card, or '' when it may not.
+ *
+ * Offered to a healthy PayPal subscription whose plan is still sold. Every plan
+ * can be paid by card. The card is first charged when the PayPal period ends,
+ * and the connector cancels PayPal once the card is in place.
+ *
+ * @param array|false $subscription The store's subscription, as the connector reports it.
+ * @param array       $plans        Slug => plan, from erp7sync_get_connector_pricing_plans().
+ * @return string Plan slug.
+ */
+function erp7sync_card_move_slug( $subscription, $plans ) {
+	if ( ! is_array( $subscription ) || 'active' !== ( isset( $subscription['status'] ) ? (string) $subscription['status'] : '' ) ) {
+		return '';
+	}
+	if ( ! erp7sync_is_paypal_subscription_id( isset( $subscription['contract_id'] ) ? $subscription['contract_id'] : '' ) ) {
+		return '';
+	}
+	$slug = isset( $subscription['plan_id'] ) ? sanitize_key( (string) $subscription['plan_id'] ) : '';
+	return ( '' !== $slug && isset( $plans[ $slug ] ) ) ? $slug : '';
+}
+
+/**
+ * The plan a cancelled PayPal subscription resubscribes to, or '' when this is
+ * not one.
+ *
+ * PayPal cannot reopen a cancelled subscription, so resubscribing starts a new
+ * one for the same plan, by PayPal or by card. The connector starts it when
+ * the paid period ends, so nothing is charged twice.
+ *
+ * @param array|false $subscription The store's subscription, as the connector reports it.
+ * @param array       $plans        Slug => plan, from erp7sync_get_connector_pricing_plans().
+ * @return string Plan slug.
+ */
+function erp7sync_paypal_resubscribe_slug( $subscription, $plans ) {
+	if ( ! is_array( $subscription ) || ! in_array( isset( $subscription['status'] ) ? (string) $subscription['status'] : '', array( 'canceled', 'cancelled' ), true ) ) {
+		return '';
+	}
+	if ( ! erp7sync_is_paypal_subscription_id( isset( $subscription['contract_id'] ) ? $subscription['contract_id'] : '' ) ) {
+		return '';
+	}
+	$slug = isset( $subscription['plan_id'] ) ? sanitize_key( (string) $subscription['plan_id'] ) : '';
+	return ( '' !== $slug && isset( $plans[ $slug ] ) ) ? $slug : '';
+}
+
+/**
  * What paying yearly saves over twelve monthly payments.
  *
  * "2 months free" only when that is exactly what it is; otherwise the real
@@ -5013,6 +5152,9 @@ function erp7sync_render_plan_change( $preview, $plan_slug ) {
 	if ( ! is_array( $preview ) ) {
 		return '<p class="erp7sync-card-on-file__note">' . esc_html__( 'We couldn’t price the switch right now. Try again in a few minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
 	}
+	if ( isset( $preview['gateway'] ) && 'paypal' === $preview['gateway'] ) {
+		return erp7sync_render_paypal_plan_change( $preview, $plan_slug );
+	}
 	$currency = isset( $preview['currency'] ) ? (string) $preview['currency'] : 'usd';
 	$due      = (float) ( $preview['due_now'] ?? 0 );
 	$credit   = (float) ( $preview['credit'] ?? 0 );
@@ -5059,6 +5201,40 @@ function erp7sync_render_plan_change( $preview, $plan_slug ) {
 		. '<button type="submit" class="button button-primary erp7sync-card-on-file__primary">' . esc_html( $label ) . '</button>'
 		. '</form>'
 		. '<p class="erp7sync-card-on-file__hint">' . esc_html__( 'Charged to the card on file. If the payment doesn’t go through, nothing changes and you stay on monthly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
+}
+
+/**
+ * The switch-to-yearly confirmation for a store paying with PayPal.
+ *
+ * PayPal changes the plan only once the buyer approves it on PayPal, does not
+ * prorate, and starts the new price at the next renewal. So nothing is due
+ * today, there is no credit, and the button goes to PayPal.
+ *
+ * @param array  $preview   From the connector.
+ * @param string $plan_slug The yearly plan.
+ * @return string HTML.
+ */
+function erp7sync_render_paypal_plan_change( $preview, $plan_slug ) {
+	$currency = isset( $preview['currency'] ) ? (string) $preview['currency'] : 'usd';
+	$price    = erp7sync_format_billing_amount( (float) ( $preview['new_price'] ?? 0 ), $currency );
+	$renews   = ! empty( $preview['renews_at'] ) ? date_i18n( get_option( 'date_format' ), (int) $preview['renews_at'] ) : '';
+	$rows     = '<div class="erp7sync-subscription-dates__row"><dt>' . esc_html__( 'Yearly plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</dt><dd>' . esc_html( $price ) . '</dd></div>'
+		. '<div class="erp7sync-subscription-dates__row erp7sync-plan-change__total"><dt>' . esc_html__( 'Due today', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</dt><dd>' . esc_html( erp7sync_format_billing_amount( 0, $currency ) ) . '</dd></div>';
+	$then     = '' !== $renews
+		/* translators: 1: yearly price, 2: date */
+		? sprintf( __( 'Yearly billing starts at your next renewal, on %2$s: %1$s a year from then. Until then you stay on monthly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $price, $renews )
+		/* translators: %s: yearly price */
+		: sprintf( __( 'Yearly billing starts at your next renewal: %s a year from then. Until then you stay on monthly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $price );
+
+	return '<dl class="erp7sync-subscription-dates erp7sync-plan-change__breakdown">' . $rows . '</dl>'
+		. '<p class="erp7sync-plan-change__then">' . esc_html( $then ) . '</p>'
+		. '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="erp7sync-plan-change__form">'
+		. '<input type="hidden" name="action" value="erp7sync_change_plan" />'
+		. '<input type="hidden" name="plan_slug" value="' . esc_attr( $plan_slug ) . '" />'
+		. wp_nonce_field( 'erp7sync_change_plan', 'erp7sync_change_plan_nonce', true, false )
+		. '<button type="submit" class="button button-primary erp7sync-card-on-file__primary">' . esc_html__( 'Continue to PayPal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</button>'
+		. '</form>'
+		. '<p class="erp7sync-card-on-file__hint">' . esc_html__( 'You approve the change on PayPal. If you don’t, nothing changes and you stay on monthly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p>';
 }
 
 /**
@@ -5239,6 +5415,44 @@ function erp7sync_strip_card_details( array $status ) {
 }
 
 /**
+ * The payment method row for a store that pays with PayPal.
+ *
+ * "Manage in PayPal" goes through the same form as Update card; the connector
+ * answers it with PayPal's automatic payments page instead of a Stripe one.
+ *
+ * @param array|null $method { type, label } from the connector.
+ * @param array|null $failed The failed payment, if any.
+ * @param bool       $hidden Whether the store removed its payment details from the plugin.
+ * @return string HTML.
+ */
+function erp7sync_render_paypal_payment_method( $method, $failed, $hidden ) {
+	$label = ( ! $hidden && is_array( $method ) && ! empty( $method['label'] ) ) ? (string) $method['label'] : 'PayPal';
+	$html  = '';
+	if ( $failed ) {
+		$amount = erp7sync_format_billing_amount( isset( $failed['amount'] ) ? $failed['amount'] : 0, isset( $failed['currency'] ) ? $failed['currency'] : 'usd' );
+		$html  .= '<div class="erp7sync-card-on-file__alert" role="alert"><strong>'
+			/* translators: %s: amount, e.g. $15.00 */
+			. esc_html( sprintf( __( 'Your %s payment failed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $amount ) )
+			. '</strong> '
+			. esc_html__( 'Check the card or bank account your PayPal pays with. PayPal tries again by itself; if the payment can’t be collected, your store moves to the Free plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			. '</div>';
+	}
+	$html .= '<div class="erp7sync-card-on-file__row ' . ( $failed ? 'is-failed' : 'is-ok' ) . '">';
+	$html .= '<span class="dashicons dashicons-' . ( $failed ? 'warning' : 'money-alt' ) . '" aria-hidden="true"></span>';
+	$html .= '<div class="erp7sync-card-on-file__details"><span class="erp7sync-card-on-file__card">' . esc_html( $label ) . '</span>';
+	if ( $failed ) {
+		$html .= '<span class="erp7sync-card-on-file__sub">' . esc_html__( 'Declined', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</span>';
+	}
+	$html .= '</div>';
+	$html .= erp7sync_update_card_form( __( 'Manage in PayPal', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $failed ? 'button button-primary' : 'button' );
+	$html .= '</div>';
+	$html .= '<p class="erp7sync-card-on-file__hint"><span class="dashicons dashicons-lock" aria-hidden="true"></span> '
+		. esc_html__( 'Paid through your PayPal account. No payment details are stored on your site.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+		. '</p>';
+	return $html;
+}
+
+/**
  * "Visa •••• 4242" — the only card detail this plugin ever shows or holds.
  *
  * @param array $card { brand, last4 }.
@@ -5283,6 +5497,13 @@ function erp7sync_render_payment_method( $status ) {
 	$expires = ! $failed && ! empty( $status['expires_before_renewal'] );
 	$format  = get_option( 'date_format' );
 	$hidden  = erp7sync_card_details_removed();
+	// A PayPal subscription is paid and managed in the buyer's PayPal account:
+	// there is no card here to update, and nothing of it was entered on Stripe.
+	$paypal  = ( isset( $status['gateway'] ) && 'paypal' === $status['gateway'] )
+		|| ( is_array( $method ) && isset( $method['type'] ) && 'paypal' === $method['type'] );
+	if ( $paypal ) {
+		return erp7sync_render_paypal_payment_method( $method, $failed, $hidden );
+	}
 
 	$html = '';
 	if ( $failed ) {
@@ -6530,7 +6751,8 @@ function erp7sync_render_checkout_outcome_modal() {
 				if ( $erp7sync_is_success ) {
 					esc_html_e( 'Every order, product and customer now syncs without limits — plus inventory & price sync. It’s all live in this plugin, nothing extra to install.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				} elseif ( 'incomplete' === $erp7sync_outcome ) {
-					esc_html_e( 'Your secure Stripe checkout is still open. Finish it to unlock unlimited syncs, inventory & price sync and priority support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+					// Stripe or PayPal: the open checkout may be either.
+					esc_html_e( 'Your secure checkout is still open. Finish it to unlock unlimited syncs, inventory & price sync and priority support.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				} else {
 					esc_html_e( 'Grow your business with unlimited syncs, inventory & price sync and priority support — your plan is one click away.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
 				}

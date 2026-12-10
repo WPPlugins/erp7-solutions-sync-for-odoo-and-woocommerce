@@ -50,6 +50,7 @@ function erp7sync_transfer_odoo_catalogues() {
 		'erp7sync_company'                           => 'companies',
 		'erp7sync_warehouse'                         => 'warehouses',
 		'erp7sync_order_default_warehouse'           => 'warehouses',
+		'erp7sync_order_ship_warehouse'              => 'warehouses',
 		'erp7sync_inventory_sync_warehouses'         => 'warehouses',
 		'erp7sync_price_list'                        => 'price_lists',
 		'erp7sync_invoice_journal'                   => 'journals',

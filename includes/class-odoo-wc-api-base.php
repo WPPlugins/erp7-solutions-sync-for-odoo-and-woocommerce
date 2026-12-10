@@ -2307,6 +2307,13 @@ abstract class ERP7Sync_API_Base {
 		if ( $erp7sync_carrier > 0 ) {
 			$erp7sync_order_data['carrier_id'] = $erp7sync_carrier;
 		}
+		// The warehouse the store chose to ship orders from. Sent only when there
+		// is one; the connector checks it belongs to the store's company first.
+		// A connector that predates this ignores it and Odoo picks, as before.
+		$erp7sync_ship_warehouse = absint( $unified_settings['order_ship_warehouse'] ?? 0 );
+		if ( $erp7sync_ship_warehouse > 0 ) {
+			$erp7sync_order_data['order_warehouse_id'] = $erp7sync_ship_warehouse;
+		}
 		// The mapped order fields, as the automatic export sends them. The
 		// connector keeps any of them from replacing what it works out itself; one
 		// that predates this ignores them, as before.

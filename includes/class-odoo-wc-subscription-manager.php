@@ -24,7 +24,7 @@ class ERP7Sync_Subscription_Manager {
 		$this->logger = new ERP7Sync_Logger();
 	}
 
-	public function create_subscription_for_user( $user_id, $plan_name, $price, $billing_period = 'month', $billing_interval = 1, $return_url = '', $plan_id = '' ) {
+	public function create_subscription_for_user( $user_id, $plan_name, $price, $billing_period = 'month', $billing_interval = 1, $return_url = '', $plan_id = '', $gateway = '' ) {
 		// erp7sync_cb authenticates the post-checkout browser redirect (see handle_callback()).
 		$admin_url = add_query_arg( 'erp7sync_cb', $this->get_return_token(), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) );
 		if ( empty( $return_url ) ) {
@@ -40,10 +40,16 @@ class ERP7Sync_Subscription_Manager {
 		// route through the connector's /pricing/return hop, which required a contract_id
 		// that isn't known until the checkout.session.completed webhook is processed.
 		$existing_subscription = $this->get_user_subscription( $user_id );
-		if ( $existing_subscription ) {
+		// Moving to PayPal keeps the current subscription until PayPal has
+		// taken over: the connector ends it then, at the end of its paid period.
+		// Cancelling it here would leave the store with nothing if the PayPal
+		// approval is abandoned.
+		// The same holds moving off PayPal to card: the connector cancels PayPal
+		// once the card checkout is finished.
+		if ( $existing_subscription && 'paypal' !== $gateway ) {
 			$existing_status = isset( $existing_subscription['status'] ) ? $existing_subscription['status'] : '';
 			$existing_contract_id = isset( $existing_subscription['contract_id'] ) ? $existing_subscription['contract_id'] : '';
-			if ( in_array( $existing_status, array( 'active', 'pending', 'paused' ), true ) && ! empty( $existing_contract_id ) ) {
+			if ( in_array( $existing_status, array( 'active', 'pending', 'paused' ), true ) && ! empty( $existing_contract_id ) && ! erp7sync_is_paypal_subscription_id( $existing_contract_id ) ) {
 				$cancel_result = $this->middleware_api->cancel_subscription(
 					sanitize_text_field( $existing_contract_id ),
 					site_url(),
@@ -65,6 +71,11 @@ class ERP7Sync_Subscription_Manager {
 			'redirect_url' => esc_url_raw( $return_url ),
 			'channel' => 'odoo',
 		);
+		// Only sent for PayPal: without it every connector, old or new, gives
+		// the card checkout.
+		if ( 'paypal' === $gateway ) {
+			$params['gateway'] = 'paypal';
+		}
 		$result = $this->middleware_api->create_or_update_subscription( $params );
 		if ( is_wp_error( $result ) ) {
 			return $result;

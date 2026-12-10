@@ -6,6 +6,10 @@
 	const OdooSubscription = {
 		init: function() { this.bindEvents(); },
 		bindEvents: function() {
+			// Browsers without SubmitEvent.submitter: remember the button pressed.
+			$(document).on('click', '.odoo-plan-form button[type="submit"]', function() {
+				$(this).closest('form').data('erp7syncPressed', this);
+			});
 			$(document).on('submit', '.odoo-plan-form', this.handleFormSubmit);
 			$(document).on('submit', '.odoo-cancel-subscription-form', this.handleCancelSubmit);
 		},
@@ -14,6 +18,14 @@
 		handleFormSubmit: function(e) {
 			var $form = $(this), $button = $form.find('button[type="submit"]');
 			if ($button.hasClass('loading')) { e.preventDefault(); return false; }
+			// A disabled button is left out of what the form sends, so the
+			// pressed button's own value (gateway=paypal on the PayPal button)
+			// is copied into a hidden field before the buttons are disabled.
+			var pressed = (e.originalEvent && e.originalEvent.submitter) || $form.data('erp7syncPressed');
+			if (pressed && pressed.name) {
+				$form.find('input[type="hidden"][data-erp7sync-pressed]').remove();
+				$('<input type="hidden" data-erp7sync-pressed="1">').attr('name', pressed.name).val(pressed.value).appendTo($form);
+			}
 			$button.addClass('loading').prop('disabled', true);
 		},
 		handleCancelSubmit: function(e) {
