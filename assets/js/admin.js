@@ -1317,6 +1317,135 @@
                 self.loadSelectOptions($('#erp7sync_price_list'), true, true);
             });
 
+            // ---- Prices by customer group ----------------------------------
+            // Five pairs fit, but most stores use one or two, and ten dropdowns
+            // in a column read as noise on a phone. Show the pairs in use and one
+            // empty pair; the rest wait behind "Add another group". Without this
+            // script every pair simply stays on screen.
+            const $gpPairs = $('#erp7sync-group-prices-row tr[data-erp7sync-gp-empty]');
+            const $gpAdd = $('#erp7sync-group-prices-add');
+            let gpShownEmpty = false;
+            $gpPairs.each(function() {
+                if ($(this).attr('data-erp7sync-gp-empty') !== '1') {
+                    return;
+                }
+                if (gpShownEmpty) {
+                    $(this).addClass('erp7sync-gp-folded').hide();
+                } else {
+                    gpShownEmpty = true;
+                }
+            });
+            const gpUpdateAdd = function() {
+                $gpAdd.prop('hidden', $gpPairs.filter('.erp7sync-gp-folded').length === 0);
+            };
+            gpUpdateAdd();
+            $gpAdd.on('click', function(e) {
+                e.preventDefault();
+                $gpPairs.filter('.erp7sync-gp-folded').first().removeClass('erp7sync-gp-folded').show().find('select').first().trigger('focus');
+                gpUpdateAdd();
+            });
+
+            // Labels for the price list dropdowns, told apart when names repeat:
+            // Odoo makes a "Default" list in every company. The same rule as
+            // erp7sync_price_list_labels() in group-prices.php, which draws the
+            // page; keep the two alike.
+            const priceListLabels = function(items, $btn) {
+                const many2oneName = function(value) {
+                    if (value && typeof value === 'object') {
+                        if (value.name) { return String(value.name); }
+                        if (Array.isArray(value) && value.length > 1) { return String(value[1]); }
+                    }
+                    return '';
+                };
+                const lists = [];
+                const nameCount = {};
+                const detailCount = {};
+                (items || []).forEach(function(item) {
+                    const id = parseInt(item && item.id, 10);
+                    if (!id) {
+                        return;
+                    }
+                    let name = String((item && item.name) || '').trim();
+                    if (!name) {
+                        name = String($btn.data('unnamed') || '#%d').replace('%d', id);
+                    }
+                    const details = [many2oneName(item.company) || String($btn.data('all-companies') || '')];
+                    const currency = many2oneName(item.currency);
+                    if (currency) {
+                        details.push(currency);
+                    }
+                    const detail = name + ' — ' + details.join(', ');
+                    lists.push({ id: String(id), name: name, detail: detail });
+                    nameCount[name] = (nameCount[name] || 0) + 1;
+                    detailCount[detail] = (detailCount[detail] || 0) + 1;
+                });
+                const labels = {};
+                lists.forEach(function(list) {
+                    if (nameCount[list.name] === 1) {
+                        labels[list.id] = list.name;
+                    } else if (detailCount[list.detail] === 1) {
+                        labels[list.id] = list.detail;
+                    } else {
+                        labels[list.id] = list.detail + ' (#' + list.id + ')';
+                    }
+                });
+                return labels;
+            };
+
+            // The price lists come from a cache refreshed daily, so a list made
+            // in Odoo today is missing. Refresh it here and rebuild each list
+            // dropdown in place, keeping what is chosen and anything unsaved.
+            $('#erp7sync-group-prices-refresh').on('click', function(e) {
+                e.preventDefault();
+                const $btn = $(this);
+                const $status = $('#erp7sync-group-prices-refresh-status');
+                const label = $btn.text();
+                $btn.prop('disabled', true).text($btn.data('loading'));
+                $.post(erp7sync_ajax.ajax_url, {
+                    action: 'erp7sync_get_price_lists',
+                    nonce: erp7sync_ajax.nonce,
+                    force_refresh: '1',
+                    company_id: String($btn.data('company') || '')
+                }).done(function(response) {
+                    if (!response || !response.success) {
+                        $status.text($btn.data('error'));
+                        return;
+                    }
+                    const items = self.extractItemsFromResponse(response);
+                    const labels = priceListLabels(items, $btn);
+                    $('#erp7sync-group-prices-row select[id$="_pricelist"]').each(function() {
+                        const $select = $(this);
+                        const current = String($select.val() || '');
+                        const $placeholder = $select.find('option[value=""]').first().clone();
+                        let found = false;
+                        $select.empty().append($placeholder);
+                        items.forEach(function(item) {
+                            const id = String(item && item.id ? item.id : '');
+                            if (!id) {
+                                return;
+                            }
+                            const $option = $('<option>').val(id).text(labels[id] || id);
+                            if (id === current) {
+                                $option.prop('selected', true);
+                                found = true;
+                            }
+                            $select.append($option);
+                        });
+                        if (current && !found) {
+                            $select.append($('<option>').val(current).text(String($btn.data('missing')).replace('%d', current)).prop('selected', true));
+                        }
+                    });
+                    if (items.length) {
+                        $('#erp7sync-group-prices-none').remove();
+                    }
+                    $status.text($btn.data('done'));
+                }).fail(function() {
+                    $status.text($btn.data('error'));
+                }).always(function() {
+                    $btn.prop('disabled', false).text(label);
+                });
+            });
+
             // ---- Custom field mapping: add / remove rows ------------------
             // Row indexes only group each row's inputs; the save handler drops
             // blanks and renumbers, so gaps from removed rows are harmless.

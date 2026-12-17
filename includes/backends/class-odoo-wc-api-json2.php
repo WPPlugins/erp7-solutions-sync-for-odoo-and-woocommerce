@@ -399,6 +399,35 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * The error for a web page where Odoo's data should be, or null.
+	 *
+	 * An odoo.com database whose trial or subscription has ended answers every
+	 * call with its "Database blocked" page. A connector before its own fix
+	 * passed that page on as the result, and it reached callers as if it were
+	 * the records they asked for (seen on 14 Dec 2026). Only a whole HTML
+	 * document counts: a text field that merely contains markup is data.
+	 *
+	 * @param mixed  $value  The result the connector passed on.
+	 * @param string $model  Odoo model, for the log.
+	 * @param string $method Odoo method, for the log.
+	 * @return WP_Error|null
+	 */
+	private function web_page_instead_of_data( $value, $model, $method ) {
+		if ( ! is_string( $value ) || ! preg_match( '/^\s*(?:<!DOCTYPE\s+html|<html[\s>])/i', $value ) ) {
+			return null;
+		}
+		$blocked = (bool) preg_match( '/Database blocked|database\s+(?:<[^>]*>\s*)*has expired|\/_odoo\/upgrade\//i', substr( $value, 0, 8000 ) );
+		$this->logger->warning( sprintf( erp7sync_log_text( 'Odoo answered %s/%s with a web page instead of data%s.' ), $model, $method, $blocked ? erp7sync_log_text( ' (database blocked)' ) : '' ), 'api' );
+		return new WP_Error(
+			$blocked ? 'odoo_database_blocked' : 'odoo_web_page',
+			$blocked
+				? __( 'Odoo has blocked this database: its trial or subscription has ended, and Odoo answers every call with its upgrade page. Nothing was read or written. Renew the database in Odoo, then try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+				: __( 'Odoo answered with a web page instead of data. Nothing was read or written. Check the Odoo URL and database in the connection settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+			array( 'status' => $blocked ? 503 : 502 )
+		);
+	}
+
+	/**
 	 * Ask the connector what became of a queued job.
 	 *
 	 * Read-only companion to the queued flows: rows the plugin parks as
@@ -480,6 +509,24 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * Whether an Odoo method only reads, so sending it twice changes nothing.
+	 *
+	 * A list of reads rather than of writes: a method missing from it is not
+	 * replayed, which costs a failed call, while a write missing from a list of
+	 * writes would be applied twice.
+	 *
+	 * @param string $method Odoo method name.
+	 * @return bool
+	 */
+	private static function is_read_method( $method ) {
+		return in_array(
+			(string) $method,
+			array( 'read', 'search', 'search_read', 'search_count', 'read_group', 'fields_get', 'name_search', 'name_get', 'web_read', 'web_search_read', 'default_get', 'check_access_rights' ),
+			true
+		);
+	}
+
+	/**
 	 * Send JSON-2 request directly to Odoo.
 	 *
 	 * @param string $model Odoo model.
@@ -488,8 +535,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param int    $retry_count Current retry count.
 	 * @param int    $queue       1 to send X-Queue: 1 (async job on connector).
 	 * @param string $request_context Optional. When `order_import`, logs outbound Node/connector request to WC logs.
-	 * @param bool   $retry_transport Whether a timeout or dropped connection may be replayed. False for a
-	 *                                call that changes Odoo and must not be sent twice; see write_record_once().
+	 * @param bool   $retry_transport Whether a timeout, dropped connection or 5xx may be replayed. Even
+	 *                                when true, only a read is: see is_read_method().
 	 * @return array|bool|WP_Error Result (array or bool on success), or WP_Error on failure.
 	 */
 	private function json2_request( $model, $method, $payload = array(), $retry_count = 0, $queue = 0, $request_context = '', $retry_transport = true ) {
@@ -568,11 +615,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// Retry transport errors (timeouts, connection resets, DNS hiccups) with
 			// exponential backoff: 1s, 2s, 4s.
 			//
-			// Not for a caller that asked not to be replayed. A timeout says
-			// nothing about whether Odoo ran the call: replaying a write that
-			// did land applies it twice, which for an order line means the line
-			// appears two, three or four times. Reads stay replayable.
-			if ( $retry_count < 3 && $retry_transport ) {
+			// Only reads, and not for a caller that asked not to be replayed. A
+			// timeout says nothing about whether Odoo ran the call: replaying a
+			// write that did land applies it twice, which for an order line
+			// means the line appears two, three or four times, and a create
+			// makes a second record.
+			if ( $retry_count < 3 && $retry_transport && self::is_read_method( $method ) ) {
 				$delay = min( 2 ** $retry_count, 8 );
 				$this->logger->warning(
 					sprintf(
@@ -688,7 +736,14 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// Retry transient upstream errors with exponential backoff before giving up.
 		// Do not retry "Invalid field" — that is a bad payload, not a blip, and
 		// repeating it four times only fills connector logs.
-		if ( in_array( $status_code, array( 500, 502, 503, 504 ), true ) && $retry_count < 3 ) {
+		//
+		// Only reads. A 5xx says nothing about whether Odoo did the work: Odoo 20
+		// answers a refused value with 500, and a proxy answers 502 or 504 while
+		// Odoo may still be applying the call. Replaying a write sent it up to
+		// four times, which for an order line adds it again and makes any rule
+		// in Odoo that acts on the change act again. The caller gets the error
+		// and decides, as it does after a timeout.
+		if ( in_array( $status_code, array( 500, 502, 503, 504 ), true ) && $retry_count < 3 && $retry_transport && self::is_read_method( $method ) ) {
 			$probe = '';
 			if ( is_array( $body ) ) {
 				if ( isset( $body['error']['message'] ) ) {
@@ -785,6 +840,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// Middleware /odoo/callmethod response: { result } (Odoo JSON-RPC) or { success, data } / { success, queued, job }
 		if ( is_array( $body ) && isset( $body['result'] ) ) {
+			$erp7sync_page = $this->web_page_instead_of_data( $body['result'], $model, $method );
+			if ( $erp7sync_page ) {
+				return $erp7sync_page;
+			}
 			$this->logger->debug( sprintf( 'JSON-2 %s/%s request succeeded.', $model, $method ), 'api' );
 			return $body['result'];
 		}
@@ -794,6 +853,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				return $body;
 			}
 			if ( array_key_exists( 'data', $body ) ) {
+				$erp7sync_page = $this->web_page_instead_of_data( $body['data'], $model, $method );
+				if ( $erp7sync_page ) {
+					return $erp7sync_page;
+				}
 				return $body['data'];
 			}
 			return $body;
@@ -2470,8 +2533,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// mapped field replacing one of them would corrupt the contact.
 		if ( ! empty( $customer_data['custom_fields'] ) && is_array( $customer_data['custom_fields'] ) ) {
 			$erp7sync_applied = 0;
+			// A field marked "only when creating" is left out for a contact Odoo
+			// already has, so what people changed there stays.
+			$erp7sync_skip_on_update = ( ! empty( $existing_ids ) && ! empty( $customer_data['custom_fields_create_only'] ) && is_array( $customer_data['custom_fields_create_only'] ) )
+				? array_flip( array_map( 'strval', $customer_data['custom_fields_create_only'] ) )
+				: array();
 			foreach ( $customer_data['custom_fields'] as $erp7sync_field => $erp7sync_value ) {
-				if ( array_key_exists( $erp7sync_field, $vals ) ) {
+				if ( array_key_exists( $erp7sync_field, $vals ) || isset( $erp7sync_skip_on_update[ $erp7sync_field ] ) ) {
 					continue;
 				}
 				$vals[ $erp7sync_field ] = $erp7sync_value;
@@ -3247,6 +3315,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		$order_line_values = array();
+		// Each line's unit price with WooCommerce's tax, by its place in
+		// $order_line_values, for a line whose Odoo tax turns out to be
+		// "included in price" (see reprice_lines_with_included_tax()).
+		$erp7sync_prices_with_tax = array();
 		$all_items = $order->get_items();
 		$total_items_count = count( $all_items );
 		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d has %d total items to process (JSON2)' ), $order_id, $total_items_count ), 'api' );
@@ -3262,6 +3334,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$woo_product_id = absint( $item->get_product_id() );
 			$woo_variation_id = absint( $item->get_variation_id() );
 			$item_name = $item->get_name();
+			// A product sold in another language is a WPML or Polylang copy,
+			// which carries no Odoo ids; the line is the original product.
+			if ( function_exists( 'erp7sync_ml_order_item_source' ) ) {
+				list( $woo_product_id, $woo_variation_id, $product ) = erp7sync_ml_order_item_source( $woo_product_id, $woo_variation_id, $product );
+			}
 			
 			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Processing item "%s" (product_id: %d, variation_id: %d, quantity: %s)' ), $order_id, $item_name, $woo_product_id, $woo_variation_id, $quantity ), 'api' );
 			
@@ -3607,7 +3684,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				// If no taxes configured or found, let Odoo use product's default taxes automatically
 				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Item "%s" - No taxes configured or found! Check settings for "Select Tax Type". Odoo will use product default taxes if available.' ), $order_id, $item_name ), 'api' );
 			}
-			
+
+			// The same unit price with the tax WooCommerce charged on it. The
+			// price above is the line's before any coupon, so is its tax.
+			$erp7sync_item_subtotal = (float) $item->get_subtotal();
+			if ( $erp7sync_item_subtotal > 0 && abs( (float) $item->get_subtotal_tax() ) > 0.00001 ) {
+				$erp7sync_prices_with_tax[ count( $order_line_values ) ] = (float) erp7sync_format_price( $price_unit * ( 1 + (float) $item->get_subtotal_tax() / $erp7sync_item_subtotal ) );
+			}
 			$order_line_values[] = array(
 				0,
 				0,
@@ -3654,6 +3737,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			// no tax, or a rate has no Odoo tax to match.
 			$erp7sync_discount_lines = array();
 			$erp7sync_discount_split = $discount_product_id && function_exists( 'erp7sync_order_discount_by_rate' ) ? erp7sync_order_discount_by_rate( $order ) : null;
+			// The same groups, in the same order, with what each took off with tax.
+			$erp7sync_discount_with_tax = $erp7sync_discount_split && function_exists( 'erp7sync_order_discount_by_rate_with_tax' ) ? erp7sync_order_discount_by_rate_with_tax( $order ) : array();
 			if ( $erp7sync_discount_split ) {
 				$tax_field_name = $this->get_tax_field_name_for_sale_order_line();
 				foreach ( $erp7sync_discount_split as $erp7sync_group ) {
@@ -3680,7 +3765,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 			}
 			if ( $erp7sync_discount_lines ) {
-				foreach ( $erp7sync_discount_lines as $erp7sync_discount_line ) {
+				foreach ( $erp7sync_discount_lines as $erp7sync_discount_index => $erp7sync_discount_line ) {
+					$erp7sync_off_with_tax = isset( $erp7sync_discount_with_tax[ $erp7sync_discount_index ]['amount_incl_tax'] ) ? (float) $erp7sync_discount_with_tax[ $erp7sync_discount_index ]['amount_incl_tax'] : 0.0;
+					if ( abs( $erp7sync_off_with_tax - (float) ( $erp7sync_discount_split[ $erp7sync_discount_index ]['amount'] ?? 0 ) ) > 0.005 ) {
+						$erp7sync_prices_with_tax[ count( $order_line_values ) ] = (float) erp7sync_format_price( -$erp7sync_off_with_tax );
+					}
 					$order_line_values[] = array( 0, 0, $erp7sync_discount_line );
 				}
 				$this->logger->info( sprintf( erp7sync_log_text( 'Order %1$d: discount sent as %2$d line(s), one per VAT rate.' ), $order_id, count( $erp7sync_discount_lines ) ), 'api' );
@@ -3701,6 +3790,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 						$discount_line_data[ $tax_field_name ] = array( array( 6, 0, array( absint( $default_tax_id ) ) ) );
 						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Added default tax to discount line' ), $order_id ), 'api' );
 					}
+				}
+				// What the coupon took off with tax, for when that tax is included
+				// in price, as the lines split by rate above carry it.
+				if ( abs( (float) $order->get_discount_tax() ) > 0.00001 ) {
+					$erp7sync_prices_with_tax[ count( $order_line_values ) ] = (float) erp7sync_format_price( -( $discount_total + abs( (float) $order->get_discount_tax() ) ) );
 				}
 				
 				$order_line_values[] = array(
@@ -3814,6 +3908,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				} else {
 					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Shipping tax not configured. Shipping line created without tax.' ), $order_id ), 'api' );
 				}
+				if ( abs( (float) $order->get_shipping_tax() ) > 0.00001 ) {
+					$erp7sync_prices_with_tax[ count( $order_line_values ) ] = (float) erp7sync_format_price( $shipping_total + (float) $order->get_shipping_tax() );
+				}
 				$order_line_values[] = array( 0, 0, $shipping_line_data );
 				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Shipping line added (Odoo product ID: %d)' ), $order_id, $shipping_product_id ), 'api' );
 			} else {
@@ -3874,6 +3971,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					if ( $erp7sync_fee_tax_field ) {
 						$erp7sync_fee_line[ $erp7sync_fee_tax_field ] = array( array( 6, 0, array( absint( $default_tax_id ) ) ) );
 					}
+				}
+				if ( abs( (float) $erp7sync_fee->get_total_tax() ) > 0.00001 ) {
+					$erp7sync_prices_with_tax[ count( $order_line_values ) ] = (float) erp7sync_format_price( $erp7sync_fee_total + (float) $erp7sync_fee->get_total_tax() );
 				}
 				$order_line_values[] = array( 0, 0, $erp7sync_fee_line );
 				$this->logger->info(
@@ -3970,6 +4070,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// was the internal row id, and every screen that wanted to name the
 		// order could say "#1141" — a number that appears nowhere in Odoo's own
 		// interface and means nothing to the person being asked about it.
+		// Before the read below, so the total it checks is the corrected one.
+		if ( ! empty( $erp7sync_created_here ) ) {
+			$this->reprice_lines_with_included_tax( $order_id, absint( $created_order_id ), $order_line_values, $erp7sync_prices_with_tax );
+		}
 		$order_state_check = $this->call_method( 'sale.order', 'read', array( array( $created_order_id ), array( 'state', 'amount_tax', 'amount_total', 'name' ) ) );
 
 		// Odoo's total against WooCommerce's, on the read just made: a few cents
@@ -4029,9 +4133,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 
-		// Trigger tax recalculation in Odoo after creating/updating order lines
-		// Odoo may not automatically recalculate taxes when order is created via API, so we explicitly trigger it
-		// The most reliable way is to update order lines with price_unit, which triggers tax recalculation
+		// Read the lines back to log the taxes Odoo put on each, and check the
+		// order's tax total below.
 		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Triggering tax recalculation for Odoo order %d' ), $order_id, $created_order_id ), 'api' );
 		
 		// Read all order lines to get their IDs and values.
@@ -4048,7 +4151,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( ! is_wp_error( $order_lines_read ) && ! empty( $order_lines_read ) ) {
 			// Log what tax_ids are currently on each line
 			foreach ( $order_lines_read as $line ) {
-				$line_tax_ids = isset( $line['tax_ids'] ) ? $line['tax_ids'] : ( isset( $line['tax_id'] ) ? array( $line['tax_id'] ) : array() );
+				$line_tax_ids = isset( $line['tax_ids'] ) ? (array) $line['tax_ids'] : ( isset( $line['tax_id'] ) ? (array) $line['tax_id'] : array() );
 				$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Line %d (product_id: %s) - Current tax_ids: %s' ), 
 					$order_id, 
 					$line['id'],
@@ -4057,53 +4160,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				), 'api' );
 			}
 			
-			// Update each order line by writing back price_unit and tax_ids
-			// Writing to price_unit triggers Odoo to recompute tax totals
-			foreach ( $order_lines_read as $line ) {
-				$line_id = $line['id'];
-				$update_vals = array();
-				
-				// CRITICAL: Always write back tax_ids even if they're already set
-				// This ensures Odoo recalculates taxes
-				if ( isset( $line['tax_ids'] ) && ! empty( $line['tax_ids'] ) && is_array( $line['tax_ids'] ) ) {
-					$update_vals['tax_ids'] = array( array( 6, 0, $line['tax_ids'] ) );
-					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Line %d - Writing tax_ids: %s' ), $order_id, $line_id, implode( ', ', $line['tax_ids'] ) ), 'api' );
-				} elseif ( isset( $line['tax_id'] ) && ! empty( $line['tax_id'] ) ) {
-					// Odoo < 19 uses tax_id (single)
-					$update_vals['tax_id'] = array( array( 6, 0, array( $line['tax_id'] ) ) );
-					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Line %d - Writing tax_id: %s' ), $order_id, $line_id, $line['tax_id'] ), 'api' );
-				} else {
-					// Often deliberate — a line WooCommerce did not tax, a 0% product —
-					// so it is noted, not raised as a fault. The totals check above
-					// warns when the order's tax actually differs from WooCommerce's.
-					$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Line %d has no tax in Odoo (expected when WooCommerce charged none on it).' ), $order_id, $line_id ), 'api' );
-				}
-				
-				// Write back price_unit to trigger tax recalculation
-				if ( isset( $line['price_unit'] ) ) {
-					$update_vals['price_unit'] = (float) $line['price_unit'];
-				}
-				
-				// Write back the line to trigger tax recalculation
-				if ( ! empty( $update_vals ) ) {
-					$line_update = $this->call_method( 'sale.order.line', 'write', array( 
-						array( $line_id ),
-						$update_vals
-					) );
-					if ( is_wp_error( $line_update ) ) {
-						$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Failed to update line %d for tax recalculation: %s' ), $order_id, $line_id, $line_update->get_error_message() ), 'api' );
-					} else {
-						$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Updated line %d with tax_ids to trigger tax recalculation' ), $order_id, $line_id ), 'api' );
-					}
-				}
-			}
-			$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Updated %d order line(s) to trigger tax recalculation' ), $order_id, count( $order_lines_read ) ), 'api' );
-			
-			// Also update the order itself to trigger final tax total recalculation
-			// Writing to the order after updating lines ensures tax totals are recalculated
-			$order_update = $this->call_method( 'sale.order', 'write', array( 
+			// Odoo computes each line's taxes when the line is created, so the
+			// lines are not written back. A per-line write of price_unit and taxes
+			// once sat here: it wrote back the values it had just read, one call
+			// per line.
+			//
+			// The order's date is written back, though: when the order was confirmed
+			// with action_confirm above, Odoo set date_order to the moment of
+			// confirmation, and the order should carry the date the customer
+			// ordered on.
+			$order_update = $this->call_method( 'sale.order', 'write', array(
 				array( $created_order_id ),
-				array( 'date_order' => $date_order ) // Write back date_order to trigger order-level tax recalculation
+				array( 'date_order' => $date_order )
 			) );
 			if ( is_wp_error( $order_update ) ) {
 				$this->logger->warning( sprintf( erp7sync_log_text( 'Order %d: Failed to update order for tax recalculation: %s' ), $order_id, $order_update->get_error_message() ), 'api' );
@@ -4133,7 +4201,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				if ( $amount_tax <= 0 && ! empty( $order_lines_read ) ) {
 					// Tax is still 0, log warning with tax IDs from lines
 					foreach ( $order_lines_read as $line ) {
-						$line_tax_ids = isset( $line['tax_ids'] ) ? $line['tax_ids'] : ( isset( $line['tax_id'] ) ? array( $line['tax_id'] ) : array() );
+						$line_tax_ids = isset( $line['tax_ids'] ) ? (array) $line['tax_ids'] : ( isset( $line['tax_id'] ) ? (array) $line['tax_id'] : array() );
 						// A line with no tax ids and a line Odoo would not apply
 						// its ids to are different problems; say which this is.
 						$this->logger->warning( sprintf(
@@ -4828,6 +4896,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( empty( $wc_product_id ) ) {
 			return false;
 		}
+		// A WPML or Polylang copy is refunded as its original, which holds the ids.
+		if ( function_exists( 'erp7sync_ml_order_item_source' ) ) {
+			list( $wc_product_id, $wc_variation_id ) = erp7sync_ml_order_item_source( $wc_product_id, $wc_variation_id, null );
+		}
 
 		// Check if WooCommerce is available
 		if ( ! function_exists( 'wc_get_product' ) ) {
@@ -5093,6 +5165,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	private function find_odoo_product_id_for_item( $item, $product ) {
 		$woo_product_id   = absint( $item->get_product_id() );
 		$woo_variation_id = absint( $item->get_variation_id() );
+		// A WPML or Polylang copy is sent as its original, which holds the ids.
+		if ( function_exists( 'erp7sync_ml_order_item_source' ) ) {
+			list( $woo_product_id, $woo_variation_id, $product ) = erp7sync_ml_order_item_source( $woo_product_id, $woo_variation_id, $product );
+		}
 
 		// Try stored Odoo IDs first (fastest). sale.order.line expects product.product (variant) ID, not template.
 		$odoo_variant_id = $woo_variation_id ? absint( get_post_meta( $woo_variation_id, '_odoo_variation_id', true ) ) : 0;
@@ -5829,6 +5905,93 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 	
 	/**
+	 * Give the lines whose Odoo tax is "included in price" WooCommerce's price with tax.
+	 *
+	 * Lines go to Odoo at WooCommerce's price without tax. An Odoo tax set to
+	 * "included in price" counts that price as already holding the tax and
+	 * takes it out again, so a 1,000 + 16% line charged at 1,160 came out at
+	 * 1,000 in Odoo (tenganimanje.shop, Odoo 19.4). Whichever tax the line got
+	 * (the Order tax, a matched or mapped one, or the product's own), the
+	 * lines are read back with the taxes Odoo applied, and a line whose every
+	 * tax is included gets its price with tax. A line with an excluded tax, or
+	 * with both kinds, keeps its price.
+	 *
+	 * Costs nothing on an order WooCommerce did not tax. Never fails the
+	 * export: the order then keeps the price without tax, as before, and the
+	 * total check after it logs the difference.
+	 *
+	 * @param int   $order_id        WooCommerce order id, for the log.
+	 * @param int   $odoo_id         The sale order just created.
+	 * @param array $line_values     The (0, 0, vals) lines it was created with.
+	 * @param array $prices_with_tax Unit price with tax, by place in $line_values.
+	 * @return int Lines repriced.
+	 */
+	protected function reprice_lines_with_included_tax( $order_id, $odoo_id, $line_values, $prices_with_tax ) {
+		$wanted = array();
+		foreach ( (array) $prices_with_tax as $index => $price ) {
+			$sent = isset( $line_values[ $index ][2]['price_unit'] ) ? (float) $line_values[ $index ][2]['price_unit'] : null;
+			if ( null !== $sent && abs( (float) $price - $sent ) > 0.005 ) {
+				$wanted[ $index ] = (float) $price;
+			}
+		}
+		if ( ! $odoo_id || empty( $wanted ) ) {
+			return 0;
+		}
+
+		$tax_field = $this->get_tax_field_name_for_sale_order_line();
+		$tax_field = $tax_field ? $tax_field : 'tax_ids';
+		$lines     = $this->search_read( 'sale.order.line', array( array( 'order_id', '=', absint( $odoo_id ) ) ), array( 'id', $tax_field ), count( $line_values ) + 10, 0, 'id asc' );
+		// Lines are matched to what was sent by their place, so only when Odoo
+		// has exactly the lines sent.
+		if ( is_wp_error( $lines ) || count( $lines ) !== count( $line_values ) ) {
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: could not check which lines have a tax included in price (%2$s); they keep their price without tax.' ), $order_id, is_wp_error( $lines ) ? $lines->get_error_message() : 'line count differs' ), 'api' );
+			return 0;
+		}
+		usort( $lines, static function ( $a, $b ) { return (int) $a['id'] - (int) $b['id']; } );
+
+		$line_taxes = array();
+		foreach ( $wanted as $index => $price ) {
+			$taxes = isset( $lines[ $index ][ $tax_field ] ) && is_array( $lines[ $index ][ $tax_field ] ) ? array_map( 'absint', $lines[ $index ][ $tax_field ] ) : array();
+			if ( $taxes ) {
+				$line_taxes[ $index ] = $taxes;
+			}
+		}
+		if ( empty( $line_taxes ) ) {
+			return 0;
+		}
+		$rows = $this->call_method( 'account.tax', 'read', array( array_values( array_unique( array_merge( ...array_values( $line_taxes ) ) ) ), array( 'id', 'price_include' ) ) );
+		if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: could not read the lines\' Odoo taxes (%2$s); they keep their price without tax.' ), $order_id, is_wp_error( $rows ) ? $rows->get_error_message() : 'no answer' ), 'api' );
+			return 0;
+		}
+		$included = array();
+		foreach ( $rows as $row ) {
+			$included[ absint( $row['id'] ?? 0 ) ] = ! empty( $row['price_include'] );
+		}
+
+		$commands = array();
+		foreach ( $line_taxes as $index => $taxes ) {
+			$all_included = true;
+			foreach ( $taxes as $tax_id ) {
+				$all_included = $all_included && ! empty( $included[ $tax_id ] );
+			}
+			if ( $all_included ) {
+				$commands[] = array( 1, absint( $lines[ $index ]['id'] ), array( 'price_unit' => $wanted[ $index ] ) );
+			}
+		}
+		if ( empty( $commands ) ) {
+			return 0;
+		}
+		$written = $this->update_record( 'sale.order', absint( $odoo_id ), array( 'order_line' => $commands ) );
+		if ( is_wp_error( $written ) ) {
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Order %1$d: could not give the lines with a tax included in price their price with tax (%2$s).' ), $order_id, $written->get_error_message() ), 'api' );
+			return 0;
+		}
+		$this->logger->info( sprintf( erp7sync_log_text( 'Order %1$d: %2$d line(s) have an Odoo tax included in price, so they carry WooCommerce\'s price with tax.' ), $order_id, count( $commands ) ), 'api' );
+		return count( $commands );
+	}
+
+	/**
 	 * Bring a new Odoo order's total to WooCommerce's when only rounding differs.
 	 *
 	 * Discounts on product lines go to Odoo as a Disc.% kept to two decimals,
@@ -5931,13 +6094,23 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( is_wp_error( $tax_records ) || empty( $tax_records ) ) {
 			return null;
 		}
-		// Lines are sent without tax, so a tax "included in price" would tax them
-		// from the inside. Prefer the excluded one; an included one is used only
-		// when it is all Odoo has, as before.
-		$erp7sync_excluded = array_values( array_filter( $tax_records, static function ( $r ) { return empty( $r['price_include'] ); } ) );
-		if ( $erp7sync_excluded ) {
-			$tax_records = $erp7sync_excluded;
-		}
+		// Lines are sent without tax, so at a given rate the excluded tax is
+		// preferred; an included one is used when it is all Odoo has at that
+		// rate, and the line is then given its price with tax after the order
+		// is created (reprice_lines_with_included_tax()). The preference used
+		// to be applied across every rate, so one excluded tax at another rate
+		// (a 0% or 8%, which most Odoo databases have) hid a 16% VAT that is
+		// only "included in price", and coupon and shipping lines went untaxed.
+		$erp7sync_at_rate = array_values(
+			array_filter(
+				$tax_records,
+				static function ( $r ) use ( $rate, $tolerance ) {
+					return isset( $r['amount'] ) && abs( (float) $r['amount'] - $rate ) <= $tolerance;
+				}
+			)
+		);
+		$erp7sync_excluded = array_values( array_filter( $erp7sync_at_rate, static function ( $r ) { return empty( $r['price_include'] ); } ) );
+		$tax_records       = $erp7sync_excluded ? $erp7sync_excluded : $erp7sync_at_rate;
 		
 		// Find the closest matching tax by rate
 		$best_match = null;
@@ -6331,7 +6504,21 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					'ids' => $this->extract_ids_from_params( $params ),
 				);
 				break;
+			case 'fields_get':
+				return $this->fields_get_payload( $params, $options );
+			case 'action_confirm':
+				// Confirming a sale order went as {args: [[id]]}, which the
+				// connector drops, so Odoo got no order: 16-18 answered with an
+				// error and 19+ confirmed nothing while reporting success. Sent
+				// as ids, as action_post is, every connector passes the order on.
+				$payload = array(
+					'ids' => $this->extract_ids_from_params( $params ),
+				);
+				break;
 			default:
+				// No connector reads `args` from an object: /callmethod keeps
+				// only ids, fields, domain, vals, vals_list and the paging keys.
+				// A method whose arguments matter needs a case of its own above.
 				if ( is_array( $params ) ) {
 					if ( $this->is_assoc_array( $params ) ) {
 						$payload = $params;
@@ -6349,6 +6536,42 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
+	 * A fields_get the connector passes to every Odoo version: every field,
+	 * with only the attributes asked for.
+	 *
+	 * Sent as {args: [...]} like other methods, it reached Odoo with no
+	 * arguments, because the connector keeps only the named keys it knows from
+	 * an object. Odoo 19+ (JSON-2) then answered with every field, which hid
+	 * the problem; Odoo 16-18 (XML-RPC) refused it with "missing argument
+	 * 'args'", so on those versions no check for a field ever got an answer.
+	 * This is the shape the connector uses for its own fields_get and has
+	 * understood since its first release, for both transports.
+	 *
+	 * The field names a caller passes are not sent: the connector reads them
+	 * differently per transport. Every field is asked for and callers look up
+	 * the ones they want, which they already do. Without attributes only the
+	 * type is asked for, enough to say a field exists; Odoo otherwise sends
+	 * each field's help text and selection values too.
+	 *
+	 * @param array $params  Legacy params: array( names, attributes ), where
+	 *                       attributes is a list or array( 'attributes' => list ).
+	 * @param array $options Additional options; a context goes into the kwargs.
+	 * @return array Positional params: array( array(), array( 'attributes' => ... ) ).
+	 */
+	private function fields_get_payload( $params, $options = array() ) {
+		$second     = is_array( $params ) && isset( $params[1] ) && is_array( $params[1] ) ? $params[1] : array();
+		$attributes = isset( $second['attributes'] ) && is_array( $second['attributes'] ) ? $second['attributes'] : ( $this->is_assoc_array( $second ) ? array() : $second );
+		$attributes = array_values( array_filter( array_map( 'strval', $attributes ), 'strlen' ) );
+
+		$kwargs = array( 'attributes' => $attributes ? $attributes : array( 'type' ) );
+		if ( isset( $options['context'] ) && is_array( $options['context'] ) ) {
+			$kwargs['context'] = $options['context'];
+		}
+
+		return array( array(), $kwargs );
+	}
+
+	/**
 	 * Extract domain array from legacy params.
 	 *
 	 * @param array $params Params.
@@ -6363,7 +6586,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		if ( is_array( $first ) && isset( $first[0] ) && is_array( $first[0] ) ) {
 			// Unwrap when domain is wrapped in an extra array: [ [ domain ], ... ].
-			if ( 1 === count( $first ) ) {
+			// A domain of one condition, [ [ 'order_id', '=', 16 ] ], looks the
+			// same from outside; unwrapping it sent Odoo the bare condition,
+			// which it rejects. A condition starts with a field and an operator.
+			$single_condition = 3 === count( $first[0] ) && isset( $first[0][0], $first[0][1] ) && is_string( $first[0][0] ) && is_string( $first[0][1] );
+			if ( 1 === count( $first ) && ! $single_condition ) {
 				$domain = $first[0];
 			} else {
 				$domain = $first;
@@ -6648,11 +6875,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	/**
 	 * Write a record, and never send the same write twice.
 	 *
-	 * update_record() above is replayed by the transport when a request times
-	 * out, which is right for a write that sets a field to a known value: doing
-	 * it twice leaves the same result. It is wrong for a write that ADDS
-	 * something — `order_line` with (0, 0, vals) commands appends lines, so a
-	 * replay after a timeout that Odoo had in fact applied appends them again.
+	 * The transport no longer replays any write, update_record() above
+	 * included, after a timeout or 5xx. This stays the way to say so at the
+	 * call site, for a write that ADDS something — `order_line` with (0, 0,
+	 * vals) commands appends lines, so sending it again after Odoo had in fact
+	 * applied it appends them again.
 	 *
 	 * A timeout here comes back as an error with the work possibly done. The
 	 * caller must re-read Odoo to find out, and must not simply try again.
@@ -6744,6 +6971,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$fields[] = $erp7sync_tag_field;
 		}
 
+		// The importer judges the ready field again per product, from this read.
+		$erp7sync_ready_field = $this->product_import_ready_field();
+		if ( '' !== $erp7sync_ready_field && ! in_array( $erp7sync_ready_field, $fields, true ) ) {
+			$fields[] = $erp7sync_ready_field;
+		}
+
 		return $fields;
 	}
 
@@ -6765,6 +6998,15 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return '';
 		}
 		return erp7sync_odoo_product_tag_field();
+	}
+
+	/**
+	 * The store's "ready for the website" field a product import must read, or ''.
+	 *
+	 * @return string
+	 */
+	public function product_import_ready_field() {
+		return function_exists( 'erp7sync_product_import_ready_field_to_read' ) ? erp7sync_product_import_ready_field_to_read() : '';
 	}
 
 	/**
@@ -7485,6 +7727,64 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'skipped'    => $skipped,
 			'sale_order' => $sale_order,
 		);
+	}
+
+	/**
+	 * Ask the connector to drop this store's queued work of the given kinds.
+	 *
+	 * Stop used to clear only this site's queue. Batches already handed to the
+	 * connector stayed in its queue and ran to their last record, so a stopped
+	 * export went on creating products and stock in Odoo for minutes. The
+	 * connector removes the batches it has not started and ends a running one
+	 * before its next record.
+	 *
+	 * One request with the token this site already holds, not
+	 * middleware_request(): that signs in again, or registers the site, when the
+	 * token is missing or refused, and a Stop button must not. Without a usable
+	 * token this site has handed the connector nothing recently. The wait is
+	 * short: an older connector answers 404, an unreachable one times out, and
+	 * neither may hold the Stop button.
+	 *
+	 * @param string[] $groups Kinds of work: product_export, inventory,
+	 *                         order_export, customer_export, product_import,
+	 *                         order_import.
+	 * @return int|WP_Error Batches the connector removed.
+	 */
+	public function cancel_connector_work( array $groups ) {
+		$groups = array_values( array_unique( array_filter( array_map( 'strval', $groups ), 'strlen' ) ) );
+		if ( empty( $groups ) ) {
+			return 0;
+		}
+		if ( empty( $this->token ) ) {
+			$this->token = get_option( 'erp7sync_api_token', '' );
+		}
+		$api_url = $this->get_middleware_api_url();
+		if ( empty( $this->token ) || $this->is_token_expired( $this->token ) || empty( $api_url ) ) {
+			return 0;
+		}
+
+		$response = wp_remote_request(
+			$api_url . '/queue/cancel',
+			array(
+				'method'  => 'POST',
+				'headers' => array(
+					'Content-Type'  => 'application/json',
+					'Authorization' => 'Bearer ' . $this->token,
+				),
+				'timeout' => 10,
+				'body'    => erp7sync_json_encode( array( 'groups' => $groups ) ),
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+		$status = (int) wp_remote_retrieve_response_code( $response );
+		$body   = json_decode( wp_remote_retrieve_body( $response ), true );
+		if ( $status >= 400 ) {
+			$message = is_array( $body ) && ! empty( $body['message'] ) ? (string) $body['message'] : __( 'API request failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			return new WP_Error( 'api_error', $message, array( 'status' => $status ) );
+		}
+		return is_array( $body ) && isset( $body['removed'] ) ? (int) $body['removed'] : 0;
 	}
 
 	/**
@@ -8572,6 +8872,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		);
 		// Fields the field mapping rules import.
 		$read_options['fields'] = array_values( array_unique( array_merge( $read_options['fields'], $this->mapped_import_fields( 'product.template' ) ) ) );
+		// And the ready field, so the importer can refuse a product unticked
+		// since the run listed it. The batch prefetch asks for it too, so a
+		// prefetched row still satisfies this read.
+		$erp7sync_ready_field = $this->product_import_ready_field();
+		if ( '' !== $erp7sync_ready_field && ! in_array( $erp7sync_ready_field, $read_options['fields'], true ) ) {
+			$read_options['fields'][] = $erp7sync_ready_field;
+		}
 
 		// Use callmethod to read product.template directly.
 		// Format: [[ids], {fields: [...]}].
@@ -9955,15 +10262,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param array      $vals          The product.product values about to be written.
 	 * @param array|null $custom_fields Mapped fields from prepare_product_data().
 	 * @param int        $woo_id        WooCommerce product or variation ID, for the log.
+	 * @param mixed      $drop          Fields marked "only when creating", left out
+	 *                                  because the variant was not created by this sync.
 	 * @return array
 	 */
-	private function merge_variant_custom_fields( array $vals, $custom_fields, $woo_id ) {
+	private function merge_variant_custom_fields( array $vals, $custom_fields, $woo_id, $drop = array() ) {
 		if ( empty( $custom_fields ) || ! is_array( $custom_fields ) ) {
 			return $vals;
 		}
+		$drop    = is_array( $drop ) ? array_flip( array_map( 'strval', $drop ) ) : array();
 		$applied = 0;
 		foreach ( $custom_fields as $field => $value ) {
-			if ( array_key_exists( $field, $vals ) ) {
+			if ( array_key_exists( $field, $vals ) || isset( $drop[ $field ] ) ) {
 				continue;
 			}
 			$vals[ $field ] = $value;
@@ -10684,6 +10994,17 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$erp7sync_category_field = function_exists( 'erp7sync_product_import_extra_category_field' )
 			? erp7sync_product_import_extra_category_field()
 			: '';
+		// Unless Odoo is known not to have it: an Odoo without the Website app
+		// has no public_categ_ids, refuses the whole read, and the connector
+		// reads again without every extra field, the ready field and the tags
+		// included. Left out, the products simply keep the categories they have,
+		// as they do whenever the extra categories are not known. When nobody
+		// could ask Odoo, it is sent as before.
+		if ( '' !== $erp7sync_category_field && function_exists( 'erp7sync_odoo_has_product_template_field' )
+			&& false === erp7sync_odoo_has_product_template_field( $erp7sync_category_field ) ) {
+			$this->logger->warning( sprintf( erp7sync_log_text( 'Product import: Odoo has no field %s, so extra categories are not read. Install the Website app in Odoo, or change the Extra Category Field.' ), $erp7sync_category_field ), 'product-import' );
+			$erp7sync_category_field = '';
+		}
 		if ( '' !== $erp7sync_category_field ) {
 			$body['category_field'] = $erp7sync_category_field;
 		}
@@ -10699,6 +11020,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( '' !== $erp7sync_tag_field && ! in_array( $erp7sync_tag_field, $extra_template, true ) ) {
 			$extra_template[] = $erp7sync_tag_field;
 		}
+		// The ready field too, so each product is judged when it is written and
+		// not only when the run listed it. A connector that predates
+		// extra_fields leaves it out, and the list decides alone, as before.
+		$erp7sync_ready_field = $this->product_import_ready_field();
+		if ( '' !== $erp7sync_ready_field && ! in_array( $erp7sync_ready_field, $extra_template, true ) ) {
+			$extra_template[] = $erp7sync_ready_field;
+		}
 		if ( ! empty( $extra_template ) || ! empty( $extra_variant ) ) {
 			$body['extra_fields'] = array(
 				'template' => $extra_template,
@@ -10706,10 +11034,31 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			);
 		}
 
+		// Odoo's text in the shop's other languages, for a WPML or Polylang shop
+		// that asked for it. A connector that predates this ignores it and the
+		// import is the same as before, in one language.
+		$erp7sync_translation_langs = function_exists( 'erp7sync_ml_language_pairs' ) ? array_values( array_unique( erp7sync_ml_language_pairs() ) ) : array();
+		if ( ! empty( $erp7sync_translation_langs ) ) {
+			$body['translation_langs'] = $erp7sync_translation_langs;
+		}
+
 		return $this->middleware_request( 'POST', '/products/import/bulk', $body, 1 );
 	}
 
-	public function import_inventory_bulk( $template_ids, $warehouses = array(), $quantity_type = 'available' ) {
+	/**
+	 * Stock and price for a batch of templates.
+	 *
+	 * The sync queues the request and takes the answer by callback. Health →
+	 * Compare with Odoo cannot wait for a callback, so it passes $queue = 0 and
+	 * the connector answers in the same request; the read is the same either way.
+	 *
+	 * @param int[]  $template_ids  Odoo product.template ids.
+	 * @param int[]  $warehouses    Warehouses to count stock in.
+	 * @param string $quantity_type available|on_hand.
+	 * @param int    $queue         1 to queue (the sync), 0 to answer now.
+	 * @return array|WP_Error
+	 */
+	public function import_inventory_bulk( $template_ids, $warehouses = array(), $quantity_type = 'available', $queue = 1 ) {
 		$template_ids = is_array( $template_ids ) ? array_values( array_unique( array_filter( array_map( 'absint', $template_ids ) ) ) ) : array();
 		if ( empty( $template_ids ) ) {
 			return new WP_Error( 'invalid_template_ids', __( 'No valid product template IDs provided', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -10721,7 +11070,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			'quantity_type' => is_string( $quantity_type ) ? $quantity_type : 'available',
 		);
 
-		return $this->middleware_request( 'POST', '/products/stock/bulk', $payload, 1 );
+		return $this->middleware_request( 'POST', '/products/stock/bulk', $payload, $queue ? 1 : 0 );
 	}
 
 
@@ -10948,8 +11297,12 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// gets written.
 		if ( ! empty( $product_data['custom_fields'] ) && is_array( $product_data['custom_fields'] ) ) {
 			$erp7sync_applied = 0;
+			// A template Odoo already has does not get the fields marked "only
+			// when creating", so what people changed there stays.
+			$erp7sync_existing_template = (bool) $template_id;
+			$erp7sync_skip              = $erp7sync_existing_template ? array_flip( array_map( 'strval', (array) ( $product_data['custom_fields_create_only'] ?? array() ) ) ) : array();
 			foreach ( $product_data['custom_fields'] as $erp7sync_field => $erp7sync_value ) {
-				if ( array_key_exists( $erp7sync_field, $vals ) ) {
+				if ( array_key_exists( $erp7sync_field, $vals ) || isset( $erp7sync_skip[ $erp7sync_field ] ) ) {
 					continue;
 				}
 				$vals[ $erp7sync_field ] = $erp7sync_value;
@@ -11108,7 +11461,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					
 					$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Updating variant %d: SKU "%s", lst_price %.2f (from WC variation %d)' ), $variation_id, $variation_sku, $variant_price, $woo_variation_id ), 'api' );
 					
-					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
+					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ), $template_was_created ? array() : ( $variation_data['custom_fields_create_only'] ?? array() ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					
 					if ( is_wp_error( $update_result ) ) {
@@ -11180,7 +11533,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					if ( ! $erp7sync_variation_has_price ) {
 						unset( $variant_update_data['lst_price'] );
 					}
-					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
+					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ), $template_was_created ? array() : ( $variation_data['custom_fields_create_only'] ?? array() ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					if ( ! is_wp_error( $update_result ) ) {
 						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Retry: updated variant %d with SKU "%s" and lst_price %.2f' ), $variation_id, $variation_sku, $variant_price ), 'api' );
@@ -11265,7 +11618,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							if ( ! $erp7sync_variation_has_price ) {
 								unset( $variant_update_data['lst_price'] );
 							}
-							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
+							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ), $template_was_created ? array() : ( $variation_data['custom_fields_create_only'] ?? array() ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
 								$this->logger->info( sprintf( erp7sync_log_text( '[Variant] By-index: variant %d → SKU "%s", lst_price %s (woo_id %d)' ), $odoo_variant_id, $variation_sku, $variation_price, $woo_variation_id ), 'api' );
@@ -11313,7 +11666,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							if ( ! $erp7sync_variation_has_price ) {
 								unset( $variant_update_data['lst_price'] );
 							}
-							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ) );
+							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ), $template_was_created ? array() : ( $variation_data['custom_fields_create_only'] ?? array() ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
 								$this->logger->info( sprintf( erp7sync_log_text( '[Variant] By-index: variant %d → SKU "%s", lst_price %.2f' ), $odoo_variant_id, $variation_sku, $variation_price ), 'api' );
@@ -11406,7 +11759,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				}
 				$variant_update_data[ $sku_field ] = $sku;
 				
-				$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $product_data['variant_custom_fields'] ?? null, $product->get_id() );
+				$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $product_data['variant_custom_fields'] ?? null, $product->get_id(), $template_was_created ? array() : ( $product_data['variant_custom_fields_create_only'] ?? array() ) );
 				$this->update_record( 'product.product', $variant_id, $variant_update_data );
 				$this->logger->info( sprintf( erp7sync_log_text( 'Updated variant %d for product %d' ), $variant_id, $product->get_id() ), 'api' );
 				if ( $simple_price > 0 ) {
@@ -11658,7 +12011,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @return array|WP_Error
 	 */
 	protected function search_then_read( $model, array $domain, array $fields ) {
-		$rows = $this->call_method( $model, 'search_read', array( $domain, $fields ) );
+		// The field list goes under 'fields': as a bare second param the
+		// payload dropped it, and search_read read every field of the line.
+		$rows = $this->call_method( $model, 'search_read', array( $domain, array( 'fields' => $fields ) ) );
 		if ( ! is_wp_error( $rows ) ) {
 			return $rows;
 		}

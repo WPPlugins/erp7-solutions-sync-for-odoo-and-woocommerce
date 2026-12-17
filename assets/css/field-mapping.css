@@ -154,6 +154,60 @@
 .erp7sync-fm-grid--condition {
 	margin-top: 12px;
 }
+/* A condition row: path, operator, value, and its remove button at the end. Each
+   sits in a box of its own, so a rule with several reads as separate conditions. */
+.wc-odoo-settings .erp7sync-fm-clause {
+	grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+	align-items: end;
+	margin-top: 12px;
+	padding: 12px 14px 14px;
+	background: #f9f9f9;
+	border: 1px solid #e0e0e0;
+	border-radius: 8px;
+}
+.wc-odoo-settings .erp7sync-fm-join + .erp7sync-fm-clause {
+	margin-top: 0;
+}
+.wc-odoo-settings .erp7sync-fm-join {
+	width: max-content;
+	margin: 6px 0 6px 14px;
+	padding: 2px 10px;
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 18px;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: #714b67;
+	background: #f3edf2;
+	border-radius: 999px;
+}
+/* The text buttons carrying an icon: remove a condition, refresh Odoo's fields. */
+.wc-odoo-settings .erp7sync-fm .button-link.erp7sync-fm-clause__remove,
+.wc-odoo-settings .erp7sync-fm .button-link.erp7sync-fm-refresh {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	min-height: 32px;
+	white-space: nowrap;
+}
+.wc-odoo-settings .erp7sync-fm .button-link .dashicons {
+	width: 16px;
+	height: 16px;
+	font-size: 16px;
+	line-height: 1;
+}
+.wc-odoo-settings .erp7sync-fm .button-link.erp7sync-fm-refresh {
+	margin-top: 4px;
+}
+.wc-odoo-settings .erp7sync-fm-option {
+	margin: 0 0 10px;
+}
+.wc-odoo-settings .erp7sync-fm-option .description {
+	margin-left: 24px;
+}
+.wc-odoo-settings .erp7sync-fm-add-cond {
+	margin: 12px 0 8px;
+}
 .erp7sync-fm-field {
 	min-width: 0;
 }
@@ -254,8 +308,12 @@
 }
 
 @media (max-width: 960px) {
-	.erp7sync-fm-grid {
+	.erp7sync-fm-grid,
+	.wc-odoo-settings .erp7sync-fm-clause {
 		grid-template-columns: minmax(0, 1fr);
+	}
+	.wc-odoo-settings .erp7sync-fm .button-link.erp7sync-fm-clause__remove {
+		justify-self: end;
 	}
 	.wc-odoo-settings .erp7sync-fm-rule {
 		flex-wrap: wrap;

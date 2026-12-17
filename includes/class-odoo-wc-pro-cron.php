@@ -688,6 +688,15 @@ class ERP7Sync_Pro_Cron {
 				$result  = $backend->import_inventory_bulk( $template_ids, $group['warehouses'], $group['quantity_type'] );
 				$handled = true;
 
+				// Group prices ride along with the price sync: one more request
+				// per batch, and its failure leaves the stock and prices alone.
+				if ( ! is_wp_error( $result ) && function_exists( 'erp7sync_group_prices_enabled' ) && erp7sync_group_prices_enabled() ) {
+					$erp7sync_group = erp7sync_group_prices_refresh( $template_ids );
+					if ( is_wp_error( $erp7sync_group ) ) {
+						$this->logger->warning( sprintf( erp7sync_log_text( 'Group prices were not updated: %s' ), $erp7sync_group->get_error_message() ), 'inventory-sync' );
+					}
+				}
+
 				if ( is_wp_error( $result ) ) {
 					if ( function_exists( 'erp7sync_is_plan_refusal' ) && erp7sync_is_plan_refusal( $result ) ) {
 						$erp7sync_reason = $result->get_error_message();
@@ -2975,6 +2984,34 @@ class ERP7Sync_Pro_Cron {
 			) );
 		}
 
+		// Group prices ride along with the price sync: one request per 200
+		// products, queued behind the products themselves.
+		if ( $sync_price && function_exists( 'erp7sync_group_prices_enabled' ) && erp7sync_group_prices_enabled() ) {
+			foreach ( array_chunk( array_values( array_unique( array_map( 'absint', $product_ids ) ) ), 200 ) as $erp7sync_group_ids ) {
+				$processor->push_to_queue(
+					array(
+						'type' => 'group_prices',
+						'id'   => 0,
+						'ids'  => $erp7sync_group_ids,
+					)
+				);
+			}
+		}
+
+		// Mark the run as started BEFORE starting its worker, as the scheduled
+		// product import does. These lines came after dispatch(), and a worker
+		// with little to do could finish first: its complete() cleared the flag
+		// and logged "Completed: 0 items processed successfully out of 0 total",
+		// and then these lines set the flag again with no work left to clear it.
+		// The run then read as running until the watchdog closed it about five
+		// minutes later, and meanwhile the Import Inventories/Prices button
+		// refused to start and other scheduled syncs skipped themselves.
+		update_option( 'erp7sync_realtime_sync_running', true );
+		update_option( 'erp7sync_realtime_sync_type', 'inventory' );
+		update_option( 'erp7sync_realtime_sync_count', count( $product_ids ) );
+		update_option( 'erp7sync_realtime_sync_remaining', count( $product_ids ) );
+		update_option( 'erp7sync_realtime_sync_logs', array() );
+
 		// A fresh run: the realtime_* options are shared with every earlier run.
 		// `processed` in particular was never reset here, so it kept counting from
 		// the last run and every console line read "[19999/19999]" from the first
@@ -2985,13 +3022,6 @@ class ERP7Sync_Pro_Cron {
 		delete_transient( 'erp7sync_realtime_sync_cancelled' );
 
 		$processor->save()->dispatch();
-
-		// Update status.
-		update_option( 'erp7sync_realtime_sync_running', true );
-		update_option( 'erp7sync_realtime_sync_type', 'inventory' );
-		update_option( 'erp7sync_realtime_sync_count', count( $product_ids ) );
-		update_option( 'erp7sync_realtime_sync_remaining', count( $product_ids ) );
-		update_option( 'erp7sync_realtime_sync_logs', array() );
 
 		$sync_types = array();
 		if ( $sync_inventory ) {

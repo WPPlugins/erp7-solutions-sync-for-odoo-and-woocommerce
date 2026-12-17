@@ -1123,10 +1123,22 @@ abstract class ERP7Sync_API_Base {
 					$erp7sync_custom
 				);
 			}
+			// Fields to send only when Odoo creates the template. They stay in
+			// custom_fields, because only the writer knows whether it is creating:
+			// the list beside them says which to leave out of an update. A
+			// connector that predates the list writes them every time, as before.
+			$erp7sync_create_only = array_values( array_intersect( erp7sync_fm_create_only_keys( 'product.template', 'product' ), array_keys( $erp7sync_custom ) ) );
+			if ( ! empty( $erp7sync_create_only ) ) {
+				$product_data['custom_fields_create_only'] = $erp7sync_create_only;
+			}
 			if ( ! $product->is_type( 'variable' ) ) {
 				$erp7sync_variant_custom = erp7sync_fm_export_fields( $product, 'product.product', 'product' );
 				if ( ! empty( $erp7sync_variant_custom ) ) {
 					$product_data['variant_custom_fields'] = $erp7sync_variant_custom;
+					$erp7sync_create_only                  = array_values( array_intersect( erp7sync_fm_create_only_keys( 'product.product', 'product' ), array_keys( $erp7sync_variant_custom ) ) );
+					if ( ! empty( $erp7sync_create_only ) ) {
+						$product_data['variant_custom_fields_create_only'] = $erp7sync_create_only;
+					}
 				}
 			}
 		}
@@ -1342,6 +1354,11 @@ abstract class ERP7Sync_API_Base {
 				$erp7sync_variation_custom = erp7sync_fm_export_fields( $variation, 'product.product', 'variation' );
 				if ( ! empty( $erp7sync_variation_custom ) ) {
 					$variation_data['custom_fields'] = $erp7sync_variation_custom;
+					// As for the template: named, and left out by whoever writes an existing variant.
+					$erp7sync_create_only = array_values( array_intersect( erp7sync_fm_create_only_keys( 'product.product', 'variation' ), array_keys( $erp7sync_variation_custom ) ) );
+					if ( ! empty( $erp7sync_create_only ) ) {
+						$variation_data['custom_fields_create_only'] = $erp7sync_create_only;
+					}
 				}
 			}
 
@@ -1581,6 +1598,11 @@ abstract class ERP7Sync_API_Base {
 						isset( $customer_data['custom_fields'] ) && is_array( $customer_data['custom_fields'] ) ? $customer_data['custom_fields'] : array(),
 						$erp7sync_fm_fields
 					);
+					// Left out when the contact is already in Odoo; see the contact write.
+					$erp7sync_create_only = array_values( array_intersect( erp7sync_fm_create_only_keys( 'res.partner', 'customer' ), array_keys( $erp7sync_fm_fields ) ) );
+					if ( ! empty( $erp7sync_create_only ) ) {
+						$customer_data['custom_fields_create_only'] = $erp7sync_create_only;
+					}
 				}
 			}
 		}
@@ -1657,6 +1679,11 @@ abstract class ERP7Sync_API_Base {
 			$woo_product_id = absint( $item->get_product_id() );
 			$woo_variation_id = absint( $item->get_variation_id() );
 			$item_name = $item->get_name();
+			// A product sold in another language is a WPML or Polylang copy,
+			// which carries no Odoo ids; the line is the original product.
+			if ( function_exists( 'erp7sync_ml_order_item_source' ) ) {
+				list( $woo_product_id, $woo_variation_id, $product ) = erp7sync_ml_order_item_source( $woo_product_id, $woo_variation_id, $product );
+			}
 			
 			// Try to get SKU from product first, then from item meta, then from deleted product meta.
 			$item_sku = '';
@@ -1779,7 +1806,8 @@ abstract class ERP7Sync_API_Base {
 					'regular_price' => erp7sync_format_price( $product_regular_price ),
 					'stock_quantity' => 0, // Unknown since product doesn't exist in WC.
 					'total' => erp7sync_format_price( $item->get_total() ),
-				) + erp7sync_order_line_tax_field( $item );
+				) + erp7sync_order_line_tax_field( $item )
+					+ erp7sync_order_item_prices_with_tax( $item, $quantity );
 				
 				continue; // Skip the rest of the loop since we've added the item.
 			}
@@ -1893,7 +1921,9 @@ abstract class ERP7Sync_API_Base {
 				'regular_price' => erp7sync_format_price( $product_regular_price ), // Product's regular price (for variant creation).
 				'stock_quantity' => absint( $product ? $product->get_stock_quantity() : 0 ), // Stock quantity for variant creation.
 				'total' => erp7sync_format_price( $item->get_total() ),
-			) + erp7sync_order_line_tax_field( $item );
+			) + erp7sync_order_line_tax_field( $item )
+				// The same prices with tax, for a line whose Odoo tax is included in price.
+				+ erp7sync_order_item_prices_with_tax( $item, $quantity );
 		}
 
 		$this->logger->info( sprintf( erp7sync_log_text( 'Order %d: Prepared %d valid line items out of %d total items' ), $order_id, count( $line_items ), $total_items_count ), 'api' );
@@ -2017,7 +2047,8 @@ abstract class ERP7Sync_API_Base {
 				'total' => erp7sync_format_price( $shipping_total ),
 				'is_shipping' => true,
 			) + ( null === erp7sync_order_shipping_tax_rates( $order ) ? array() : array( 'tax_rates' => erp7sync_order_shipping_tax_rates( $order ) ) )
-				+ ( null === erp7sync_order_shipping_mapped_tax_ids( $order ) ? array() : array( 'odoo_tax_ids' => erp7sync_order_shipping_mapped_tax_ids( $order ) ) );
+				+ ( null === erp7sync_order_shipping_mapped_tax_ids( $order ) ? array() : array( 'odoo_tax_ids' => erp7sync_order_shipping_mapped_tax_ids( $order ) ) )
+				+ erp7sync_line_prices_with_tax( $shipping_total, $order->get_shipping_tax(), $shipping_total, $order->get_shipping_tax(), 1 );
 		}
 
 		// The coupon as a line of its own, unless the store chose to take it off
@@ -2028,8 +2059,8 @@ abstract class ERP7Sync_API_Base {
 		$discount_total = abs( (float) $order->get_total_discount() );
 		// One line per VAT rate, each carrying its rate, so the coupon takes the
 		// tax down as it does in WooCommerce; a store without tax keeps one line.
-		$erp7sync_discount_groups = $discount_total > 0 && ! $order_map_discount_to_product_line_effective && function_exists( 'erp7sync_order_discount_by_rate' )
-			? erp7sync_order_discount_by_rate( $order )
+		$erp7sync_discount_groups = $discount_total > 0 && ! $order_map_discount_to_product_line_effective && function_exists( 'erp7sync_order_discount_by_rate_with_tax' )
+			? erp7sync_order_discount_by_rate_with_tax( $order )
 			: null;
 		if ( $erp7sync_discount_groups ) {
 			foreach ( $erp7sync_discount_groups as $erp7sync_group ) {
@@ -2056,7 +2087,9 @@ abstract class ERP7Sync_API_Base {
 					'total' => erp7sync_format_price( -$erp7sync_group['amount'] ),
 					'is_discount' => true,
 					'tax_rates' => $erp7sync_group['rates'],
-				) + ( empty( $erp7sync_group['odoo_tax_ids'] ) ? array() : array( 'odoo_tax_ids' => $erp7sync_group['odoo_tax_ids'] ) );
+				) + ( empty( $erp7sync_group['odoo_tax_ids'] ) ? array() : array( 'odoo_tax_ids' => $erp7sync_group['odoo_tax_ids'] ) )
+					// What the coupon took off with tax, for an Odoo tax included in price.
+					+ ( abs( $erp7sync_group['amount_incl_tax'] - $erp7sync_group['amount'] ) < 0.005 ? array() : array( 'price_incl_tax' => erp7sync_format_price( -$erp7sync_group['amount_incl_tax'] ) ) );
 			}
 		} elseif ( $discount_total > 0 && ! $order_map_discount_to_product_line_effective ) {
 			$line_items[] = array(
@@ -2143,7 +2176,8 @@ abstract class ERP7Sync_API_Base {
 					// arriving untaxed would close this gap and open a smaller
 					// one in its place, so the rate rides along as shipping's does.
 					+ ( null === erp7sync_order_item_tax_rates( $erp7sync_fee_item ) ? array() : array( 'tax_rates' => erp7sync_order_item_tax_rates( $erp7sync_fee_item ) ) )
-					+ ( null === erp7sync_order_item_mapped_tax_ids( $erp7sync_fee_item ) ? array() : array( 'odoo_tax_ids' => erp7sync_order_item_mapped_tax_ids( $erp7sync_fee_item ) ) );
+					+ ( null === erp7sync_order_item_mapped_tax_ids( $erp7sync_fee_item ) ? array() : array( 'odoo_tax_ids' => erp7sync_order_item_mapped_tax_ids( $erp7sync_fee_item ) ) )
+					+ erp7sync_order_item_prices_with_tax( $erp7sync_fee_item, 1 );
 			}
 		}
 

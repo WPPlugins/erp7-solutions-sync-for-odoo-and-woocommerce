@@ -53,6 +53,8 @@ function erp7sync_transfer_odoo_catalogues() {
 		'erp7sync_order_ship_warehouse'              => 'warehouses',
 		'erp7sync_inventory_sync_warehouses'         => 'warehouses',
 		'erp7sync_price_list'                        => 'price_lists',
+		// Keyed by WordPress role; the values are the Odoo price list ids.
+		'erp7sync_group_prices'                      => 'price_lists',
 		'erp7sync_invoice_journal'                   => 'journals',
 		'erp7sync_default_tax'                       => 'tax_templates',
 		'erp7sync_shipping_tax'                      => 'tax_templates',

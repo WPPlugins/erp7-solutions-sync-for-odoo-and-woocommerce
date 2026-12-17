@@ -294,9 +294,12 @@ function erp7sync_fm_operators() {
 		'eq'        => __( 'equals', $td ),
 		'neq'       => __( 'not equals', $td ),
 		'in'        => __( 'in list', $td ),
-		'contains'  => __( 'contains', $td ),
-		'empty'     => __( 'empty', $td ),
-		'not_empty' => __( 'not empty', $td ),
+		'contains'     => __( 'contains', $td ),
+		'not_contains' => __( 'does not contain', $td ),
+		'gt'           => __( 'greater than', $td ),
+		'lt'           => __( 'less than', $td ),
+		'empty'        => __( 'empty', $td ),
+		'not_empty'    => __( 'not empty', $td ),
 	);
 }
 
@@ -353,6 +356,16 @@ function erp7sync_fm_normalize_rule( $raw ) {
 		$direction = 'export';
 	}
 
+	// Text put in front of a copied value, such as "WRC-" before the order
+	// number. Only where a value is copied out to Odoo: a fixed value is typed
+	// whole, and an image or an import has nothing to put it in front of. Not
+	// trimmed, so "Order " keeps its space.
+	$prefix = '';
+	if ( 'export' === $direction && in_array( $wc_kind, array( 'standard', 'meta', 'acf' ), true ) ) {
+		$prefix = preg_replace( '/[\x00-\x1F\x7F]/u', '', wp_kses( (string) ( $raw['prefix'] ?? '' ), array() ) );
+		$prefix = function_exists( 'mb_substr' ) ? mb_substr( (string) $prefix, 0, 64 ) : substr( (string) $prefix, 0, 64 );
+	}
+
 	$id = preg_replace( '/[^A-Za-z0-9_-]/', '', (string) ( $raw['id'] ?? '' ) );
 	if ( '' === $id ) {
 		$id = 'r' . substr( md5( wp_json_encode( array( $direction, $level, $wc_kind, $wc_key, $odoo_model, $odoo_field ) ) . microtime() . wp_rand() ), 0, 12 );
@@ -372,6 +385,11 @@ function erp7sync_fm_normalize_rule( $raw ) {
 		'odoo_field' => $odoo_field,
 		'odoo_ttype' => sanitize_key( (string) ( $raw['odoo_ttype'] ?? '' ) ),
 		'condition'  => erp7sync_fm_normalize_condition( $raw['condition'] ?? null ),
+		'prefix'     => (string) $prefix,
+		// Sent when Odoo's record is created, never when it is updated, so a
+		// value people change in Odoo afterwards is not put back on every sync.
+		// Rules saved before this existed have no such key and are sent every time.
+		'create_only' => 'export' === $direction && in_array( $raw['create_only'] ?? false, array( true, 1, '1', 'yes', 'on', 'true' ), true ),
 	);
 }
 
@@ -651,6 +669,21 @@ function erp7sync_fm_compare( $actual, $cmp, $expected ) {
 			return false;
 		case 'contains':
 			return '' === (string) $expected || false !== strpos( implode( ',', $candidates ), erp7sync_fm_lower( $expected ) );
+		case 'not_contains':
+			return ! erp7sync_fm_compare( $actual, 'contains', $expected );
+		case 'gt':
+		case 'lt':
+			// Numbers only: compared as text, "9" would be greater than "10".
+			// A value that is not a number is neither greater nor less.
+			if ( ! is_numeric( $expected ) ) {
+				return false;
+			}
+			foreach ( $candidates as $one ) {
+				if ( is_numeric( $one ) && ( 'gt' === $cmp ? (float) $one > (float) $expected : (float) $one < (float) $expected ) ) {
+					return true;
+				}
+			}
+			return false;
 	}
 	return false;
 }
@@ -1064,6 +1097,53 @@ function erp7sync_fm_read_media_base64( $product, $target ) {
 }
 
 /**
+ * A copied value with its rule's prefix in front.
+ *
+ * Only for a text field, or one whose type is not known: a number, date or
+ * relation with text in front of it is a value Odoo refuses. A value that is
+ * empty stays empty, so the field is left alone rather than set to the prefix.
+ *
+ * @param mixed  $value  WooCommerce value.
+ * @param string $prefix The rule's prefix.
+ * @param string $ttype  Odoo field type.
+ * @return mixed
+ */
+function erp7sync_fm_with_prefix( $value, $prefix, $ttype ) {
+	if ( '' === (string) $prefix || null === $value || is_bool( $value ) || ! in_array( (string) $ttype, array( '', 'char', 'text', 'html' ), true ) ) {
+		return $value;
+	}
+	if ( is_array( $value ) ) {
+		$value = implode( ', ', array_map( 'strval', array_filter( $value, 'is_scalar' ) ) );
+	}
+	if ( ! is_scalar( $value ) || '' === (string) $value ) {
+		return null;
+	}
+	return $prefix . $value;
+}
+
+/**
+ * Odoo fields the export rules of one model and level send only when Odoo's
+ * record is created.
+ *
+ * Every enabled create-only rule counts, whether or not its condition holds
+ * for a given record: when the record exists the field is not written at all,
+ * by any rule, so a second rule for the same field cannot put it back.
+ *
+ * @param string $odoo_model Odoo model.
+ * @param string $wc_level   WooCommerce level.
+ * @return string[]
+ */
+function erp7sync_fm_create_only_keys( $odoo_model, $wc_level ) {
+	$keys = array();
+	foreach ( erp7sync_fm_active_rules( 'export', $wc_level, $odoo_model ) as $rule ) {
+		if ( ! empty( $rule['create_only'] ) ) {
+			$keys[ $rule['odoo_field'] ] = true;
+		}
+	}
+	return array_keys( $keys );
+}
+
+/**
  * Odoo values for the export rules of one model and level.
  *
  * @param WC_Product $product    Product or variation.
@@ -1090,7 +1170,8 @@ function erp7sync_fm_export_fields( $product, $odoo_model, $wc_level ) {
 			continue;
 		}
 		$ttype = 'media' === $rule['wc_kind'] ? 'binary' : $rule['odoo_ttype'];
-		$value = erp7sync_fm_cast_for_odoo( erp7sync_fm_read_wc_value( $rule, $product ), $ttype );
+		$value = erp7sync_fm_with_prefix( erp7sync_fm_read_wc_value( $rule, $product ), $rule['prefix'] ?? '', $ttype );
+		$value = erp7sync_fm_cast_for_odoo( $value, $ttype );
 		if ( null !== $value ) {
 			$out[ $rule['odoo_field'] ] = $value;
 		}
@@ -1838,6 +1919,21 @@ function erp7sync_fm_ui_config( $entity = 'product' ) {
 			'acfField'             => __( 'ACF field', $td ),
 			'fixedValue'           => __( 'Fixed value', $td ),
 			'fixedPlaceholder'     => __( 'e.g. 2 or Online store', $td ),
+			'fixedHelp'            => __( 'Sent with every record, or only with those that meet the condition below. For a field that points to another Odoo record, type that record\'s ID.', $td ),
+			'prefix'               => __( 'Prefix (optional)', $td ),
+			'prefixHelp'           => __( 'Put in front of the value for a text field in Odoo, for example WRC- before the order number. Nothing is sent when the value is empty.', $td ),
+			/* translators: %s: the text put in front of the value, e.g. "WRC-" */
+			'prefixTag'            => __( 'Prefix: %s', $td ),
+			'createOnly'           => __( 'Only when the record is created in Odoo', $td ),
+			'createOnlyHelp'       => __( 'Not sent again when the record is updated, so a change made in Odoo stays. No rule writes this Odoo field on an update.', $td ),
+			'badgeCreateOnly'      => __( 'On create only', $td ),
+			'conditionMatch'       => __( 'Apply when', $td ),
+			'matchAll'             => __( 'All conditions are met', $td ),
+			'matchAny'             => __( 'Any condition is met', $td ),
+			'joinAnd'              => _x( 'and', 'joins two field mapping conditions', $td ),
+			'joinOr'               => _x( 'or', 'joins two field mapping conditions', $td ),
+			'addCondition'         => __( 'Add condition', $td ),
+			'removeCondition'      => __( 'Remove condition', $td ),
 			'metaKey'              => __( 'Custom field key', $td ),
 			'odooModel'            => __( 'Odoo model', $td ),
 			'modelTemplate'        => __( 'Template (product.template)', $td ),

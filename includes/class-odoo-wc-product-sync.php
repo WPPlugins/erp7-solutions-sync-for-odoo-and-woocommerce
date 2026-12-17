@@ -172,6 +172,14 @@ class ERP7Sync_Product_Sync {
 			return true;
 		}
 
+		// A WPML or Polylang translation of a product is the same product in
+		// another language, not a new one: Odoo has it already, as the
+		// original. Exporting it would create a second product in Odoo.
+		if ( function_exists( 'erp7sync_ml_is_translation' ) && erp7sync_ml_is_translation( $product_id ) ) {
+			$this->logger->debug( "Skipping product export for {$product_id}: it is a translation of another product", 'product' );
+			return true;
+		}
+
 		// Excluded by the merchant: never leaves WooCommerce. Asked before the
 		// lock for the same reason the import check above is — answering the
 		// cheap question first saves two option writes per product.
@@ -485,7 +493,19 @@ class ERP7Sync_Product_Sync {
 		$erp7sync_was_importing = self::$importing;
 		self::$importing        = true;
 		try {
-			return $this->import_from_odoo_body( $odoo_product_data, $context, $retrying_sku );
+			$erp7sync_result = $this->import_from_odoo_body( $odoo_product_data, $context, $retrying_sku );
+			// The same product in the shop's other languages, for a store that
+			// runs WPML or Polylang and asked for translations. Inside the flag,
+			// so saving the translations exports nothing.
+			if ( ! is_wp_error( $erp7sync_result ) && is_numeric( $erp7sync_result ) && (int) $erp7sync_result > 0 && ! empty( $odoo_product_data['translations'] ) && function_exists( 'erp7sync_ml_apply_import_translations' ) ) {
+				try {
+					erp7sync_ml_apply_import_translations( (int) $erp7sync_result, $odoo_product_data );
+				} catch ( \Throwable $erp7sync_ml_error ) {
+					// A translation that fails costs the translation, not the import.
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Product %1$d: translations were not written: %2$s' ), (int) $erp7sync_result, $erp7sync_ml_error->getMessage() ), 'product-import' );
+				}
+			}
+			return $erp7sync_result;
 		} finally {
 			// Every variation save queues a deferred PARENT sync that WooCommerce
 			// runs on the shutdown hook — after this flag is restored, which
@@ -596,6 +616,19 @@ class ERP7Sync_Product_Sync {
 					'product-import'
 				);
 				return new WP_Error( 'excluded_template', __( 'Product excluded by the Odoo product ID skip list', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+
+			// …or no longer marked ready. The run chose it when it built its list,
+			// and someone may have unticked it since: importing it anyway put a
+			// page the merchant had taken down back on the shop. An order import
+			// is left alone, as before: the product has been sold, and the order
+			// needs it.
+			if ( 'order_import' !== $context && erp7sync_product_import_marked_not_ready( $odoo_product_data ) ) {
+				$this->logger->info(
+					sprintf( erp7sync_log_text( 'Product %1$d skipped: it is no longer marked ready in Odoo (%2$s)' ), $odoo_product_data['id'] ?? 0, erp7sync_product_import_ready_field() ),
+					'product-import'
+				);
+				return new WP_Error( 'not_ready', __( 'Product skipped: it is not marked ready in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 			}
 
 			// Get SKU mapping setting (default_code or barcode).
@@ -1998,6 +2031,10 @@ class ERP7Sync_Product_Sync {
 			foreach ($candidate_ids as $tid) {
 				$term = get_term($tid, 'product_cat');
 				if ($term && !is_wp_error($term)) {
+					// A WPML or Polylang translation is not the category itself.
+					if (function_exists('erp7sync_ml_term_is_translation') && erp7sync_ml_term_is_translation((int) $tid)) {
+						continue;
+					}
 					// Same number, other model: not this category at all.
 					$erp7sync_term_model = (string) get_term_meta((int) $tid, '_erp7sync_category_model', true);
 					if ('' === $erp7sync_term_model) {
@@ -2071,10 +2108,18 @@ class ERP7Sync_Product_Sync {
 			'taxonomy' => 'product_cat',
 			'hide_empty' => false,
 			'parent' => $parent_term_id,
+			// Every language: Polylang would otherwise hold the list to the
+			// language of the page that started the import.
+			'lang' => '',
 		]);
 
 		if (!is_wp_error($terms) && !empty($terms)) {
 			foreach ($terms as $term) {
+				// A translation in another language is not the category, however
+				// alike the names: Odoo's category names often are not translated.
+				if (function_exists('erp7sync_ml_term_is_translation') && erp7sync_ml_term_is_translation((int) $term->term_id)) {
+					continue;
+				}
 				// Case-insensitive EXACT match
 				if (strcasecmp(trim($term->name), trim($category_name)) === 0) {
 

@@ -2177,6 +2177,33 @@ function erp7sync_order_item_tax_rates( $item ) {
 }
 
 /**
+ * The tax rates an order item was taxed at, by rate id.
+ *
+ * Read from the total, and from the subtotal too: a coupon that makes a line
+ * free (a free gift) leaves its total tax at zero, but the line was still
+ * taxed at that rate before the coupon. Read from the total alone, the free
+ * line and its coupon went to Odoo untaxed while Odoo taxed the gift by its
+ * product, so the order came out higher by the gift's VAT. Shipping and fees
+ * have no subtotal and read as before.
+ *
+ * @param WC_Order_Item $item Product, shipping or fee item.
+ * @return array<int|string,float> Rate id => tax, only rates with tax.
+ */
+function erp7sync_wc_item_taxed_rate_amounts( $item ) {
+	$taxes = $item->get_taxes();
+	$found = array();
+	foreach ( array( 'total', 'subtotal' ) as $part ) {
+		foreach ( ( isset( $taxes[ $part ] ) && is_array( $taxes[ $part ] ) ? $taxes[ $part ] : array() ) as $rate_id => $amount ) {
+			if ( '' === $amount || abs( (float) $amount ) < 0.00001 || isset( $found[ $rate_id ] ) ) {
+				continue;
+			}
+			$found[ $rate_id ] = (float) $amount;
+		}
+	}
+	return $found;
+}
+
+/**
  * The VAT rates WooCommerce charged on an order item, whatever the settings.
  *
  * @param WC_Order_Item $item Product, shipping or fee item.
@@ -2186,12 +2213,8 @@ function erp7sync_wc_item_charged_rates( $item ) {
 	if ( ! is_object( $item ) || ! method_exists( $item, 'get_taxes' ) || ! class_exists( 'WC_Tax' ) ) {
 		return array();
 	}
-	$taxes = $item->get_taxes();
 	$rates = array();
-	foreach ( ( isset( $taxes['total'] ) && is_array( $taxes['total'] ) ? $taxes['total'] : array() ) as $rate_id => $amount ) {
-		if ( '' === $amount || abs( (float) $amount ) < 0.00001 ) {
-			continue;
-		}
+	foreach ( erp7sync_wc_item_taxed_rate_amounts( $item ) as $rate_id => $amount ) {
 		$row = WC_Tax::_get_tax_rate( absint( $rate_id ) );
 		if ( is_array( $row ) && isset( $row['tax_rate'] ) ) {
 			$rates[] = (float) $row['tax_rate'];
@@ -2233,13 +2256,11 @@ function erp7sync_wc_item_charged_rate_ids( $item ) {
 	if ( ! is_object( $item ) || ! method_exists( $item, 'get_taxes' ) ) {
 		return array();
 	}
-	$taxes = $item->get_taxes();
-	$ids   = array();
-	foreach ( ( isset( $taxes['total'] ) && is_array( $taxes['total'] ) ? $taxes['total'] : array() ) as $rate_id => $amount ) {
-		if ( '' === $amount || abs( (float) $amount ) < 0.00001 || ! absint( $rate_id ) ) {
-			continue;
+	$ids = array();
+	foreach ( erp7sync_wc_item_taxed_rate_amounts( $item ) as $rate_id => $amount ) {
+		if ( absint( $rate_id ) ) {
+			$ids[] = absint( $rate_id );
 		}
-		$ids[] = absint( $rate_id );
 	}
 	$ids = array_values( array_unique( $ids ) );
 	sort( $ids );
@@ -2316,6 +2337,30 @@ function erp7sync_order_shipping_mapped_tax_ids( $order ) {
  *         store does not calculate tax: one untaxed line is right then.
  */
 function erp7sync_order_discount_by_rate( $order ) {
+	$groups = erp7sync_order_discount_by_rate_with_tax( $order );
+	if ( null === $groups ) {
+		return null;
+	}
+	return array_map(
+		static function ( $group ) {
+			unset( $group['amount_incl_tax'] );
+			return $group;
+		},
+		$groups
+	);
+}
+
+/**
+ * The same groups, each also saying what the coupon took off with tax.
+ *
+ * Needed where Odoo's tax on the discount line is "included in price": the
+ * line then has to carry the amount with tax, as the product lines do (see
+ * erp7sync_line_prices_with_tax()).
+ *
+ * @param WC_Order $order Order.
+ * @return array<int,array{rates:float[],amount:float,amount_incl_tax:float,odoo_tax_ids?:int[]}>|null
+ */
+function erp7sync_order_discount_by_rate_with_tax( $order ) {
 	if ( ! is_object( $order ) || ! function_exists( 'wc_tax_enabled' ) || ! wc_tax_enabled() ) {
 		return null;
 	}
@@ -2332,12 +2377,14 @@ function erp7sync_order_discount_by_rate( $order ) {
 		// mapping the key is the rates alone, as before.
 		$key = implode( '+', $rates ) . ( null === $mapped ? '' : '|' . implode( ',', $mapped ) );
 		if ( ! isset( $groups[ $key ] ) ) {
-			$groups[ $key ] = array( 'rates' => $rates, 'amount' => 0.0 ) + ( null === $mapped ? array() : array( 'odoo_tax_ids' => $mapped ) );
+			$groups[ $key ] = array( 'rates' => $rates, 'amount' => 0.0, 'amount_incl_tax' => 0.0 ) + ( null === $mapped ? array() : array( 'odoo_tax_ids' => $mapped ) );
 		}
-		$groups[ $key ]['amount'] += $off;
+		$groups[ $key ]['amount']          += $off;
+		$groups[ $key ]['amount_incl_tax'] += ( (float) $item->get_subtotal() + (float) $item->get_subtotal_tax() ) - ( (float) $item->get_total() + (float) $item->get_total_tax() );
 	}
 	foreach ( $groups as $key => $group ) {
-		$groups[ $key ]['amount'] = round( $group['amount'], 2 );
+		$groups[ $key ]['amount']          = round( $group['amount'], 2 );
+		$groups[ $key ]['amount_incl_tax'] = round( $group['amount_incl_tax'], 2 );
 	}
 	return array_values( array_filter( $groups, static function ( $g ) { return $g['amount'] >= 0.01; } ) );
 }
@@ -2358,6 +2405,57 @@ function erp7sync_order_line_tax_field( $item ) {
 	}
 	$mapped = erp7sync_order_item_mapped_tax_ids( $item );
 	return array( 'tax_rates' => $rates ) + ( null === $mapped ? array() : array( 'odoo_tax_ids' => $mapped ) );
+}
+
+/**
+ * An exported line's unit prices with WooCommerce's tax, for the connector.
+ *
+ * Lines go to Odoo at WooCommerce's price without tax. Where Odoo's tax on a
+ * line is "included in price", Odoo takes the tax out of that price again and
+ * the order comes out short by the VAT: 1,160 charged, 1,000 in Odoo
+ * (tenganimanje.shop, Odoo 19.4). The connector gives such a line these
+ * prices instead. A line WooCommerce did not tax gets neither key, and a
+ * connector that predates them ignores them.
+ *
+ * @param float $total        Line total after any coupon, without tax.
+ * @param float $total_tax    Its tax.
+ * @param float $subtotal     Line total before any coupon, without tax.
+ * @param float $subtotal_tax Its tax.
+ * @param int   $quantity     Units on the line.
+ * @return array{price_incl_tax?:float,price_before_discount_incl_tax?:float}
+ */
+function erp7sync_line_prices_with_tax( $total, $total_tax, $subtotal, $subtotal_tax, $quantity ) {
+	if ( abs( (float) $total_tax ) < 0.00001 && abs( (float) $subtotal_tax ) < 0.00001 ) {
+		return array();
+	}
+	$quantity = max( 1, absint( $quantity ) );
+	return array(
+		'price_incl_tax'                 => erp7sync_format_price( ( (float) $total + (float) $total_tax ) / $quantity ),
+		'price_before_discount_incl_tax' => erp7sync_format_price( ( (float) $subtotal + (float) $subtotal_tax ) / $quantity ),
+	);
+}
+
+/**
+ * The prices with tax of an order item: product, fee or shipping.
+ *
+ * Fees and shipping have no coupon, so their price before it is the same.
+ *
+ * @param WC_Order_Item $item     Order item.
+ * @param int           $quantity Units on the line.
+ * @return array
+ */
+function erp7sync_order_item_prices_with_tax( $item, $quantity = 1 ) {
+	if ( ! is_object( $item ) || ! method_exists( $item, 'get_total' ) || ! method_exists( $item, 'get_total_tax' ) ) {
+		return array();
+	}
+	$has_subtotal = method_exists( $item, 'get_subtotal' ) && method_exists( $item, 'get_subtotal_tax' );
+	return erp7sync_line_prices_with_tax(
+		$item->get_total(),
+		$item->get_total_tax(),
+		$has_subtotal ? $item->get_subtotal() : $item->get_total(),
+		$has_subtotal ? $item->get_subtotal_tax() : $item->get_total_tax(),
+		$quantity
+	);
 }
 
 /**
@@ -3444,6 +3542,48 @@ function erp7sync_get_active_syncs() {
 }
 
 /**
+ * Ask the connector to drop the work of one kind it has queued for this store.
+ *
+ * Stop cleared only this site's queue; the batches already handed to the
+ * connector ran to their last record, so a stopped export went on writing to
+ * Odoo for minutes. Best effort: an older connector has no such request and
+ * answers 404, and an unreachable one must not spoil the Stop, so either
+ * counts as nothing dropped.
+ *
+ * @param string $queue_type This site's queue type for the stopped work.
+ * @return int Batches the connector dropped.
+ */
+function erp7sync_stop_connector_work( $queue_type ) {
+	$groups = array(
+		'product_export'  => 'product_export',
+		'inventory_sync'  => 'inventory',
+		'order_export'    => 'order_export',
+		'customer_export' => 'customer_export',
+		'product_import'  => 'product_import',
+		'order_import'    => 'order_import',
+	);
+	$queue_type = (string) $queue_type;
+	if ( ! isset( $groups[ $queue_type ] ) ) {
+		return 0;
+	}
+	if ( ! class_exists( 'ERP7Sync_API_JSON2' ) && ! ( function_exists( 'erp7sync_ensure_class' ) && erp7sync_ensure_class( 'ERP7Sync_API_JSON2' ) ) ) {
+		return 0;
+	}
+	$api    = new ERP7Sync_API_JSON2();
+	$answer = $api->cancel_connector_work( array( $groups[ $queue_type ] ) );
+	if ( is_wp_error( $answer ) ) {
+		$status = $answer->get_error_data();
+		$status = is_array( $status ) && isset( $status['status'] ) ? (int) $status['status'] : 0;
+		if ( 404 !== $status && class_exists( 'ERP7Sync_Logger' ) ) {
+			$logger = new ERP7Sync_Logger();
+			$logger->warning( sprintf( erp7sync_log_text( 'Stop could not reach the connector, so batches it had already received may still run: %s' ), $answer->get_error_message() ), 'api' );
+		}
+		return 0;
+	}
+	return (int) $answer;
+}
+
+/**
  * Stop one running sync flow.
  *
  * Canonical implementation used by the global progress widget. It closes three
@@ -3455,7 +3595,7 @@ function erp7sync_get_active_syncs() {
  *    by ALL queue flows, starving any other sync still running.
  *
  * @param string $flow Flow key from erp7sync_sync_flows().
- * @return array{stopped:bool,deleted:int,label:string}
+ * @return array{stopped:bool,deleted:int,label:string,connector_removed?:int}
  */
 function erp7sync_stop_sync_flow( $flow ) {
 	$flows = erp7sync_sync_flows();
@@ -3476,6 +3616,8 @@ function erp7sync_stop_sync_flow( $flow ) {
 		$queue   = new ERP7Sync_Api_Queue();
 		$deleted = (int) $queue->delete_pending_by_type( $queue_type );
 	}
+	// And what this site had already handed to the connector.
+	$connector_removed = erp7sync_stop_connector_work( $queue_type );
 
 	// Cancel the matching WP background process, when the flow uses one.
 	$processors = array(
@@ -3513,10 +3655,11 @@ function erp7sync_stop_sync_flow( $flow ) {
 		delete_transient( 'erp7sync_realtime_sync_preparing' );
 	}
 
-	// Mark the store as just-stopped. Work already handed to the connector keeps
-	// running and its results keep arriving for a while, with no queue row left
-	// to match — expected after a Stop, and not worth a warning each time. This
-	// suppresses those NEW entries only; nothing already logged is removed.
+	// Mark the store as just-stopped. A batch the connector was already in the
+	// middle of still reports the records it sent, and results already on their
+	// way keep arriving for a while, with no queue row left to match — expected
+	// after a Stop, and not worth a warning each time. This suppresses those NEW
+	// entries only; nothing already logged is removed.
 	set_transient( 'erp7sync_recently_stopped', 1, 10 * MINUTE_IN_SECONDS );
 
 	// Close out the live console before the flag goes, while the append guard
@@ -3533,6 +3676,17 @@ function erp7sync_stop_sync_flow( $flow ) {
 				),
 				'warning'
 			);
+			if ( $connector_removed > 0 ) {
+				erp7sync_sync_log_append(
+					$erp7sync_channel,
+					sprintf(
+						/* translators: %d: number of batches the connector dropped. */
+						__( 'The connector also dropped %d batches it had not started.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						(int) $connector_removed
+					),
+					'warning'
+				);
+			}
 			break;
 		}
 	}
@@ -3602,9 +3756,10 @@ function erp7sync_stop_sync_flow( $flow ) {
 	}
 
 	return array(
-		'stopped' => true,
-		'deleted' => $deleted,
-		'label'   => erp7sync_flow_label( $flow, $config ),
+		'stopped'           => true,
+		'deleted'           => $deleted,
+		'label'             => erp7sync_flow_label( $flow, $config ),
+		'connector_removed' => $connector_removed,
 	);
 }
 
@@ -7618,6 +7773,9 @@ function erp7sync_reset_realtime_run( $type = '', $started_at = '' ) {
 	update_option( 'erp7sync_realtime_sync_processed', 0, false );
 	update_option( 'erp7sync_realtime_sync_failed', 0, false );
 	update_option( 'erp7sync_realtime_sync_skipped', 0, false );
+	// What a stock and price run did with each product; its summary is built from these.
+	update_option( 'erp7sync_realtime_sync_updated', 0, false );
+	update_option( 'erp7sync_realtime_sync_unchanged', 0, false );
 	update_option( 'erp7sync_realtime_sync_left_out', array(), false );
 	update_option( 'erp7sync_realtime_sync_summary', array(), false );
 
@@ -8008,6 +8166,46 @@ function erp7sync_publish_held_draft( $product ) {
 		);
 	}
 	return true;
+}
+
+/**
+ * Whether the store has chosen an Odoo pricelist to price from.
+ *
+ * The same rule as the product import: nothing chosen, "Default", or id 1
+ * (Odoo's own default pricelist) all mean the products' sales prices.
+ *
+ * @return bool
+ */
+function erp7sync_odoo_pricelist_chosen() {
+	$erp7sync_settings = get_option( 'erp7sync_integration_settings', array() );
+	$erp7sync_selected = is_array( $erp7sync_settings ) && isset( $erp7sync_settings['price_list'] ) ? $erp7sync_settings['price_list'] : '';
+	return ! ( empty( $erp7sync_selected )
+		|| 'default' === strtolower( trim( (string) $erp7sync_selected ) )
+		|| 1 === absint( $erp7sync_selected ) );
+}
+
+/**
+ * A variant's own sales price from Odoo, for the runs that write prices.
+ *
+ * On product.product, list_price is the template's price, so every variant
+ * reports the same number. lst_price is list_price plus the variant's
+ * price_extra: the price Odoo shows for that variant. The import picks
+ * lst_price when no pricelist is chosen; the scheduled stock and price run
+ * took list_price, so a store had every variation of a product put at the
+ * template's price by the next hourly run.
+ *
+ * 0 when a pricelist is chosen, whose rules are left as they were, or when
+ * Odoo sent no lst_price. The caller then falls back as it always did.
+ *
+ * @param array $variant_data One variant from the Odoo payload.
+ * @return float
+ */
+function erp7sync_odoo_variant_sales_price( array $variant_data ) {
+	if ( ! isset( $variant_data['lst_price'] ) || erp7sync_odoo_pricelist_chosen() ) {
+		return 0.0;
+	}
+	$erp7sync_price = (float) $variant_data['lst_price'];
+	return $erp7sync_price > 0 ? $erp7sync_price : 0.0;
 }
 
 /**
@@ -10233,11 +10431,13 @@ function erp7sync_read_mapped_value( $type, $object_id, $key, $source = 'meta' )
  * The rows of the older mapping card first, then the Field Mapping rules, which
  * never replace one of those.
  *
- * @param WC_Order $order    Order.
- * @param string[] $reserved Odoo fields a mapping may not set.
+ * @param WC_Order $order     Order.
+ * @param string[] $reserved  Odoo fields a mapping may not set.
+ * @param bool     $is_update The fields go onto an order Odoo already has, so
+ *                            the ones marked "only when creating" are left out.
  * @return array<string,mixed> Odoo field => value.
  */
-function erp7sync_order_mapped_fields( $order, array $reserved ) {
+function erp7sync_order_mapped_fields( $order, array $reserved, $is_update = false ) {
 	$reserved = array_flip( $reserved );
 	$fields   = array();
 
@@ -10256,6 +10456,9 @@ function erp7sync_order_mapped_fields( $order, array $reserved ) {
 
 	if ( function_exists( 'erp7sync_fm_export_fields' ) ) {
 		$fields += array_diff_key( erp7sync_fm_export_fields( $order, 'sale.order', 'order' ), $reserved );
+		if ( $is_update ) {
+			$fields = array_diff_key( $fields, array_flip( erp7sync_fm_create_only_keys( 'sale.order', 'order' ) ) );
+		}
 	}
 
 	return $fields;
@@ -11262,6 +11465,45 @@ function erp7sync_product_import_include_conditions() {
 }
 
 /**
+ * The ready field each product read must ask Odoo for, or '' for none.
+ *
+ * The search above decides which templates a run lists, but a run takes a
+ * while to work through its list, and a product unticked in the meantime was
+ * imported anyway. Reading the field with the product lets the importer judge
+ * it again at the moment it writes. Left out when Odoo has said the field is
+ * gone, because a field Odoo does not have fails the whole read it is in.
+ *
+ * @return string
+ */
+function erp7sync_product_import_ready_field_to_read() {
+	$field = erp7sync_product_import_ready_field();
+	if ( '' === $field || false === erp7sync_odoo_has_product_template_field( $field ) ) {
+		return '';
+	}
+
+	return $field;
+}
+
+/**
+ * Whether a product read from Odoo says it is not ready for the website.
+ *
+ * Only a payload that carries the field can say so. One without it, from a
+ * connector that predates asking for it, was chosen by the run's search and
+ * imports as it always has.
+ *
+ * @param array $odoo_product_data Template data from Odoo.
+ * @return bool
+ */
+function erp7sync_product_import_marked_not_ready( $odoo_product_data ) {
+	$field = erp7sync_product_import_ready_field();
+	if ( '' === $field || ! is_array( $odoo_product_data ) || ! array_key_exists( $field, $odoo_product_data ) ) {
+		return false;
+	}
+
+	return empty( $odoo_product_data[ $field ] );
+}
+
+/**
  * Whether product tags travel in this direction.
  *
  * Off by default, both ways. Tags are the one taxonomy a store is most likely
@@ -11829,6 +12071,12 @@ function erp7sync_product_export_excluded( $product ) {
 		return true;
 	}
 
+	// A WPML or Polylang translation is the same product in another language;
+	// Odoo has it already, as the original.
+	if ( function_exists( 'erp7sync_ml_is_translation' ) && erp7sync_ml_is_translation( $erp7sync_pe_owner ) ) {
+		return true;
+	}
+
 	$ids        = erp7sync_product_export_excluded_ids();
 	$categories = erp7sync_product_export_excluded_categories();
 	if ( empty( $ids ) && empty( $categories ) && empty( erp7sync_product_excluded_tags( 'export' ) ) ) {
@@ -12274,6 +12522,17 @@ function erp7sync_product_import_settings_fingerprint() {
 	}
 	if ( function_exists( 'erp7sync_fm_get_rules' ) ) {
 		$state['field_mapping'] = md5( (string) wp_json_encode( erp7sync_fm_get_rules( 'product' ) ) );
+	}
+
+	// The languages written into WPML or Polylang translations: turning them on
+	// has to reach products already imported. Only when on, so a store that
+	// never uses them keeps the fingerprint it has and nothing is rewritten.
+	if ( function_exists( 'erp7sync_ml_language_pairs' ) ) {
+		$erp7sync_ml_pairs = erp7sync_ml_language_pairs();
+		if ( ! empty( $erp7sync_ml_pairs ) ) {
+			ksort( $erp7sync_ml_pairs );
+			$state['translations'] = (string) wp_json_encode( $erp7sync_ml_pairs ) . '|' . ( erp7sync_ml_products_translatable() ? 'p' : '' );
+		}
 	}
 
 	ksort( $state );

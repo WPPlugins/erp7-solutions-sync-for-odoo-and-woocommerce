@@ -18,6 +18,14 @@ if ( defined( 'ERP7SYNC_PLUGIN_DIR' ) && file_exists( ERP7SYNC_PLUGIN_DIR . 'inc
 if ( defined( 'ERP7SYNC_PLUGIN_DIR' ) && file_exists( ERP7SYNC_PLUGIN_DIR . 'includes/invoice-download.php' ) ) {
 	require_once ERP7SYNC_PLUGIN_DIR . 'includes/invoice-download.php';
 }
+if ( defined( 'ERP7SYNC_PLUGIN_DIR' ) && file_exists( ERP7SYNC_PLUGIN_DIR . 'includes/group-prices.php' ) ) {
+	require_once ERP7SYNC_PLUGIN_DIR . 'includes/group-prices.php';
+}
+// Translations from Odoo for WPML and Polylang shops. Loaded everywhere: the
+// guards in it (orders, exports, meta copying) run on the storefront too.
+if ( defined( 'ERP7SYNC_PLUGIN_DIR' ) && file_exists( ERP7SYNC_PLUGIN_DIR . 'includes/multilingual.php' ) ) {
+	require_once ERP7SYNC_PLUGIN_DIR . 'includes/multilingual.php';
+}
 
 /**
  * Production connector API base URL.

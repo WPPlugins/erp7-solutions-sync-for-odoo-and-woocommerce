@@ -1077,11 +1077,12 @@
 .erp7sync-dash__notice.is-success { color: var(--ed-ok); background: var(--ed-ok-bg); }
 .erp7sync-dash__notice.is-error { color: var(--ed-bad); background: var(--ed-bad-bg); }
 
-/* Table. */
-.erp7sync-dash__table-wrap { overflow-x: auto; }
+/* Table. Positioned so the action column's screen-reader labels, which are
+   position: absolute, scroll with the table instead of widening the page. */
+.erp7sync-dash__table-wrap { position: relative; overflow-x: auto; }
 .erp7sync-dash__table {
 	width: 100%;
-	min-width: 720px;
+	min-width: 840px;
 	border-collapse: collapse;
 	font-size: 13px;
 }

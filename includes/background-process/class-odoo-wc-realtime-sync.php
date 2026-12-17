@@ -99,6 +99,17 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 		if ( get_transient( 'erp7sync_realtime_sync_cancelled' ) ) {
 			return false;
 		}
+		// Group prices for a batch of products, queued by the scheduled stock and
+		// price run. Not a product, so the run's counters are left alone.
+		if ( is_array( $item ) && isset( $item['type'] ) && 'group_prices' === $item['type'] ) {
+			if ( function_exists( 'erp7sync_group_prices_refresh' ) ) {
+				$erp7sync_group = erp7sync_group_prices_refresh( isset( $item['ids'] ) ? (array) $item['ids'] : array() );
+				if ( is_wp_error( $erp7sync_group ) ) {
+					$this->logger->warning( sprintf( erp7sync_log_text( 'Group prices were not updated: %s' ), $erp7sync_group->get_error_message() ), 'inventory-sync' );
+				}
+			}
+			return false;
+		}
 		if ( ! function_exists( 'erp7sync_without_product_export' ) ) {
 			return $this->run_task( $item );
 		}
@@ -192,8 +203,14 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 				}
 				update_option( 'erp7sync_realtime_sync_logs', $logs );
 
-			} elseif ( 'inventory' === $type ) {
+			} elseif ( 'inventory' === $type || 'price' === $type ) {
 				// Sync inventory (stock and optionally price) - only log start, errors, and success.
+				//
+				// 'price' is what the scheduled sync queues when Price Sync is on and
+				// Stock Sync is off. It had no branch here, so every one was dropped
+				// without a word: the run logged "Completed: 0 items processed" and
+				// no price ever changed. The item carries update_stock = false, so
+				// this branch writes the price and leaves the stock alone.
 				$this->add_log( $logs, sprintf( '[%d/%d] Updating inventory for product ID: %d', $current_item, $total, $id ) );
 
 				// Get settings for warehouses, quantity type, skip zero qty, and category filtering
@@ -340,6 +357,17 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 						if ( $update_price ) {
 							if ( isset( $variant_data['pricelist_price'] ) && $variant_data['pricelist_price'] > 0 ) {
 								$variant_price = floatval( $variant_data['pricelist_price'] );
+							} elseif ( isset( $variant_data['lst_price'] ) && $variant_data['lst_price'] > 0 ) {
+								// The variant's own sales price: the template's list_price
+								// plus this variant's price_extra. On product.product,
+								// list_price is the TEMPLATE's price, the same for every
+								// variant, so taking it set a size with an extra (M at 370)
+								// back to the base price (320) on every scheduled run, after
+								// Import Inventories/Prices had set it right. That button's
+								// data comes from the connector, which already gives each
+								// variant its lst_price, and the import prefers lst_price
+								// too: a size's price must not depend on which sync ran last.
+								$variant_price = floatval( $variant_data['lst_price'] );
 							} elseif ( isset( $variant_data['list_price'] ) && $variant_data['list_price'] > 1 ) {
 								// Fallback to list_price if it's > 1 (shouldn't happen for variants, but handle it).
 								$variant_price = floatval( $variant_data['list_price'] );
@@ -571,12 +599,15 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 				}
 				if ( ! empty( $update_messages ) ) {
 					$this->add_log( $logs, sprintf( '  ✓ Inventory updated for product %d (%s)', $wc_product_id, implode( ', ', $update_messages ) ), 'info' );
+					$this->count_outcome( 'updated' );
 				} else {
 					$reason_parts = array();
-					if ( ! $update_stock ) {
+					// A switch that is off explains an empty result only when it
+					// left nothing else to do. On a price-only run Stock Sync is off
+					// by design, and every product whose price was already right
+					// read "No updates applied (stock sync disabled)", as a warning.
+					if ( ! $update_stock && ! $update_price ) {
 						$reason_parts[] = 'stock sync disabled';
-					}
-					if ( ! $update_price ) {
 						$reason_parts[] = 'price sync disabled';
 					}
 					if ( ! isset( $odoo_data['qty_available'] ) && $update_stock ) {
@@ -601,6 +632,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 							),
 							'info'
 						);
+						$this->count_outcome( 'unchanged' );
 					} else {
 						$reason = ! empty( $reason_parts ) ? implode( ', ', $reason_parts ) : 'unknown reason';
 						$this->add_log( $logs, sprintf( '  ⚠ Warning: No updates applied for product %d (%s)', $wc_product_id, $reason ), 'warning' );
@@ -761,10 +793,34 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 		update_option( 'erp7sync_realtime_sync_remaining', 0 );
 		update_option( 'erp7sync_realtime_sync_completed_at', current_time( 'mysql' ) );
 
+		// A stock and price run counts its products as it goes (count_outcome()).
+		// Counting "Inventory updated" lines in the run log, as an import still
+		// does above, missed most of them: the log keeps only its last 100
+		// lines, a product writes several, so on a 27-product run the one price
+		// that changed was long gone and the run ended "Completed: 0 items
+		// processed successfully out of 27 total". A product already up to date
+		// was processed successfully too, and is counted as such.
+		$erp7sync_stock_run = ( 'inventory' === $type );
+		$erp7sync_updated   = 0;
+		$erp7sync_unchanged = 0;
+		if ( $erp7sync_stock_run ) {
+			$erp7sync_updated   = max( $products_created, (int) get_option( 'erp7sync_realtime_sync_updated', 0 ) );
+			$erp7sync_unchanged = (int) get_option( 'erp7sync_realtime_sync_unchanged', 0 );
+			$success            = $erp7sync_updated + $erp7sync_unchanged;
+		}
+
 		$this->add_log( $logs, '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━', 'info' );
 		$this->add_log( $logs, '✓ Queue processing completed!', 'info' );
 		$this->add_log( $logs, sprintf( '  Total products from Odoo: %d', $total ), 'info' );
-		$this->add_log( $logs, sprintf( '  Products created: %d', $success ), 'info' );
+		if ( $erp7sync_stock_run ) {
+			$this->add_log( $logs, sprintf( '  Products updated: %d', $erp7sync_updated ), 'info' );
+			$this->add_log( $logs, sprintf( '  Already up to date: %d', $erp7sync_unchanged ), 'info' );
+			if ( $total > $success ) {
+				$this->add_log( $logs, sprintf( '  Not updated: %d (see the warnings and errors above)', $total - $success ), 'warning' );
+			}
+		} else {
+			$this->add_log( $logs, sprintf( '  Products created: %d', $success ), 'info' );
+		}
 		if ( $total_variants > 0 ) {
 			$this->add_log( $logs, sprintf( '  Total variants created: %d', $total_variants ), 'info' );
 		}
@@ -791,23 +847,50 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 		update_option( 'erp7sync_realtime_sync_logs', $logs );
 		
 		// Store summary for frontend display.
-		update_option( 'erp7sync_realtime_sync_summary', array(
-			'total' => $total,
-			'products_created' => $success,
-			'variants_created' => $total_variants,
-			'failed' => $failed,
-			'skipped_products' => $skipped_products,
-		) );
+		if ( $erp7sync_stock_run ) {
+			// No products_created: a stock and price run creates nothing, and the
+			// progress widget labels that number "created". Without it the widget
+			// shows `success` as the number processed.
+			update_option( 'erp7sync_realtime_sync_summary', array(
+				'total'              => $total,
+				'success'            => $success,
+				'products_updated'   => $erp7sync_updated,
+				'products_unchanged' => $erp7sync_unchanged,
+				'variants_created'   => $total_variants,
+				'failed'             => $failed,
+				'skipped_products'   => $skipped_products,
+			) );
 
-		$this->logger->info(
-			sprintf(
-				erp7sync_log_text( '[Real-Time Sync %s] Completed: %d items processed successfully out of %d total' ),
-				$type,
-				$success,
-				$total
-			),
-			'product'
-		);
+			$this->logger->info(
+				sprintf(
+					erp7sync_log_text( '[Real-Time Sync %1$s] Completed: %2$d items processed successfully out of %3$d total (%4$d updated, %5$d already up to date)' ),
+					$type,
+					$success,
+					$total,
+					$erp7sync_updated,
+					$erp7sync_unchanged
+				),
+				'product'
+			);
+		} else {
+			update_option( 'erp7sync_realtime_sync_summary', array(
+				'total' => $total,
+				'products_created' => $success,
+				'variants_created' => $total_variants,
+				'failed' => $failed,
+				'skipped_products' => $skipped_products,
+			) );
+
+			$this->logger->info(
+				sprintf(
+					erp7sync_log_text( '[Real-Time Sync %s] Completed: %d items processed successfully out of %d total' ),
+					$type,
+					$success,
+					$total
+				),
+				'product'
+			);
+		}
 
 		// Clear stop flag.
 		delete_option( 'erp7sync_realtime_sync_stop' );
@@ -1116,6 +1199,21 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 		// phpcs:enable
 		
 		return false;
+	}
+
+	/**
+	 * Count one product's outcome in a stock and price run.
+	 *
+	 * complete() builds the run's summary from these, not from the run log,
+	 * which keeps only its last 100 lines. erp7sync_reset_realtime_run() sets
+	 * them back to 0 when a run starts.
+	 *
+	 * @param string $outcome 'updated' or 'unchanged'.
+	 * @return void
+	 */
+	private function count_outcome( $outcome ) {
+		$key = 'erp7sync_realtime_sync_' . $outcome;
+		update_option( $key, 1 + (int) get_option( $key, 0 ), false );
 	}
 
 	private function add_log( &$logs, $message, $type = 'info' ) {

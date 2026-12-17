@@ -261,10 +261,28 @@ function erp7sync_clear_inventory_id_map() {
 	$variation = array();
 }
 
-function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo_data, $update_stock = true, $update_price = true ) {
+/**
+ * Apply one template's stock and price to WooCommerce, or say what would change.
+ *
+ * With $dry_run the same rules run on the same products and nothing is saved:
+ * Health → Compare with Odoo uses that to show a merchant what the sync would
+ * change, from the sync's own code rather than a second copy of its rules that
+ * could drift from it.
+ *
+ * @param int   $template_id  Odoo product.template ID.
+ * @param array $odoo_data    Stock/price data for the template.
+ * @param bool  $update_stock Whether to write stock.
+ * @param bool  $update_price Whether to write price.
+ * @param bool  $dry_run      Report the changes instead of saving them.
+ * @return true|array|WP_Error True when applied; with $dry_run, the list of
+ *                             changes (see erp7sync_inventory_pending_changes()).
+ */
+function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo_data, $update_stock = true, $update_price = true, $dry_run = false ) {
 	$template_id  = absint( $template_id );
 	$update_stock = (bool) $update_stock;
 	$update_price = (bool) $update_price;
+	$dry_run      = (bool) $dry_run;
+	$erp7sync_pending = array();
 
 	if ( ! $template_id ) {
 		return new WP_Error( 'invalid_template_id', __( 'Invalid template_id', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -377,9 +395,16 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 				}
 
 				if ( $update_price ) {
-					$variant_price = 0;
+					$variant_price      = 0;
+					$erp7sync_own_price = function_exists( 'erp7sync_odoo_variant_sales_price' ) ? erp7sync_odoo_variant_sales_price( $variant_data ) : 0.0;
 					if ( isset( $variant_data['pricelist_price'] ) && $variant_data['pricelist_price'] > 0 ) {
 						$variant_price = floatval( $variant_data['pricelist_price'] );
+					} elseif ( $erp7sync_own_price > 0 ) {
+						// The variant's own price, as the import picks it. A
+						// current connector already sends it as list_price; a
+						// payload with Odoo's raw list_price would otherwise give
+						// every variant the template's price.
+						$variant_price = $erp7sync_own_price;
 					} elseif ( isset( $variant_data['list_price'] ) && $variant_data['list_price'] > 0 ) {
 						$variant_price = floatval( $variant_data['list_price'] );
 					}
@@ -395,12 +420,16 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 				// nothing changed — about fifty queries a time here. WooCommerce
 				// setters only record a prop when the value actually differs, so
 				// get_changes() is the store's own answer to "is this a no-op".
+				if ( $dry_run ) {
+					$erp7sync_pending = array_merge( $erp7sync_pending, erp7sync_inventory_pending_changes( $variation ) );
+					continue;
+				}
 				if ( $variation->get_changes() ) {
 					$variation->save();
 				}
 			}
 
-			return true;
+			return $dry_run ? $erp7sync_pending : true;
 		}
 
 		// If variants aren't present, we can't reliably update variable stock/price.
@@ -440,7 +469,7 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 	// WooCommerce price is left as it is and the skip is logged.
 	if ( $update_price && isset( $odoo_data['list_price'] ) && (float) $odoo_data['list_price'] <= 0 ) {
 		$erp7sync_had = (string) $product->get_regular_price( 'edit' );
-		if ( '' !== $erp7sync_had && (float) $erp7sync_had > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
+		if ( ! $dry_run && '' !== $erp7sync_had && (float) $erp7sync_had > 0 && class_exists( 'ERP7Sync_Logger' ) ) {
 			$erp7sync_zero_log = new ERP7Sync_Logger();
 			$erp7sync_zero_log->warning(
 				sprintf(
@@ -460,7 +489,16 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 		// Publish a product the import held back for want of a price. The
 		// rule lives in erp7sync_publish_held_draft(), shared with the
 		// scheduled run's background worker.
-		erp7sync_publish_held_draft( $product );
+		if ( ! $dry_run ) {
+			erp7sync_publish_held_draft( $product );
+		} elseif ( 'draft' === $product->get_status() && 'yes' === (string) $product->get_meta( '_erp7sync_awaiting_price' ) && (float) $product->get_regular_price( 'edit' ) > 0 ) {
+			// A dry run asks the same question without logging "published".
+			$product->set_status( 'publish' );
+		}
+	}
+
+	if ( $dry_run ) {
+		return erp7sync_inventory_pending_changes( $product );
 	}
 
 	// Same as the variation path above: skip the write when the payload matched
@@ -495,6 +533,46 @@ function erp7sync_apply_inventory_sync_data( $template_id, array $odoo_data, $up
 			return erp7sync_apply_inventory_sync_data_unguarded( $template_id, $odoo_data, $update_stock, $update_price );
 		}
 	);
+}
+
+/**
+ * What the sync would change on a product or variation, read from the setters
+ * it has just called and never saved.
+ *
+ * WooCommerce records a change only when a value really differs, so
+ * get_changes() already holds exactly what a save would write; get_data()
+ * still holds what the store has now. Only the fields the stock and price sync
+ * writes are reported. A numeric field that differs only in how it is written
+ * ("57" against 57.0) is not a difference.
+ *
+ * @param WC_Product $item Product or variation, with unsaved changes.
+ * @return array[] Each: item_id, item_name, field, store, odoo.
+ */
+function erp7sync_inventory_pending_changes( $item ) {
+	if ( ! $item instanceof WC_Product ) {
+		return array();
+	}
+	$fields  = array( 'regular_price', 'sale_price', 'stock_quantity', 'stock_status', 'manage_stock', 'backorders', 'status' );
+	$numeric = array( 'regular_price', 'sale_price', 'stock_quantity' );
+	$before  = $item->get_data();
+	$out     = array();
+	foreach ( $item->get_changes() as $field => $new ) {
+		if ( ! in_array( $field, $fields, true ) ) {
+			continue;
+		}
+		$old = array_key_exists( $field, $before ) ? $before[ $field ] : null;
+		if ( in_array( $field, $numeric, true ) && is_numeric( $old ) && is_numeric( $new ) && abs( (float) $old - (float) $new ) < 0.00001 ) {
+			continue;
+		}
+		$out[] = array(
+			'item_id'   => (int) $item->get_id(),
+			'item_name' => wp_strip_all_tags( $item->get_name() ),
+			'field'     => $field,
+			'store'     => is_bool( $old ) ? ( $old ? 'yes' : 'no' ) : ( null === $old ? '' : (string) $old ),
+			'odoo'      => is_bool( $new ) ? ( $new ? 'yes' : 'no' ) : ( null === $new ? '' : (string) $new ),
+		);
+	}
+	return $out;
 }
 
 /**

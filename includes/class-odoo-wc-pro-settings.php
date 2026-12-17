@@ -294,6 +294,95 @@ class ERP7Sync_Pro_Settings {
 		/**
 		 * Render Products Tab.
 		 */
+	/**
+	 * The Translations row of the import card, for a shop running WPML or
+	 * Polylang: which Odoo language each of the shop's other languages takes
+	 * its product and category text from. Nothing is shown on a shop with
+	 * neither. Odoo's languages come from the cache only, so the page makes no
+	 * connector call.
+	 *
+	 * @param array $unified_settings Saved settings.
+	 */
+	private function render_import_translations_row( $unified_settings ) {
+		if ( ! function_exists( 'erp7sync_ml_provider' ) || '' === erp7sync_ml_provider() ) {
+			return;
+		}
+		$provider_label = erp7sync_ml_provider_label();
+		$enabled        = 'yes' === ( $unified_settings['product_import_translations'] ?? 'no' );
+		$saved          = isset( $unified_settings['product_import_translation_langs'] ) && is_array( $unified_settings['product_import_translation_langs'] ) ? $unified_settings['product_import_translation_langs'] : array();
+		$odoo_options   = array();
+		$cached         = class_exists( 'ERP7Sync_Cache_Manager' ) && method_exists( 'ERP7Sync_Cache_Manager', 'peek_cache' ) ? ERP7Sync_Cache_Manager::peek_cache( 'languages' ) : array();
+		foreach ( is_array( $cached ) ? $cached : array() as $item ) {
+			$code = erp7sync_odoo_lang_code( isset( $item['code'] ) ? $item['code'] : '' );
+			if ( '' !== $code ) {
+				$odoo_options[ $code ] = isset( $item['name'] ) && '' !== $item['name'] ? $item['name'] : $code;
+			}
+		}
+		$own  = erp7sync_get_odoo_lang();
+		$rows = erp7sync_ml_settings_rows( $saved, array_keys( $odoo_options ) );
+		?>
+					<tr>
+						<th scope="row"><?php esc_html_e( 'Translations', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></th>
+						<td>
+							<input type="hidden" name="erp7sync_ml_present" value="1">
+							<fieldset>
+								<label style="display: inline-flex; align-items: center; gap: 8px;">
+									<input type="checkbox" id="erp7sync_product_import_translations" name="erp7sync_product_import_translations" value="1" <?php checked( $enabled ); ?>>
+									<?php /* translators: %s: WPML or Polylang. */ ?>
+									<span><?php echo esc_html( sprintf( __( 'Import Odoo\'s translations into %s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $provider_label ) ); ?></span>
+								</label>
+								<p class="description"><?php esc_html_e( 'Each product import also brings the product name and descriptions, and the category names, in the languages below, and writes them into the product\'s and category\'s translations. Products are never sent back to Odoo from a translation.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<?php if ( ! erp7sync_ml_products_translatable() ) : ?>
+									<p class="description" style="margin-top: 4px; color: #996800;">
+										<?php
+										echo esc_html(
+											'wpml' === erp7sync_ml_provider()
+												? __( 'Only category names are translated: product translations need WooCommerce Multilingual, which keeps price, stock and SKU the same in every language.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+												: __( 'Only category names are translated: product translations need Polylang for WooCommerce, which keeps price, stock and SKU the same in every language.', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+										);
+										?>
+									</p>
+								<?php endif; ?>
+								<?php if ( empty( $rows ) ) : ?>
+									<?php /* translators: %s: WPML or Polylang. */ ?>
+									<p class="description" style="margin-top: 4px;"><?php echo esc_html( sprintf( __( '%s has no language other than the default one yet.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $provider_label ) ); ?></p>
+								<?php else : ?>
+									<table class="erp7sync-ml-langs" style="margin-top: 10px; border-collapse: collapse; max-width: 100%;">
+										<?php foreach ( $rows as $row ) : ?>
+											<?php $field_id = 'erp7sync_ml_lang_' . sanitize_key( $row['code'] ); ?>
+											<tr>
+												<td style="padding: 4px 12px 4px 0;"><label for="<?php echo esc_attr( $field_id ); ?>"><?php echo esc_html( $row['name'] ); ?></label></td>
+												<td style="padding: 4px 0;">
+													<select id="<?php echo esc_attr( $field_id ); ?>" name="erp7sync_product_import_translation_langs[<?php echo esc_attr( $row['code'] ); ?>]" style="max-width: 100%;">
+														<option value=""><?php esc_html_e( '— Not translated —', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+														<?php
+														$options = $odoo_options;
+														if ( '' !== $row['odoo'] && ! isset( $options[ $row['odoo'] ] ) ) {
+															$options[ $row['odoo'] ] = $row['odoo'];
+														}
+														foreach ( $options as $code => $label ) :
+															if ( $code === $own ) {
+																continue;
+															}
+															?>
+															<option value="<?php echo esc_attr( $code ); ?>" <?php selected( $row['odoo'], $code ); ?>><?php echo esc_html( $label === $code ? $code : $label . ' (' . $code . ')' ); ?></option>
+														<?php endforeach; ?>
+													</select>
+												</td>
+											</tr>
+										<?php endforeach; ?>
+									</table>
+									<?php if ( empty( $odoo_options ) ) : ?>
+										<p class="description" style="margin-top: 4px;"><?php esc_html_e( 'Odoo\'s languages are not loaded yet: refresh them next to Odoo language on the Configuration tab, then come back.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+									<?php endif; ?>
+									<p class="description" style="margin-top: 4px;"><?php esc_html_e( 'The language must be active in Odoo (Settings → Languages). Text Odoo has not translated arrives in Odoo\'s own language.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<?php endif; ?>
+							</fieldset>
+						</td>
+					</tr>
+		<?php
+	}
+
 	public function render_products_tab() {
 		if ( function_exists( 'erp7sync_can_use_feature' ) && ! erp7sync_can_use_feature( 'products' ) ) {
 			$this->render_locked_panel( __( 'Product & Inventory Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
@@ -430,6 +519,13 @@ class ERP7Sync_Pro_Settings {
 					$unified_settings['product_import_attributes_as'] = in_array( $attributes_as, array( 'local', 'global' ), true ) ? $attributes_as : 'local';
 					$unified_settings['product_import_include_description'] = isset( $_POST['erp7sync_product_import_include_description'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_internal_notes'] = isset( $_POST['erp7sync_product_import_internal_notes'] ) ? 'yes' : 'no';
+					// Only when the Translations row was on the page: it is shown only
+					// while WPML or Polylang is active, and saving the tab without
+					// it must not switch off what the merchant chose.
+					if ( isset( $_POST['erp7sync_ml_present'] ) && function_exists( 'erp7sync_ml_sanitize_pairs' ) ) {
+						$unified_settings['product_import_translations']      = isset( $_POST['erp7sync_product_import_translations'] ) ? 'yes' : 'no';
+						$unified_settings['product_import_translation_langs'] = erp7sync_ml_sanitize_pairs( isset( $_POST['erp7sync_product_import_translation_langs'] ) ? wp_unslash( $_POST['erp7sync_product_import_translation_langs'] ) : array() ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Each value is sanitized in erp7sync_ml_sanitize_pairs().
+					}
 					$unified_settings['product_import_include_other_data'] = isset( $_POST['erp7sync_product_import_include_other_data'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_ecommerce_description'] = isset( $_POST['erp7sync_product_import_ecommerce_description'] ) ? 'yes' : 'no';
 					$unified_settings['product_import_exclude_categories'] = $exclude_categories;
@@ -490,6 +586,8 @@ class ERP7Sync_Pro_Settings {
 					// too. Saving the page must carry the state, never decide it.
 					$unified_settings['realtime_stock_enabled'] = ( isset( $_POST['erp7sync_realtime_stock_enabled'] ) && 'yes' === sanitize_text_field( wp_unslash( $_POST['erp7sync_realtime_stock_enabled'] ) ) ) ? 'yes' : 'no';
 					$unified_settings['product_import_update_price'] = isset( $_POST['erp7sync_product_import_update_price'] ) ? 'yes' : 'no';
+					// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Each row is sanitized by erp7sync_group_prices_from_form().
+					$unified_settings['group_prices'] = function_exists( 'erp7sync_group_prices_from_form' ) ? erp7sync_group_prices_from_form( isset( $_POST['erp7sync_group_prices'] ) ? wp_unslash( $_POST['erp7sync_group_prices'] ) : array() ) : array();
 					$unified_settings['stock_override_manage_stock'] = isset( $_POST['erp7sync_stock_override_manage_stock'] ) ? 'yes' : 'no';
 					$unified_settings['stock_let_odoo_decide']       = isset( $_POST['erp7sync_stock_let_odoo_decide'] ) ? 'yes' : 'no';
 					$unified_settings['stock_update_frequency'] = $inventory_sync_frequency;
@@ -768,7 +866,13 @@ class ERP7Sync_Pro_Settings {
 					<?php // One wrapper per direction: each is shown by its own master, so a
 					// store running export only gets the Export button and nothing else. ?>
 					<span id="wc-odoo-product-import-btn-wrap" style="<?php echo $show_product_import_manual ? '' : 'display: none;'; ?>">
-					<button type="button" id="wc-odoo-realtime-sync-products-btn" class="button erp7sync-sync-btn button-primary" 
+					<?php
+					// data-saved-on: whether "Enable Product Import" is SAVED on. Ticking
+					// the switch shows this button before the change is saved, so the
+					// click handler reads this to say "not saved yet" instead of starting
+					// an import the server would refuse.
+					?>
+					<button type="button" id="wc-odoo-realtime-sync-products-btn" class="button erp7sync-sync-btn button-primary" data-saved-on="<?php echo $product_sync_enabled ? '1' : '0'; ?>"
 						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
@@ -778,7 +882,13 @@ class ERP7Sync_Pro_Settings {
 					</button>
 					</span>
 					<span id="wc-odoo-product-export-btn-wrap" style="<?php echo $show_product_export_manual ? '' : 'display: none;'; ?>">
-					<button type="button" id="wc-odoo-export-products-btn" class="button erp7sync-sync-btn button-primary" 
+					<?php
+					// data-saved-on: whether "Enable Product Export" is SAVED on. Ticking
+					// the switch shows this button before the change is saved, so the
+					// click handler reads this to say "not saved yet" instead of starting
+					// an export the server would refuse.
+					?>
+					<button type="button" id="wc-odoo-export-products-btn" class="button erp7sync-sync-btn button-primary" data-saved-on="<?php echo $auto_export_products ? '1' : '0'; ?>"
 						<?php echo $is_running ? 'disabled data-erp7sync-lock="1"' : ''; ?>
 						<?php if ( $is_running ) : ?>
 							title="<?php esc_attr_e( 'Sync is currently running', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
@@ -1225,6 +1335,7 @@ class ERP7Sync_Pro_Settings {
 							</fieldset>
 						</td>
 					</tr>
+					<?php $this->render_import_translations_row( $unified_settings ); ?>
 					<tr>
 						<th scope="row">
 							<label for="erp7sync_product_import_exclude_categories"><?php esc_html_e( 'Exclude Products by Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
@@ -1660,6 +1771,104 @@ class ERP7Sync_Pro_Settings {
 									<strong><?php esc_html_e( 'These two apply to both the scheduled sync and a sync you run by hand.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></strong>
 									<?php esc_html_e( 'Turn Enable Price Sync off and your WooCommerce prices are left alone either way, so stock can be pulled from Odoo without touching them. Product import never sets price or stock — the inventory sync owns them.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
 								</p>
+							</td>
+						</tr>
+						<?php
+						$erp7sync_gp_pairs  = function_exists( 'erp7sync_group_prices_pairs' ) ? erp7sync_group_prices_pairs() : array();
+						$erp7sync_gp_roles  = wp_roles()->get_names();
+						unset( $erp7sync_gp_roles['administrator'] );
+						$erp7sync_gp_shown  = array();
+						foreach ( $this->get_cached_data_items( 'price_lists' ) as $erp7sync_gp_item ) {
+							$erp7sync_gp_id = isset( $erp7sync_gp_item['id'] ) ? absint( $erp7sync_gp_item['id'] ) : 0;
+							$erp7sync_gp_co = $this->extract_many2one_id( $erp7sync_gp_item['company'] ?? null );
+							// The store's company's lists, and the ones Odoo shares with every company.
+							if ( $erp7sync_gp_id && ( ! $selected_company || ! $erp7sync_gp_co || $erp7sync_gp_co === $selected_company ) ) {
+								$erp7sync_gp_shown[] = $erp7sync_gp_item;
+							}
+						}
+						// Names alone repeat ("Default" in every company), so lists that
+						// share one are told apart by company and currency.
+						$erp7sync_gp_lists = function_exists( 'erp7sync_price_list_labels' ) ? erp7sync_price_list_labels( $erp7sync_gp_shown ) : array();
+						$erp7sync_gp_rows   = array();
+						foreach ( $erp7sync_gp_pairs as $erp7sync_gp_role => $erp7sync_gp_list ) {
+							$erp7sync_gp_rows[] = array( $erp7sync_gp_role, $erp7sync_gp_list );
+						}
+						while ( count( $erp7sync_gp_rows ) < ERP7SYNC_GROUP_PRICES_MAX ) {
+							$erp7sync_gp_rows[] = array( '', 0 );
+						}
+						$erp7sync_gp_status = get_option( 'erp7sync_group_prices_status', array() );
+						?>
+						<tr id="erp7sync-group-prices-row">
+							<th scope="row">
+								<label for="erp7sync_group_prices_0_role"><?php esc_html_e( 'Prices by customer group', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+							</th>
+							<td>
+								<p class="description" style="margin-top: 0;"><?php esc_html_e( 'Pair a WordPress role with an Odoo price list, and logged-in customers with that role see and pay that list\'s prices. Everyone else, guests included, sees your normal prices. A customer pays the lower price when your shop\'s own price is on sale below it. Group prices are read from Odoo with the price sync above, and shown as the customer\'s own price, not as a sale.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<table class="erp7sync-group-prices" style="border-collapse: collapse; max-width: 100%;">
+									<?php foreach ( $erp7sync_gp_rows as $erp7sync_gp_i => $erp7sync_gp_row ) : ?>
+									<?php // Unused pairs are marked so the screen can fold them away behind "Add another group". ?>
+									<tr data-erp7sync-gp-empty="<?php echo ( '' === $erp7sync_gp_row[0] && ! $erp7sync_gp_row[1] ) ? '1' : '0'; ?>">
+										<td style="padding: 6px 12px 6px 0; vertical-align: top;">
+											<label class="erp7sync-gp-label" style="display: block; font-size: 12px; color: #50575e; margin-bottom: 2px;" for="erp7sync_group_prices_<?php echo esc_attr( $erp7sync_gp_i ); ?>_role"><?php esc_html_e( 'Role', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+											<select id="erp7sync_group_prices_<?php echo esc_attr( $erp7sync_gp_i ); ?>_role" name="erp7sync_group_prices[<?php echo esc_attr( $erp7sync_gp_i ); ?>][role]" style="max-width: 100%;">
+												<option value=""><?php esc_html_e( 'Choose a role...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+												<?php foreach ( $erp7sync_gp_roles as $erp7sync_gp_slug => $erp7sync_gp_name ) : ?>
+												<option value="<?php echo esc_attr( $erp7sync_gp_slug ); ?>" <?php selected( $erp7sync_gp_row[0], $erp7sync_gp_slug ); ?>><?php echo esc_html( translate_user_role( $erp7sync_gp_name ) ); ?></option>
+												<?php endforeach; ?>
+											</select>
+										</td>
+										<td style="padding: 6px 0; vertical-align: top;">
+											<label class="erp7sync-gp-label" style="display: block; font-size: 12px; color: #50575e; margin-bottom: 2px;" for="erp7sync_group_prices_<?php echo esc_attr( $erp7sync_gp_i ); ?>_pricelist"><?php esc_html_e( 'Odoo price list', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></label>
+											<select id="erp7sync_group_prices_<?php echo esc_attr( $erp7sync_gp_i ); ?>_pricelist" name="erp7sync_group_prices[<?php echo esc_attr( $erp7sync_gp_i ); ?>][pricelist]" style="max-width: 100%;">
+												<option value=""><?php esc_html_e( 'Choose a price list...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></option>
+												<?php foreach ( $erp7sync_gp_lists as $erp7sync_gp_id => $erp7sync_gp_label ) : ?>
+												<option value="<?php echo esc_attr( $erp7sync_gp_id ); ?>" <?php selected( (int) $erp7sync_gp_row[1], (int) $erp7sync_gp_id ); ?>><?php echo esc_html( $erp7sync_gp_label ); ?></option>
+												<?php endforeach; ?>
+												<?php if ( $erp7sync_gp_row[1] && ! isset( $erp7sync_gp_lists[ $erp7sync_gp_row[1] ] ) ) : ?>
+												<option value="<?php echo esc_attr( $erp7sync_gp_row[1] ); ?>" selected>
+													<?php
+													/* translators: %d: Odoo price list ID */
+													echo esc_html( sprintf( __( 'Price list %d (not loaded yet)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), (int) $erp7sync_gp_row[1] ) );
+													?>
+												</option>
+												<?php endif; ?>
+											</select>
+										</td>
+									</tr>
+									<?php endforeach; ?>
+								</table>
+								<p style="margin: 8px 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;">
+									<button type="button" class="button-link" id="erp7sync-group-prices-add" hidden><?php esc_html_e( '+ Add another group', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+									<?php
+									// The price lists come from the plugin's cache, refreshed once a day, so a
+									// list made in Odoo since then is missing until it is refreshed: here, in
+									// place, rather than on another tab.
+									?>
+									<button type="button" class="button button-secondary" id="erp7sync-group-prices-refresh"
+										data-company="<?php echo esc_attr( (string) (int) $selected_company ); ?>"
+										data-all-companies="<?php esc_attr_e( 'All companies', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
+										<?php /* translators: %d: Price list ID */ ?>
+										data-unnamed="<?php esc_attr_e( 'Price List #%d', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
+										data-loading="<?php esc_attr_e( 'Refreshing...', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
+										data-done="<?php esc_attr_e( 'Price lists refreshed from Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
+										data-error="<?php esc_attr_e( 'Could not refresh the price lists. Check the connection on the Health tab.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"
+										<?php /* translators: %d: Odoo price list ID */ ?>
+										data-missing="<?php esc_attr_e( 'Price list %d (not loaded yet)', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>"><?php esc_html_e( 'Refresh price lists', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+									<span class="description" id="erp7sync-group-prices-refresh-status" aria-live="polite"><?php echo empty( $erp7sync_gp_lists ) ? '' : esc_html__( 'Made a price list in Odoo that is not here yet? Refresh the price lists.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+								</p>
+								<?php if ( empty( $erp7sync_gp_lists ) ) : ?>
+								<p class="description" id="erp7sync-group-prices-none"><?php esc_html_e( 'No price lists loaded yet. Use Refresh price lists to read them from Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<?php endif; ?>
+								<?php if ( $erp7sync_gp_pairs && ! $import_update_price ) : ?>
+								<p class="description"><?php esc_html_e( 'Turn on Enable Price Sync to read these prices from Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<?php endif; ?>
+								<?php if ( is_array( $erp7sync_gp_status ) && 'needs_connector' === ( $erp7sync_gp_status['state'] ?? '' ) ) : ?>
+								<p class="description" style="color: #b32d2e;"><?php esc_html_e( 'The connector this store uses does not offer group prices yet, so customers see your normal prices.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+								<?php elseif ( is_array( $erp7sync_gp_status ) && ! empty( $erp7sync_gp_status['notes'] ) ) : ?>
+									<?php foreach ( (array) $erp7sync_gp_status['notes'] as $erp7sync_gp_note ) : ?>
+								<p class="description"><?php echo esc_html( (string) $erp7sync_gp_note ); ?></p>
+									<?php endforeach; ?>
+								<?php endif; ?>
 							</td>
 						</tr>
 						<tr id="wc-odoo-inventory-frequency-row" style="<?php echo ( $import_update_stocks || $import_update_price ) ? '' : 'display: none;'; ?>">
@@ -2571,7 +2780,15 @@ class ERP7Sync_Pro_Settings {
 				var $stopBtn = $('#wc-odoo-stop-realtime-sync-btn');
 				var $progressDiv = $('#wc-odoo-realtime-sync-progress');
 				var $logsDiv = $('#wc-odoo-realtime-sync-logs');
-				
+
+				// "Enable Product Import" ticked but not saved yet. The import reads
+				// the saved setting, so say that, rather than start a run the
+				// server would refuse as "switched off" about a switch that shows on.
+				if ('1' !== String($btn.attr('data-saved-on'))) {
+					erp7syncShowActionNotice(<?php echo wp_json_encode( self::product_import_unsaved_message() ); ?>, 'warning');
+					return;
+				}
+
 				$btn.prop('disabled', true);
 				$inventoryBtn.prop('disabled', true);
 				$exportBtn.prop('disabled', true);
@@ -2886,7 +3103,15 @@ class ERP7Sync_Pro_Settings {
 				var $imagesBtn = $('#wc-odoo-import-images-btn');
 				var $progressDiv = $('#wc-odoo-realtime-sync-progress');
 				var $logsDiv = $('#wc-odoo-realtime-sync-logs');
-				
+
+				// "Enable Product Export" ticked but not saved yet. The export reads
+				// the saved setting, so say that, instead of asking "are you sure"
+				// about a run that would be refused. Same notice as Import Products.
+				if ('1' !== String($btn.attr('data-saved-on'))) {
+					erp7syncShowActionNotice(<?php echo wp_json_encode( self::product_export_unsaved_message() ); ?>, 'warning');
+					return;
+				}
+
 				if (!confirm('<?php echo esc_js( __( 'Are you sure you want to export all products to Odoo?', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) ); ?>')) {
 					return;
 				}
@@ -2930,6 +3155,10 @@ class ERP7Sync_Pro_Settings {
 							// Free-plan quota: the upgrade modal is the primary message.
 							if (response.data && response.data.code === 'quota_exceeded' && typeof window.erp7syncShowLimitModal === 'function') {
 								window.erp7syncShowLimitModal('products');
+							} else {
+								// The log box below is inside the panel that slides shut
+								// next, so the refusal also goes where it stays visible.
+								erp7syncShowActionNotice(errorMsg, 'error');
 							}
 							$logsDiv.html('<div style="color: #f48771;">[' + new Date().toLocaleTimeString() + '] ' + erp7syncEscapeHtml(errorMsg) + '</div>');
 							$progressDiv.slideUp();
@@ -4787,6 +5016,8 @@ class ERP7Sync_Pro_Settings {
 			$api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT );
 			wp_clear_scheduled_hook( 'erp7sync_process_api_queue_all' );
 		}
+		// And the batches already handed to the connector.
+		erp7sync_stop_connector_work( 'product_import' );
 
 		delete_option( 'erp7sync_product_import_stop' );
 		update_option( 'erp7sync_product_import_running', false );
@@ -4843,11 +5074,13 @@ class ERP7Sync_Pro_Settings {
 		// Refuse before asking Odoo for anything. The queue declines every
 		// product while the switch is off, so the button searched Odoo, queued
 		// nothing and answered "No products to sync", which read as a bug in
-		// the import rather than a switch to turn on.
+		// the import rather than a switch to turn on. The page says "not saved
+		// yet" itself when the switch is ticked but unsaved; this answer is for
+		// a page opened before the switch was saved off.
 		if ( function_exists( 'erp7sync_flow_enabled' ) && ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_PRODUCT_IMPORT ) ) {
 			wp_send_json_error(
 				array(
-					'message' => __( 'Product import is switched off. Turn on "Enable Product Import" on this tab, save, then try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'message' => self::product_import_off_message(),
 					'code'    => 'flow_disabled',
 				)
 			);
@@ -6322,6 +6555,58 @@ class ERP7Sync_Pro_Settings {
 	}
 
 
+	/*
+	 * What Import Products and Export Products say when their switch is not
+	 * saved on.
+	 *
+	 * Ticking "Enable Product Import" or "Enable Product Export" shows its
+	 * button straight away, before the change is saved, while the run itself
+	 * reads the saved setting. Two cases, worded apart, because the first used
+	 * to be told "switched off" about a switch it could see was on:
+	 *
+	 * - *_unsaved_message(): the page knows the switch is ticked but not saved
+	 *   and says so before calling the server (a warning: nothing failed).
+	 * - *_off_message(): the server found the saved switch off. The page only
+	 *   gets that far when it was opened before the switch was saved off, so
+	 *   it names both possibilities, as the Customers tab does.
+	 */
+
+	/**
+	 * Export Products, switch ticked but not saved.
+	 *
+	 * @return string
+	 */
+	private static function product_export_unsaved_message() {
+		return __( '"Enable Product Export" is turned on but not saved yet. Click "Save Product Sync Settings", then run Export Products.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+
+	/**
+	 * Export Products, saved switch off.
+	 *
+	 * @return string
+	 */
+	private static function product_export_off_message() {
+		return __( 'Product export is off in the saved settings. If "Enable Product Export" is ticked on this page, it has not been saved yet: click "Save Product Sync Settings", then try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+
+	/**
+	 * Import Products, switch ticked but not saved.
+	 *
+	 * @return string
+	 */
+	private static function product_import_unsaved_message() {
+		return __( '"Enable Product Import" is turned on but not saved yet. Click "Save Product Sync Settings", then run Import Products.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+
+	/**
+	 * Import Products, saved switch off.
+	 *
+	 * @return string
+	 */
+	private static function product_import_off_message() {
+		return __( 'Product import is off in the saved settings. If "Enable Product Import" is ticked on this page, it has not been saved yet: click "Save Product Sync Settings", then try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+	}
+
 	/**
 	 * AJAX: Export Products to Odoo
 	 */
@@ -6332,6 +6617,24 @@ class ERP7Sync_Pro_Settings {
 		}
 
 		erp7sync_ajax_deny_unless_feature( 'products' );
+
+		// Refuse before anything else while the saved switch is off. Ticking
+		// "Enable Product Export" shows this button at once, before the change
+		// is saved, and the queue declines every product while the saved switch
+		// says off: the export answered "0 products queued", marked a run as
+		// started and left the page at 0% with every button greyed out. The
+		// page now says so before calling here; this covers a page opened
+		// before the switch was saved off. Refused the way Import Products is.
+		if ( function_exists( 'erp7sync_flow_enabled' )
+			&& ! erp7sync_flow_enabled( class_exists( 'ERP7Sync_Api_Queue' ) ? ERP7Sync_Api_Queue::TYPE_PRODUCT_EXPORT : 'product_export' ) ) {
+			wp_send_json_error(
+				array(
+					'message' => self::product_export_off_message(),
+					'code'    => 'flow_disabled',
+				)
+			);
+			return;
+		}
 
 		// Run connection test on export (updates cache; only explicit actions run the test).
 		if ( class_exists( 'ERP7Sync_Connection_Validator' ) && ! ERP7Sync_Connection_Validator::run_connection_test_and_update_cache() ) {

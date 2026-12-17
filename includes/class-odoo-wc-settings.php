@@ -280,6 +280,44 @@ class ERP7Sync_Settings {
 			);
 		}
 
+		// Health → Compare with Odoo.
+		$current_subtab = isset( $_GET['subtab'] ) ? sanitize_key( wp_unslash( $_GET['subtab'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only admin tab check; value sanitized.
+		if ( 'health' === $current_tab && 'compare' === $current_subtab ) {
+			$erp7sync_cmp_js = ERP7SYNC_PLUGIN_DIR . 'assets/js/compare-with-odoo.js';
+			wp_enqueue_script(
+				'erp7sync-compare-with-odoo',
+				ERP7SYNC_PLUGIN_URL . 'assets/js/compare-with-odoo.js',
+				array( 'jquery', 'erp7sync-admin' ),
+				file_exists( $erp7sync_cmp_js ) ? ERP7SYNC_VERSION . '.' . (string) filemtime( $erp7sync_cmp_js ) : ERP7SYNC_VERSION,
+				true
+			);
+			wp_localize_script(
+				'erp7sync-compare-with-odoo',
+				'erp7syncCompare',
+				array(
+					/* translators: 1: products checked so far, 2: products in all */
+					'checking'     => __( 'Checking %1$d of %2$d products…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					/* translators: 1: products checked, 2: products that differ */
+					'done'         => __( 'Checked %1$d products. %2$d differ from Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'allMatch'     => __( 'Every synced product matches Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'none'         => __( 'No synced products to compare yet. Import products from Odoo first.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					/* translators: %d: number of products */
+					'excluded'     => __( '%d products excluded from sync were left out.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					/* translators: %d: number of products */
+					'filtered'     => __( '%d products outside your inventory sync categories were left out.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'store'        => __( 'Store', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'odoo'         => __( 'Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'fix'          => __( 'Fix', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'fixing'       => __( 'Fixing…', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'fixed'        => __( 'Fixed — now matches Odoo.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'stillDiffers' => __( 'Still differs after the fix. Check the product\'s settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'problems'     => __( 'Could not compare', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'edit'         => __( 'Edit product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'genericError' => __( 'Something went wrong. Please try again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				)
+			);
+		}
+
 		// Field mapping screen.
 		if ( 'field-mapping' === $current_tab ) {
 			$erp7sync_fm_css = ERP7SYNC_PLUGIN_DIR . 'assets/css/field-mapping.css';
@@ -954,6 +992,11 @@ class ERP7Sync_Settings {
 					'label'           => __( 'Move settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 					'requires_config' => false,
 				),
+				// Reads Odoo, so it waits for a connection.
+				'compare'  => array(
+					'label'           => __( 'Compare with Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+					'requires_config' => true,
+				),
 			),
 			'products' => array(
 				'sync'      => array(
@@ -1203,6 +1246,11 @@ class ERP7Sync_Settings {
 
 		if ( 'transfer' === $subtab ) {
 			$this->render_transfer_tab();
+			return;
+		}
+
+		if ( 'compare' === $subtab ) {
+			$this->render_compare_tab();
 			return;
 		}
 
@@ -3468,6 +3516,12 @@ class ERP7Sync_Settings {
 			'product_import_update_price' => array(
 				'key' => 'erp7sync_product_import_update_price',
 				'default' => 'no',
+			),
+			// WordPress role => Odoo price list id. Empty until a merchant pairs
+			// one, so every customer keeps seeing the store's normal prices.
+			'group_prices' => array(
+				'key' => 'erp7sync_group_prices',
+				'default' => array(),
 			),
 			'product_import_categories' => array(
 				'key' => 'erp7sync_product_import_categories',
@@ -6885,6 +6939,74 @@ class ERP7Sync_Settings {
 				</button>
 			</p>
 			<div id="erp7sync-transfer-result"></div>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Health → Compare with Odoo.
+	 *
+	 * The screen only explains and offers the button: nothing is read from
+	 * Odoo until the merchant asks, so opening the tab costs no connector call.
+	 */
+	private function render_compare_tab() {
+		$switches = function_exists( 'erp7sync_compare_switches' ) ? erp7sync_compare_switches() : array( 'stock' => false, 'price' => false );
+		$what     = array();
+		if ( $switches['stock'] ) {
+			$what[] = __( 'stock', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		}
+		if ( $switches['price'] ) {
+			$what[] = __( 'prices', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+		}
+		$inventory_url = add_query_arg(
+			array(
+				'page'   => 'wc-odoo-settings',
+				'tab'    => 'products',
+				'subtab' => 'inventory',
+			),
+			admin_url( 'admin.php' )
+		);
+		?>
+		<div class="erp7sync-subcard erp7sync-compare">
+			<div class="erp7sync-subcard__header">
+				<span class="dashicons dashicons-image-flip-horizontal" aria-hidden="true"></span>
+				<h3><?php esc_html_e( 'Compare with Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h3>
+			</div>
+			<p class="erp7sync-subcard__intro">
+				<?php esc_html_e( 'Checks every synced product against Odoo and lists the ones whose stock or price differ from what the next sync would set. Nothing is changed until you press Fix.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+			</p>
+			<?php if ( function_exists( 'erp7sync_can_use_feature' ) && ! erp7sync_can_use_feature( 'inventory' ) ) : ?>
+				<div class="notice notice-info inline"><p>
+					<?php esc_html_e( 'Comparing with Odoo reads stock and prices, which come with a paid plan.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					<a href="<?php echo esc_url( add_query_arg( array( 'page' => 'wc-odoo-settings', 'tab' => 'features' ), admin_url( 'admin.php' ) ) ); ?>"><?php esc_html_e( 'See plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				</p></div>
+			<?php elseif ( empty( $what ) ) : ?>
+				<div class="notice notice-info inline"><p>
+					<?php esc_html_e( 'Stock sync and price sync are both off, so the sync changes nothing and there is nothing to compare.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					<a href="<?php echo esc_url( $inventory_url ); ?>"><?php esc_html_e( 'Inventory settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				</p></div>
+			<?php else : ?>
+				<p class="description">
+					<?php
+					printf(
+						/* translators: %s: "stock and prices", "stock" or "prices" */
+						esc_html__( 'Compares %s, as set in your inventory settings, for products that are synced with Odoo. Products excluded from sync are left out.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+						esc_html( implode( __( ' and ', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $what ) )
+					);
+					?>
+				</p>
+				<p class="erp7sync-compare__actions">
+					<button type="button" class="button button-primary" id="erp7sync-compare-run">
+						<span class="dashicons dashicons-search" aria-hidden="true"></span>
+						<?php esc_html_e( 'Compare now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</button>
+					<button type="button" class="button" id="erp7sync-compare-fix-all" style="display:none">
+						<?php esc_html_e( 'Fix all', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+					</button>
+				</p>
+				<p id="erp7sync-compare-status" class="erp7sync-compare__status" role="status" aria-live="polite"></p>
+				<div id="erp7sync-compare-results"></div>
+			<?php endif; ?>
 		</div>
 		<?php
 	}
@@ -11180,6 +11302,8 @@ class ERP7Sync_Settings {
 				$api_queue = new ERP7Sync_Api_Queue();
 				$deleted_api_queue = $api_queue->delete_pending_by_type( ERP7Sync_Api_Queue::TYPE_ORDER_EXPORT );
 			}
+			// And the batches already handed to the connector.
+			erp7sync_stop_connector_work( 'order_export' );
 
 			// Clear legacy WP_Background_Process batches from options (if any)
 			global $wpdb;

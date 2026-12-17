@@ -81,6 +81,8 @@ function erp7sync_settings_layout() {
 		'erp7sync_product_import_include_other_data'    => __( 'Include Other Product Data', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_internal_notes'        => __( 'Publish Odoo internal notes', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_ecommerce_description' => __( 'Import eCommerce Description', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_product_import_translations'          => __( 'Translations', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_product_import_translation_langs'     => __( 'Translation languages', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_exclude_categories'    => __( 'Exclude Products by Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_exclude_template_ids'  => __( 'Exclude Products by Odoo ID', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_ready_field'           => __( 'Only import products marked ready in Odoo', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -105,6 +107,7 @@ function erp7sync_settings_layout() {
 		'erp7sync_product_import_update_stocks'  => __( 'Enable Stock Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_realtime_stock_enabled'        => __( 'Real-Time Stock', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_update_price'   => __( 'Enable Price Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_group_prices'                  => __( 'Prices by customer group', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		// One control saves both stock_update_frequency and price_update_frequency.
 		'erp7sync_inventory_sync_frequency'      => array( __( 'Sync Frequency', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'stock_update_frequency' ),
 		'erp7sync_inventory_sync_quantity_type'  => __( 'Choose Quantity Type to Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),

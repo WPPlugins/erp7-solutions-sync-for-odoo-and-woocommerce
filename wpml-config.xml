@@ -1,0 +1,21 @@
+<wpml-config>
+	<!-- The Odoo ids belong on the original product and category only. A
+	     translation that carried them would be found as the product itself by
+	     every Odoo lookup, and exported to Odoo as a second product. -->
+	<custom-fields>
+		<custom-field action="ignore">_odoo_product_id</custom-field>
+		<custom-field action="ignore">_odoo_variation_id</custom-field>
+		<custom-field action="ignore">_odoo_synced</custom-field>
+		<custom-field action="ignore">_erp7sync_product_id</custom-field>
+		<custom-field action="ignore">_erp7sync_variation_id</custom-field>
+		<custom-field action="ignore">_erp7sync_odoo_payload_hash</custom-field>
+		<custom-field action="ignore">_erp7sync_assigned_cats</custom-field>
+		<custom-field action="ignore">_erp7sync_imported</custom-field>
+		<custom-field action="ignore">_erp7sync_awaiting_price</custom-field>
+		<custom-field action="ignore">_erp7sync_last_synced</custom-field>
+	</custom-fields>
+	<custom-term-fields>
+		<custom-term-field action="ignore">_odoo_category_id</custom-term-field>
+		<custom-term-field action="ignore">_erp7sync_category_model</custom-term-field>
+	</custom-term-fields>
+</wpml-config>

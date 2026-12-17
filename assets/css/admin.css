@@ -4261,3 +4261,67 @@ body.woocommerce_page_wc-odoo-settings #wpfooter {
 		padding-top: 8px;
 	}
 }
+
+/* Health → Compare with Odoo: one card per product that differs, stacked, so
+   the list reads on a phone without sideways scrolling. */
+.wc-odoo-settings .erp7sync-compare__actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.wc-odoo-settings .erp7sync-compare__actions .dashicons {
+	vertical-align: text-bottom;
+}
+.wc-odoo-settings .erp7sync-compare__status {
+	color: #50575e;
+}
+.wc-odoo-settings .erp7sync-compare__item {
+	border: 1px solid #e2e4e7;
+	border-left: 3px solid #714B67;
+	border-radius: 8px;
+	padding: 10px 12px;
+	margin: 0 0 10px;
+	background: #fff;
+	overflow-wrap: anywhere;
+}
+.wc-odoo-settings .erp7sync-compare__item.is-fixed {
+	border-left-color: #00a32a;
+	opacity: 0.8;
+}
+.wc-odoo-settings .erp7sync-compare__item--problem {
+	border-left-color: #dba617;
+}
+.wc-odoo-settings .erp7sync-compare__head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px 12px;
+}
+.wc-odoo-settings .erp7sync-compare__name {
+	color: #1d2327;
+}
+.wc-odoo-settings .erp7sync-compare__changes {
+	margin: 8px 0 0;
+}
+.wc-odoo-settings .erp7sync-compare__changes dt {
+	font-weight: 600;
+	font-size: 12px;
+	color: #646970;
+	margin-top: 6px;
+}
+.wc-odoo-settings .erp7sync-compare__changes dd {
+	margin: 2px 0 0;
+}
+.wc-odoo-settings .erp7sync-compare__odoo {
+	color: #714B67;
+	font-weight: 600;
+}
+.wc-odoo-settings .erp7sync-compare__note:empty {
+	display: none;
+}
+.wc-odoo-settings .erp7sync-compare__note {
+	margin: 6px 0 0;
+	font-size: 12px;
+	color: #50575e;
+}
