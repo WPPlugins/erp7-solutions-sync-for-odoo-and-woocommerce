@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.15
+Stable tag: 2.3.16
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -218,6 +218,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 6. Odoo sync defaults: company, warehouse and price list — company, warehouse, price list, journals and tax, chosen from your own Odoo
 
 == Changelog ==
+
+= 2.3.16 =
+* Fixed - Choosing another plan no longer cancels the plan you are on before the new one is paid. Pressing a different plan's button on the Plans tab set the current plan to cancel at the end of its billing period and then opened the payment page; if that page was closed without paying, the store dropped to the free plan when the paid period ran out, and syncing stopped. A store paying monthly by card that picks the yearly plan now goes to the "Switch to yearly billing" page, which shows the amount and changes the plan only once it is paid. Any other change opens the payment page and keeps the current plan until the new one is paid; the old plan then ends at the close of its paid period, as before, and no cancellation email is sent for it. Needs the matching connector update; with an older connector the current plan is still cancelled, but only once the payment page has opened, and not at all if it could not be opened. A store that already lost its plan this way is not changed: it can subscribe again from the Plans tab
 
 = 2.3.15 =
 * Added - More options in Field Mapping. A WooCommerce to Odoo mapping can now send a fixed value, such as a team or a channel, to every record or only to those that meet its conditions: "Fixed value" was offered only on mappings that already had one. A mapping can have several conditions, met all together or any one of them, instead of one; conditions made before keep working and are no longer cut down to the first when the mapping is saved again. Conditions can also use "does not contain", "greater than" and "less than", which compare numbers. A text field can be given a prefix, such as WRC- in front of the order number; nothing is sent when the value is empty. And "Only when the record is created in Odoo" sends a field once, when the product, order or customer is created there, so a change made to it in Odoo stays; no mapping writes that Odoo field on an update. Mappings saved before this update work as they did: each new option is off until you choose it. For products, "Only when the record is created in Odoo" needs the matching connector update; with an older connector the field is still sent on every update. A plugin older than this one reads the new condition types as "equals", so going back to it after using them changes what those mappings match
@@ -465,6 +468,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 * Fixed - Starting an image import on a large catalogue read the Odoo link back one product at a time — twenty thousand extra database queries inside a single admin request, long enough to be cut off before the run had queued anything
 
 == Upgrade Notice ==
+
+= 2.3.16 =
+Choosing another plan no longer cancels the plan you are on before the new one is paid, and monthly to yearly goes through the Switch to yearly page. Needs the matching connector update, which is already live.
 
 = 2.3.15 =
 Prices by customer group from Odoo price lists, more Field Mapping options, translations from Odoo for WPML and Polylang, and a Compare with Odoo screen under Health. Orders keep their VAT when Odoo's taxes are included in price, changes are no longer sent to Odoo twice after an error, and Stop also stops work already sent to the connector. Prices by customer group, translations, Stop and "only when created" for products need the matching connector update.

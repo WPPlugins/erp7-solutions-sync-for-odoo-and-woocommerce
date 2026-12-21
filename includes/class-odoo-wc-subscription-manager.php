@@ -40,25 +40,21 @@ class ERP7Sync_Subscription_Manager {
 		// route through the connector's /pricing/return hop, which required a contract_id
 		// that isn't known until the checkout.session.completed webhook is processed.
 		$existing_subscription = $this->get_user_subscription( $user_id );
+		// The plan this checkout replaces. It is not cancelled before the new
+		// one is paid: cancelling first, as this did until 2.3.15, left a store
+		// whose checkout was abandoned on the free plan once its paid month ran
+		// out. The connector is told which plan is replaced and ends it when
+		// the checkout completes.
 		// Moving to PayPal keeps the current subscription until PayPal has
 		// taken over: the connector ends it then, at the end of its paid period.
-		// Cancelling it here would leave the store with nothing if the PayPal
-		// approval is abandoned.
 		// The same holds moving off PayPal to card: the connector cancels PayPal
 		// once the card checkout is finished.
+		$replaces = '';
 		if ( $existing_subscription && 'paypal' !== $gateway ) {
 			$existing_status = isset( $existing_subscription['status'] ) ? $existing_subscription['status'] : '';
 			$existing_contract_id = isset( $existing_subscription['contract_id'] ) ? $existing_subscription['contract_id'] : '';
 			if ( in_array( $existing_status, array( 'active', 'pending', 'paused' ), true ) && ! empty( $existing_contract_id ) && ! erp7sync_is_paypal_subscription_id( $existing_contract_id ) ) {
-				$cancel_result = $this->middleware_api->cancel_subscription(
-					sanitize_text_field( $existing_contract_id ),
-					site_url(),
-					$admin_url,
-					home_url()
-				);
-				if ( ! is_wp_error( $cancel_result ) ) {
-					$this->logger->info( sprintf( erp7sync_log_text( 'Billing API: Canceled existing subscription %s before creating new one.' ), $existing_contract_id ), 'billing' );
-				}
+				$replaces = sanitize_text_field( $existing_contract_id );
 			}
 		}
 		$params = array(
@@ -76,9 +72,22 @@ class ERP7Sync_Subscription_Manager {
 		if ( 'paypal' === $gateway ) {
 			$params['gateway'] = 'paypal';
 		}
+		// Optional: a connector that does not know it ignores it.
+		if ( '' !== $replaces ) {
+			$params['replaces_contract_id'] = $replaces;
+		}
 		$result = $this->middleware_api->create_or_update_subscription( $params );
 		if ( is_wp_error( $result ) ) {
 			return $result;
+		}
+		// A connector from before replaces_contract_id would leave the old plan
+		// billing beside the new one, so for it the old plan is still cancelled,
+		// as it always was, but only once the new checkout exists.
+		if ( '' !== $replaces && ! $this->connector_replaces_on_payment( $result ) && $this->extract_confirmation_url( $result, 'subscription_create' ) ) {
+			$cancel_result = $this->middleware_api->cancel_subscription( $replaces, site_url(), $admin_url, home_url() );
+			if ( ! is_wp_error( $cancel_result ) ) {
+				$this->logger->info( sprintf( erp7sync_log_text( 'Billing API: Canceled existing subscription %s for a new checkout (the connector does not end it on payment).' ), $replaces ), 'billing' );
+			}
 		}
 		$contract_id = '';
 		if ( is_array( $result ) ) {
@@ -856,6 +865,23 @@ class ERP7Sync_Subscription_Manager {
 		if ( $user_id > 0 ) {
 			delete_user_meta( $user_id, 'erp7sync_pending_checkout_url_' . $contract_id );
 		}
+	}
+
+	/**
+	 * Whether the connector said it ends the replaced plan once the new
+	 * checkout is paid. Older connectors never say so.
+	 *
+	 * @param array $response The checkout answer.
+	 * @return bool
+	 */
+	private function connector_replaces_on_payment( $response ) {
+		if ( ! is_array( $response ) ) {
+			return false;
+		}
+		if ( ! empty( $response['replaces_on_payment'] ) ) {
+			return true;
+		}
+		return isset( $response['data'] ) && is_array( $response['data'] ) && ! empty( $response['data']['replaces_on_payment'] );
 	}
 
 	public function extract_confirmation_url( $response, $context = 'subscription' ) {

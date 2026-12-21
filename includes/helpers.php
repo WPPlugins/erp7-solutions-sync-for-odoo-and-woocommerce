@@ -5092,6 +5092,35 @@ function erp7sync_plan_pair( $plans ) {
 }
 
 /**
+ * Whether pressing a plan's subscribe button is the move from monthly to
+ * yearly on a live card subscription, which the Switch to yearly page does in
+ * place (billing/change-plan) instead of through a second checkout.
+ *
+ * Only for the card: the PayPal button keeps its own move. Only for a plan
+ * that is active at Stripe (sub_…): a cancelled or failing one cannot be
+ * changed in place and still gets the checkout.
+ *
+ * @param array|false $existing  The store's subscription, as the connector reports it.
+ * @param string      $plan_slug The plan pressed.
+ * @param string      $gateway   '' for the card, 'paypal'.
+ * @param array       $plans     Slug => plan, as the connector lists them.
+ * @return bool
+ */
+function erp7sync_subscribe_is_yearly_switch( $existing, $plan_slug, $gateway, $plans ) {
+	if ( '' !== (string) $gateway || ! is_array( $existing ) ) {
+		return false;
+	}
+	$status   = isset( $existing['status'] ) ? (string) $existing['status'] : '';
+	$contract = isset( $existing['contract_id'] ) ? (string) $existing['contract_id'] : '';
+	$period   = isset( $existing['billing_period'] ) ? strtolower( (string) $existing['billing_period'] ) : '';
+	if ( 'active' !== $status || 0 !== strpos( $contract, 'sub_' ) || 'year' === $period ) {
+		return false;
+	}
+	$pair = erp7sync_plan_pair( $plans );
+	return '' !== $pair['yearly'] && (string) $plan_slug === $pair['yearly'];
+}
+
+/**
  * How a plan can be paid for, as the connector lists it.
  *
  * Card (Stripe) always. A connector too old to send `gateways` sold by card

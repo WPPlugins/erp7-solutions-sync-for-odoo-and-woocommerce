@@ -342,8 +342,7 @@ class ERP7Sync_Subscription_Frontend {
 			// is likewise not something to protect from a fresh checkout.
 			//
 			// A genuinely active subscription still blocks, so nobody buys twice,
-			// and the connector cancels any existing row before creating the new
-			// one either way.
+			// and the plan a new checkout replaces is ended once it is paid.
 			$erp7sync_is_real_sub = erp7sync_is_billed_subscription_id( $existing_contract_id );
 			// Moving the same plan from card to PayPal is not buying it twice:
 			// the connector starts PayPal when the card's paid period ends.
@@ -353,6 +352,14 @@ class ERP7Sync_Subscription_Frontend {
 			$erp7sync_moving_to_card = 'paypal' !== $gateway && erp7sync_is_paypal_subscription_id( $existing_contract_id );
 			if ( 'active' === $existing_status && $erp7sync_is_real_sub && $existing_plan === $plan_name && ! $erp7sync_moving_to_paypal && ! $erp7sync_moving_to_card ) {
 				wp_safe_redirect( esc_url_raw( add_query_arg( array( 'notice' => 'subscription_exists', 'contract_id' => $existing_contract_id ), admin_url( 'admin.php?page=wc-odoo-settings&tab=features' ) ) ) );
+				exit;
+			}
+			// Monthly to yearly on a live card plan is changed in place, on the
+			// page that shows the amount first and switches only once it is paid.
+			// A second checkout here would put the store on two plans at once
+			// until one of them was ended.
+			if ( erp7sync_subscribe_is_yearly_switch( $existing_subscription, $plan_slug, $gateway, $this->get_default_plans() ) ) {
+				wp_safe_redirect( esc_url_raw( erp7sync_admin_tab_url( 'features', '', array( 'view' => 'switch-yearly' ) ) ) );
 				exit;
 			}
 		}
