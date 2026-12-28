@@ -42,6 +42,11 @@ class ERP7Sync_Order_Fields {
 	const RETRY_DELAYS = array( 300, 1800, 7200 );
 
 	/**
+	 * Action Scheduler group the sends wait in.
+	 */
+	const GROUP = 'odoo-connector';
+
+	/**
 	 * Fields the export works out from the order itself, or that Odoo moves
 	 * through its own steps. Mapping onto one of them must not change an order
 	 * that people are already working on in Odoo.
@@ -225,7 +230,7 @@ class ERP7Sync_Order_Fields {
 		$logger->error( sprintf( erp7sync_log_text( 'Order %1$d: status %2$s was not sent to Odoo - %3$s' ), $order_id, $order->get_status(), $error->get_error_message() ), 'order' );
 
 		// A newer status change already has a send of its own on the way.
-		if ( wp_next_scheduled( self::SEND_HOOK, array( $order_id, 0 ) ) ) {
+		if ( self::waiting( self::SEND_HOOK, array( $order_id, 0 ) ) ) {
 			return false;
 		}
 
@@ -233,7 +238,7 @@ class ERP7Sync_Order_Fields {
 		if ( $attempt < count( $delays ) ) {
 			$wait = (int) $delays[ $attempt ];
 			self::clear_retries( $order_id );
-			wp_schedule_single_event( time() + $wait, self::RETRY_HOOK, array( $order_id, $attempt + 1, $unsure ? 1 : 0 ) );
+			self::later( time() + $wait, self::RETRY_HOOK, array( $order_id, $attempt + 1, $unsure ? 1 : 0 ) );
 			$logger->activity( sprintf( erp7sync_log_text( 'Order %1$d: status %2$s is tried again in %3$d minute(s) (try %4$d of %5$d).' ), $order_id, $order->get_status(), (int) round( $wait / MINUTE_IN_SECONDS ), $attempt + 2, count( $delays ) + 1 ), 'order' );
 			// One note when it starts, not one per try.
 			if ( ! $attempt ) {
@@ -310,11 +315,22 @@ class ERP7Sync_Order_Fields {
 	 * @param int $order_id Order id.
 	 */
 	private static function clear_retries( $order_id ) {
+		// WP-Cron too: a retry an older version scheduled there may still wait.
 		foreach ( (array) _get_cron_array() as $hooks ) {
 			foreach ( (array) ( $hooks[ self::RETRY_HOOK ] ?? array() ) as $event ) {
 				if ( (int) ( $event['args'][0] ?? 0 ) === (int) $order_id ) {
 					wp_clear_scheduled_hook( self::RETRY_HOOK, $event['args'] );
 				}
+			}
+		}
+		if ( ! self::use_action_scheduler() ) {
+			return;
+		}
+		// A retry's arguments can only be these few, so each is looked up exactly
+		// rather than by reading every waiting retry of every order.
+		foreach ( array_keys( self::RETRY_DELAYS ) as $index ) {
+			foreach ( array( 0, 1 ) as $check ) {
+				as_unschedule_all_actions( self::RETRY_HOOK, array( (int) $order_id, $index + 1, $check ), self::GROUP );
 			}
 		}
 	}
@@ -351,10 +367,86 @@ class ERP7Sync_Order_Fields {
 	 * @param int $delay    Seconds from now.
 	 */
 	private static function schedule( $order_id, $waited, $delay ) {
-		$args = array( $order_id, $waited );
-		if ( ! wp_next_scheduled( self::SEND_HOOK, $args ) ) {
-			wp_schedule_single_event( time() + $delay, self::SEND_HOOK, $args );
+		$args = array( (int) $order_id, (int) $waited );
+		if ( ! self::waiting( self::SEND_HOOK, $args ) ) {
+			self::later( time() + $delay, self::SEND_HOOK, $args );
 		}
+	}
+
+	/**
+	 * Whether the sends wait in Action Scheduler rather than in WP-Cron.
+	 *
+	 * WP-Cron keeps every event in one option that each request reads once, when
+	 * it starts, and saves back whole whenever it changes an event. A request that
+	 * was already running when the status changed, such as a chunk of the
+	 * scheduled price run or wp-cron.php after a long event, saved its older copy
+	 * and the send was gone without having run. Action Scheduler keeps each job in
+	 * a row of its own, which no other request's copy can overwrite.
+	 *
+	 * @return bool
+	 */
+	private static function use_action_scheduler() {
+		$available = function_exists( 'as_schedule_single_action' )
+			&& function_exists( 'as_get_scheduled_actions' )
+			&& function_exists( 'as_unschedule_action' )
+			&& class_exists( 'ActionScheduler' )
+			&& class_exists( 'ActionScheduler_Store' )
+			&& ( ! method_exists( 'ActionScheduler', 'is_initialized' ) || ActionScheduler::is_initialized() );
+		/**
+		 * Whether a status send waits in Action Scheduler (true) or WP-Cron (false).
+		 *
+		 * @param bool $available Whether Action Scheduler can take it.
+		 */
+		return (bool) apply_filters( 'erp7sync_order_fields_use_action_scheduler', $available ) && $available;
+	}
+
+	/**
+	 * Whether a send or retry with these arguments is waiting to run.
+	 *
+	 * Both places count: one an older version left in WP-Cron still runs there.
+	 * A job Action Scheduler is running right now does not count, as WP-Cron
+	 * takes an event off its list before running it: a status change during a
+	 * send gets a send of its own, and a send that fails can schedule its retry.
+	 *
+	 * @param string $hook Hook.
+	 * @param array  $args Arguments.
+	 * @return bool
+	 */
+	private static function waiting( $hook, $args ) {
+		if ( wp_next_scheduled( $hook, $args ) ) {
+			return true;
+		}
+		if ( ! self::use_action_scheduler() ) {
+			return false;
+		}
+		$found = as_get_scheduled_actions(
+			array(
+				'hook'     => $hook,
+				'args'     => $args,
+				'group'    => self::GROUP,
+				'status'   => ActionScheduler_Store::STATUS_PENDING,
+				'per_page' => 1,
+			),
+			'ids'
+		);
+		return ! empty( $found );
+	}
+
+	/**
+	 * Run a hook later, in Action Scheduler when it is there, else in WP-Cron.
+	 *
+	 * The hook and its arguments are the same either way, so the same callbacks
+	 * run it.
+	 *
+	 * @param int    $timestamp When.
+	 * @param string $hook      Hook.
+	 * @param array  $args      Arguments.
+	 */
+	private static function later( $timestamp, $hook, $args ) {
+		if ( self::use_action_scheduler() && as_schedule_single_action( $timestamp, $hook, $args, self::GROUP ) ) {
+			return;
+		}
+		wp_schedule_single_event( $timestamp, $hook, $args );
 	}
 }
 

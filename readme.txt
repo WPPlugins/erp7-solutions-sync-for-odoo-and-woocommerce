@@ -4,7 +4,7 @@ Tags: odoo, woocommerce, erp, inventory-sync, order-sync
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.3.17
+Stable tag: 2.3.18
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -218,6 +218,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 6. Odoo sync defaults: company, warehouse and price list — company, warehouse, price list, journals and tax, chosen from your own Odoo
 
 == Changelog ==
+
+= 2.3.18 =
+* Fixed - "Update Odoo when the status changes" could lose an order's new status. The send, scheduled for 15 seconds after the change, waited in WP-Cron, and WordPress keeps every WP-Cron event in one list that each request reads when it starts and saves back whole when it changes an event. A request already running when the status changed, such as a chunk of the scheduled stock and price sync or WP-Cron itself after a long job, could save its older copy of the list, and the send disappeared without running: an order paid through a gateway such as Epay kept its unpaid status in Odoo. The send, and its retries after Odoo refuses one, now wait in Action Scheduler (part of WooCommerce), where each job is kept on its own and cannot be overwritten. It may start up to about a minute after the 15 seconds. Sends already waiting in WP-Cron from an earlier version still run. An order whose status was lost this way is sent again with its next status change
 
 = 2.3.17 =
 * Added - "Hide Products Priced 0", on Products -> Product Sync under Import from Odoo. When a product's price was set to 0 in Odoo, the automatic price sync copied the 0 and the product stayed in the shop on sale for nothing, while Import Products and Import Inventories/Prices left it on sale at its old price and said nothing. With this switch on, a product whose price is 0 in WooCommerce, or in Odoo when the store takes its prices from Odoo ("Update prices" on, no pricelist chosen), has its catalog visibility set to Hidden, so it leaves the shop and search results, by Import Products, Import Inventories/Prices and the automatic price sync, and the visibility it had is put back once it has a price. Each product hidden or shown again is logged. Products you hid yourself are left hidden, and only simple products are hidden; prices are written as before. Off by default, so nothing changes in the shop until you turn it on. No connector update is needed
@@ -486,6 +489,9 @@ Every feature is in the plugin itself, free. The paid plan governs how much you 
 * Fixed - Starting an image import on a large catalogue read the Odoo link back one product at a time — twenty thousand extra database queries inside a single admin request, long enough to be cut off before the run had queued anything
 
 == Upgrade Notice ==
+
+= 2.3.18 =
+An order's new status could fail to reach Odoo when "Update Odoo when the status changes" is on, for example a gateway's unpaid-to-paid change. Status sends now wait in Action Scheduler. No connector update is needed.
 
 = 2.3.17 =
 Adds Real-Time Product Sync (paid add-on) and product galleries for Odoo. An empty price no longer sets Odoo's price to 0, and one Update exports a product once. Needs the matching connector update, which is already live.
