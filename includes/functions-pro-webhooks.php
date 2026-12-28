@@ -22,7 +22,25 @@ function erp7sync_append_realtime_sync_log( $message, $log_type = 'info', $only_
 	if ( '' === $current || ! in_array( $current, $types, true ) ) {
 		return;
 	}
-	$logs = get_option( 'erp7sync_realtime_sync_logs', array() );
+	// Read the panel from the table, not from this request's option cache. The
+	// queue worker and the connector's callbacks append from separate requests,
+	// and the worker's cache still held the panel as it was when its request
+	// began: its next line wrote that copy back and erased every line added
+	// since. An import then read "3 failed" and named two, because the
+	// callback's line for a skipped product had been overwritten.
+	global $wpdb;
+	$raw  = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", 'erp7sync_realtime_sync_logs' ) );
+	$logs = null === $raw ? array() : maybe_unserialize( $raw );
+	if ( null === $raw ) {
+		// Gone from the table but maybe not from the cache: update_option()
+		// would then update a row that is not there and write nothing.
+		wp_cache_delete( 'erp7sync_realtime_sync_logs', 'options' );
+		$alloptions = wp_cache_get( 'alloptions', 'options' );
+		if ( is_array( $alloptions ) && isset( $alloptions['erp7sync_realtime_sync_logs'] ) ) {
+			unset( $alloptions['erp7sync_realtime_sync_logs'] );
+			wp_cache_set( 'alloptions', $alloptions, 'options' );
+		}
+	}
 	if ( ! is_array( $logs ) ) {
 		$logs = array();
 	}
@@ -495,6 +513,13 @@ function erp7sync_apply_inventory_sync_data_unguarded( $template_id, array $odoo
 			// A dry run asks the same question without logging "published".
 			$product->set_status( 'publish' );
 		}
+	}
+
+	// "Hide Products Priced 0". This path keeps the shop's price on a 0 from
+	// Odoo, so Odoo's price is passed too: the product is hidden while Odoo
+	// has it at 0, and shown again once it has a price.
+	if ( ! $dry_run && $update_price && isset( $odoo_data['list_price'] ) ) {
+		erp7sync_zero_price_visibility( $product, $odoo_data['list_price'] );
 	}
 
 	if ( $dry_run ) {

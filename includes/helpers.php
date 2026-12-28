@@ -1189,6 +1189,8 @@ function erp7sync_odoo_link_meta_keys() {
 		'_erp7sync_export_hash_pending',
 		'_erp7sync_export_sent_values',
 		'_erp7sync_exported_image_id',
+		'_erp7sync_exported_gallery',
+		'_erp7sync_exported_gallery_pending',
 	);
 }
 
@@ -2725,6 +2727,13 @@ function erp7sync_flow_enabled( $type ) {
 
 		case 'inventory_sync':
 			$enabled = $on( 'inventory_sync_enabled', 'yes' );
+			break;
+
+		case 'product_realtime':
+			// Its own switch, off until the merchant turns the add-on on. Not
+			// tied to the product import master: a store may keep products
+			// current from Odoo without running the scheduled import at all.
+			$enabled = $on( 'realtime_products_enabled', 'no' );
 			break;
 
 		default:
@@ -5298,6 +5307,43 @@ function erp7sync_yearly_saving( $monthly, $yearly ) {
 }
 
 /**
+ * Forget what the connector said this store is on and can buy: the plans, the
+ * add-ons that came with them, and where the Real-Time Product Sync switch
+ * stands. All three change the moment a plan or an add-on is bought or changed.
+ *
+ * @return void
+ */
+function erp7sync_forget_plan_answers() {
+	delete_transient( 'erp7sync_connector_pricing_plans' );
+	delete_transient( 'erp7sync_connector_pricing_addons' );
+	delete_transient( 'erp7sync_realtime_products_status' );
+}
+
+/**
+ * Whether a saved answer says "no paid plan" about a store that has one.
+ *
+ * The answers are saved for minutes, and a payment can be confirmed after the
+ * store is already back from checkout, or without it ever coming back. Until
+ * the saved answer ran out, a store that had just paid was not offered the
+ * add-on. When this says yes the saved answers are already dropped, so the
+ * caller asks again. Once a minute at most: a connector that keeps saying so is
+ * not asked on every page load.
+ *
+ * @param string $reason The connector's reason in the saved answer.
+ * @return bool
+ */
+function erp7sync_plan_answer_outdated( $reason ) {
+	if ( 'subscription_required' !== (string) $reason
+		|| get_transient( 'erp7sync_plan_answer_reread' )
+		|| ! erp7sync_has_active_subscription() ) {
+		return false;
+	}
+	set_transient( 'erp7sync_plan_answer_reread', 1, MINUTE_IN_SECONDS );
+	erp7sync_forget_plan_answers();
+	return true;
+}
+
+/**
  * Forget every cached answer about this store's subscription, so the Plans tab
  * shows the change it just made rather than what was true a minute ago.
  *
@@ -5306,6 +5352,7 @@ function erp7sync_yearly_saving( $monthly, $yearly ) {
  */
 function erp7sync_clear_subscription_caches( $user_id = 0 ) {
 	$domain = site_url();
+	erp7sync_forget_plan_answers();
 	if ( function_exists( 'erp7sync_flush_usage_cache' ) ) {
 		erp7sync_flush_usage_cache();
 	}
@@ -7806,6 +7853,7 @@ function erp7sync_reset_realtime_run( $type = '', $started_at = '' ) {
 	update_option( 'erp7sync_realtime_sync_updated', 0, false );
 	update_option( 'erp7sync_realtime_sync_unchanged', 0, false );
 	update_option( 'erp7sync_realtime_sync_left_out', array(), false );
+	update_option( 'erp7sync_realtime_sync_not_read', array(), false );
 	update_option( 'erp7sync_realtime_sync_summary', array(), false );
 
 	// Leftovers that actively break the new run rather than just misreport it.
@@ -8023,6 +8071,36 @@ function erp7sync_queue_product_export_extras( $product_id, $template_id, $templ
 }
 
 /**
+ * Whether exports send the product gallery, not only the featured image.
+ *
+ * Off until a store turns it on: the first run after that uploads every gallery
+ * once, and Odoo needs the eCommerce (Website Sale) module to hold them.
+ *
+ * @return bool
+ */
+function erp7sync_gallery_export_enabled() {
+	return 'yes' === erp7sync_get_setting( 'product_export_images', 'yes' )
+		&& 'yes' === erp7sync_get_setting( 'product_export_gallery', 'no' );
+}
+
+/**
+ * Ask Odoo about its eCommerce module again, if it was missing last time.
+ *
+ * The answer is remembered so that a run does not ask for every product. Someone
+ * who has just installed the module and presses Import, Export or Test Connection
+ * should not have to wait for that to expire. A module that was found stays found.
+ *
+ * @return void
+ */
+function erp7sync_recheck_missing_ecommerce_module() {
+	$found = get_transient( 'erp7sync_odoo_ecommerce_fields' );
+	if ( is_array( $found ) && '' === (string) ( $found['gallery'] ?? '' ) ) {
+		delete_transient( 'erp7sync_odoo_ecommerce_fields' );
+		delete_transient( 'erp7sync_gallery_export_no_module' );
+	}
+}
+
+/**
  * Whether either half of the Odoo eCommerce import is switched on.
  *
  * Both halves need the Odoo eCommerce (Website Sale) module, so they are opt-in
@@ -8195,6 +8273,104 @@ function erp7sync_publish_held_draft( $product ) {
 		);
 	}
 	return true;
+}
+
+/**
+ * Hide a product priced 0 from the shop and search, and show it again once it has a price.
+ *
+ * Odoo answers 0.00 for a product nobody priced, and the scheduled price sync
+ * copies it, so a published product went on sale for nothing. With "Hide
+ * Products Priced 0" on, such a product's catalog visibility is set to hidden
+ * until it has a price. Off until the store turns it on: a store that sells
+ * products at 0 on purpose, or keeps its prices in WooCommerce while Odoo has
+ * 0, would otherwise find them gone from the shop after an update. While it is
+ * off this only ever undoes what it hid before.
+ *
+ * Priced 0 means Odoo's price is 0, or the WooCommerce price is. Odoo's
+ * counts even where the shop's is kept: Import Products never writes the
+ * price, and Import Inventories/Prices keeps the shop's on a 0 from Odoo, so
+ * judging by the shop's price alone left a product Odoo had at 0 on sale after
+ * either, and nothing said why. Callers pass Odoo's price only where it is the
+ * shop's price (see erp7sync_odoo_price_is_shop_price()).
+ *
+ * The visibility the product had is kept in `_erp7sync_zero_price_hidden` and
+ * put back, so a product shown in search only goes back to search only. A
+ * product the shop hid itself carries no marker and is never shown by this.
+ * Simple products only: a variable product's visibility belongs to the parent,
+ * and the sync never writes 0 to a variation. The caller saves the product.
+ *
+ * @param WC_Product $product    Product the sync or import just handled.
+ * @param mixed      $odoo_price Odoo's price for it, or null when not known.
+ * @param string     $context    Log context.
+ * @return string 'hidden' or 'shown' when the visibility changed, else ''.
+ */
+function erp7sync_zero_price_visibility( $product, $odoo_price = null, $context = 'inventory' ) {
+	if ( ! $product instanceof WC_Product || ! $product->is_type( 'simple' ) ) {
+		return '';
+	}
+	$erp7sync_price   = (string) $product->get_regular_price( 'edit' );
+	$erp7sync_is_zero = ( '' !== $erp7sync_price && (float) $erp7sync_price <= 0 )
+		|| ( is_numeric( $odoo_price ) && (float) $odoo_price <= 0 );
+	$erp7sync_was     = (string) $product->get_meta( '_erp7sync_zero_price_hidden' );
+	$erp7sync_now     = $product->get_catalog_visibility( 'edit' );
+
+	if ( $erp7sync_is_zero && 'yes' === erp7sync_get_setting( 'product_import_hide_zero_price', 'no' ) ) {
+		if ( 'hidden' === $erp7sync_now ) {
+			return '';
+		}
+		$product->update_meta_data( '_erp7sync_zero_price_hidden', $erp7sync_now );
+		$product->set_catalog_visibility( 'hidden' );
+		if ( class_exists( 'ERP7Sync_Logger' ) ) {
+			$erp7sync_log = new ERP7Sync_Logger();
+			$erp7sync_log->warning(
+				sprintf(
+					erp7sync_log_text( 'Product %1$d hidden from the shop and search: its price is 0. It shows again once it has a price.' ),
+					$product->get_id()
+				),
+				$context
+			);
+		}
+		return 'hidden';
+	}
+
+	if ( '' === $erp7sync_was ) {
+		return '';
+	}
+	$product->delete_meta_data( '_erp7sync_zero_price_hidden' );
+	// Shown again only if it is still hidden: a visibility the shop chose in
+	// the meantime is theirs.
+	if ( 'hidden' !== $erp7sync_now ) {
+		return '';
+	}
+	$product->set_catalog_visibility( in_array( $erp7sync_was, array( 'visible', 'catalog', 'search' ), true ) ? $erp7sync_was : 'visible' );
+	if ( class_exists( 'ERP7Sync_Logger' ) ) {
+		$erp7sync_log = new ERP7Sync_Logger();
+		$erp7sync_log->info(
+			sprintf(
+				erp7sync_log_text( 'Product %1$d shown in the shop and search again.' ),
+				$product->get_id()
+			),
+			$context
+		);
+	}
+	return 'shown';
+}
+
+/**
+ * Whether a product's own Odoo price is what the shop charges for it.
+ *
+ * Only when the store takes its prices from Odoo ("Update prices" on) and from
+ * the products' sales prices rather than a pricelist. A store that keeps its
+ * prices in WooCommerce often leaves them at 0 in Odoo, and a pricelist store's
+ * price is the pricelist's: in either, an Odoo price of 0 says nothing about
+ * the shop's price, and Import Products hid products that were on sale at a
+ * real price.
+ *
+ * @return bool
+ */
+function erp7sync_odoo_price_is_shop_price() {
+	return 'yes' === erp7sync_get_setting( 'product_import_update_price', 'no' )
+		&& ! erp7sync_odoo_pricelist_chosen();
 }
 
 /**
@@ -9059,6 +9235,25 @@ function erp7sync_is_plan_refusal( $error ) {
 	}
 	// Older connectors answered 200 with the message in the body.
 	return (bool) preg_match( '/active OdooConnector plan is required|Feature gate denied/i', (string) $error->get_error_message() );
+}
+
+/**
+ * Whether a message from the service says the plan's limit stops the sync.
+ *
+ * A refusal that arrives by callback has no HTTP status to go by, only the
+ * service's words: the free allowance used up ("You have used the 25 free
+ * product syncs this month…", "Monthly free product sync limit (25)
+ * reached…", "The OdooConnector free plan includes no product syncs…"), or a
+ * feature the plan does not cover.
+ *
+ * @param string $message Message from the service.
+ * @return bool
+ */
+function erp7sync_is_plan_limit_message( $message ) {
+	return (bool) preg_match(
+		'/free \w+ syncs? this month|Monthly free \w+ sync limit|free plan includes no \w+ syncs|active OdooConnector plan is required|Feature gate denied/i',
+		(string) $message
+	);
 }
 
 /**

@@ -994,9 +994,19 @@ abstract class ERP7Sync_API_Base {
 			$erp7sync_sale    = erp7sync_format_price( $product->get_sale_price() );
 			$erp7sync_current['price']      = $erp7sync_regular;
 			$erp7sync_current['sale_price'] = $erp7sync_sale;
-			if ( ! function_exists( 'erp7sync_export_value_changed' )
+			// No price in the shop is not a price of 0. Formatting turned the one
+			// into the other, so a product imported without its price and then
+			// exported set Odoo's price to 0.
+			$erp7sync_has_price = '' !== (string) $product->get_regular_price() || '' !== (string) $product->get_sale_price();
+			if ( ! $erp7sync_has_price && ! $product->is_type( 'variable' ) ) {
+				// Typing 0 later is a change, though both format to 0. A product
+				// with sizes never has a price of its own, so it is not marked:
+				// that would send every one of them again.
+				$erp7sync_current['no_price'] = true;
+			}
+			if ( $erp7sync_has_price && ( ! function_exists( 'erp7sync_export_value_changed' )
 				|| erp7sync_export_value_changed( $erp7sync_pid, 'price', $erp7sync_regular )
-				|| erp7sync_export_value_changed( $erp7sync_pid, 'sale_price', $erp7sync_sale ) ) {
+				|| erp7sync_export_value_changed( $erp7sync_pid, 'sale_price', $erp7sync_sale ) ) ) {
 				// Sent together: a sale price without its regular price, or the
 				// reverse, is not a price Odoo can reason about.
 				$product_data['price']      = $erp7sync_regular;
@@ -1308,8 +1318,11 @@ abstract class ERP7Sync_API_Base {
 				'sku' => sanitize_text_field( $variation_sku ),
 			);
 			if ( $erp7sync_export_variation_price ) {
-				$variation_data['price']      = $formatted_price;
-				$variation_data['sale_price'] = $formatted_sale_price;
+				// A size with no price in the shop is sent without one, not at 0.
+				if ( '' !== (string) $variation_regular_price || '' !== (string) $variation_sale_price ) {
+					$variation_data['price']      = $formatted_price;
+					$variation_data['sale_price'] = $formatted_sale_price;
+				}
 			}
 			if ( $erp7sync_export_variation_stock ) {
 				$variation_data['stock_quantity'] = absint( $variation_stock );
@@ -1321,27 +1334,29 @@ abstract class ERP7Sync_API_Base {
 			);
 			
 			// Log the price being synced for debugging - explicitly show WC variation → Odoo variant mapping
-			$this->logger->info( 
-				sprintf( 
-					erp7sync_log_text( '[Price Fetch] WC Variation %d (SKU: %s): Regular price = %s (raw: %s) → Formatted for Odoo = %.2f' ), 
-					$variation_id, 
-					$variation_sku,
-					$variation_regular_price,
-					$variation_regular_price,
-					$formatted_price
-				), 
-				'product' 
-			);
-			$this->logger->debug( 
-				sprintf( 
-					'Variation %d (SKU: %s) - Regular Price: %s, Sale Price: %s', 
-					$variation_id, 
-					$variation_sku,
-					$variation_data['price'],
-					$variation_data['sale_price']
-				), 
-				'product' 
-			);
+			if ( isset( $variation_data['price'] ) ) {
+				$this->logger->info( 
+					sprintf( 
+						erp7sync_log_text( '[Price Fetch] WC Variation %d (SKU: %s): Regular price = %s (raw: %s) → Formatted for Odoo = %.2f' ), 
+						$variation_id, 
+						$variation_sku,
+						$variation_regular_price,
+						$variation_regular_price,
+						$formatted_price
+					), 
+					'product' 
+				);
+				$this->logger->debug( 
+					sprintf( 
+						'Variation %d (SKU: %s) - Regular Price: %s, Sale Price: %s', 
+						$variation_id, 
+						$variation_sku,
+						$variation_data['price'],
+						$variation_data['sale_price']
+					), 
+					'product' 
+				);
+			}
 
 			// Get Odoo variation ID if synced before.
 			$odoo_variation_id = get_post_meta( $variation_id, '_odoo_variation_id', true );

@@ -61,6 +61,7 @@ function erp7sync_settings_layout() {
 
 	$add( 'Products', 'Product Sync', $import, array(
 		'erp7sync_product_sync_enabled'                 => __( 'Enable Product Import', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_realtime_products_enabled'            => __( 'Real-Time Product Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_enabled'               => __( 'Enable Product Import Cron', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		// Written as product_import_frequency; the field kept its older name.
 		'erp7sync_product_sync_frequency'               => array( __( 'Sync Frequency', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), 'product_import_frequency' ),
@@ -68,6 +69,7 @@ function erp7sync_settings_layout() {
 		'erp7sync_product_import_update'                => __( 'Update Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_update_name'           => __( 'Update Product Names', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_update_fields'         => __( 'Fields to Update', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_product_import_hide_zero_price'       => __( 'Hide Products Priced 0', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_inactive'              => __( 'Import Archived Products', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_categories'            => __( 'Import Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_import_selected_categories_only' => __( 'Only the Selected Categories', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
@@ -139,6 +141,7 @@ function erp7sync_settings_layout() {
 
 	$add( 'Products', 'Media', $export, array(
 		'erp7sync_product_export_images'        => __( 'Export Product Images', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+		'erp7sync_product_export_gallery'       => __( 'Export Product Gallery', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 		'erp7sync_product_export_images_update' => __( 'Update Images on Re-export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
 	) );
 

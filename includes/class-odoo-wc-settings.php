@@ -1312,6 +1312,10 @@ class ERP7Sync_Settings {
 			$this->render_plan_change_page();
 			return;
 		}
+		if ( in_array( $erp7sync_view, array( 'add-realtime-products', 'remove-realtime-products' ), true ) && current_user_can( 'manage_options' ) ) {
+			$this->render_addon_confirm_page( 'add-realtime-products' === $erp7sync_view ? 'add' : 'remove' );
+			return;
+		}
 		$user_id = get_current_user_id();
 		if ( ! class_exists( 'ERP7Sync_Subscription_Manager' ) || ! class_exists( 'ERP7Sync_Subscription_Frontend' ) ) {
 			echo '<div class="notice notice-error"><p>' . esc_html__( 'Subscription management classes are not available. Please ensure the plugin is properly installed.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) . '</p></div>';
@@ -1446,6 +1450,7 @@ class ERP7Sync_Settings {
 				);
 				?>
 			</div>
+			<?php $this->render_addon_card( $has_active_subscription ); ?>
 			</div><!-- .erp7sync-pricing-shell -->
 		</div>
 		<?php
@@ -1507,6 +1512,179 @@ class ERP7Sync_Settings {
 					<?php endif; ?>
 				</div>
 				<p><a href="<?php echo esc_url( $plans ); ?>"><?php esc_html_e( 'Keep paying monthly', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a></p>
+			</section>
+		</div>
+		<?php
+	}
+
+	/**
+	 * The Real-Time Product Sync add-on, under the plan cards.
+	 *
+	 * Shown only to a store with paid access, and only when the connector both
+	 * lists the add-on and has said what this store can do with it: an older
+	 * connector lists none, and a free store has nothing to add it to. The card
+	 * never buys or removes by itself; both open a page that asks first.
+	 *
+	 * @param bool $has_active_subscription Whether the store has paid access.
+	 */
+	private function render_addon_card( $has_active_subscription ) {
+		if ( ! $has_active_subscription || ! current_user_can( 'manage_options' ) || ! function_exists( 'erp7sync_get_connector_addons' ) ) {
+			return;
+		}
+		$offer = null;
+		foreach ( erp7sync_get_connector_addons() as $erp7sync_addon ) {
+			if ( 'realtime_products' !== $erp7sync_addon['key'] ) {
+				continue;
+			}
+			// The connector answers one entry for the store's own period when it
+			// can be bought, and the PayPal refusal for that period. Any other
+			// answer (no paid plan, a plan that cannot carry it) shows nothing.
+			if ( true === $erp7sync_addon['available'] || 'card_only' === $erp7sync_addon['reason'] ) {
+				$offer = $erp7sync_addon;
+				break;
+			}
+		}
+		if ( null === $offer ) {
+			return;
+		}
+		$erp7sync_plans_url = erp7sync_admin_tab_url( 'features' );
+		$erp7sync_price     = erp7sync_addon_price_label( $offer['price'], $offer['currency'], $offer['billing_period'] );
+		$erp7sync_bought    = true === $offer['available'] && $offer['bought'];
+		?>
+		<section class="erp7sync-addon-card" aria-labelledby="erp7sync-addon-realtime-products-title">
+			<div class="erp7sync-addon-card__main">
+				<h3 id="erp7sync-addon-realtime-products-title" class="erp7sync-addon-card__title">
+					<span class="dashicons dashicons-update" aria-hidden="true"></span>
+					<?php echo esc_html( $offer['name'] ); ?>
+					<?php if ( $erp7sync_bought ) : ?>
+						<span class="erp7sync-addon-card__badge"><?php esc_html_e( 'On your plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></span>
+					<?php endif; ?>
+				</h3>
+				<p class="erp7sync-addon-card__text"><?php esc_html_e( 'Products you create or change in Odoo reach WooCommerce within about 30 seconds, instead of at the next scheduled import.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<?php if ( $erp7sync_bought ) : ?>
+					<p class="erp7sync-addon-card__text">
+						<?php esc_html_e( 'It is switched on and off in Products settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?>
+						<a href="<?php echo esc_url( erp7sync_admin_tab_url( 'products', 'sync' ) ); ?>"><?php esc_html_e( 'Open Products settings', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+					</p>
+				<?php endif; ?>
+			</div>
+			<div class="erp7sync-addon-card__side">
+				<p class="erp7sync-addon-card__price"><?php echo esc_html( $erp7sync_price ); ?></p>
+				<?php if ( $erp7sync_bought ) : ?>
+					<a class="button erp7sync-addon-card__remove" href="<?php echo esc_url( add_query_arg( 'view', 'remove-realtime-products', $erp7sync_plans_url ) ); ?>"><?php esc_html_e( 'Remove', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				<?php elseif ( true === $offer['available'] ) : ?>
+					<a class="button button-primary erp7sync-addon-card__add" href="<?php echo esc_url( add_query_arg( 'view', 'add-realtime-products', $erp7sync_plans_url ) ); ?>"><?php esc_html_e( 'Add to my plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+				<?php else : ?>
+					<p class="erp7sync-addon-card__note"><?php esc_html_e( 'Available with card payment', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+				<?php endif; ?>
+			</div>
+		</section>
+		<?php
+	}
+
+	/**
+	 * Asks before the add-on is bought or removed.
+	 *
+	 * Adding shows what Stripe will charge now (the part of the period that is
+	 * left), read from the connector when this page opens; only its button
+	 * buys. Removing needs no price, so it asks the connector nothing until
+	 * the merchant confirms.
+	 *
+	 * @param string $doing 'add' or 'remove'.
+	 */
+	private function render_addon_confirm_page( $doing ) {
+		$plans_url = erp7sync_admin_tab_url( 'features' );
+		$problem   = '';
+		$charge    = '';
+		$trialing  = false;
+		$then      = '';
+		if ( 'add' === $doing ) {
+			$result = function_exists( 'erp7sync_connector_request' )
+				? erp7sync_connector_request( 'POST', 'billing/addons/realtime-products/preview', array(), 20 )
+				: new WP_Error( 'erp7sync_missing', '' );
+			if ( is_wp_error( $result ) ) {
+				$problem = __( 'We couldn’t work out the price right now. Try again in a few minutes.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			} elseif ( 200 !== $result['code'] || ! is_array( $result['data'] ) || ! isset( $result['data']['amount_due'] ) ) {
+				$problem = erp7sync_realtime_products_addon_refusal_text( $result['reason'], $result['message'] );
+			} else {
+				$currency = isset( $result['data']['currency'] ) ? strtoupper( sanitize_key( (string) $result['data']['currency'] ) ) : 'USD';
+				$amount   = number_format_i18n( (float) $result['data']['amount_due'], 2 );
+				$charge   = 'USD' === $currency ? '$' . $amount . ' USD' : $amount . ' ' . $currency;
+				// A newer connector also says whether the plan has yet to make
+				// its first card payment (a free trial, or time already paid
+				// through PayPal), the add-on's own price and when it is first
+				// charged: until then Stripe charges nothing, and "$0.00" alone
+				// reads as a broken price. An older connector sends none of these, and the
+				// page stays as it was.
+				$data      = $result['data'];
+				$recurring = isset( $data['recurring_amount'] ) && is_numeric( $data['recurring_amount'] ) ? (float) $data['recurring_amount'] : 0.0;
+				$next_at   = isset( $data['next_charge_at'] ) ? strtotime( (string) $data['next_charge_at'] ) : false;
+				$period    = isset( $data['billing_period'] ) && 'year' === $data['billing_period'] ? 'year' : 'month';
+				if ( $recurring > 0 && $next_at ) {
+					$then     = array(
+						'price' => erp7sync_addon_price_label( $recurring, isset( $data['currency'] ) ? sanitize_key( (string) $data['currency'] ) : 'usd', $period ),
+						'day'   => wp_date( get_option( 'date_format' ), $next_at ),
+					);
+					$trialing = ! empty( $data['trialing'] ) && 0.0 === (float) $data['amount_due'];
+				}
+			}
+		}
+		?>
+		<div class="erp7sync-pricing-wrap erp7sync-billing-page">
+			<a class="erp7sync-billing-page__back" href="<?php echo esc_url( $plans_url ); ?>"><span aria-hidden="true">&larr;</span> <?php esc_html_e( 'Back to Plans', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a>
+			<section class="erp7sync-billing-history erp7sync-billing-history--page erp7sync-addon-confirm" aria-labelledby="erp7sync-addon-confirm-title">
+				<?php if ( 'add' === $doing ) : ?>
+					<h2 id="erp7sync-addon-confirm-title" class="erp7sync-billing-page__title"><?php esc_html_e( 'Add Real-Time Product Sync', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+					<?php if ( '' !== $problem ) : ?>
+						<p class="erp7sync-plan-change__problem" role="alert"><?php echo esc_html( $problem ); ?></p>
+					<?php else : ?>
+						<?php if ( $trialing ) : ?>
+							<?php
+							// Not "free trial": Stripe reports time a store already paid
+							// through PayPal as trialing too, before the card's first payment.
+							?>
+							<p class="erp7sync-addon-confirm__charge"><?php esc_html_e( 'Nothing to pay now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<p class="erp7sync-billing-page__intro">
+								<?php
+								/* translators: 1: date of the plan's first card payment, 2: add-on price, e.g. $50/year */
+								echo esc_html( sprintf( __( 'Your plan’s first card payment is on %1$s. From then the add-on is %2$s, charged with your plan on the same card. Adding it does not switch it on: you do that in Products settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $then['day'], $then['price'] ) );
+								?>
+							</p>
+						<?php else : ?>
+							<p class="erp7sync-addon-confirm__charge">
+								<?php
+								/* translators: %s: amount with currency, e.g. $2.50 USD */
+								echo esc_html( sprintf( __( 'You will be charged %s now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $charge ) );
+								?>
+							</p>
+							<?php if ( $then ) : ?>
+								<p class="erp7sync-billing-page__intro">
+									<?php
+									/* translators: 1: add-on price, e.g. $5/month, 2: date of the next charge */
+									echo esc_html( sprintf( __( 'That covers the rest of your current billing period. Then %1$s from %2$s, with your plan, on the same card. Adding it does not switch it on: you do that in Products settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $then['price'], $then['day'] ) );
+									?>
+								</p>
+							<?php else : ?>
+								<p class="erp7sync-billing-page__intro"><?php esc_html_e( 'That covers the rest of your current billing period. After that the add-on renews with your plan, on the same card. Adding it does not switch it on: you do that in Products settings.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+							<?php endif; ?>
+						<?php endif; ?>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="erp7sync-addon-confirm__form" data-erp7sync-submit-once>
+							<input type="hidden" name="action" value="erp7sync_addon_buy" />
+							<?php wp_nonce_field( 'erp7sync_addon_buy', 'erp7sync_addon_buy_nonce' ); ?>
+							<button type="submit" class="button button-primary erp7sync-plan-cta"><?php echo $trialing ? esc_html__( 'Add to my plan', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) : esc_html__( 'Confirm and pay', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+						</form>
+					<?php endif; ?>
+					<p><a href="<?php echo esc_url( $plans_url ); ?>"><?php esc_html_e( 'Not now', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a></p>
+				<?php else : ?>
+					<h2 id="erp7sync-addon-confirm-title" class="erp7sync-billing-page__title"><?php esc_html_e( 'Remove Real-Time Product Sync?', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></h2>
+					<p class="erp7sync-billing-page__intro"><?php esc_html_e( 'Products changed in Odoo will reach WooCommerce at the next scheduled import again, and the add-on’s rules are taken out of your Odoo. It stops now, and the unused part of this period is credited to your next invoice. Your plan stays as it is.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></p>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="erp7sync-addon-confirm__form" data-erp7sync-submit-once>
+						<input type="hidden" name="action" value="erp7sync_addon_cancel" />
+						<?php wp_nonce_field( 'erp7sync_addon_cancel', 'erp7sync_addon_cancel_nonce' ); ?>
+						<button type="submit" class="button erp7sync-btn-cancel erp7sync-plan-cta"><?php esc_html_e( 'Remove the add-on', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></button>
+					</form>
+					<p><a href="<?php echo esc_url( $plans_url ); ?>"><?php esc_html_e( 'Keep it', 'erp7-solutions-sync-for-odoo-and-woocommerce' ); ?></a></p>
+				<?php endif; ?>
 			</section>
 		</div>
 		<?php
@@ -3211,6 +3389,7 @@ class ERP7Sync_Settings {
 			delete_option( '_erp7sync_is_multi_company' );
 			delete_option( 'erp7sync_version' );
 			delete_option( 'erp7sync_odoo_version' );
+			delete_transient( 'erp7sync_odoo_ecommerce_fields' );
 		}
 
 		// Record links point at ids in a specific Odoo DATABASE. Drop them when
@@ -3511,6 +3690,12 @@ class ERP7Sync_Settings {
 			// exactly as it did: stock keeps arriving on the schedule.
 			'realtime_stock_enabled' => array(
 				'key' => 'erp7sync_realtime_stock_enabled',
+				'default' => 'no',
+			),
+			// The same for products: an upgraded store keeps importing on the
+			// schedule only, and the connector's pushes are refused.
+			'realtime_products_enabled' => array(
+				'key' => 'erp7sync_realtime_products_enabled',
 				'default' => 'no',
 			),
 			'product_import_update_price' => array(

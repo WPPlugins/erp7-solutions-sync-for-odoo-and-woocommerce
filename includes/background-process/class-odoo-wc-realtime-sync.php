@@ -228,6 +228,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 				if ( is_wp_error( $product_data ) ) {
 					$this->add_log( $logs, sprintf( '  ✗ Error: Failed to fetch product %d: %s', $id, $product_data->get_error_message() ), 'error' );
 					update_option( 'erp7sync_realtime_sync_logs', $logs );
+					$this->note_not_read( $id, $product_data->get_error_message() );
 					return false;
 				}
 
@@ -235,6 +236,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 					$message = isset( $product_data['message'] ) ? $product_data['message'] : 'Unknown error';
 					$this->add_log( $logs, sprintf( '  ✗ Error: Product %d fetch failed: %s', $id, $message ), 'error' );
 					update_option( 'erp7sync_realtime_sync_logs', $logs );
+					$this->note_not_read( $id, $message );
 					return false;
 				}
 
@@ -477,6 +479,7 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 					$new_sale_price = null;
 					$has_sale_price = false;
 					$erp7sync_published = false;
+					$erp7sync_visibility = '';
 
 					// Update stock quantity only if stock sync is enabled.
 					if ( $update_stock && isset( $odoo_data['qty_available'] ) ) {
@@ -520,6 +523,9 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 
 						$needs_price_update = true;
 						$erp7sync_published = function_exists( 'erp7sync_publish_held_draft' ) && erp7sync_publish_held_draft( $product );
+						// "Hide Products Priced 0": hidden from the shop while
+						// the price is 0, shown again once it has one.
+						$erp7sync_visibility = function_exists( 'erp7sync_zero_price_visibility' ) ? erp7sync_zero_price_visibility( $product, $odoo_data['list_price'] ) : '';
 					} elseif ( $update_price && ! isset( $odoo_data['list_price'] ) ) {
 						$this->add_log( $logs, sprintf( '  ⚠ Warning: list_price not found in Odoo data for product %d', $wc_product_id ), 'warning' );
 					} elseif ( ! $update_price ) {
@@ -596,6 +602,9 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 				// Log success with all updates in one message.
 				if ( ! empty( $erp7sync_published ) ) {
 					$update_messages[] = 'published: it now has a price';
+				}
+				if ( ! empty( $erp7sync_visibility ) ) {
+					$update_messages[] = 'hidden' === $erp7sync_visibility ? 'hidden from the shop and search: price is 0' : 'shown in the shop and search again';
 				}
 				if ( ! empty( $update_messages ) ) {
 					$this->add_log( $logs, sprintf( '  ✓ Inventory updated for product %d (%s)', $wc_product_id, implode( ', ', $update_messages ) ), 'info' );
@@ -803,10 +812,17 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 		$erp7sync_stock_run = ( 'inventory' === $type );
 		$erp7sync_updated   = 0;
 		$erp7sync_unchanged = 0;
+		$erp7sync_not_read  = array();
 		if ( $erp7sync_stock_run ) {
 			$erp7sync_updated   = max( $products_created, (int) get_option( 'erp7sync_realtime_sync_updated', 0 ) );
 			$erp7sync_unchanged = (int) get_option( 'erp7sync_realtime_sync_unchanged', 0 );
 			$success            = $erp7sync_updated + $erp7sync_unchanged;
+			// Products Odoo did not answer for (see note_not_read()). A stock run
+			// counted no failures at all before: its log has no "Failed to import"
+			// lines, which are what the count above looks for.
+			$erp7sync_not_read = get_option( 'erp7sync_realtime_sync_not_read', array() );
+			$erp7sync_not_read = is_array( $erp7sync_not_read ) ? $erp7sync_not_read : array();
+			$failed           += count( $erp7sync_not_read );
 		}
 
 		$this->add_log( $logs, '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━', 'info' );
@@ -817,6 +833,9 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 			$this->add_log( $logs, sprintf( '  Already up to date: %d', $erp7sync_unchanged ), 'info' );
 			if ( $total > $success ) {
 				$this->add_log( $logs, sprintf( '  Not updated: %d (see the warnings and errors above)', $total - $success ), 'warning' );
+			}
+			if ( ! empty( $erp7sync_not_read ) ) {
+				$this->add_log( $logs, sprintf( '  Could not read from Odoo: %d (Odoo IDs: %s)', count( $erp7sync_not_read ), $this->id_list( array_keys( $erp7sync_not_read ) ) ), 'warning' );
 			}
 		} else {
 			$this->add_log( $logs, sprintf( '  Products created: %d', $success ), 'info' );
@@ -859,7 +878,21 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 				'variants_created'   => $total_variants,
 				'failed'             => $failed,
 				'skipped_products'   => $skipped_products,
+				// Odoo id => what the read answered.
+				'not_read'           => $erp7sync_not_read,
 			) );
+
+			if ( ! empty( $erp7sync_not_read ) ) {
+				$this->logger->warning(
+					sprintf(
+						erp7sync_log_text( '[Real-Time Sync %1$s] %2$d product(s) could not be read from Odoo and were not updated: Odoo ID %3$s' ),
+						$type,
+						count( $erp7sync_not_read ),
+						$this->id_list( array_keys( $erp7sync_not_read ) )
+					),
+					'product'
+				);
+			}
 
 			$this->logger->info(
 				sprintf(
@@ -1211,9 +1244,52 @@ class ERP7Sync_Realtime_Sync extends WP_Background_Process {
 	 * @param string $outcome 'updated' or 'unchanged'.
 	 * @return void
 	 */
+	/**
+	 * Note a product a stock or price run could not read from Odoo.
+	 *
+	 * The run log names it too, but keeps only its last 100 lines, so on a
+	 * large catalogue the line is gone by the end of the run and the summary
+	 * never said which products were left as they were. Kept apart, as
+	 * count_outcome() keeps the counts, and in the plugin log, which outlives
+	 * the run.
+	 *
+	 * @param int    $odoo_id Odoo product template id.
+	 * @param string $reason  What the read answered.
+	 */
+	private function note_not_read( $odoo_id, $reason ) {
+		$not_read = get_option( 'erp7sync_realtime_sync_not_read', array() );
+		$not_read = is_array( $not_read ) ? $not_read : array();
+		$not_read[ absint( $odoo_id ) ] = sanitize_text_field( (string) $reason );
+		update_option( 'erp7sync_realtime_sync_not_read', $not_read, false );
+
+		$this->logger->warning(
+			sprintf(
+				erp7sync_log_text( 'Stock/price sync could not read Odoo product %1$d, so its WooCommerce product was not updated: %2$s. The next run tries it again.' ),
+				absint( $odoo_id ),
+				sanitize_text_field( (string) $reason )
+			),
+			'inventory-sync'
+		);
+	}
+
 	private function count_outcome( $outcome ) {
 		$key = 'erp7sync_realtime_sync_' . $outcome;
 		update_option( $key, 1 + (int) get_option( $key, 0 ), false );
+	}
+
+	/**
+	 * Ids for a log line, the first 50 of them, so one line stays readable.
+	 *
+	 * @param int[] $ids Ids.
+	 * @return string
+	 */
+	private function id_list( $ids ) {
+		$ids  = array_map( 'absint', (array) $ids );
+		$list = implode( ', ', array_slice( $ids, 0, 50 ) );
+		if ( count( $ids ) > 50 ) {
+			$list .= sprintf( ' and %d more', count( $ids ) - 50 );
+		}
+		return $list;
 	}
 
 	private function add_log( &$logs, $message, $type = 'info' ) {

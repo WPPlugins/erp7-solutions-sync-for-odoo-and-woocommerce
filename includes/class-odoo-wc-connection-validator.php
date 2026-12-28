@@ -161,6 +161,11 @@ class ERP7Sync_Connection_Validator {
 		set_transient( 'erp7sync_connection_status', $value, 900 );
 		set_transient( 'erp7sync_last_connection_check', time(), 60 );
 		update_option( 'erp7sync_connection_status_last', $value );
+
+		// Export, Import Images and Test Connection all come through here.
+		if ( $is_valid ) {
+			erp7sync_recheck_missing_ecommerce_module();
+		}
 	}
 
 	/**

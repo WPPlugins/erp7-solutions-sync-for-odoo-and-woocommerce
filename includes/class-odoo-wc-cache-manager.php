@@ -259,6 +259,7 @@ class ERP7Sync_Cache_Manager {
 			// Also the "a plans fetch just failed" back-off, so clearing caches
 			// really does retry the connector instead of serving the last list.
 			delete_transient( 'erp7sync_connector_pricing_plans_retry' );
+			delete_transient( 'erp7sync_connector_pricing_addons' );
 			delete_transient( 'erp7sync_social_proof' );
 			// The product field lists are cached outside $cache_types, but a
 			// merchant clearing every cache means them too — this is the lever

@@ -244,13 +244,15 @@ function erp7sync_flush_announcement_cache() {
  * connector did give us (in an option, so a transient flush cannot lose them)
  * and retry a minute later.
  *
- * @param bool $force Skip the cache and refetch now.
+ * @param bool $force   Skip the cache and refetch now.
+ * @param int  $timeout Seconds to wait for the connector.
  * @return array
  */
-function erp7sync_get_connector_pricing_plans( $force = false ) {
+function erp7sync_get_connector_pricing_plans( $force = false, $timeout = 20 ) {
 	if ( $force ) {
 		delete_transient( 'erp7sync_connector_pricing_plans' );
 		delete_transient( 'erp7sync_connector_pricing_plans_retry' );
+		delete_transient( 'erp7sync_connector_pricing_addons' );
 	}
 
 	$cached = get_transient( 'erp7sync_connector_pricing_plans' );
@@ -274,7 +276,7 @@ function erp7sync_get_connector_pricing_plans( $force = false ) {
 
 	$plans  = array();
 	$api    = new ERP7Sync_Middleware_API();
-	$result = $api->get_pricing_plans();
+	$result = $api->get_pricing_plans( $timeout );
 	if ( is_wp_error( $result ) ) {
 		set_transient( 'erp7sync_connector_pricing_plans_retry', 1, MINUTE_IN_SECONDS );
 		return erp7sync_last_known_pricing_plans();
@@ -323,6 +325,15 @@ function erp7sync_get_connector_pricing_plans( $force = false ) {
 		);
 	}
 
+	// The add-ons come in the same answer and are cached beside the plans, not
+	// in them: every reader walks the plans list as slug => plan, and an extra
+	// entry there would read as a plan. An older connector sends none, which is
+	// stored as an empty list so it is not asked again on every load. They are
+	// kept a little longer than the plans so they never run out first: a plans
+	// fetch always rewrites them, and add-ons missing beside cached plans would
+	// cost a second fetch.
+	set_transient( 'erp7sync_connector_pricing_addons', erp7sync_sanitize_connector_addons( is_array( $result ) && isset( $result['addons'] ) ? $result['addons'] : array() ), 6 * MINUTE_IN_SECONDS );
+
 	delete_transient( 'erp7sync_connector_pricing_plans_retry' );
 	set_transient( 'erp7sync_connector_pricing_plans', $plans, 5 * MINUTE_IN_SECONDS );
 	if ( ! empty( $plans ) ) {
@@ -333,6 +344,71 @@ function erp7sync_get_connector_pricing_plans( $force = false ) {
 		delete_option( 'erp7sync_connector_pricing_plans_last' );
 	}
 	return $plans;
+}
+
+/**
+ * The add-ons the connector sells beside the plans, for the Plans tab.
+ *
+ * Read from the same answer as the plans and cached with them. When the plans
+ * are cached but the add-ons are not (the plans were fetched by an older
+ * version of this plugin), the plans are fetched once more. While a fetch is
+ * failing there are no add-ons: the card is simply not shown, which is safer
+ * than offering a purchase on an answer we could not get.
+ *
+ * A saved list that says "no paid plan" is asked for again when the store has
+ * one: see erp7sync_plan_answer_outdated().
+ *
+ * @param bool $force   Skip the cache and refetch now.
+ * @param int  $timeout Seconds to wait for the connector.
+ * @return array List of { key, name, price, currency, billing_period, bought, available|null, reason }.
+ */
+function erp7sync_get_connector_addons( $force = false, $timeout = 20 ) {
+	$cached = $force ? false : get_transient( 'erp7sync_connector_pricing_addons' );
+	if ( is_array( $cached ) && ! erp7sync_plan_answer_outdated( isset( $cached[0]['reason'] ) ? $cached[0]['reason'] : '' ) ) {
+		return $cached;
+	}
+	if ( ! $force && get_transient( 'erp7sync_connector_pricing_plans_retry' ) ) {
+		return array();
+	}
+	erp7sync_get_connector_pricing_plans( true, $timeout );
+	$fetched = get_transient( 'erp7sync_connector_pricing_addons' );
+	return is_array( $fetched ) ? $fetched : array();
+}
+
+/**
+ * The connector's add-on list, in a fixed shape with every value cleaned.
+ *
+ * `available` is kept as null when the connector did not say: that is not the
+ * same as "yes", and the card is only offered on a yes.
+ *
+ * @param mixed $items The `addons` from /pricing/plans.
+ * @return array
+ */
+function erp7sync_sanitize_connector_addons( $items ) {
+	$addons = array();
+	if ( ! is_array( $items ) ) {
+		return $addons;
+	}
+	foreach ( $items as $item ) {
+		if ( ! is_array( $item ) || empty( $item['key'] ) ) {
+			continue;
+		}
+		$key = sanitize_key( (string) $item['key'] );
+		if ( '' === $key ) {
+			continue;
+		}
+		$addons[] = array(
+			'key'            => $key,
+			'name'           => isset( $item['name'] ) ? sanitize_text_field( (string) $item['name'] ) : $key,
+			'price'          => isset( $item['price'] ) ? (float) $item['price'] : 0.0,
+			'currency'       => isset( $item['currency'] ) ? sanitize_key( (string) $item['currency'] ) : 'usd',
+			'billing_period' => isset( $item['billing_period'] ) ? sanitize_key( (string) $item['billing_period'] ) : '',
+			'bought'         => ! empty( $item['bought'] ),
+			'available'      => array_key_exists( 'available', $item ) ? (bool) $item['available'] : null,
+			'reason'         => isset( $item['reason'] ) ? sanitize_key( (string) $item['reason'] ) : '',
+		);
+	}
+	return $addons;
 }
 
 /**
@@ -522,7 +598,7 @@ function erp7sync_run_api_queue_dispatcher_now() {
  * REST routes schema version. Bump when webhook paths change so sites auto-flush rewrites once.
  */
 if ( ! defined( 'ERP7SYNC_REST_ROUTES_VERSION' ) ) {
-	define( 'ERP7SYNC_REST_ROUTES_VERSION', 5 );
+	define( 'ERP7SYNC_REST_ROUTES_VERSION', 6 );
 }
 
 /**
@@ -591,6 +667,25 @@ function erp7sync_register_rest_routes() {
 				'methods'             => 'POST',
 				'permission_callback' => '__return_true',
 				'callback'            => 'erp7sync_handle_stock_push',
+			)
+		);
+	}
+
+	// Products changed in Odoo, pushed in by the connector. Like the stock
+	// route, a route of its own with the same shared secret checked first; it
+	// queues the ids and answers at once, and the queue worker imports them.
+	$erp7sync_product_push_file = ERP7SYNC_PLUGIN_DIR . 'includes/functions-product-push.php';
+	if ( ! function_exists( 'erp7sync_handle_product_push' ) && file_exists( $erp7sync_product_push_file ) ) {
+		require_once $erp7sync_product_push_file;
+	}
+	if ( function_exists( 'erp7sync_handle_product_push' ) ) {
+		register_rest_route(
+			'odoo-connector/v1',
+			'/product-push',
+			array(
+				'methods'             => 'POST',
+				'permission_callback' => '__return_true',
+				'callback'            => 'erp7sync_handle_product_push',
 			)
 		);
 	}
@@ -1403,6 +1498,9 @@ function erp7sync_load_files() {
 		// rest_api_init does not fire on admin-ajax, so loading it with the
 		// route alone left the button calling a function that was not there.
 		'functions-stock-push.php',
+		// The worker that imports pushed products runs from the queue
+		// dispatcher, on cron and admin requests as well as REST ones.
+		'functions-product-push.php',
 		'class-odoo-wc-logger.php',
 		'class-odoo-wc-api-queue.php',
 		'class-odoo-wc-api-base.php',
@@ -2994,14 +3092,20 @@ function erp7sync_index_product_export_callback( $data, $body ) {
  * for ids Odoo did not return. All are keyed by template_id — position means
  * nothing once they are split across three arrays.
  *
+ * `skip_names` and `skip_reasons` carry the Odoo name and the service's
+ * reason code of a skipped template, where it sent them, so the merchant can
+ * be told which product it was and why.
+ *
  * @param array $data Normalized webhook data.
- * @return array{ok: array<string,array>, skip: array<string,string>, err: array<string,string>, bulk: bool}
+ * @return array{ok: array<string,array>, skip: array<string,string>, skip_names: array<string,string>, skip_reasons: array<string,string>, err: array<string,string>, bulk: bool}
  */
 function erp7sync_index_product_import_bulk_callback( $data ) {
-	$data = is_array( $data ) ? $data : array();
-	$ok   = array();
-	$skip = array();
-	$err  = array();
+	$data         = is_array( $data ) ? $data : array();
+	$ok           = array();
+	$skip         = array();
+	$skip_names   = array();
+	$skip_reasons = array();
+	$err          = array();
 
 	foreach ( ( isset( $data['products'] ) && is_array( $data['products'] ) ? $data['products'] : array() ) as $entry ) {
 		if ( ! is_array( $entry ) || ! isset( $entry['id'] ) ) {
@@ -3014,6 +3118,12 @@ function erp7sync_index_product_import_bulk_callback( $data ) {
 			continue;
 		}
 		$count = isset( $entry['variant_ids'] ) && is_array( $entry['variant_ids'] ) ? count( $entry['variant_ids'] ) : 0;
+		if ( isset( $entry['name'] ) && is_scalar( $entry['name'] ) && '' !== (string) $entry['name'] ) {
+			$skip_names[ (string) absint( $entry['template_id'] ) ] = (string) $entry['name'];
+		}
+		if ( isset( $entry['reason'] ) && is_scalar( $entry['reason'] ) ) {
+			$skip_reasons[ (string) absint( $entry['template_id'] ) ] = (string) $entry['reason'];
+		}
 		$skip[ (string) absint( $entry['template_id'] ) ] = isset( $entry['message'] ) && '' !== $entry['message']
 			? (string) $entry['message']
 			: sprintf(
@@ -3030,10 +3140,12 @@ function erp7sync_index_product_import_bulk_callback( $data ) {
 	}
 
 	return array(
-		'ok'   => $ok,
-		'skip' => $skip,
-		'err'  => $err,
-		'bulk' => ! empty( $data['import_bulk'] ) || array_key_exists( 'products', $data ),
+		'ok'           => $ok,
+		'skip'         => $skip,
+		'skip_names'   => $skip_names,
+		'skip_reasons' => $skip_reasons,
+		'err'          => $err,
+		'bulk'         => ! empty( $data['import_bulk'] ) || array_key_exists( 'products', $data ),
 	);
 }
 
@@ -3060,6 +3172,11 @@ function erp7sync_handle_product_import_bulk_callback( $rows, $success, $data, $
 	$skipped = 0;
 	$failed  = 0;
 	$retried = 0;
+
+	// Why the plan stopped this batch, if it did. Said once for the batch
+	// rather than once per product: fifty lines repeating the same limit hide
+	// the one thing the merchant needs to read.
+	$erp7sync_plan_limit = '';
 
 	$final = array( ERP7Sync_Api_Queue::STATUS_COMPLETED, ERP7Sync_Api_Queue::STATUS_FAILED, ERP7Sync_Api_Queue::STATUS_WEBHOOK_RECEIVED );
 
@@ -3091,6 +3208,29 @@ function erp7sync_handle_product_import_bulk_callback( $rows, $success, $data, $
 			continue;
 		}
 
+		// The plan's allowance ran out. Part-way through a batch the products
+		// over it arrive as skipped for the quota; once it is used up the
+		// service refuses the whole read and every product arrives as an error
+		// carrying the same message.
+		$erp7sync_row_reason = '';
+		if ( isset( $index['skip'][ $key ] ) ) {
+			if ( isset( $index['skip_reasons'][ $key ] ) && 'quota_exceeded' === $index['skip_reasons'][ $key ] ) {
+				$erp7sync_row_reason = $index['skip'][ $key ];
+			}
+		} elseif ( isset( $index['err'][ $key ] ) ) {
+			if ( erp7sync_is_plan_limit_message( $index['err'][ $key ] ) ) {
+				$erp7sync_row_reason = $index['err'][ $key ];
+			}
+		} elseif ( ! $success && erp7sync_is_plan_limit_message( $message ) ) {
+			$erp7sync_row_reason = (string) $message;
+		}
+		if ( '' !== $erp7sync_row_reason ) {
+			$api_queue->mark_failed( $row_id, sanitize_text_field( $erp7sync_row_reason ) );
+			$failed++;
+			$erp7sync_plan_limit = $erp7sync_row_reason;
+			continue;
+		}
+
 		if ( isset( $index['skip'][ $key ] ) ) {
 			// Not a transport failure: the product is real, this store just cannot
 			// key its variations. Record the reason the service gave rather than a
@@ -3105,24 +3245,49 @@ function erp7sync_handle_product_import_bulk_callback( $rows, $success, $data, $
 					'failed'
 				);
 			}
+			// And on screen. Only products that reached the store were named
+			// in the progress panel, so a run of "0 of 8 synced · 8 failed"
+			// named three and left the merchant to guess at the other five.
+			erp7sync_report_product_import_turned_away(
+				$template_id,
+				isset( $index['skip_names'][ $key ] ) ? $index['skip_names'][ $key ] : '',
+				$index['skip'][ $key ],
+				__( 'skipped', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			);
 			continue;
 		}
 
-		if ( isset( $index['err'][ $key ] ) ) {
-			$api_queue->mark_failed( $row_id, sanitize_text_field( $index['err'][ $key ] ) );
+		// A product the service could not read, or a batch it could not read at
+		// all. These were failed with the reason kept on the queue row, which no
+		// screen shows: nothing in the panel, nothing in Sync Logs.
+		if ( isset( $index['err'][ $key ] ) || ! $success ) {
+			$erp7sync_reason = isset( $index['err'][ $key ] ) ? $index['err'][ $key ] : (string) $message;
+			$api_queue->mark_failed( $row_id, sanitize_text_field( $erp7sync_reason ) );
 			$failed++;
-			continue;
-		}
-
-		if ( ! $success ) {
-			$api_queue->mark_failed( $row_id, sanitize_text_field( (string) $message ) );
-			$failed++;
+			if ( function_exists( 'erp7sync_log_item' ) ) {
+				erp7sync_log_item(
+					'product-import',
+					/* translators: 1: Odoo template id, 2: reason */
+					sprintf( __( 'Product import FAILED: Odoo template %1$d — %2$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ), $template_id, erp7sync_product_import_reason_text( $erp7sync_reason ) ),
+					'failed'
+				);
+			}
+			erp7sync_report_product_import_turned_away(
+				$template_id,
+				'',
+				$erp7sync_reason,
+				__( 'import failed', 'erp7-solutions-sync-for-odoo-and-woocommerce' )
+			);
 			continue;
 		}
 
 		// Reported in none of the three lists: unresolved, so retry rather than guess.
 		$api_queue->release_for_retry( $row_id, 30 );
 		$retried++;
+	}
+
+	if ( '' !== $erp7sync_plan_limit ) {
+		erp7sync_report_product_import_plan_limit( $erp7sync_plan_limit, $logger );
 	}
 
 	$logger->info(
@@ -3133,6 +3298,97 @@ function erp7sync_handle_product_import_bulk_callback( $rows, $success, $data, $
 	$res = new WP_REST_Response( array( 'success' => true, 'received' => true, 'rows' => $stored ), 200 );
 	$res->header( 'Content-Type', 'application/json' );
 	return $res;
+}
+
+/**
+ * Say that the plan's limit stopped the product import, once for the run.
+ *
+ * The direct request path has always done this when the service refused it.
+ * A real store takes the queued path, where the refusal comes back by callback
+ * as a failure for every product of the batch, and nothing said why: the run
+ * ended "0 of 5 synced · 5 failed" with no reason anywhere.
+ *
+ * Every batch still in flight comes back with the same refusal, so the run is
+ * marked blocked with the reason and a batch repeating it adds nothing. Each
+ * run clears that mark when it starts, so the next one says it again.
+ *
+ * Queued rows are left alone, unlike on the direct path: a batch the allowance
+ * part covered has products waiting to be imported, already counted against
+ * the allowance, and clearing the queue would throw them away.
+ *
+ * @param string $reason The service's words.
+ * @param object $logger Logger.
+ * @return void
+ */
+function erp7sync_report_product_import_plan_limit( $reason, $logger ) {
+	$reason = sanitize_text_field( (string) $reason );
+	if ( '' === $reason ) {
+		return;
+	}
+	$erp7sync_blocked = function_exists( 'erp7sync_get_sync_blocked_reason' ) ? erp7sync_get_sync_blocked_reason( 'product_import' ) : null;
+	if ( is_array( $erp7sync_blocked ) && isset( $erp7sync_blocked['reason'] ) && $erp7sync_blocked['reason'] === $reason ) {
+		return;
+	}
+	if ( function_exists( 'erp7sync_set_sync_blocked_reason' ) ) {
+		erp7sync_set_sync_blocked_reason( 'product_import', $reason );
+	}
+	if ( is_object( $logger ) ) {
+		$logger->error( sprintf( erp7sync_log_text( 'Product import stopped: %s' ), $reason ), 'product-import' );
+	}
+	if ( function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+		erp7sync_append_realtime_sync_log( $reason, 'error', 'products' );
+	}
+}
+
+/**
+ * The reason the service gave, as plain text a merchant can read.
+ *
+ * @param string $reason Reason from the service, possibly empty.
+ * @return string
+ */
+function erp7sync_product_import_reason_text( $reason ) {
+	$reason = sanitize_text_field( (string) $reason );
+	return '' !== $reason ? $reason : __( 'the OdooConnector service gave no reason', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+}
+
+/**
+ * Name, in the product import's progress panel, a product the service turned
+ * away before it reached this store.
+ *
+ * The line has the shape of the ones the store writes for products it refuses
+ * itself ("Template 2014: import failed — …"), so every failure of a run reads
+ * the same way wherever it was decided.
+ *
+ * @param int    $template_id Odoo template id.
+ * @param string $name        Odoo product name, when known.
+ * @param string $reason      Reason from the service.
+ * @param string $outcome     What happened, already translated: "skipped", "import failed".
+ * @return void
+ */
+function erp7sync_report_product_import_turned_away( $template_id, $name, $reason, $outcome ) {
+	if ( ! function_exists( 'erp7sync_append_realtime_sync_log' ) ) {
+		return;
+	}
+	$name = sanitize_text_field( (string) $name );
+	erp7sync_append_realtime_sync_log(
+		'' !== $name
+			? sprintf(
+				/* translators: 1: Odoo template id, 2: Odoo product name, 3: what happened, 4: reason */
+				__( 'Template %1$d (%2$s): %3$s — %4$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				absint( $template_id ),
+				$name,
+				$outcome,
+				erp7sync_product_import_reason_text( $reason )
+			)
+			: sprintf(
+				/* translators: 1: Odoo template id, 2: what happened, 3: reason */
+				__( 'Template %1$d: %2$s — %3$s', 'erp7-solutions-sync-for-odoo-and-woocommerce' ),
+				absint( $template_id ),
+				$outcome,
+				erp7sync_product_import_reason_text( $reason )
+			),
+		'error'
+	);
 }
 
 /**

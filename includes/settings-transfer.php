@@ -112,6 +112,10 @@ function erp7sync_transfer_fields() {
 		// Run state wearing a settings label: how far the customer import has
 		// read, as an Odoo partner id. Shown read-only on its screen.
 		'erp7sync_customer_import_cursor',
+		// Real-Time Product Sync's switch stands for automation rules in this
+		// store's Odoo and an add-on on this store's plan. Carried to another
+		// store it would read "on" where neither exists.
+		'erp7sync_realtime_products_enabled',
 	);
 
 	// Rows in THIS WordPress site. A term id or a product id from the staging

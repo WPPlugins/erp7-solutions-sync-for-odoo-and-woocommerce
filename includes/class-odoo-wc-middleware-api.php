@@ -160,10 +160,16 @@ class ERP7Sync_Middleware_API {
 		return $this->get( '/pricing/deactivation-reasons', array(), 5 );
 	}
 
-	public function get_pricing_plans() {
+	/**
+	 * The plans and add-ons on sale to this store.
+	 *
+	 * @param int $timeout Seconds.
+	 * @return array|WP_Error
+	 */
+	public function get_pricing_plans( $timeout = 20 ) {
 		// Send the site domain so the connector can filter plans by billing
 		// mode (live stores only see plans with a live-mode Stripe price).
-		return $this->get( '/pricing/plans', array( 'domain' => get_site_url() ) );
+		return $this->get( '/pricing/plans', array( 'domain' => get_site_url() ), $timeout );
 	}
 
 	/**

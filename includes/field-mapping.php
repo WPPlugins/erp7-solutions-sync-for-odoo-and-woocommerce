@@ -596,7 +596,8 @@ function erp7sync_fm_active_rules( $direction, $wc_level = null, $odoo_model = n
  * read the other one. Comparisons ignore case.
  *
  * @param array|null $condition      Normalized condition.
- * @param array      $context        ['wc' => array, 'odoo' => array].
+ * @param array      $context        ['wc' => array, 'odoo' => array], and
+ *                                   'wc_entity' naming what the WooCommerce record is.
  * @param string     $default_source 'wc' or 'odoo'.
  * @return bool
  */
@@ -613,10 +614,39 @@ function erp7sync_fm_condition_met( $condition, array $context, $default_source 
 			$source = $parts[0];
 			$path   = $parts[1];
 		}
-		$data      = isset( $context[ $source ] ) && is_array( $context[ $source ] ) ? $context[ $source ] : array();
-		$results[] = erp7sync_fm_compare( erp7sync_fm_path_value( $data, $path ), $clause['cmp'], $clause['value'] );
+		$data  = isset( $context[ $source ] ) && is_array( $context[ $source ] ) ? $context[ $source ] : array();
+		$value = erp7sync_fm_path_value( $data, $path );
+		if ( null === $value && 'wc' === $source ) {
+			$value = erp7sync_fm_bare_meta_value( $data, $path, (string) ( $context['wc_entity'] ?? '' ) );
+		}
+		$results[] = erp7sync_fm_compare( $value, $clause['cmp'], $clause['value'] );
 	}
 	return 'or' === ( $condition['op'] ?? 'and' ) ? in_array( true, $results, true ) : ! in_array( false, $results, true );
+}
+
+/**
+ * An order's custom field named in a condition without "meta." in front.
+ *
+ * People type the key as the order's Custom Fields box shows it, the way a
+ * meta mapping names its field, and the condition then never matched: custom
+ * fields sit under "meta". Only a name that is not one of the order's own
+ * fields is looked up there, so "status" still means the order's status.
+ * Product conditions are left as they were.
+ *
+ * @param array  $record WooCommerce record the condition reads.
+ * @param string $path   Path as written in the condition.
+ * @param string $entity Entity the record belongs to.
+ * @return mixed|null
+ */
+function erp7sync_fm_bare_meta_value( array $record, $path, $entity ) {
+	if ( 'order' !== $entity || ! isset( $record['meta'] ) || ! is_array( $record['meta'] ) ) {
+		return null;
+	}
+	$first = explode( '.', (string) $path, 2 )[0];
+	if ( in_array( $first, array( 'id', 'meta', 'items' ), true ) || isset( erp7sync_fm_standard_fields( 'order' )[ $first ] ) ) {
+		return null;
+	}
+	return array_key_exists( $path, $record['meta'] ) ? $record['meta'][ $path ] : null;
 }
 
 /**
@@ -1159,8 +1189,11 @@ function erp7sync_fm_export_fields( $product, $odoo_model, $wc_level ) {
 	if ( empty( $rules ) ) {
 		return array();
 	}
-	$context = array( 'wc' => erp7sync_fm_wc_record( $product ) );
-	$out     = array();
+	$context = array(
+		'wc'        => erp7sync_fm_wc_record( $product ),
+		'wc_entity' => erp7sync_fm_object_entity( $product ),
+	);
+	$out = array();
 	foreach ( $rules as $rule ) {
 		// One Odoo field, one value: the first matching rule wins.
 		if ( array_key_exists( $rule['odoo_field'], $out ) ) {
@@ -1231,8 +1264,9 @@ function erp7sync_fm_apply_import( $product, array $odoo_record, $odoo_model, $w
 		return 0;
 	}
 	$context = array(
-		'odoo' => $odoo_record,
-		'wc'   => erp7sync_fm_wc_record( $product ),
+		'odoo'      => $odoo_record,
+		'wc'        => erp7sync_fm_wc_record( $product ),
+		'wc_entity' => erp7sync_fm_object_entity( $product ),
 	);
 	$applied = 0;
 	$filled  = array();

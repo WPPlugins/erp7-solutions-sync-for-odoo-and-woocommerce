@@ -26,6 +26,8 @@ class ERP7Sync_Subscription_Frontend {
 		add_action( 'admin_post_reactivate_subscription', array( $this, 'handle_reactivate_subscription' ) );
 		add_action( 'admin_post_erp7sync_update_card', array( $this, 'handle_update_card' ) );
 		add_action( 'admin_post_erp7sync_change_plan', array( $this, 'handle_change_plan' ) );
+		add_action( 'admin_post_erp7sync_addon_buy', array( $this, 'handle_addon_buy' ) );
+		add_action( 'admin_post_erp7sync_addon_cancel', array( $this, 'handle_addon_cancel' ) );
 		add_action( 'admin_init', array( $this, 'handle_card_return' ) );
 	}
 
@@ -192,6 +194,84 @@ class ERP7Sync_Subscription_Frontend {
 		}
 		wp_safe_redirect( $plans );
 		exit;
+	}
+
+	/**
+	 * Add Real-Time Product Sync to the plan, from the page that showed the
+	 * price. The connector charges the rest of the period on the card and adds
+	 * the item all or nothing: a declined card adds nothing.
+	 */
+	public function handle_addon_buy() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage subscriptions.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		check_admin_referer( 'erp7sync_addon_buy', 'erp7sync_addon_buy_nonce' );
+
+		// Sent once. A buy that timed out may still have gone through, so it is
+		// never repeated here; the merchant is asked to look before trying again.
+		$result = erp7sync_connector_request( 'POST', 'billing/addons/realtime-products', array(), 45 );
+		$this->forget_addon_state();
+
+		if ( is_wp_error( $result ) ) {
+			$this->set_card_notice( 'error', __( 'We couldn’t confirm the purchase with the billing service. Check this page again in a minute before trying again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		} elseif ( 200 !== $result['code'] || ! is_array( $result['data'] ) || empty( $result['data']['bought'] ) ) {
+			$this->set_card_notice( 'error', erp7sync_realtime_products_addon_refusal_text( $result['reason'], $result['message'], 'buy' ) );
+		} else {
+			$this->set_card_notice( 'success', __( 'Real-Time Product Sync is now part of your plan. Buying it does not switch it on: go to Products settings, Product Sync, and switch it on there.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		wp_safe_redirect( erp7sync_admin_tab_url( 'features' ) );
+		exit;
+	}
+
+	/**
+	 * Remove Real-Time Product Sync from the plan, after the merchant agreed.
+	 * The connector takes the item off the subscription and the rules out of
+	 * Odoo; when Odoo cannot be reached it removes the rules later.
+	 */
+	public function handle_addon_cancel() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage subscriptions.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		}
+		check_admin_referer( 'erp7sync_addon_cancel', 'erp7sync_addon_cancel_nonce' );
+
+		$result = erp7sync_connector_request( 'POST', 'billing/addons/realtime-products/cancel', array(), 45 );
+		$this->forget_addon_state();
+
+		if ( is_wp_error( $result ) ) {
+			$this->set_card_notice( 'error', __( 'We couldn’t confirm the removal with the billing service. Check this page again in a minute before trying again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+		} elseif ( 200 !== $result['code'] || ! is_array( $result['data'] ) || empty( $result['data']['cancelled'] ) ) {
+			$this->set_card_notice( 'error', erp7sync_realtime_products_addon_refusal_text( $result['reason'], $result['message'], 'remove' ) );
+		} else {
+			// The connector switched the feature off with the add-on, and the
+			// store's own switch would otherwise go on saying "on" until the
+			// Products tab was next opened. Its status says what is true now; a
+			// store that also has the add-on another way stays on.
+			$status = erp7sync_realtime_products_status( true );
+			if ( ! ( is_array( $status ) && isset( $status['enabled'] ) && true === $status['enabled'] ) ) {
+				$settings = get_option( 'erp7sync_integration_settings', array() );
+				$settings = is_array( $settings ) ? $settings : array();
+				if ( 'no' !== ( $settings['realtime_products_enabled'] ?? 'no' ) ) {
+					$settings['realtime_products_enabled'] = 'no';
+					update_option( 'erp7sync_integration_settings', $settings );
+				}
+			}
+			$message = __( 'Real-Time Product Sync was removed from your plan. Products changed in Odoo reach WooCommerce at the next scheduled import again.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			if ( ! empty( $result['data']['rules_pending'] ) ) {
+				$message .= ' ' . __( 'Your Odoo could not be reached just now, so its rules will be removed from Odoo shortly.', 'erp7-solutions-sync-for-odoo-and-woocommerce' );
+			}
+			$this->set_card_notice( 'success', $message );
+		}
+		wp_safe_redirect( erp7sync_admin_tab_url( 'features' ) );
+		exit;
+	}
+
+	/**
+	 * Drop what this site remembers about the add-on, so the Plans card and the
+	 * Products-tab switch both show the new state on their next load instead of
+	 * a cached one for up to five minutes.
+	 */
+	private function forget_addon_state() {
+		erp7sync_clear_subscription_caches( get_current_user_id() );
 	}
 
 	/**

@@ -49,6 +49,12 @@ class ERP7Sync_Subscription_Callback {
 			erp7sync_mark_subscription_recheck( 3 * MINUTE_IN_SECONDS );
 		}
 		delete_transient( 'erp7sync_subscription_' . md5( $domain ) );
+		// The add-on list from before the payment says this store has no paid
+		// plan, which hid Real-Time Product Sync from the Plans tab until it ran
+		// out, up to six minutes later.
+		if ( function_exists( 'erp7sync_forget_plan_answers' ) ) {
+			erp7sync_forget_plan_answers();
+		}
 		// How the store pays and what it has paid change with a checkout too, a
 		// move from card to PayPal most of all; kept, they showed the old card.
 		delete_transient( 'erp7sync_payment_method' );

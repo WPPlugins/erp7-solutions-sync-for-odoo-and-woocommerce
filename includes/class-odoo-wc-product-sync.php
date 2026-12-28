@@ -106,13 +106,79 @@ class ERP7Sync_Product_Sync {
 	}
 
 	/**
-	 * Action callback wrapper for sync_product (void return for action hooks).
+	 * Products saved on the edit screen, waiting for the end of the request.
+	 *
+	 * @var int[]
+	 */
+	private static $export_after_request = array();
+
+	/**
+	 * Export a product that has just been saved.
+	 *
+	 * On the product edit screen WooCommerce saves a product more than once for
+	 * one press of a button: the product data and then the gallery for Update,
+	 * the product before its sizes and again after them for the sizes. Exported
+	 * on each save, one Update went to Odoo twice, and the first time with the
+	 * gallery or the size prices from before the edit. There the product is
+	 * exported once, at the end of the request, when it is whole.
+	 *
+	 * Everywhere else it is exported at once, as before. A CSV import saves many
+	 * products in one request and stops by the time they have taken; left for
+	 * the end, all of them would be sent after it had stopped counting.
 	 *
 	 * @param int $product_id Product ID.
 	 * @return void
 	 */
 	public function sync_product_action( $product_id ) {
-		$this->sync_product( $product_id );
+		$product_id = absint( $product_id );
+		if ( isset( self::$export_after_request[ $product_id ] ) ) {
+			return;
+		}
+		if ( ! $product_id || ! ( doing_action( 'woocommerce_process_product_meta' )
+			|| doing_action( 'wp_ajax_woocommerce_save_variations' )
+			|| doing_action( 'wp_ajax_woocommerce_bulk_edit_variations' ) ) ) {
+			$this->sync_product( $product_id );
+			return;
+		}
+		// Asked now, not at the end: by then the sync that saved the product
+		// with Odoo's own data is over and would no longer say so.
+		if ( $this->export_held_by_import() ) {
+			return;
+		}
+		if ( empty( self::$export_after_request ) ) {
+			// After 10, where WooCommerce saves a product whose sizes were saved.
+			add_action( 'shutdown', array( $this, 'export_saved_products' ), 20 );
+		}
+		self::$export_after_request[ $product_id ] = $product_id;
+	}
+
+	/**
+	 * Export the products saved on the edit screen, now that they are whole.
+	 *
+	 * @return void
+	 */
+	public function export_saved_products() {
+		$product_ids                = self::$export_after_request;
+		self::$export_after_request = array();
+		remove_action( 'shutdown', array( $this, 'export_saved_products' ), 20 );
+		foreach ( $product_ids as $product_id ) {
+			$this->sync_product( $product_id );
+		}
+	}
+
+	/**
+	 * Whether products are being saved with what an import or a sync brought.
+	 *
+	 * @return bool
+	 */
+	private function export_held_by_import() {
+		return self::$importing ||
+			( function_exists( 'erp7sync_product_export_suppressed' ) && erp7sync_product_export_suppressed() ) ||
+			get_option( 'erp7sync_product_import_running', false ) ||
+			get_transient( 'erp7sync_import_in_progress' ) ||
+			// An order import creates products for lines it cannot match; those
+			// are Odoo's own and must not go back while it runs.
+			( function_exists( 'erp7sync_importing_orders' ) && erp7sync_importing_orders() > 0 );
 	}
 
 	/**
@@ -161,13 +227,7 @@ class ERP7Sync_Product_Sync {
 		// costs nothing and removes both.
 		// Also while an inventory or price sync is saving products: exporting then
 		// sends Odoo's own figures back to it. See erp7sync_inbound_product_write_depth().
-		if ( self::$importing ||
-			( function_exists( 'erp7sync_product_export_suppressed' ) && erp7sync_product_export_suppressed() ) ||
-			get_option( 'erp7sync_product_import_running', false ) ||
-			get_transient( 'erp7sync_import_in_progress' ) ||
-			// An order import creates products for lines it cannot match; those
-			// are Odoo's own and must not go back while it runs.
-			( function_exists( 'erp7sync_importing_orders' ) && erp7sync_importing_orders() > 0 ) ) {
+		if ( $this->export_held_by_import() ) {
 			$this->logger->debug( "Skipping product export for {$product_id} because import is running", 'product' );
 			return true;
 		}
@@ -916,6 +976,19 @@ class ERP7Sync_Product_Sync {
 						&& erp7sync_product_update_field_on( 'sku' )
 						&& '' === (string) get_post_meta( $existing_product_id, '_sku', true );
 					if ( '' !== $erp7sync_last_print && $erp7sync_last_print === $erp7sync_incoming_print && ! $erp7sync_sku_missing ) {
+						// "Hide Products Priced 0" still applies. The fingerprint
+						// leaves the price out on a store that does not sync
+						// prices, and a product imported at 0 before the switch
+						// was on has nothing new to import: skipped here, either
+						// would stay on sale. Saved only when the visibility
+						// changed.
+						if ( ! $is_variable && function_exists( 'erp7sync_zero_price_visibility' ) ) {
+							$erp7sync_zero_product = wc_get_product( $existing_product_id );
+							$erp7sync_zero_odoo_price = erp7sync_odoo_price_is_shop_price() ? ( $odoo_product_data['list_price'] ?? null ) : null;
+							if ( $erp7sync_zero_product && '' !== erp7sync_zero_price_visibility( $erp7sync_zero_product, $erp7sync_zero_odoo_price, 'product-import' ) ) {
+								$erp7sync_zero_product->save();
+							}
+						}
 						// Same reasoning as the update-disabled branch above: the
 						// match is worth keeping even when the product itself
 						// needs no write.
@@ -1114,6 +1187,13 @@ class ERP7Sync_Product_Sync {
 			$is_active = isset( $odoo_product_data['active'] ) ? (bool) $odoo_product_data['active'] : true;
 			$erp7sync_status = $is_active ? 'publish' : 'draft';
 
+			// Held by an earlier import and still waiting for its price. The rule
+			// below was asked about new products only, so the next import that had
+			// anything to write published these without one. A price of 0 does not
+			// end the wait, as in erp7sync_publish_held_draft().
+			$erp7sync_still_held = $existing_product_id && 'draft' === $product->get_status()
+				&& 'yes' === (string) $product->get_meta( '_erp7sync_awaiting_price' );
+
 			// A new product with no price is not published yet.
 			//
 			// Price belongs to the inventory and price sync, which runs on its
@@ -1123,8 +1203,8 @@ class ERP7Sync_Product_Sync {
 			// is a day of shop a customer can neither buy from nor judge.
 			//
 			// Held as a draft instead, and published by the price sync as soon
-			// as it has a price. Only ever on creation: a product the shop has
-			// already published is never unpublished by an import.
+			// as it has a price. Only on creation, or while it is still held: a
+			// product the shop has published is never unpublished by an import.
 			//
 			// And only when something will actually publish it later. The price
 			// sync is what does that, and "Update prices" is off by default —
@@ -1136,15 +1216,17 @@ class ERP7Sync_Product_Sync {
 			// Asked of the same helper the cron schedules by: "Update prices"
 			// alone is not enough, the inventory sync switch must be on too.
 			$erp7sync_price_sync_will_run = erp7sync_price_sync_will_run();
-			if ( ! $existing_product_id && ! $is_variable && 'publish' === $erp7sync_status
+			if ( ( ! $existing_product_id || $erp7sync_still_held ) && ! $is_variable && 'publish' === $erp7sync_status
 				&& $erp7sync_price_sync_will_run ) {
 				$erp7sync_price_now = $product->get_price( 'edit' );
-				if ( '' === $erp7sync_price_now || null === $erp7sync_price_now ) {
+				if ( '' === $erp7sync_price_now || null === $erp7sync_price_now || ( $erp7sync_still_held && (float) $erp7sync_price_now <= 0 ) ) {
 					$erp7sync_status = 'draft';
 					$product->update_meta_data( '_erp7sync_awaiting_price', 'yes' );
 					$this->logger->info(
 						sprintf(
-							erp7sync_log_text( 'Product "%1$s" (Odoo %2$d) created as a draft: it has no price yet. The inventory and price sync publishes it once Odoo gives it one.' ),
+							$erp7sync_still_held
+								? erp7sync_log_text( 'Product "%1$s" (Odoo %2$d) stays a draft: it still has no price. The inventory and price sync publishes it once Odoo gives it one.' )
+								: erp7sync_log_text( 'Product "%1$s" (Odoo %2$d) created as a draft: it has no price yet. The inventory and price sync publishes it once Odoo gives it one.' ),
 							isset( $odoo_product_data['name'] ) ? $odoo_product_data['name'] : '',
 							(int) $odoo_id
 						),
@@ -1163,6 +1245,17 @@ class ERP7Sync_Product_Sync {
 
 			if ( ! $product_id ) {
 				return new WP_Error( 'save_failed', __( 'Failed to save product', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+			}
+
+			// "Hide Products Priced 0". The import never writes the price, but
+			// it has Odoo's, and a product Odoo has at 0 is hidden from the shop
+			// now rather than left on sale until the price sync runs. After the
+			// save, so a new product's log line has its id; saved again only
+			// when the visibility changed. Odoo's price counts only where it is
+			// the shop's price; otherwise the WooCommerce price alone decides.
+			if ( ! $is_variable && function_exists( 'erp7sync_zero_price_visibility' )
+				&& '' !== erp7sync_zero_price_visibility( $product, erp7sync_odoo_price_is_shop_price() ? ( $odoo_product_data['list_price'] ?? null ) : null, 'product-import' ) ) {
+				$product->save();
 			}
 
 			// Recorded here rather than inferred later: this is the only place
@@ -1452,6 +1545,7 @@ class ERP7Sync_Product_Sync {
 		}
 
 		set_post_thumbnail( $product_id, $attach_id );
+		update_post_meta( $product_id, '_erp7sync_exported_image_id', (int) $attach_id );
 		if ( function_exists( 'erp7sync_delete_replaced_product_image' ) ) {
 			erp7sync_delete_replaced_product_image( $product_id, $erp7sync_prev_image, (int) $attach_id );
 		}

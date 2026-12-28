@@ -308,6 +308,21 @@
     border-left-color: #6b5cff;
 }
 
+/* The line under a locked add-on switch that says to purchase it. Named with
+   the table cell so it wins over the grey the settings screens give every
+   description. */
+.wc-odoo-settings .form-table tr > td > p.erp7sync-addon-offer {
+    max-width: 640px;
+    margin: 10px 0;
+    padding: 10px 12px;
+    background: #fcf9e8;
+    border-left: 4px solid #dba617;
+    border-radius: 3px;
+    color: #1d2327;
+    font-size: 13px;
+    font-weight: 600;
+}
+
 .erp7sync-note-label {
     display: block;
     margin-bottom: 5px;

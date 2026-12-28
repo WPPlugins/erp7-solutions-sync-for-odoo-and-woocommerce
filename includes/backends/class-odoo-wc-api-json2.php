@@ -1352,6 +1352,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return new WP_Error( 'no_orders', __( 'No orders could be prepared for export', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
 		}
 
+		$payloads = $this->drop_missing_mapped_ids_from_payloads( $payloads );
+
 		$this->logger->info( sprintf( erp7sync_log_text( 'Preparing %d orders to send to Odoo…' ), count( $payloads ) ), 'order' );
 		return $this->middleware_request( 'POST', '/orders/sync/bulk', array( 'orders' => $payloads ), 1 );
 	}
@@ -1379,8 +1381,204 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$order_data = $this->sanitize_order_datetime_fields( $order_data );
 		// Legacy connector merges version into JSON body for /orders/sync.
 		$order_data['odoo_server_version'] = $this->get_odoo_server_version_formatted();
+		$order_data = $this->drop_missing_mapped_ids_from_payloads( array( $order_data ) )[0];
 
 		return $this->middleware_request( 'POST', '/orders/sync', $order_data, 1 );
+	}
+
+	/**
+	 * The mapped fields of order payloads, less the ids Odoo does not have.
+	 *
+	 * @param array[] $payloads Order payloads as prepare_order_data() builds them.
+	 * @return array[] The same payloads, in the same order.
+	 */
+	private function drop_missing_mapped_ids_from_payloads( array $payloads ) {
+		$sets = array();
+		foreach ( $payloads as $i => $payload ) {
+			if ( ! empty( $payload['custom_fields'] ) && is_array( $payload['custom_fields'] ) ) {
+				$sets[ (int) ( $payload['woo_id'] ?? 0 ) . '#' . $i ] = $payload['custom_fields'];
+			}
+		}
+		if ( empty( $sets ) ) {
+			return $payloads;
+		}
+		foreach ( $this->drop_missing_mapped_ids( 'sale.order', $sets ) as $key => $fields ) {
+			$i = (int) substr( (string) $key, strpos( (string) $key, '#' ) + 1 );
+			if ( empty( $fields ) ) {
+				unset( $payloads[ $i ]['custom_fields'] );
+			} else {
+				$payloads[ $i ]['custom_fields'] = $fields;
+			}
+		}
+		return $payloads;
+	}
+
+	/**
+	 * Mapped fields less the record ids that do not exist in Odoo.
+	 *
+	 * A mapping can send a fixed id, such as the salesperson's user id, and the
+	 * id can be wrong: a user that was deleted, or one typed from another
+	 * database. Odoo then refuses the whole order, with a message about a
+	 * record being deleted that says nothing about the mapping, and the order
+	 * never reaches Odoo. Leaving the field out lets Odoo fill in its own value
+	 * and the order goes through; the log names the field and the id.
+	 *
+	 * Odoo is asked once per model the ids belong to, for every set at once, so
+	 * a batch of orders costs one read and not one per order. Archived records
+	 * count as existing: Odoo accepts them. Whatever cannot be checked, because
+	 * Odoo did not answer or the field types are unknown, is sent as before.
+	 *
+	 * @param string $model Odoo model the fields belong to, e.g. sale.order.
+	 * @param array  $sets  Field => value arrays, keyed by what the log calls them (an order id).
+	 * @return array The same sets, with the same keys.
+	 */
+	public function drop_missing_mapped_ids( $model, array $sets ) {
+		$wanted = array();
+		foreach ( $sets as $fields ) {
+			foreach ( (array) $fields as $field => $value ) {
+				if ( ( is_int( $value ) || ( is_string( $value ) && ctype_digit( $value ) ) ) && (int) $value > 0 ) {
+					$wanted[ (string) $field ] = true;
+				}
+			}
+		}
+		if ( empty( $wanted ) ) {
+			return $sets;
+		}
+
+		$relations = array_intersect_key( $this->many2one_relations( $model ), $wanted );
+		if ( empty( $relations ) ) {
+			return $sets;
+		}
+
+		$ids = array();
+		foreach ( $sets as $fields ) {
+			foreach ( $relations as $field => $relation ) {
+				if ( isset( $fields[ $field ] ) && isset( $wanted[ $field ] ) && is_scalar( $fields[ $field ] ) && ctype_digit( (string) $fields[ $field ] ) ) {
+					$ids[ $relation ][ (int) $fields[ $field ] ] = true;
+				}
+			}
+		}
+
+		$missing = array();
+		foreach ( $ids as $relation => $asked ) {
+			$asked = array_keys( $asked );
+			sort( $asked );
+			// Naming "active" in the domain is what makes Odoo count archived
+			// records too: the connector passes no context but the language.
+			// A model with no such field refuses that domain, so it is asked
+			// whether it has one; not knowing, nothing is checked.
+			$relation_fields = $this->model_fields( $relation );
+			if ( null === $relation_fields ) {
+				continue;
+			}
+			$domain = array( array( 'id', 'in', $asked ) );
+			if ( isset( $relation_fields['active'] ) ) {
+				$domain[] = array( 'active', 'in', array( true, false ) );
+			}
+			$found = $this->id_list( $this->call_method( $relation, 'search', array( $domain ) ) );
+			// No clear answer: nothing is left out on a guess.
+			if ( null === $found ) {
+				continue;
+			}
+			$missing[ $relation ] = array_flip( array_diff( $asked, $found ) );
+		}
+
+		foreach ( $sets as $label => $fields ) {
+			foreach ( $relations as $field => $relation ) {
+				if ( ! isset( $fields[ $field ], $missing[ $relation ] ) || ! is_scalar( $fields[ $field ] ) ) {
+					continue;
+				}
+				$id = (int) $fields[ $field ];
+				if ( isset( $missing[ $relation ][ $id ] ) ) {
+					unset( $sets[ $label ][ $field ] );
+					$this->logger->warning(
+						sprintf(
+							/* translators: 1: WooCommerce order id, 2: Odoo field, 3: record id, 4: Odoo model */
+							erp7sync_log_text( 'Order %1$s: the Field Mapping sends %2$s = %3$d, but Odoo has no %4$s with that id, so it is left out and Odoo fills in its own. Correct the id in the mapping rule.' ),
+							strtok( (string) $label, '#' ),
+							$field,
+							$id,
+							$relation
+						),
+						'order'
+					);
+				}
+			}
+		}
+		return $sets;
+	}
+
+	/**
+	 * A search's answer as a list of ids, or null when it is not one.
+	 *
+	 * An error can come back as something other than a WP_Error, and read as
+	 * "none of these exist" it would leave out ids that do.
+	 *
+	 * @param mixed $answer What call_method() returned.
+	 * @return int[]|null
+	 */
+	private function id_list( $answer ) {
+		if ( ! is_array( $answer ) || array_values( $answer ) !== $answer ) {
+			return null;
+		}
+		foreach ( $answer as $id ) {
+			if ( ! is_int( $id ) && ! ( is_string( $id ) && ctype_digit( $id ) ) ) {
+				return null;
+			}
+		}
+		return array_map( 'intval', $answer );
+	}
+
+	/**
+	 * Many2one fields of a model and the model each points to.
+	 *
+	 * @param string $model Odoo model.
+	 * @return array<string,string> Field => related model; empty when unknown.
+	 */
+	private function many2one_relations( $model ) {
+		$relations = array();
+		foreach ( (array) $this->model_fields( $model ) as $field => $meta ) {
+			if ( 'many2one' === ( $meta['type'] ?? '' ) && ! empty( $meta['relation'] ) ) {
+				$relations[ (string) $field ] = (string) $meta['relation'];
+			}
+		}
+		return $relations;
+	}
+
+	/**
+	 * A model's fields with their type, and for a many2one its model.
+	 *
+	 * Read once with fields_get and kept for a day, against the connection it
+	 * was read from, like the field picker's list. That list is not reused:
+	 * it keeps only the fields offered for mapping, and a mapping made before
+	 * it existed may name any field.
+	 *
+	 * @param string $model Odoo model.
+	 * @return array<string,array>|null Field => array( type, relation ); null when Odoo could not say.
+	 */
+	private function model_fields( $model ) {
+		$cache_key   = 'erp7sync_model_fields_' . md5( (string) $model );
+		$fingerprint = function_exists( 'erp7sync_odoo_connection_fingerprint' ) ? erp7sync_odoo_connection_fingerprint() : '';
+		$cached      = get_transient( $cache_key );
+		if ( is_array( $cached ) && ( $cached['fingerprint'] ?? null ) === $fingerprint && isset( $cached['fields'] ) && is_array( $cached['fields'] ) ) {
+			return $cached['fields'];
+		}
+
+		$result = $this->call_method( $model, 'fields_get', array( array(), array( 'attributes' => array( 'type', 'relation' ) ) ) );
+		if ( is_wp_error( $result ) || ! is_array( $result ) || empty( $result ) || array_values( $result ) === $result ) {
+			return null;
+		}
+		$fields = array();
+		foreach ( $result as $field => $meta ) {
+			if ( is_array( $meta ) && isset( $meta['type'] ) ) {
+				$fields[ (string) $field ] = array_filter( array( 'type' => (string) $meta['type'], 'relation' => (string) ( $meta['relation'] ?? '' ) ), 'strlen' );
+			}
+		}
+		if ( empty( $fields ) ) {
+			return null;
+		}
+		set_transient( $cache_key, array( 'fingerprint' => $fingerprint, 'fields' => $fields ), DAY_IN_SECONDS );
+		return $fields;
 	}
 
 	/**
@@ -3306,6 +3504,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// from the order and a mapped field silently replacing one of them would
 		// corrupt the sale rather than annotate it.
 		$erp7sync_custom = erp7sync_order_mapped_fields( $order, array_keys( $order_vals ) );
+		if ( ! empty( $erp7sync_custom ) ) {
+			$erp7sync_custom = $this->drop_missing_mapped_ids( 'sale.order', array( $order_id => $erp7sync_custom ) )[ $order_id ];
+		}
 		if ( ! empty( $erp7sync_custom ) ) {
 			$order_vals = array_merge( $order_vals, $erp7sync_custom );
 			$this->logger->info(
@@ -7081,6 +7282,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	/** @var array<int,string> Template ID => Odoo attachment checksum of the original image. */
 	protected $erp7sync_odoo_image_checksums = array();
 
+	/** @var array<int,array> Template ID => its extra images in Odoo, main image left out, read for a whole batch. */
+	protected $erp7sync_gallery_listing = array();
+
 	/**
 	 * Variants fetched ahead of a bulk import, keyed by product.product id.
 	 *
@@ -8916,7 +9120,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		if ( is_wp_error( $template_result ) ) {
-			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to read product template: %s' ), $template_result->get_error_message() ), 'api' );
+			// The id goes in this line: the one above that names the product is
+			// an info line, and the log keeps those only at the debug level.
+			$this->logger->error( sprintf( erp7sync_log_text( 'Failed to read product template %1$d: %2$s' ), $template_id, $template_result->get_error_message() ), 'api' );
 			return $template_result;
 		}
 
@@ -10252,6 +10458,19 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	// -----------------------------------------------------------------------
 
 	/**
+	 * The price part of a variant's log line: the price written, or that none was.
+	 *
+	 * @param bool  $written Whether lst_price is in the write.
+	 * @param float $price   The price written.
+	 * @return string
+	 */
+	private function variant_price_log_text( $written, $price ) {
+		return $written
+			? sprintf( 'lst_price %.2f', (float) $price )
+			: 'price left as it is in Odoo';
+	}
+
+	/**
 	 * Add a variant's mapped custom fields to its product.product write.
 	 *
 	 * The template gets its mapped fields where $vals is built; variants are
@@ -10974,7 +11193,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		// Price and stock are not asked for: the product import does not write
 		// them, the inventory sync owns them, and a field nobody reads is payload
-		// on every template and every variant of every batch. A connector that
+		// on every template and every variant of every batch. The one use the
+		// import has for a price, "Hide Products Priced 0", asks for the product's
+		// own price below, with the other extra fields. A connector that
 		// predates this flag ignores it and returns the fields anyway, which is
 		// harmless — they are simply unused.
 		$body = array(
@@ -11027,6 +11248,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		if ( '' !== $erp7sync_ready_field && ! in_array( $erp7sync_ready_field, $extra_template, true ) ) {
 			$extra_template[] = $erp7sync_ready_field;
 		}
+		// The product's price, only to decide whether "Hide Products Priced 0"
+		// hides it: without it, a product set to 0 in Odoo stayed on sale until
+		// the price sync ran. Asked for only where Odoo's price is the shop's
+		// price, and not for the sizes, because only simple products are hidden.
+		// The import still never writes it.
+		if ( 'yes' === erp7sync_get_setting( 'product_import_hide_zero_price', 'no' )
+			&& function_exists( 'erp7sync_odoo_price_is_shop_price' ) && erp7sync_odoo_price_is_shop_price()
+			&& ! in_array( 'list_price', $extra_template, true ) ) {
+			$extra_template[] = 'list_price';
+		}
 		if ( ! empty( $extra_template ) || ! empty( $extra_variant ) ) {
 			$body['extra_fields'] = array(
 				'template' => $extra_template,
@@ -11075,10 +11306,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 
 	/**
-	 * Export the WooCommerce featured image to the Odoo template as image_1920,
-	 * as a SEPARATE write call after the template create/update.
+	 * The featured image an export has to send, or null when there is nothing to send.
 	 *
-	 * Settings (Products tab):
+	 * Settings (Products → Media):
 	 * - product_export_images ('yes' default): master toggle for image export.
 	 * - product_export_images_update ('yes' default): also refresh the image on
 	 *   re-exports; when 'no', the image is only set for newly created templates.
@@ -11089,35 +11319,65 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * @param WC_Product $product              WooCommerce product.
 	 * @param int        $template_id          Odoo product.template ID.
 	 * @param bool       $template_was_created Whether the template was just created.
-	 * @return true|WP_Error True when written or skipped; WP_Error when a write was needed and failed.
+	 * @return array|null|WP_Error array( 'attachment' => int, 'data' => string ), null, or WP_Error when it cannot be read.
 	 */
-	protected function maybe_export_product_image( $product, $template_id, $template_was_created ) {
+	protected function featured_image_to_export( $product, $template_id, $template_was_created ) {
 		if ( ! $product || ! $template_id ) {
-			return true;
+			return null;
 		}
+
 		$unified_settings = get_option( 'erp7sync_integration_settings', array() );
 		if ( ( $unified_settings['product_export_images'] ?? 'yes' ) !== 'yes' ) {
-			return true;
+			return null;
 		}
 		$update_on_reexport = ( $unified_settings['product_export_images_update'] ?? 'yes' ) === 'yes';
 		if ( ! $template_was_created && ! $update_on_reexport ) {
-			return true;
+			return null;
 		}
 
 		$attachment_id = (int) $product->get_image_id();
 		if ( $attachment_id <= 0 ) {
-			return true; // No featured image.
+			return null; // No featured image.
 		}
 
 		// Skip when this exact attachment was already exported (unless the
 		// template is brand new — a fresh template always needs its image).
-		$exported_meta_key = '_erp7sync_exported_image_id';
-		if ( ! $template_was_created && (int) get_post_meta( $product->get_id(), $exported_meta_key, true ) === $attachment_id ) {
-			return true;
+		if ( ! $template_was_created && (int) get_post_meta( $product->get_id(), '_erp7sync_exported_image_id', true ) === $attachment_id ) {
+			return null;
 		}
 
+		$data = $this->read_image_for_export( $attachment_id );
+		if ( null === $data ) {
+			$this->logger->warning( sprintf( erp7sync_log_text( '[Image] Could not read featured image (attachment %d) for product %d; skipping image export.' ), $attachment_id, $product->get_id() ), 'api' );
+			return new WP_Error(
+				'image_unreadable',
+				sprintf( 'Could not read featured image (attachment %d) for product %d', $attachment_id, $product->get_id() )
+			);
+		}
+		if ( is_int( $data ) ) {
+			$this->logger->warning(
+				sprintf( erp7sync_log_text( '[Image] Featured image (attachment %d) for product %d is still too large after resize (%d bytes); skipping.' ), $attachment_id, $product->get_id(), $data ),
+				'api'
+			);
+			return null;
+		}
+
+		return array(
+			'attachment' => $attachment_id,
+			'data'       => $data,
+		);
+	}
+
+	/**
+	 * An attachment's bytes as an export sends them, shrunk when they are large.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 * @return string|int|null The bytes, their size when still too large to send, or null when unreadable.
+	 */
+	protected function read_image_for_export( $attachment_id ) {
 		$file = get_attached_file( $attachment_id );
 		$data = ( $file && file_exists( $file ) ) ? file_get_contents( $file ) : false; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local attachment file.
+
 		if ( false === $data || '' === $data ) {
 			$image_url = wp_get_attachment_image_url( $attachment_id, 'full' );
 			if ( $image_url ) {
@@ -11128,33 +11388,551 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 		}
 		if ( empty( $data ) ) {
-			$this->logger->warning( sprintf( erp7sync_log_text( '[Image] Could not read featured image (attachment %d) for product %d; skipping image export.' ), $attachment_id, $product->get_id() ), 'api' );
-			return new WP_Error(
-				'image_unreadable',
-				sprintf( 'Could not read featured image (attachment %d) for product %d', $attachment_id, $product->get_id() )
-			);
+			return null;
 		}
 
 		$data = $this->maybe_shrink_image_payload( $data );
 		$max  = max( 1024, (int) apply_filters( 'erp7sync_product_export_image_max_bytes', 4 * 1024 * 1024 ) );
-		if ( strlen( $data ) > $max ) {
-			$this->logger->warning(
-				sprintf( erp7sync_log_text( '[Image] Featured image (attachment %d) for product %d is still too large after resize (%d bytes); skipping.' ), $attachment_id, $product->get_id(), strlen( $data ) ),
-				'api'
-			);
+
+		return strlen( $data ) > $max ? strlen( $data ) : $data;
+	}
+
+	/**
+	 * Export the WooCommerce featured image to the Odoo template as image_1920,
+	 * as a SEPARATE write call after the template create/update.
+	 *
+	 * See featured_image_to_export() for when there is something to send.
+	 *
+	 * @param WC_Product $product              WooCommerce product.
+	 * @param int        $template_id          Odoo product.template ID.
+	 * @param bool       $template_was_created Whether the template was just created.
+	 * @return true|WP_Error True when written or skipped; WP_Error when a write was needed and failed.
+	 */
+	protected function maybe_export_product_image( $product, $template_id, $template_was_created ) {
+		$featured = $this->featured_image_to_export( $product, $template_id, $template_was_created );
+		if ( null === $featured || is_wp_error( $featured ) ) {
+			return null === $featured ? true : $featured;
+		}
+
+		return $this->write_product_images( $product, $template_id, $featured, array() );
+	}
+
+	/**
+	 * Send images to a template in one write: the main image, gallery changes, or both.
+	 *
+	 * @param WC_Product $product     WooCommerce product.
+	 * @param int        $template_id Odoo product.template ID.
+	 * @param array|null $featured    From featured_image_to_export(). On Odoo 20 with a gallery change it
+	 *                                says where it goes: 'row', the product.image to update, or
+	 *                                'sequence', to add it as a new first image.
+	 * @param array      $commands    Odoo x2many commands for product_template_image_ids.
+	 * @return true|WP_Error
+	 */
+	protected function write_product_images( $product, $template_id, $featured, array $commands ) {
+		$vals = array();
+		if ( $featured ) {
+			$image = base64_encode( $featured['data'] ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Odoo expects base64 image payloads.
+			if ( isset( $featured['row'] ) ) {
+				array_unshift( $commands, array( 1, (int) $featured['row'], array( 'image_1920' => $image ) ) );
+			} elseif ( isset( $featured['sequence'] ) ) {
+				array_unshift(
+					$commands,
+					array(
+						0,
+						0,
+						array(
+							'name'       => $this->gallery_image_name( $featured['attachment'], $product ),
+							'sequence'   => (int) $featured['sequence'],
+							'image_1920' => $image,
+						),
+					)
+				);
+			} else {
+				$vals['image_1920'] = $image;
+			}
+		}
+		if ( $commands ) {
+			$vals['product_template_image_ids'] = $commands;
+		}
+		if ( ! $vals ) {
 			return true;
 		}
 
-		$write = $this->update_record( 'product.template', $template_id, array( 'image_1920' => base64_encode( $data ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Odoo expects base64 image payloads.
+		// Sent once: a (0, 0, vals) command adds an image, and sending it again
+		// after a lost answer would add it twice.
+		$write = $commands
+			? $this->write_record_once( 'product.template', $template_id, $vals )
+			: $this->update_record( 'product.template', $template_id, $vals );
 		if ( is_wp_error( $write ) ) {
 			$this->logger->warning( sprintf( erp7sync_log_text( '[Image] Failed to set image on template %d: %s' ), $template_id, $write->get_error_message() ), 'api' );
 			return $write;
 		}
-		update_post_meta( $product->get_id(), $exported_meta_key, $attachment_id );
-		$this->logger->info( sprintf( erp7sync_log_text( '[Image] Exported featured image (attachment %d) to template %d.' ), $attachment_id, $template_id ), 'api' );
+
+		if ( $featured ) {
+			update_post_meta( $product->get_id(), '_erp7sync_exported_image_id', $featured['attachment'] );
+			$this->remember_exported_main_image( $product->get_id(), $template_id, $featured['data'] );
+			$this->logger->info( sprintf( erp7sync_log_text( '[Image] Exported featured image (attachment %d) to template %d.' ), $featured['attachment'], $template_id ), 'api' );
+		}
 		return true;
 	}
 
+	/**
+	 * Record that Odoo's main image is the one this store just sent.
+	 *
+	 * In the terms the import compares by. Without it the next import took the
+	 * picture for a new one, downloaded it and put the copy in the shop's own
+	 * image's place, and the next export then sent that copy back.
+	 *
+	 * @param int    $product_id  WooCommerce product ID.
+	 * @param int    $template_id Odoo product.template ID.
+	 * @param string $data        The image as sent.
+	 * @return void
+	 */
+	private function remember_exported_main_image( $product_id, $template_id, $data ) {
+		$checksum = sha1( $data );
+
+		// Odoo shrinks a picture over 1920 pixels and keeps the result, so its
+		// checksum has to be read back. Only where an import would compare it.
+		$size = getimagesizefromstring( $data );
+		if ( ( ! $size || max( $size[0], $size[1] ) > 1920 )
+			&& erp7sync_deferred_image_import_enabled()
+			&& 'yes' === erp7sync_get_setting( 'product_import_update', 'no' )
+			&& erp7sync_product_update_field_on( 'images' ) ) {
+			$kept = $this->fetch_image_checksums( array( $template_id ) );
+			if ( ! empty( $kept[ $template_id ] ) ) {
+				$checksum = $kept[ $template_id ];
+			}
+		}
+
+		update_post_meta( $product_id, '_erp7sync_image_checksum', $checksum );
+		update_post_meta( $product_id, '_erp7sync_image_size', erp7sync_product_import_image_field() );
+		update_post_meta( $product_id, '_odoo_image_hash', md5( base64_encode( $data ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Compared with Odoo's base64 image data.
+	}
+
+	/**
+	 * Send the WooCommerce product gallery to Odoo's extra product images.
+	 *
+	 * Built to cost the API as little as possible:
+	 * - A gallery that has not changed since it was sent is recognised from a
+	 *   fingerprint kept on the product: no call at all.
+	 * - A new product's featured image and gallery go in one write, then one small
+	 *   read learns the ids Odoo gave them.
+	 * - A gallery that changed adds one small read before the write. Only images
+	 *   that are new or were edited are uploaded; removing or reordering sends none.
+	 *
+	 * Images someone added in Odoo are never removed. On Odoo 20 the first extra
+	 * image is the product's main image, so the gallery always goes after it.
+	 *
+	 * @param WC_Product $product              WooCommerce product.
+	 * @param int        $template_id          Odoo product.template ID.
+	 * @param bool       $template_was_created Whether the template was just created.
+	 * @return bool|WP_Error True when it wrote, the featured image included if that was due;
+	 *                       false when there was nothing to do; WP_Error to try again later.
+	 */
+	protected function maybe_export_product_gallery( $product, $template_id, $template_was_created ) {
+		if ( ! $product || ! $template_id || ! erp7sync_gallery_export_enabled() ) {
+			return false;
+		}
+		if ( ! $template_was_created && 'yes' !== erp7sync_get_setting( 'product_export_images_update', 'yes' ) ) {
+			return false;
+		}
+		// Without a featured image there is no main image to put the gallery
+		// after, and Odoo 20 would make the first gallery picture the main one.
+		$featured_id = (int) $product->get_image_id();
+		if ( $featured_id <= 0 ) {
+			return false;
+		}
+
+		$product_id = $product->get_id();
+		$files      = $this->gallery_files_to_export( $product, $featured_id );
+		$signature  = md5( (string) wp_json_encode( array( (int) $template_id, $files ) ) );
+		if ( hash_equals( $signature, (string) get_post_meta( $product_id, '_erp7sync_exported_gallery', true ) ) ) {
+			return false;
+		}
+
+		$map = get_post_meta( $product_id, '_erp7sync_gallery_map', true );
+		$map = is_array( $map ) ? $map : array();
+		if ( ! $files && ! array_filter( array_column( $map, 'exported' ) ) ) {
+			update_post_meta( $product_id, '_erp7sync_exported_gallery', $signature );
+			return false;
+		}
+
+		$fields = $this->detect_ecommerce_fields();
+		if ( is_wp_error( $fields ) ) {
+			return $fields;
+		}
+		if ( '' === $fields['gallery'] ) {
+			// Not recorded as sent: the gallery goes once the module is installed.
+			if ( ! get_transient( 'erp7sync_gallery_export_no_module' ) ) {
+				set_transient( 'erp7sync_gallery_export_no_module', 1, 12 * HOUR_IN_SECONDS );
+				$this->logger->warning( erp7sync_log_text( 'Product galleries are not sent: this Odoo has no extra product images. They need the eCommerce (Website Sale) module.' ), 'product' );
+			}
+			return false;
+		}
+
+		$pending = get_post_meta( $product_id, '_erp7sync_exported_gallery_pending', true );
+		$pending = is_array( $pending ) ? $pending : array();
+
+		// A template created a moment ago holds nothing yet, unless an earlier
+		// attempt was cut off before its answer arrived.
+		$rows = array();
+		if ( ! $template_was_created || $pending ) {
+			$rows = $this->read_gallery_rows( $template_id );
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
+		}
+
+		$leads = $this->main_image_leads_gallery();
+		$main  = $leads && $rows ? (int) array_key_first( $rows ) : 0;
+		$map   = $this->claim_exported_gallery_rows( array_intersect_key( $map, $rows ), $rows, $pending, $main );
+		if ( $pending ) {
+			// Kept before anything else is sent: the note below is about to be
+			// written over, and these images must not be added a second time.
+			update_post_meta( $product_id, '_erp7sync_gallery_map', $map );
+		}
+
+		// Someone deleted the main image in Odoo 20, so one of the pictures we sent
+		// moved up in its place. Setting image_1920 would overwrite that picture:
+		// the featured image goes in as a new first row instead.
+		$main_lost  = $main && ! empty( $map[ $main ]['exported'] );
+		$needs_main = $leads && ( ! $rows || $main_lost );
+		$featured   = $this->featured_image_to_export( $product, $template_id, $template_was_created || $needs_main );
+		if ( is_wp_error( $featured ) ) {
+			return $featured;
+		}
+		if ( $needs_main && ! $featured ) {
+			return false;
+		}
+		if ( $main_lost ) {
+			$featured['sequence'] = $rows[ $main ]['sequence'] - 1;
+		} elseif ( $main && $featured ) {
+			// Odoo 20 given image_1920 together with gallery changes adds a second
+			// main image and leaves the old one behind as an extra picture. The row
+			// that holds it is updated instead.
+			$featured['row'] = $main;
+		}
+
+		// Which of the gallery images Odoo already has.
+		$row_of = array();
+		foreach ( $map as $odoo_id => $entry ) {
+			$attachment = absint( $entry['attachment'] ?? 0 );
+			if ( ! $attachment || ! isset( $files[ $attachment ] ) ) {
+				continue;
+			}
+			if ( (int) $odoo_id === $main && ! $main_lost ) {
+				// A copy of the main image an earlier version imported into the gallery.
+				unset( $files[ $attachment ] );
+			} elseif ( ! isset( $row_of[ $attachment ] ) ) {
+				$row_of[ $attachment ] = (int) $odoo_id;
+			}
+		}
+		$this->adopt_matching_gallery_rows( $map, $row_of, $files, $rows, $main );
+
+		$commands = array();
+		foreach ( $map as $odoo_id => $entry ) {
+			if ( ! empty( $entry['exported'] ) && ! isset( $files[ absint( $entry['attachment'] ) ] ) ) {
+				$commands[] = array( 2, (int) $odoo_id, 0 );
+				unset( $map[ $odoo_id ] );
+			}
+		}
+
+		// Our images follow the main one, or whatever is there when none is ours yet.
+		$last = array( 0, 0 );
+		if ( $rows && ! $row_of ) {
+			$last = array( max( array_column( $rows, 'sequence' ) ), PHP_INT_MAX );
+		} elseif ( $main ) {
+			$last = array( $rows[ $main ]['sequence'] - ( $main_lost ? 1 : 0 ), $main_lost ? 0 : $main );
+		}
+
+		$featured_file = get_attached_file( $featured_id );
+		$featured_sum  = $featured_file && file_exists( $featured_file ) ? sha1_file( $featured_file ) : '';
+		$image_field   = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
+		$max_request   = max( MB_IN_BYTES, (int) apply_filters( 'erp7sync_gallery_export_request_bytes', 5 * MB_IN_BYTES ) );
+		$bytes         = $featured ? strlen( $featured['data'] ) : 0;
+		$pending       = array();
+		$changed       = (bool) $commands;
+		$sent          = 0;
+
+		foreach ( $files as $attachment => $file ) {
+			$row  = $row_of[ $attachment ] ?? 0;
+			$vals = array();
+			$here = $row ? array( $rows[ $row ]['sequence'], $row ) : null;
+			if ( ! $here || $here <= $last ) {
+				$here             = array( $last[0] + 10, PHP_INT_MAX );
+				$vals['sequence'] = $here[0];
+			}
+
+			// Upload it only when Odoo does not have it, or has it from before an edit.
+			if ( ! $row || ( isset( $map[ $row ]['file'] ) && $map[ $row ]['file'] !== $file ) ) {
+				$path = get_attached_file( $attachment );
+				if ( ! $row && '' !== $featured_sum && $path && file_exists( $path ) && sha1_file( $path ) === $featured_sum ) {
+					continue; // The featured image again: Odoo has it as the main image.
+				}
+				$data = $this->read_image_for_export( $attachment );
+				if ( ! is_string( $data ) ) {
+					$this->logger->warning(
+						sprintf( erp7sync_log_text( '[Image] Gallery image (attachment %1$d) of product %2$d was not sent: %3$s.' ), $attachment, $product_id, null === $data ? 'the file could not be read' : 'still too large after resizing' ),
+						'api'
+					);
+					continue;
+				}
+				// The connector refuses a request over 10 MB, so a large gallery
+				// goes in a few writes rather than one.
+				if ( $bytes && $bytes + strlen( $data ) > $max_request ) {
+					$write = $this->write_gallery_batch( $product, $template_id, $featured, $commands, $pending );
+					if ( is_wp_error( $write ) ) {
+						return $write;
+					}
+					$featured = null;
+					$commands = array();
+					$bytes    = 0;
+				}
+				$vals['image_1920'] = base64_encode( $data ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Odoo expects base64 image payloads.
+				$bytes             += strlen( $data );
+				++$sent;
+			}
+
+			$last = $here;
+			if ( $row ) {
+				if ( $vals ) {
+					$commands[] = array( 1, $row, $vals );
+					$changed    = true;
+				}
+				$map[ $row ]['file'] = $file;
+				continue;
+			}
+
+			$vals['name'] = $this->gallery_image_name( $attachment, $product );
+			$commands[]   = array( 0, 0, $vals );
+			$changed      = true;
+			$pending[]    = array(
+				'name'       => $vals['name'],
+				'sequence'   => $vals['sequence'],
+				'attachment' => $attachment,
+				'file'       => $file,
+				'image_size' => $image_field,
+			);
+		}
+
+		$write = $this->write_gallery_batch( $product, $template_id, $featured, $commands, $pending );
+		if ( is_wp_error( $write ) ) {
+			return $write;
+		}
+
+		if ( $changed ) {
+			// Learn the new ids, and the new write dates so that an import knows
+			// these pictures came from here and does not fetch them back.
+			$rows = $this->read_gallery_rows( $template_id );
+			if ( is_wp_error( $rows ) ) {
+				return $rows;
+			}
+			$main = $leads && $rows ? (int) array_key_first( $rows ) : 0;
+			$map  = $this->claim_exported_gallery_rows( array_intersect_key( $map, $rows ), $rows, $pending, $main );
+			foreach ( $map as $odoo_id => $entry ) {
+				$map[ $odoo_id ]['write_date'] = $rows[ $odoo_id ]['write_date'];
+			}
+		}
+		update_post_meta( $product_id, '_erp7sync_gallery_map', $map );
+		update_post_meta( $product_id, '_erp7sync_exported_gallery', $signature );
+		delete_post_meta( $product_id, '_erp7sync_exported_gallery_pending' );
+
+		if ( $changed ) {
+			$this->logger->info(
+				sprintf(
+					erp7sync_log_text( '[Image] Gallery of product %1$d matches template %2$d: %3$d image(s) uploaded, %4$d in the gallery.' ),
+					$product_id,
+					$template_id,
+					$sent,
+					count( $files )
+				),
+				'api'
+			);
+		}
+		return true;
+	}
+
+	/**
+	 * Send one part of a gallery export, noting first what it is about to add.
+	 *
+	 * The note is what stops a duplicate: when the answer is lost, the next try
+	 * finds the images by it instead of adding them again.
+	 *
+	 * @param WC_Product $product     WooCommerce product.
+	 * @param int        $template_id Odoo product.template ID.
+	 * @param array|null $featured    Featured image to send along, or null.
+	 * @param array      $commands    Gallery commands.
+	 * @param array      $pending     Every image added so far in this export, this part included.
+	 * @return true|WP_Error
+	 */
+	private function write_gallery_batch( $product, $template_id, $featured, array $commands, array $pending ) {
+		if ( ! $featured && ! $commands ) {
+			return true;
+		}
+		if ( $pending ) {
+			update_post_meta( $product->get_id(), '_erp7sync_exported_gallery_pending', $pending );
+		}
+		return $this->write_product_images( $product, $template_id, $featured, $commands );
+	}
+
+	/**
+	 * The gallery images to have in Odoo, in gallery order.
+	 *
+	 * Local only. The file goes with the id because editing a picture in the media
+	 * library keeps its id and gives it a new file.
+	 *
+	 * @param WC_Product $product     WooCommerce product.
+	 * @param int        $featured_id Featured image, which is not repeated.
+	 * @return array<int,string> Attachment ID => file, relative to the uploads folder.
+	 */
+	private function gallery_files_to_export( $product, $featured_id ) {
+		$files = array();
+		foreach ( array_map( 'absint', (array) $product->get_gallery_image_ids() ) as $attachment ) {
+			if ( ! $attachment || $attachment === $featured_id || isset( $files[ $attachment ] ) || 'attachment' !== get_post_type( $attachment ) ) {
+				continue;
+			}
+			$files[ $attachment ] = (string) get_post_meta( $attachment, '_wp_attached_file', true );
+			if ( count( $files ) >= $this->gallery_max_images() ) {
+				break;
+			}
+		}
+		return $files;
+	}
+
+	/**
+	 * A template's extra images in Odoo, the main one included on Odoo 20.
+	 *
+	 * @param int $template_id Odoo product.template ID.
+	 * @return array<int,array>|WP_Error Image ID => name, sequence, write_date, in Odoo's order.
+	 */
+	private function read_gallery_rows( $template_id ) {
+		$found = $this->search_read(
+			'product.image',
+			array( array( 'product_tmpl_id', '=', absint( $template_id ) ) ),
+			array( 'id', 'name', 'sequence', 'write_date' ),
+			200,
+			0,
+			'sequence asc, id asc'
+		);
+		if ( is_wp_error( $found ) ) {
+			return $found;
+		}
+		$rows = array();
+		foreach ( (array) $found as $row ) {
+			if ( ! empty( $row['id'] ) ) {
+				$rows[ absint( $row['id'] ) ] = array(
+					'name'       => (string) ( $row['name'] ?? '' ),
+					'sequence'   => (int) ( $row['sequence'] ?? 0 ),
+					'write_date' => (string) ( $row['write_date'] ?? '' ),
+				);
+			}
+		}
+		return $rows;
+	}
+
+	/**
+	 * Match images an export added to the rows Odoo made for them.
+	 *
+	 * Every added image gets a sequence of its own, so name and sequence point at
+	 * one row.
+	 *
+	 * @param array $map     Odoo image id => entry, as far as known.
+	 * @param array $rows    From read_gallery_rows().
+	 * @param array $pending Images that were added.
+	 * @param int   $main    Row holding the main image, or 0.
+	 * @return array The map with the matched rows added.
+	 */
+	private function claim_exported_gallery_rows( array $map, array $rows, array $pending, $main ) {
+		foreach ( $pending as $added ) {
+			foreach ( $rows as $odoo_id => $row ) {
+				if ( isset( $map[ $odoo_id ] ) || (int) $odoo_id === (int) $main
+					|| $row['sequence'] !== (int) $added['sequence'] || $row['name'] !== $added['name'] ) {
+					continue;
+				}
+				$map[ $odoo_id ] = array(
+					'attachment' => absint( $added['attachment'] ),
+					'write_date' => $row['write_date'],
+					'image_size' => $added['image_size'],
+					'file'       => $added['file'],
+					// The picture is the shop's own upload, and the row in Odoo is ours.
+					'own_file'   => 1,
+					'exported'   => 1,
+				);
+				break;
+			}
+		}
+		return $map;
+	}
+
+	/**
+	 * Recognise gallery images that were put in Odoo by hand before galleries were exported.
+	 *
+	 * Asks Odoo for the checksums of the images it holds, one call and no image
+	 * data, and only when there are images on both sides that could match.
+	 *
+	 * @param array $map    Odoo image id => entry. Matches are added.
+	 * @param array $row_of Attachment ID => Odoo image id. Matches are added.
+	 * @param array $files  From gallery_files_to_export().
+	 * @param array $rows   From read_gallery_rows().
+	 * @param int   $main   Row holding the main image, or 0.
+	 * @return void
+	 */
+	private function adopt_matching_gallery_rows( array &$map, array &$row_of, array $files, array $rows, $main ) {
+		$unknown = array_diff( array_keys( $rows ), array_keys( $map ), array( (int) $main ) );
+		$missing = array_diff_key( $files, $row_of );
+		if ( ! $unknown || ! $missing ) {
+			return;
+		}
+		$found = $this->call_method(
+			'ir.attachment',
+			'search_read',
+			array(
+				array(
+					array( 'res_model', '=', 'product.image' ),
+					array( 'res_field', '=', 'image_1920' ),
+					array( 'res_id', 'in', array_values( $unknown ) ),
+				),
+				array( 'fields' => array( 'res_id', 'checksum' ) ),
+			)
+		);
+		if ( is_wp_error( $found ) || ! is_array( $found ) ) {
+			return;
+		}
+		$by_sum = array();
+		foreach ( $found as $row ) {
+			if ( ! empty( $row['checksum'] ) && is_string( $row['checksum'] ) ) {
+				$by_sum[ strtolower( $row['checksum'] ) ][] = absint( $row['res_id'] ?? 0 );
+			}
+		}
+		foreach ( $missing as $attachment => $file ) {
+			$path = get_attached_file( $attachment );
+			$sum  = $path && file_exists( $path ) ? sha1_file( $path ) : '';
+			$row  = '' !== $sum && ! empty( $by_sum[ $sum ] ) ? array_shift( $by_sum[ $sum ] ) : 0;
+			if ( ! $row || ! isset( $rows[ $row ] ) ) {
+				continue;
+			}
+			$row_of[ $attachment ] = $row;
+			$map[ $row ]           = array(
+				'attachment' => $attachment,
+				'write_date' => $rows[ $row ]['write_date'],
+				'image_size' => 'image_1920',
+				'file'       => $file,
+				'own_file'   => 1,
+			);
+		}
+	}
+
+	/**
+	 * The name an image gets in Odoo: its title in the media library, or the product's.
+	 *
+	 * @param int        $attachment_id Attachment ID.
+	 * @param WC_Product $product       WooCommerce product.
+	 * @return string
+	 */
+	private function gallery_image_name( $attachment_id, $product ) {
+		$name = trim( (string) preg_replace( '/\s+/u', ' ', wp_strip_all_tags( (string) get_post_field( 'post_title', $attachment_id, 'raw' ) ) ) );
+		return '' !== $name ? $name : $product->get_name();
+	}
 
 	/**
 	 * Sync single product to Odoo (JSON-2 implementation).
@@ -11339,6 +12117,22 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				return $write;
 			}
 		} else {
+			// A product Odoo is only now getting has no price there to keep, and
+			// with none sent Odoo fills in its own 1.00. It gets the shop's
+			// price, which is 0 when the shop has none.
+			if ( 'yes' === erp7sync_get_setting( 'product_export_price', 'yes' ) ) {
+				$vals += array(
+					'list_price' => erp7sync_effective_export_price(
+						array(
+							'price'      => $product->get_regular_price(),
+							'sale_price' => $product->get_sale_price(),
+						)
+					),
+				);
+				foreach ( isset( $product_data['variations'] ) ? array_keys( (array) $product_data['variations'] ) : array() as $erp7sync_i ) {
+					$product_data['variations'][ $erp7sync_i ] += array( 'price' => 0.0 );
+				}
+			}
 			$template_id = $this->create_record( 'product.template', $vals );
 			if ( is_wp_error( $template_id ) ) {
 				return $template_id;
@@ -11459,7 +12253,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					// Apply SKU to the configured mapping field (default_code or barcode).
 					$variant_update_data[ $sku_field ] = $variation_sku;
 					
-					$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Updating variant %d: SKU "%s", lst_price %.2f (from WC variation %d)' ), $variation_id, $variation_sku, $variant_price, $woo_variation_id ), 'api' );
+					// Says what is written. It printed the 0 the price falls back to,
+					// so a size sent without a price read as if Odoo's had been wiped.
+					$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Updating variant %d: SKU "%s", %s (from WC variation %d)' ), $variation_id, $variation_sku, $this->variant_price_log_text( $erp7sync_variation_has_price, $variant_price ), $woo_variation_id ), 'api' );
 					
 					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ), $template_was_created ? array() : ( $variation_data['custom_fields_create_only'] ?? array() ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
@@ -11536,7 +12332,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ), $template_was_created ? array() : ( $variation_data['custom_fields_create_only'] ?? array() ) );
 					$update_result = $this->update_record( 'product.product', $variation_id, $variant_update_data );
 					if ( ! is_wp_error( $update_result ) ) {
-						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Retry: updated variant %d with SKU "%s" and lst_price %.2f' ), $variation_id, $variation_sku, $variant_price ), 'api' );
+						$this->logger->info( sprintf( erp7sync_log_text( '[Variant] Retry: updated variant %d with SKU "%s", %s' ), $variation_id, $variation_sku, $this->variant_price_log_text( $erp7sync_variation_has_price, $variant_price ) ), 'api' );
 						// The pricelist price is the one Odoo charges, so it is held back
 						// whenever lst_price is: "Update price on existing products" off.
 						if ( $erp7sync_variation_has_price && $variant_price > 0 ) {
@@ -11621,7 +12417,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ), $template_was_created ? array() : ( $variation_data['custom_fields_create_only'] ?? array() ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
-								$this->logger->info( sprintf( erp7sync_log_text( '[Variant] By-index: variant %d → SKU "%s", lst_price %s (woo_id %d)' ), $odoo_variant_id, $variation_sku, $variation_price, $woo_variation_id ), 'api' );
+								$this->logger->info( sprintf( erp7sync_log_text( '[Variant] By-index: variant %d → SKU "%s", %s (woo_id %d)' ), $odoo_variant_id, $variation_sku, $this->variant_price_log_text( $erp7sync_variation_has_price, $variation_price ), $woo_variation_id ), 'api' );
 								// The pricelist price is the one Odoo charges, so it is held back
 								// whenever lst_price is: "Update price on existing products" off.
 								if ( $erp7sync_variation_has_price && $variation_price > 0 ) {
@@ -11669,7 +12465,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 							$variant_update_data = $this->merge_variant_custom_fields( $variant_update_data, $variation_data['custom_fields'] ?? null, (int) ( $variation_data['woo_id'] ?? 0 ), $template_was_created ? array() : ( $variation_data['custom_fields_create_only'] ?? array() ) );
 							$update_result = $this->update_record( 'product.product', $odoo_variant_id, $variant_update_data );
 							if ( ! is_wp_error( $update_result ) ) {
-								$this->logger->info( sprintf( erp7sync_log_text( '[Variant] By-index: variant %d → SKU "%s", lst_price %.2f' ), $odoo_variant_id, $variation_sku, $variation_price ), 'api' );
+								$this->logger->info( sprintf( erp7sync_log_text( '[Variant] By-index: variant %d → SKU "%s", %s' ), $odoo_variant_id, $variation_sku, $this->variant_price_log_text( $erp7sync_variation_has_price, $variation_price ) ), 'api' );
 								// The pricelist price is the one Odoo charges, so it is held back
 								// whenever lst_price is: "Update price on existing products" off.
 								if ( $erp7sync_variation_has_price && $variation_price > 0 ) {
@@ -11964,7 +12760,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	}
 
 	/**
-	 * Apply post-export extras: category write then featured image.
+	 * Apply post-export extras: category write, then the product's images.
 	 *
 	 * JSON-2 writes stay synchronous (queue = 0). The extras queue row is the
 	 * async layer. Failures must not fail the original product_export row.
@@ -11983,6 +12779,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$category = $this->maybe_export_product_category( $product, $template_id );
 		if ( is_wp_error( $category ) ) {
 			return $category;
+		}
+
+		// The gallery takes the featured image along in the same write, so it is
+		// asked first; the featured image goes on its own when it had nothing to do.
+		$gallery = $this->maybe_export_product_gallery( $product, $template_id, (bool) $template_was_created );
+		if ( false !== $gallery ) {
+			return $gallery;
 		}
 
 		$image = $this->maybe_export_product_image( $product, $template_id, (bool) $template_was_created );
@@ -12090,7 +12893,9 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$detected['gallery'] = 'product_template_image_ids';
 		}
 
-		set_transient( $cache_key, $detected, 12 * HOUR_IN_SECONDS );
+		// "Not there" is kept for less time than "there": the module can be installed
+		// at any moment, and until this expires no gallery moves either way.
+		set_transient( $cache_key, $detected, '' === $detected['gallery'] ? HOUR_IN_SECONDS : 12 * HOUR_IN_SECONDS );
 
 		if ( '' === $detected['description'] && '' === $detected['gallery'] ) {
 			$this->logger->warning(
@@ -12100,6 +12905,122 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		return $detected;
+	}
+
+	/**
+	 * Whether this Odoo keeps a product's main image as the first of its extra images.
+	 *
+	 * Odoo 20 does: the template's image_1920 and its first product.image row, by
+	 * sequence, are one picture, whichever row that is. Setting the main image
+	 * writes to that row, and moving another row to the front makes it the main
+	 * image. Up to Odoo 19 product.image held only the extra ones.
+	 *
+	 * @return bool
+	 */
+	protected function main_image_leads_gallery() {
+		$version = $this->get_effective_odoo_version();
+		return isset( $version['major'] ) && (int) $version['major'] >= 20;
+	}
+
+	/**
+	 * The most extra images carried for one product, in either direction.
+	 *
+	 * @return int
+	 */
+	protected function gallery_max_images() {
+		return max( 1, (int) apply_filters( 'erp7sync_gallery_max_images', 20 ) );
+	}
+
+	/**
+	 * List the extra images of a whole batch of templates with one Odoo call.
+	 *
+	 * The gallery import listed them one product at a time: fifty products with
+	 * a gallery were fifty calls on every run, to find that nothing had changed.
+	 * The batch check has already read each template's image ids, so a template
+	 * with none, or with only the main image on Odoo 20, is settled here without
+	 * asking anything.
+	 *
+	 * Anything that does not add up is left out, and that product then reads its
+	 * own list as before.
+	 *
+	 * @param array<int,array> $ids_by_template Template ID => its product.image ids.
+	 * @return void
+	 */
+	protected function prefetch_gallery_listings( array $ids_by_template ) {
+		$main  = $this->main_image_leads_gallery() ? 1 : 0;
+		$ask   = array();
+		$total = 0;
+		foreach ( $ids_by_template as $template_id => $image_ids ) {
+			$count = count( (array) $image_ids );
+			if ( $count <= $main ) {
+				$this->erp7sync_gallery_listing[ $template_id ] = array();
+				continue;
+			}
+			$ask[ $template_id ] = $count;
+			$total              += $count;
+		}
+		// One product on its own costs the same call either way.
+		if ( count( $ask ) < 2 ) {
+			return;
+		}
+
+		$rows = $this->search_read(
+			'product.image',
+			array( array( 'product_tmpl_id', 'in', array_keys( $ask ) ) ),
+			array( 'id', 'name', 'sequence', 'write_date', 'product_tmpl_id' ),
+			$total,
+			0,
+			'sequence asc, id asc'
+		);
+		if ( is_wp_error( $rows ) || ! is_array( $rows ) ) {
+			return;
+		}
+
+		$by_template = array();
+		foreach ( $rows as $row ) {
+			$template_id = isset( $row['product_tmpl_id'] ) ? $row['product_tmpl_id'] : 0;
+			$template_id = absint( is_array( $template_id ) ? reset( $template_id ) : $template_id );
+			$by_template[ $template_id ][] = $row;
+		}
+		foreach ( $ask as $template_id => $count ) {
+			if ( isset( $by_template[ $template_id ] ) && count( $by_template[ $template_id ] ) === $count ) {
+				$this->erp7sync_gallery_listing[ $template_id ] = array_slice( $by_template[ $template_id ], $main );
+			}
+		}
+	}
+
+	/**
+	 * A template's extra images in Odoo's order, without the main image.
+	 *
+	 * Ids, order and write stamps only, no image bytes.
+	 *
+	 * @param int $template_id Odoo product.template ID.
+	 * @param int $max_images  Most rows to return.
+	 * @return array|WP_Error
+	 */
+	protected function gallery_listing( $template_id, $max_images ) {
+		if ( array_key_exists( $template_id, $this->erp7sync_gallery_listing ) ) {
+			$rows = $this->erp7sync_gallery_listing[ $template_id ];
+			unset( $this->erp7sync_gallery_listing[ $template_id ] );
+			return array_slice( $rows, 0, $max_images );
+		}
+
+		$main = $this->main_image_leads_gallery() ? 1 : 0;
+		$rows = $this->search_read(
+			'product.image',
+			array(
+				array( 'product_tmpl_id', '=', $template_id ),
+			),
+			array( 'id', 'name', 'sequence', 'write_date' ),
+			$max_images + $main,
+			0,
+			'sequence asc, id asc'
+		);
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		return array_slice( is_array( $rows ) ? $rows : array(), $main );
 	}
 
 	/**
@@ -12187,6 +13108,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		// A template Odoo did not return no longer exists; nothing to import.
 		$needs = array_fill_keys( $template_ids, false );
 
+		// On Odoo 20 every product with a main image has one extra image: that one.
+		$gallery_main = $want_gallery && '' !== $fields['gallery'] && $this->main_image_leads_gallery() ? 1 : 0;
+		$gallery_ids  = array();
+
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 			$tid = isset( $row['id'] ) ? absint( $row['id'] ) : 0;
 			if ( ! $tid ) {
@@ -12200,8 +13125,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				&& '' !== trim( $row[ $fields['description'] ] ) ) {
 				$has = true;
 			}
-			if ( ! $has && $want_gallery && '' !== $fields['gallery'] && ! empty( $row[ $fields['gallery'] ] ) ) {
-				$has = true;
+			if ( $want_gallery && '' !== $fields['gallery'] ) {
+				$gallery_ids[ $tid ] = isset( $row[ $fields['gallery'] ] ) && is_array( $row[ $fields['gallery'] ] ) ? $row[ $fields['gallery'] ] : array();
+				if ( count( $gallery_ids[ $tid ] ) > $gallery_main ) {
+					$has = true;
+				}
 			}
 			if ( $want_image ) {
 				$tpl_state  = isset( $image_state[ $tid ] ) ? $image_state[ $tid ] : null;
@@ -12235,6 +13163,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			}
 
 			$needs[ $tid ] = $has;
+		}
+
+		if ( $gallery_ids ) {
+			$this->prefetch_gallery_listings( $gallery_ids );
 		}
 
 		return $needs;
@@ -12846,6 +13778,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			return true;
 		}
 
+		// The batch check compared this image with the one Odoo holds and found
+		// nothing to fetch. A product with a gallery still comes through here, and
+		// had its main image downloaded again on every run.
+		if ( isset( $this->erp7sync_featured_needed[ $template_id ] ) && false === $this->erp7sync_featured_needed[ $template_id ] ) {
+			return true;
+		}
+
 		// With the rest of its group when the image step planned one: one call for
 		// several products instead of one each. Otherwise — or when that group's
 		// read failed — this template alone, as before.
@@ -12883,6 +13822,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					return $attach_id;
 				}
 				set_post_thumbnail( $product_id, $attach_id );
+				// It came from Odoo, so an export has no need to send it back.
+				update_post_meta( $product_id, '_erp7sync_exported_image_id', (int) $attach_id );
 				if ( function_exists( 'erp7sync_delete_replaced_product_image' ) ) {
 					erp7sync_delete_replaced_product_image( $product_id, $erp7sync_prev_image, (int) $attach_id );
 				}
@@ -12999,13 +13940,16 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 * part of this job, so they are only fetched once the cheap listing shows
 	 * something actually changed, and then only a few at a time.
 	 *
+	 * The main image is left out: it is the featured image already. Odoo 20 lists
+	 * it as the first extra image, which put it in the gallery a second time.
+	 *
 	 * @param WC_Product $product     WooCommerce product.
 	 * @param int        $template_id Odoo product.template ID.
 	 * @return true|WP_Error
 	 */
 	protected function maybe_import_ecommerce_gallery( $product, $template_id ) {
 		$product_id  = $product->get_id();
-		$max_images  = max( 1, (int) apply_filters( 'erp7sync_gallery_max_images', 20 ) );
+		$max_images  = $this->gallery_max_images();
 		$image_field = function_exists( 'erp7sync_product_import_image_field' ) ? erp7sync_product_import_image_field() : 'image_1920';
 
 		// A store that keeps its own images keeps its gallery; an empty one is
@@ -13015,22 +13959,10 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		}
 
 		// Cheap pass: ids, order and write stamps only — no image bytes.
-		$listing = $this->search_read(
-			'product.image',
-			array(
-				array( 'product_tmpl_id', '=', $template_id ),
-			),
-			array( 'id', 'name', 'sequence', 'write_date' ),
-			$max_images,
-			0,
-			'sequence asc, id asc'
-		);
-
+		$listing = $this->gallery_listing( $template_id, $max_images );
 		if ( is_wp_error( $listing ) ) {
 			return $listing;
 		}
-
-		$listing = is_array( $listing ) ? $listing : array();
 
 		$fingerprint = array( $image_field );
 		foreach ( $listing as $row ) {
@@ -13071,6 +14003,11 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 		$previous_map = get_post_meta( $product_id, '_erp7sync_gallery_map', true );
 		$previous_map = is_array( $previous_map ) ? $previous_map : array();
 
+		// The featured image as Odoo last sent it. An extra image with the same
+		// bytes is that picture again: a build between Odoo 19 and 20 can list it
+		// too without reporting itself as 20.
+		$main_hash = (string) get_post_meta( $product_id, '_odoo_image_hash', true );
+
 		// Only fetch the bytes for images that are new or have changed.
 		$needed = array();
 		foreach ( $listing as $row ) {
@@ -13083,11 +14020,18 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 			$stamp = isset( $row['write_date'] ) ? (string) $row['write_date'] : '';
 			$stored_size = is_array( $known ) && ! empty( $known['image_size'] ) ? (string) $known['image_size'] : 'image_1920';
 
-			$reusable = is_array( $known )
+			$unchanged = is_array( $known ) && isset( $known['write_date'] ) && (string) $known['write_date'] === $stamp;
+
+			// Fetched before and found to be the main image, which has not changed since.
+			if ( $unchanged && $stored_size === $image_field && ! empty( $known['main_hash'] ) && hash_equals( (string) $known['main_hash'], $main_hash ) ) {
+				continue;
+			}
+
+			// A picture this store sent to Odoo is the shop's own file: whatever
+			// size the import is set to, there is nothing to fetch back.
+			$reusable = $unchanged
 				&& ! empty( $known['attachment'] )
-				&& isset( $known['write_date'] )
-				&& (string) $known['write_date'] === $stamp
-				&& $stored_size === $image_field
+				&& ( ! empty( $known['own_file'] ) || $stored_size === $image_field )
 				&& 'attachment' === get_post_type( absint( $known['attachment'] ) );
 
 			if ( ! $reusable ) {
@@ -13165,16 +14109,34 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 					if ( isset( $wanted[ $odoo_image_id ] ) ) {
 						$incomplete = true;
 					}
-					$new_map[ $odoo_image_id ] = array(
-						'attachment' => $attachment_id,
-						'write_date' => $stamp,
-						'image_size' => isset( $wanted[ $odoo_image_id ] ) && ! empty( $known['image_size'] )
-							? (string) $known['image_size']
-							: $image_field,
+					$new_map[ $odoo_image_id ] = array_merge(
+						$known,
+						array(
+							'attachment' => $attachment_id,
+							'write_date' => $stamp,
+							'image_size' => isset( $wanted[ $odoo_image_id ] ) && ! empty( $known['image_size'] )
+								? (string) $known['image_size']
+								: $image_field,
+						)
 					);
 					$gallery_ids[] = $attachment_id;
 					continue;
 				}
+			}
+
+			// The main image under another id: it is the featured image already.
+			// Remembered, so it is not fetched again to find that out.
+			$is_main = isset( $blobs[ $odoo_image_id ] )
+				? ( '' !== $main_hash && hash_equals( $main_hash, md5( $blobs[ $odoo_image_id ] ) ) )
+				: ( ! isset( $wanted[ $odoo_image_id ] ) && is_array( $known ) && ! empty( $known['main_hash'] ) );
+			if ( $is_main ) {
+				$new_map[ $odoo_image_id ] = array(
+					'attachment' => 0,
+					'write_date' => $stamp,
+					'image_size' => $image_field,
+					'main_hash'  => $main_hash,
+				);
+				continue;
 			}
 
 			if ( ! isset( $blobs[ $odoo_image_id ] ) ) {
@@ -13228,6 +14190,13 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 				'image_size' => $image_field,
 			);
 			$gallery_ids[] = (int) $attachment_id;
+		}
+
+		// Only the main image was listed. Same as no extra media: a gallery the
+		// shop owner built by hand stays.
+		if ( ! $gallery_ids && ! $incomplete && '' === $previous ) {
+			update_post_meta( $product_id, '_erp7sync_gallery_map', $new_map );
+			return true;
 		}
 
 		$product->set_gallery_image_ids( $gallery_ids );
@@ -13290,6 +14259,8 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 	 *
 	 * Scoped to attachments recorded in our own map and still parented to the
 	 * product, so a picture the shop owner uploaded by hand is never touched.
+	 * Nor is one the export sent to Odoo: it is in the map too, but the file is
+	 * the shop's.
 	 *
 	 * @param int   $product_id   WooCommerce product ID.
 	 * @param array $previous_map Old odoo_image_id => attachment map.
@@ -13310,7 +14281,7 @@ class ERP7Sync_API_JSON2 extends ERP7Sync_API_Base {
 
 		foreach ( $previous_map as $entry ) {
 			$attachment_id = ! empty( $entry['attachment'] ) ? absint( $entry['attachment'] ) : 0;
-			if ( ! $attachment_id || isset( $keep[ $attachment_id ] ) ) {
+			if ( ! $attachment_id || isset( $keep[ $attachment_id ] ) || ! empty( $entry['own_file'] ) ) {
 				continue;
 			}
 

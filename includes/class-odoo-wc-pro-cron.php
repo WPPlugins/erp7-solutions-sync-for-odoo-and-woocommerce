@@ -61,6 +61,7 @@ class ERP7Sync_Pro_Cron {
 		$has_more = $this->process_api_queue_product_import( false ) || $has_more;
 		$has_more = $this->process_api_queue_product_import_extras( false ) || $has_more;
 		$has_more = $this->process_api_queue_inventory_sync( false ) || $has_more;
+		$has_more = $this->process_api_queue_product_realtime( false ) || $has_more;
 		$has_more = $this->process_api_queue_customers( false ) || $has_more;
 		$has_more = $this->process_api_queue_customer_import( false ) || $has_more;
 		return $has_more;
@@ -607,7 +608,26 @@ class ERP7Sync_Pro_Cron {
 			// Synchronous answer (queue disabled on the service): store each row's
 			// slice so the existing apply pass finalizes it, exactly as the callback
 			// path does.
-			$data  = isset( $result['data'] ) && is_array( $result['data'] ) ? $result['data'] : array();
+			$data = isset( $result['data'] ) && is_array( $result['data'] ) ? $result['data'] : array();
+
+			// Through the callback's own handler, so a product the service turned
+			// away is named in the panel and Sync Logs, and a plan limit is said
+			// once, the same on both paths. Passed as a success: a row neither
+			// imported, skipped nor errored is retried here, as it always was,
+			// rather than failed.
+			if ( function_exists( 'erp7sync_handle_product_import_bulk_callback' ) ) {
+				erp7sync_handle_product_import_bulk_callback(
+					wp_list_pluck( $chunk, 'row' ),
+					true,
+					$data,
+					isset( $result['message'] ) ? (string) $result['message'] : '',
+					'',
+					$api_queue,
+					$this->logger
+				);
+				continue;
+			}
+
 			$index = function_exists( 'erp7sync_index_product_import_bulk_callback' )
 				? erp7sync_index_product_import_bulk_callback( $data )
 				: array( 'ok' => array(), 'skip' => array(), 'err' => array() );
@@ -2270,6 +2290,84 @@ class ERP7Sync_Pro_Cron {
 
 
 	/**
+	 * Import the products the connector pushed as changed in Odoo.
+	 *
+	 * Queue rows: type=product_realtime, payload={template_id}. A batch of rows
+	 * is one search and one read of Odoo through the connector, not one per
+	 * row; erp7sync_process_realtime_product_batch() does the work. Nothing is
+	 * ever written to Odoo from here.
+	 *
+	 * @param bool $reschedule Schedule another dispatcher pass while work remains.
+	 * @return bool Whether rows are still waiting.
+	 */
+	public function process_api_queue_product_realtime( $reschedule = true ) {
+		// Switched off: rows already queued stay where they are, and resume if
+		// the merchant turns it back on. The import path itself is what a store
+		// with the add-on lapsed must not reach.
+		if ( ! class_exists( 'ERP7Sync_Api_Queue' ) || ! function_exists( 'erp7sync_process_realtime_product_batch' )
+			|| ( function_exists( 'erp7sync_flow_enabled' ) && ! erp7sync_flow_enabled( ERP7Sync_Api_Queue::TYPE_PRODUCT_REALTIME ) ) ) {
+			return false;
+		}
+
+		$api_queue = new ERP7Sync_Api_Queue();
+		// Ten by default: each is a product save of a second or more, and a
+		// pass shares the dispatcher's run with every other flow. At most fifty,
+		// the most the connector sends in one push and one batched read.
+		$rows = $api_queue->reserve_next( ERP7Sync_Api_Queue::TYPE_PRODUCT_REALTIME, max( 1, min( 50, (int) apply_filters( 'erp7sync_realtime_products_per_tick', 10 ) ) ) );
+		if ( empty( $rows ) ) {
+			return false;
+		}
+
+		$by_template = array();
+		foreach ( $rows as $row ) {
+			$template_id = isset( $row['payload']['template_id'] ) ? absint( $row['payload']['template_id'] ) : 0;
+			if ( ! $template_id ) {
+				$api_queue->mark_failed( $row['id'], __( 'Invalid template_id in payload', 'erp7-solutions-sync-for-odoo-and-woocommerce' ) );
+				continue;
+			}
+			$by_template[ $template_id ][] = $row;
+		}
+
+		$outcomes = empty( $by_template ) ? array() : erp7sync_process_realtime_product_batch( array_keys( $by_template ) );
+
+		if ( is_wp_error( $outcomes ) ) {
+			// Odoo or the connector did not answer the read. A read is safe to
+			// ask again, so the rows wait and retry; nothing was written.
+			foreach ( $by_template as $template_rows ) {
+				foreach ( $template_rows as $row ) {
+					$api_queue->release_for_retry( (int) $row['id'], (int) pow( 2, (int) $row['attempts'] + 1 ) * 30, $outcomes->get_error_message() );
+				}
+			}
+			$this->logger->warning(
+				sprintf( erp7sync_log_text( 'Real-time products: Odoo could not be read (%s); %d product(s) will be tried again.' ), $outcomes->get_error_message(), count( $by_template ) ),
+				'product-import'
+			);
+		} else {
+			foreach ( $by_template as $template_id => $template_rows ) {
+				$outcome = isset( $outcomes[ $template_id ] ) ? $outcomes[ $template_id ] : null;
+				foreach ( $template_rows as $row ) {
+					if ( 'deferred' === $outcome ) {
+						// The run's deadline came before this product did.
+						// Nothing failed, so no attempt is spent.
+						$api_queue->release_for_retry( (int) $row['id'], 0, '', false );
+					} elseif ( is_wp_error( $outcome ) ) {
+						$api_queue->mark_failed( (int) $row['id'], sanitize_text_field( $outcome->get_error_message() ) );
+					} else {
+						$api_queue->mark_completed( (int) $row['id'] );
+					}
+				}
+			}
+		}
+
+		$pending = $api_queue->count_by_status( ERP7Sync_Api_Queue::TYPE_PRODUCT_REALTIME, ERP7Sync_Api_Queue::STATUS_PENDING );
+		if ( $reschedule && $pending > 0 ) {
+			$this->schedule_api_queue_all( 5 );
+		}
+		return $pending > 0;
+	}
+
+
+	/**
 	 * Process API request queue for customer export (WooCommerce -> Odoo).
 	 *
 	 * Queue rows: type=customer_export, payload={customer_id: <user id>}
@@ -2521,6 +2619,36 @@ class ERP7Sync_Pro_Cron {
 
 
 	/**
+	 * The Odoo search conditions a scheduled product import runs with.
+	 *
+	 * Shared with Real-Time Product Sync, which reads a pushed template back
+	 * through the same search: a product the scheduled import would not take
+	 * must not reach the shop by being saved in Odoo instead.
+	 *
+	 * Normalized in get_product_template_ids_for_import(), which adds nothing
+	 * the caller already said.
+	 *
+	 * @return array Odoo domain terms.
+	 */
+	public static function scheduled_product_import_conditions() {
+		$conditions = array(
+			array( 'sale_ok', '=', 1 ),
+			// Live products only, unless the store syncs archived ones too.
+			// Passed here rather than left to the normaliser: a condition
+			// supplied by the caller is never overridden, so hardcoding it
+			// would make the setting do nothing.
+			erp7sync_product_import_active_condition(),
+		);
+		// Same exclusion the manual import applies: a scheduled run that ignored
+		// it would undo, every hour, exactly what the merchant excluded.
+		$conditions = array_merge( $conditions, erp7sync_product_import_exclude_conditions() );
+		// And the same for the ready field. This one matters most here: a
+		// scheduled run is the one nobody is watching, so a product the
+		// merchant is still finishing would appear on the shop overnight.
+		return array_merge( $conditions, erp7sync_product_import_include_conditions() );
+	}
+
+	/**
 	 * Sync products import from Odoo.
 	 */
 	public function sync_products_import() {
@@ -2547,23 +2675,8 @@ class ERP7Sync_Pro_Cron {
 
 		// Get product template IDs to import from Odoo (NOT product.product/variants).
 		// Use the proper method that fetches product.template IDs only.
-		$api = new ERP7Sync_API();
-		// Conditions will be normalized in get_product_template_ids_for_import to ensure sale_ok and active filters
-		$conditions = array(
-			array( 'sale_ok', '=', 1 ),
-			// Live products only, unless the store syncs archived ones too.
-			// Passed here rather than left to the normaliser: a condition
-			// supplied by the caller is never overridden, so hardcoding it
-			// would make the setting do nothing.
-			erp7sync_product_import_active_condition(),
-		);
-		// Same exclusion the manual import applies: a scheduled run that ignored
-		// it would undo, every hour, exactly what the merchant excluded.
-		$conditions = array_merge( $conditions, erp7sync_product_import_exclude_conditions() );
-		// And the same for the ready field. This one matters most here: a
-		// scheduled run is the one nobody is watching, so a product the
-		// merchant is still finishing would appear on the shop overnight.
-		$conditions = array_merge( $conditions, erp7sync_product_import_include_conditions() );
+		$api        = new ERP7Sync_API();
+		$conditions = self::scheduled_product_import_conditions();
 
 		$this->logger->info( erp7sync_log_text( 'Fetching product template IDs from Odoo (saleable and active templates only)' ), 'cron' );
 		// Batch size is the Odoo read page, not a cap on what may be queued: the

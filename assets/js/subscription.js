@@ -12,6 +12,14 @@
 			});
 			$(document).on('submit', '.odoo-plan-form', this.handleFormSubmit);
 			$(document).on('submit', '.odoo-cancel-subscription-form', this.handleCancelSubmit);
+			// A form that charges or changes billing is sent once: a double click
+			// would post twice before the page leaves (the add-on buy and removal).
+			$(document).on('submit', 'form[data-erp7sync-submit-once]', function(e) {
+				var $form = $(this);
+				if ($form.data('erp7syncSent')) { e.preventDefault(); return false; }
+				$form.data('erp7syncSent', true);
+				$form.find('button[type="submit"]').prop('disabled', true).attr('aria-busy', 'true');
+			});
 		},
 		// Double-submit guard: disable the submit button once the form posts
 		// (the redirect to Stripe checkout can take a couple of seconds).

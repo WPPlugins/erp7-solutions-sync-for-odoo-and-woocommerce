@@ -28,6 +28,10 @@ class ERP7Sync_Api_Queue {
 	const TYPE_INVENTORY_SYNC = 'inventory_sync';
 	const TYPE_CUSTOMER_EXPORT = 'customer_export';
 	const TYPE_CUSTOMER_IMPORT = 'customer_import';
+	// Templates the connector says changed in Odoo, pushed in as they change.
+	// A type of its own so that stopping a product import, which deletes that
+	// run's rows by type, leaves these alone.
+	const TYPE_PRODUCT_REALTIME = 'product_realtime';
 
 	const STATUS_PENDING          = 'pending';
 	const STATUS_PROCESSING       = 'processing';
@@ -139,11 +143,13 @@ class ERP7Sync_Api_Queue {
 	 * already active in the queue is not added again — with one lookup for the
 	 * active rows and one INSERT per chunk, instead of two queries per row.
 	 *
-	 * @param string  $type     Request type (e.g. product_import).
-	 * @param array[] $payloads Payloads (e.g. [['template_id' => 7], ...]).
+	 * @param string        $type     Request type (e.g. product_import).
+	 * @param array[]       $payloads Payloads (e.g. [['template_id' => 7], ...]).
+	 * @param string[]|null $dedupe   Statuses a payload counts as already queued
+	 *                                in; null for every active one.
 	 * @return array{inserted:int,skipped:int} Rows added, and payloads already queued.
 	 */
-	public function enqueue_many( $type, array $payloads ) {
+	public function enqueue_many( $type, array $payloads, $dedupe = null ) {
 		global $wpdb;
 
 		$result = array(
@@ -158,14 +164,13 @@ class ERP7Sync_Api_Queue {
 		}
 
 		$this->ensure_table_exists();
-		$active = $wpdb->get_col(
+		$statuses = is_array( $dedupe ) && ! empty( $dedupe )
+			? array_values( array_map( 'strval', $dedupe ) )
+			: array( self::STATUS_PENDING, self::STATUS_PROCESSING, self::STATUS_AWAITING_WEBHOOK, self::STATUS_WEBHOOK_RECEIVED );
+		$active   = $wpdb->get_col(
 			$wpdb->prepare(
-				"SELECT payload FROM {$this->table} WHERE type = %s AND status IN (%s, %s, %s, %s)",
-				$type,
-				self::STATUS_PENDING,
-				self::STATUS_PROCESSING,
-				self::STATUS_AWAITING_WEBHOOK,
-				self::STATUS_WEBHOOK_RECEIVED
+				"SELECT payload FROM {$this->table} WHERE type = %s AND status IN (" . implode( ', ', array_fill( 0, count( $statuses ), '%s' ) ) . ')',
+				array_merge( array( $type ), $statuses )
 			)
 		);
 		$seen = array_fill_keys( is_array( $active ) ? $active : array(), true );

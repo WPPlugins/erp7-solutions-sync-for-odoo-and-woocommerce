@@ -153,6 +153,15 @@ class ERP7Sync_Order_Fields {
 		$api    = $api ? $api : new ERP7Sync_API_JSON2();
 		$logger = new ERP7Sync_Logger();
 
+		// A mapped id Odoo does not have would make Odoo refuse the write, and
+		// with it the order's other fields.
+		if ( method_exists( $api, 'drop_missing_mapped_ids' ) ) {
+			$fields = $api->drop_missing_mapped_ids( 'sale.order', array( $order_id => $fields ) )[ $order_id ];
+			if ( empty( $fields ) ) {
+				return false;
+			}
+		}
+
 		// The last try got no clear answer, so Odoo may have applied it. Only
 		// what Odoo still lacks is written: a rule in Odoo that acts on the field
 		// must not act twice. Unreadable means unknown, and unknown is not written.
